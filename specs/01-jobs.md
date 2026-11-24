@@ -482,7 +482,10 @@ the queue and a running job outlive the broker process.
   or recovery step.
 
 - **I72** — Tenant job order is the host's queue policy (`TT_DEVICE_MCP_QUEUE_POLICY`, read by
-  `queue_policy`): `fifo` (default; anything unrecognised is `fifo`) or `fair`. Under `fair` the
+  `queue_policy`): `fifo` (default; anything unrecognised is `fifo`) or `fair`.
+  It is host-wide, never per job or per submitter: the operator sets `TTDEV_QUEUE_POLICY` in
+  `/etc/default/tt-device-broker` and `apply-host-config.sh` renders it into the broker's unit
+  (spec 08), so it applies from the next broker restart. Under `fair` the
   runner takes one tenant job per person per turn, round-robin; a person is the job's owner with
   the `[agent]` tag stripped (`fair_share_key`), so one person's agent and CLI jobs share a turn.
   The rotation is ordered by when each person last went to its tail: the end of their last turn
