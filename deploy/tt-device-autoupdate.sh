@@ -71,7 +71,7 @@ exec 9>"$ROOT/.autoupdate.lock"
 flock -n 9 || { echo "autoupdate: another run holds the lock; skipping" >&2; exit 0; }
 
 # The clock: whole seconds since the epoch, into the variable named $1, by the shell itself (a
-# lap reads it twice around the dispatch hold). Every time a lap decides on comes from here, so it is the one
+# lap reads it at each decision). Every time a lap decides on comes from here, so it is the one
 # seam a test replaces; defined after the config is sourced, so nothing on a box can.
 au_now() { printf -v "$1" '%(%s)T' -1; }
 # A command's stdout, less its trailing newlines, into the variable named $1, and its exit status:
@@ -565,8 +565,8 @@ au_exit() {
 # lap keeps it until `systemctl restart` returns (the trap drops it on every exit, and systemd removes
 # it with the RuntimeDirectory anyway). Written whole under a temporary name and renamed into place:
 # the broker removes a hold it cannot parse, so it must never see this one empty or half-written.
-# A live hold is one more waiting job to the broker (spec 01 I20), so it is never held over a running
-# job: that would preempt it.
+# A live hold is one more waiting job to the broker (spec 01 I20), so it is never held over a busy
+# job: that would preempt it. Over an idle preemptable job that preempt is the handover.
 HOLD=/run/tt-device-broker/dispatch-hold
 hold_write() {
     [ -d "${HOLD%/*}" ] || return 0

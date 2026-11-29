@@ -274,8 +274,9 @@ the queue and a running job outlive the broker process.
   kill and what follows it. `/health` and job status name the cause while the label reads
   `PREEMPTING` (`preempt_cause`: `update` when the update hold, alone or with the hold-bound waiter, is the only waiter, `hold_bound` when that waiter is, else `queued`), and
   `/health` gives the seconds left before the running job's x (`preempt_limit_left_sec`, 0 past
-  it). The updater reads none of it: it writes its hold only after counting an idle box, so its
-  hold never preempts a job (spec 08 I18, I20). The broker sends the job no signal and takes no action until contention has lasted
+  it). The updater writes its hold only after counting an idle box, so it never preempts a busy job;
+  over an idle preemptable job (its holder's idle command said idle) the hold is the handover and
+  the broker's own preempt ends that job (spec 08 I18, I20). The broker sends the job no signal and takes no action until contention has lasted
   `PREEMPT_GRACE_SEC` (60 s) unbroken: that minute is for the job to see the waiter in the
   queue and end itself. The minute starts at the later of x and the earliest current waiter's
   arrival (`_preempt_kill_at`, `Job.contention_since_monotonic`). When every waiter leaves,
