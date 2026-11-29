@@ -388,8 +388,9 @@ case "$drc" in
     # Killed at the cap. We did NOT measure a wedge — we failed to measure at all, and this is the
     # exact verdict that reset this host in a loop when the probe itself was the slow thing. A real
     # dispatch hang comes back through the operation timeout as a non-zero exit above, so nothing
-    # is lost by refusing to guess here.
-    137) save_to_last "$DOUT"
+    # is lost by refusing to guess here. GNU timeout exits 137 here (it kills its own process group);
+    # uutils timeout (Ubuntu 26.04 and later) kills only the probe and exits 124.
+    124|137) save_to_last "$DOUT"
          log "dispatch probe last output: $(grep -vE '^\s*$' "$DOUT" | sed -n '$p' | cut -c1-160)"
          cannot_check "dispatch probe hit its ${DTMO}s cap without a verdict${where} (typical is 14s)" ;;
     *)   # what() carries the cause; "terminate called" sits above it and names only the type.

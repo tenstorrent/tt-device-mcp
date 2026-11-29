@@ -107,10 +107,11 @@ def test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray(tmp_path)
     assert f"dispatch FAILED on a green fabric on tray {bad} (rc=1): what():  TT_THROW" in r.stderr
 
 
-def test_a_trays_cap_is_cannot_check_and_names_the_tray(tmp_path):
+@pytest.mark.parametrize("cap_rc", [137, 124], ids=["gnu-timeout", "uutils-timeout"])
+def test_a_trays_cap_is_cannot_check_and_names_the_tray(tmp_path, cap_rc):
     bus, bdfs = _pci_tree(tmp_path, [8, 8, 8, 8])
     bad = sorted(bdfs)[2]
-    r, seen = _run(tmp_path, bus, fail_on=bdfs[bad][0], probe_rc=137)
+    r, seen = _run(tmp_path, bus, fail_on=bdfs[bad][0], probe_rc=cap_rc)
     assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC, r.stderr
     assert len(seen) == 3
     assert names_dispatch_cap(r.stderr)
