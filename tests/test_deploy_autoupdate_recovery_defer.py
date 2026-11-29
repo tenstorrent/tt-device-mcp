@@ -272,7 +272,11 @@ def test_a_running_job_on_a_healthy_broker_is_left_to_the_idle_rule(tmp_path):
     assert log == []
     assert not (tmp_path / "root" / "recovery.defer").exists()
     text = _SCRIPT.read_text()
-    assert text.index("if recovery_gate; then") < text.index("# Idle gate (spec 08 I24)") < text.index("count_busy\nif")
+    assert (
+        text.index("if recovery_gate; then")
+        < text.index("# Idle gate (spec 08 I24)")
+        < text.index("count_busy\nbusy_gate")
+    )
 
 
 def test_the_deferral_touches_no_recovery_switch():
@@ -287,25 +291,17 @@ def test_the_deferral_touches_no_recovery_switch():
 # --- the last look before the restart ------------------------------------------------------------
 
 
-def _waits():
-    """The job-boundary wait the last look uses (spec 08 I20, I24), cut from the script. The
-    busy count and the device-op probe stay the stand-ins'."""
-    text = _SCRIPT.read_text()
-    age = text[text.index("youngest_job_age() {") : text.index("# The device-op bar above, asked again")]
-    wait = text[text.index("wait_job_boundary() {") : text.index("\ncount_busy\nif")]
-    return "JOB_CAP=1560\nOP_CAP=660\nUPTIME=/proc/uptime\n" + age + wait + "\n"
-
-
 def _pre_install():
-    """From the idle gate's drain through the last recovery check before the install."""
+    """From the idle gate through the last recovery check before the install."""
     text = _SCRIPT.read_text()
-    return text[text.index("\ncount_busy\nif") : text.index("trap au_exit EXIT\n")]
+    return text[text.index("\ncount_busy\nbusy_gate") : text.index("trap au_exit EXIT\n")]
 
 
 def _apply(tmp_path, **kw):
-    """The top gate (healthy at first), the drain and the check before the install, and the restart tail, with the
-    install in between elided. /health is asked once at the top, once before the install and once before the restart."""
-    body = _top() + _waits() + _pre_install() + 'trap au_exit EXIT\necho "INSTALLED"\n' + _tail()
+    """The top gate (healthy at first), the idle gate and the check before the install, and the restart tail, with the
+    install in between elided (the busy test is an idle stand-in: the idle gate's own tests cover it). /health is asked once at the top, once before the install and once before the restart.
+    """
+    body = _top() + "busy_gate() { handover=0; }\n" + _pre_install() + 'trap au_exit EXIT\necho "INSTALLED"\n' + _tail()
     return _run(tmp_path, body, **kw)
 
 
@@ -317,7 +313,7 @@ def test_a_clean_apply_restarts_and_logs_it(tmp_path):
     assert len(log) == 1 and "decision=applied" in log[0], log
 
 
-def test_a_hold_that_began_during_the_drain_defers_before_the_install(tmp_path):
+def test_a_hold_that_began_before_the_install_defers_before_it(tmp_path):
     hold = tmp_path / "dispatch-hold"
     stand_in = f"hold_write() {{ : > {hold}; }}"
     done, trace, log = _apply(
@@ -329,7 +325,7 @@ def test_a_hold_that_began_during_the_drain_defers_before_the_install(tmp_path):
     assert "INSTALLED" not in done.stdout, "the lap installed and then stopped short of the restart"
     assert "restart" not in trace
     # installed.sha stays on the old sha, so the next lap goes through every gate again, and the
-    # dispatch hold the drain took is dropped.
+    # dispatch hold the idle gate took is dropped.
     assert (tmp_path / "root" / "installed.sha").read_text().strip() == _OLD
     assert not hold.exists()
     assert len(log) == 1 and "decision=deferred" in log[0] and "before the install" in log[0], log
@@ -350,8 +346,8 @@ def test_a_hold_that_began_during_the_install_does_not_stop_the_restart(tmp_path
 
 
 def test_no_recovery_deferral_comes_after_the_install_starts():
-    """Every recovery deferral is decided before pip runs. The only stop after it is the device-op
-    bar (I7, I24) and a broker job still running at the job cap, which a restart may never cross."""
+    """Every recovery deferral is decided before pip runs. The only stop after it is the last look
+    (I24): a busy box or a device op at the restart point, which a restart may never cross."""
     text = _SCRIPT.read_text()
     install = text.index('"$VENV/bin/pip" install')
     # The restart path's reset (the last one); a no-restart apply's reset never reaches a restart.
@@ -359,46 +355,39 @@ def test_no_recovery_deferral_comes_after_the_install_starts():
     after = text[install:]
     assert "if recovery_gate" not in after
     deferrals = re.findall(r'au_log deferred "([^"]*)"', after)
-    # The drain's own reason (e.g. a post-job gate past GATE_CAP) replaces the default text.
     assert deferrals == [
-        "${drain_why:-broker job or device op still running at restart time (job cap ${JOB_CAP}s)}"
+        "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; "
+        "no drain, preempt or restart, the next lap retries"
     ], deferrals
 
 
-def test_a_device_op_at_restart_time_is_waited_out(tmp_path):
-    # The op ends after three 5 s polls.
-    trace = tmp_path / "trace"
-    stand_in = (
-        f"op_in_flight() {{ local c=0 l; if [ -f {trace} ]; then while IFS= read -r l; do "
-        f'[[ $l == sleep* ]] && c=$((c + 1)); done < {trace}; fi; [ "$c" -lt 3 ]; }}'
-    )
-    done, trace, log = _apply(tmp_path, health=[_health()], stand_ins=stand_in)
+def test_a_device_op_at_restart_time_is_never_restarted_over_nor_waited_for(tmp_path):
+    done, trace, log = _apply(tmp_path, health=[_health()], stand_ins="op_in_flight() { return 0; }")
     assert done.returncode == 0, done.stderr
-    steps = [t for t in trace if not t.startswith("logger ")]
-    assert steps == ["sleep 5"] * 3 + ["restart"], trace
-    assert "decision=applied" in log[-1]
-
-
-def test_a_device_op_that_outlives_the_wait_is_never_restarted_over(tmp_path):
-    clock = tmp_path / "clock"
-    clock.write_text(str(int(time.time())))
-    stand_in = (
-        "op_in_flight() { return 0; }\n"
-        f'date() {{ if [ "$*" = "+%s" ]; then n=$(cat {clock}); echo $((n+100)) > {clock}; echo "$n"; '
-        'else command date "$@"; fi; }\n'
-        f'au_now() {{ local n; read -r n < {clock}; echo $((n+100)) > {clock}; printf -v "$1" %s "$n"; }}'
-    )
-    done, trace, log = _apply(tmp_path, health=[_health()], stand_ins=stand_in)
-    assert done.returncode == 0, done.stderr
-    assert "restart" not in trace
+    assert "restart" not in trace and [t for t in trace if t.startswith("sleep")] == [
+        "sleep 2"
+    ], trace  # only the settle
     assert (tmp_path / "root" / "installed.sha").read_text().strip() == _OLD
-    assert "decision=deferred" in log[-1] and "broker job or device op still running at restart time" in log[-1]
-    assert "job cap 1560s" in log[-1], log
+    assert len(log) == 1 and "decision=deferred" in log[0] and "at the restart point" in log[0], log
+
+
+def test_a_job_at_restart_time_is_never_restarted_over_nor_waited_for(tmp_path):
+    # Idle at the gate and under the hold, a child by the last look.
+    stand_ins = (
+        "_n=0\ncount_busy() { _n=$((_n+1)); kids=0; holders=0; scopes=0; queued=0; busy=0; [ $_n -lt 3 ] || kids=1; }"
+    )
+    done, trace, log = _apply(tmp_path, health=[_health()], stand_ins=stand_ins)
+    assert done.returncode == 0, done.stderr
+    assert "restart" not in trace and [t for t in trace if t.startswith("sleep")] == [
+        "sleep 2"
+    ], trace  # only the settle
+    assert (tmp_path / "root" / "installed.sha").read_text().strip() == _OLD
+    assert len(log) == 1 and "decision=deferred" in log[0] and "children=1" in log[0], log
 
 
 def test_the_restart_still_comes_after_the_last_look():
     tail = _tail()
-    assert tail.index('wait_job_boundary "restart point"') < tail.index("recovery_gate || :") < tail.index('> "$STATE"')
+    assert tail.index("count_busy\n") < tail.index("recovery_gate || :") < tail.index('> "$STATE"')
     assert tail.index('> "$STATE"') < tail.index("systemctl restart tt-device-broker")
 
 

@@ -4,11 +4,11 @@
 
 """The autoupdate script's clock and its process count (spec 08 I18/I21/I24).
 
-A drain polls every 5 s for up to the job cap, and a box runs a lap every minute: each process a
-poll or a lap starts is paid on every one. The script reads its clock (au_now, au_time) and
-matches the broker's /health answer in the shell, so a poll forks for what it asks systemd and the
-kernel, not for `date`, `grep`, `wc` or `cat`. The other autoupdate tests replace that clock; the
-tests here run it for real, and bound the forks of one drain poll and of one lap.
+A box runs a lap every minute, and most laps defer: each process a lap starts is paid on every one.
+The script reads its clock (au_now, au_time) and matches the broker's /health answer in the shell,
+so a lap forks for what it asks systemd and the kernel, not for `date`, `grep`, `wc` or `cat`. The
+other autoupdate tests replace that clock; the tests here run it for real, and bound the forks of
+one lap.
 """
 
 import re
@@ -18,16 +18,15 @@ import time
 
 import pytest
 
-from tests.test_deploy_autoupdate_idle_gate import _drain, _gate
+from tests.test_deploy_autoupdate_idle_gate import _gate
 from tests.test_deploy_autoupdate_rate_limit import _lap
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
 pytestmark = pytest.mark.xdist_group("forks")
 
 # Forks the script itself starts, measured with stand-in commands (each a $(...) subshell; on a box an external command,
-# one fork each): 5 a poll and 7 a lap, where they were 13 and 19 before the shell read the clock and matched /health
-# itself. A lap that finds its sha already installed, the lap of nearly every minute, starts none.
-_POLL_FORKS = 5
+# one fork each): 7 a lap, where it was 19 before the shell read the clock and matched /health itself. A lap that
+# finds its sha already installed, the lap of nearly every minute, starts none.
 _LAP_FORKS = 7
 
 
@@ -63,22 +62,6 @@ def forks(monkeypatch, tmp_path):
         return len(calls)
 
     return count
-
-
-@needs_strace
-def test_a_drain_poll_forks_a_bounded_number_of_processes(tmp_path, forks):
-    """The marginal cost of a poll: two drains that differ only in how long the job runs."""
-    counts, polled = {}, {}
-    for ticks in (2, 12):
-        sub = tmp_path / str(ticks)
-        sub.mkdir()
-        done, trace, _ = _drain(sub, running=ticks, queue=0, lap_stand_ins=False)
-        assert done.returncode == 0, done.stderr
-        polled[ticks] = sum(t.startswith("pgrep ") for t in trace)  # one count of the broker's children a poll
-        counts[ticks] = forks()
-    assert polled[12] - polled[2] == 10, polled
-    per_poll = (counts[12] - counts[2]) / 10
-    assert per_poll <= _POLL_FORKS, counts
 
 
 @needs_strace
@@ -136,17 +119,12 @@ def test_a_coalescing_record_is_rewritten_only_when_it_changes(tmp_path):
     assert not list(root.glob("pending-head.*")), "a temp record was left behind"
 
 
-def test_a_drain_on_the_real_clock(tmp_path):
-    """No stand-in clock: the script's own au_now times the drain and stamps the dispatch hold."""
-    once = tmp_path / "once"
-    # One poll sees a broker child (a job), the next sees none.
-    pgrep = f"\npgrep() {{ seen pgrep; [ -e {once} ] && return 0; : > {once}; echo 777; }}\n"
+def test_an_idle_gate_on_the_real_clock(tmp_path):
+    """No stand-in clock: the script's own au_now stamps the dispatch hold."""
     t0 = int(time.time())
-    done, trace, _ = _gate(tmp_path, stand_ins=pgrep, lap_stand_ins=False, env={"TTDEV_HOLD_SETTLE_SEC": "0"})
+    done, trace, _ = _gate(tmp_path, lap_stand_ins=False, env={"TTDEV_HOLD_SETTLE_SEC": "0"})
     t1 = int(time.time())
     assert done.returncode == 0, done.stderr
-    m = re.search(r"drained after (\d+)s", done.stderr)
-    assert m and int(m.group(1)) <= t1 - t0, done.stderr
     held = [t for t in trace if t.startswith("restart held ")]
     assert held, trace
     stamp = int(held[-1].split()[-1])

@@ -9677,7 +9677,7 @@ def _health_payload(now: Optional[datetime] = None) -> dict:
             cause = preempt_cause(j)
             if cause:
                 payload["preempt_cause"] = cause
-            # Seconds until its limit ends (0 past it): the auto-updater bounds its drain by it.
+            # Seconds until its limit ends (0 past it).
             if j.preempt_limit_monotonic is not None:
                 payload["preempt_limit_left_sec"] = max(0, int(j.preempt_limit_monotonic - time.monotonic()))
             break

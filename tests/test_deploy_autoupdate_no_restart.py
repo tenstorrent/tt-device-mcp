@@ -461,7 +461,7 @@ def test_the_rate_limit_still_gates_a_no_restart_apply(box):
 
 
 def test_a_no_restart_apply_does_not_drain_a_running_job(box):
-    """The no-restart decision comes before the device-op bar, the dispatch hold and the drain: a job
+    """The no-restart decision comes before the device-op bar and the dispatch hold: a job
     running on the device is left alone, and the tree and installed.sha move at once."""
     new = _push(box, {"docs/guide.md": "g\n"})
     done, lines, events = _lap(box, new, job_polls=3)

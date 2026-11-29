@@ -14,9 +14,15 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# The build is long and CPU-hungry; it must never contend with a device job.
+# The build is long and CPU-hungry; it must never contend with a job or a stream the box serves.
+# Idle scheduling class on CPU and disk (it runs only where nothing else wants the core or the
+# disk), the lowest cgroup weights besides, and the build's parallelism is bounded in
+# install-fabric-validator.sh (TTDEV_VALIDATOR_JOBS).
 Nice=19
+CPUSchedulingPolicy=idle
 IOSchedulingClass=idle
+CPUWeight=1
+IOWeight=1
 TimeoutStartSec=7200
 ExecStart=/opt/tt-device-broker/install-fabric-validator.sh /opt/tt-device-broker/fabric-validator.pin
 RemainAfterExit=no

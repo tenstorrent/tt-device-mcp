@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Spec 08 I21, burst coalescing: a new sha applies once its branch has been quiet for APPLY_QUIET
 (600 s), or once the oldest sha not yet applied has waited APPLY_BOUND (3600 s), whichever comes
-first. The 1800 s interval, the idle gate, the drain and the restart-needed check stay as they were.
+first. The 1800 s interval, the idle gate and the restart-needed check stay as they were.
 
 Every restart reruns the full startup check, fabric pass included. A branch that moves every few
 minutes for hours used to restart every box once per interval for the whole burst; with coalescing
@@ -235,16 +235,20 @@ def test_a_docs_only_push_coalesces_then_applies_with_no_restart(box):  # noqa: 
     assert _installed(box) == new
 
 
-def test_a_code_push_coalesces_then_drains_a_running_job_and_restarts(box):  # noqa: F811
+def test_a_code_push_coalesces_then_waits_for_an_idle_box_and_restarts(box):  # noqa: F811
     new = _push(box, {"src/tt_device_mcp/server.py": "x = 2\n"})
     done, lines, _ = _full_lap(box, new, now=T0, job_polls=5, stand_ins=_DEFAULTS)
     assert done.returncode == 0 and "coalescing" in done.stderr and lines == [], (done.stderr, lines)
-    done, lines, events = _full_lap(box, new, now=T0 + QUIET, job_polls=2, stand_ins=_DEFAULTS)
+    # The quiet bound has passed but a job runs: the lap defers, touching nothing (no hold, no wait, no restart).
+    done, lines, events = _full_lap(box, new, now=T0 + QUIET, job_polls=10**6, stand_ins=_DEFAULTS)
+    assert done.returncode == 0 and "busy" in done.stderr, done.stderr
+    assert lines == [] and events == [] and _installed(box) == box["installed"], lines
+    assert not (box["tmp"] / "run" / "dispatch-hold").exists()
+    # The next lap finds the box idle and applies.
+    done, lines, events = _full_lap(box, new, now=T0 + QUIET + LAP, job_polls=0, stand_ins=_DEFAULTS)
     assert done.returncode == 0, done.stderr
     assert "restart needed: changes src/tt_device_mcp/server.py" in done.stderr, done.stderr
-    assert lines.count(f"sleep {box['installed']}") >= 2, "the drain waited for the running job"
     assert _restarts(lines) == [f"restart {new}"], lines
-    assert lines.index(f"sleep {box['installed']}") < lines.index(f"restart {new}")
     assert [e["kind"] for e in events] == ["autoupdate_apply"]
 
 

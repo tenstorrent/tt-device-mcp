@@ -10,6 +10,7 @@
 #   TTDEV_BRANCH=<branch>              # branch to track (main in prod)
 #   TTDEV_VENV=/path/to/broker/venv    # venv we pip-install into
 #   TTDEV_MIN_APPLY_INTERVAL_SEC=1800  # optional: min seconds between applies (default 1800; 0 = off)
+#   TTDEV_UPDATE_IDLE_CMD='<command>'  # optional: exit 0 = the preemptable job's holder is idle (see Idle-only)
 #
 # A new sha also waits for its branch to go quiet (600 s) or for the oldest unapplied sha to
 # have waited 3600 s, whichever comes first (spec 08 I21, burst coalescing). Code defaults.
@@ -30,18 +31,19 @@
 # operator who fills it does so as root, e.g. `git push --receive-pack='sudo -n git receive-pack'`
 # over ssh; root reads it as a local file, so no credential lands on the box either way.
 #
-# Idle-gated: an update never interrupts an in-flight device op, and never restarts the broker
-# under a running job. From its busy check through the restart the updater holds dispatch (spec 08
-# I18): the broker starts no queued job while the hold names a live pid, so a job queued behind one
-# that just ended waits, persisted, for the new broker instead of being dispatched into the restart.
-# A busy lap drains (spec 08 I20): it keeps the hold, lets the running job finish and applies at
-# that job boundary. The wait under the hold is bounded by the broker's hard job limit, counted
-# from the job's start: a broker job past it still gets no restart, so the lap lets go of dispatch
-# and the next lap retries until the job ends (a capped job by the broker's limit kill). A
-# no-timeout-except-on-contention job is preempted by the hold itself once past its time limit:
-# the broker counts a live hold as a waiting job (spec 01 I20), so the lap keeps the hold through
-# the job's limit, the broker's preempt grace and kill grace, and applies when it ends. A drain
-# blocks this lap (and the reconcile after it) for at most the job cap.
+# Idle-only: an update applies at an idle moment and never otherwise. It never interrupts an
+# in-flight device op, and it never takes the dispatch hold, drains, preempts or restarts the broker
+# while a non-preemptable job runs (a child, a job scope or a device holder), any job is queued, or
+# a running preemptable job's holder does not say it is idle (spec 08 I24). The holder says so through
+# an optional command, TTDEV_UPDATE_IDLE_CMD in /etc/default/tt-device-broker: run as root through
+# bash with a 15 s limit, exit 0 = no work in flight and nothing holds the box; any other exit, a
+# timeout, or no command set = busy. A busy lap logs `decision=deferred reason=busy` and which test
+# said so, and does nothing else, so a live job never feels the updater; the next lap looks again,
+# and no time bound forces an apply on a busy box. Only on an idle box does the lap hold dispatch
+# (spec 08 I18: the broker starts no queued job while the hold names a live pid, so a job queued
+# behind the restart waits, persisted, for the new broker), and it counts again, and asks the
+# idle command again, under that hold: a job that appeared in between releases the hold at once
+# and defers. A preemptable job that is idle is then handed over by the broker's own preempt.
 set -u
 
 [ -r /etc/default/tt-device-broker ] && . /etc/default/tt-device-broker
@@ -69,13 +71,13 @@ exec 9>"$ROOT/.autoupdate.lock"
 flock -n 9 || { echo "autoupdate: another run holds the lock; skipping" >&2; exit 0; }
 
 # The clock: whole seconds since the epoch, into the variable named $1, by the shell itself (a
-# drain reads it on every 5 s poll). Every time a lap decides on comes from here, so it is the one
+# lap reads it twice around the dispatch hold). Every time a lap decides on comes from here, so it is the one
 # seam a test replaces; defined after the config is sourced, so nothing on a box can.
 au_now() { printf -v "$1" '%(%s)T' -1; }
 # A command's stdout, less its trailing newlines, into the variable named $1, and its exit status:
 # `au_cap v cmd args` is `v="$(cmd args)"`, the same one process for a command. The second seam a
-# test replaces: its stand-ins for systemd, pgrep and curl are shell functions, and a drain asks them
-# several times on every 5 s poll; captured without a subshell, they cost the suite no process.
+# test replaces: its stand-ins for systemd, pgrep and curl are shell functions; captured without a
+# subshell, they cost the suite no process.
 au_cap() { local _au_o _au_rc=0; _au_o="$("${@:2}")" || _au_rc=$?; printf -v "$1" '%s' "$_au_o"; return "$_au_rc"; }
 # Epoch seconds $2 as local time, the way the decision log writes it, into the variable named $1.
 au_time() { printf -v "$1" '%(%Y-%m-%dT%H:%M:%S%z)T' "$2"; }
@@ -283,7 +285,7 @@ broker_broken() {
 # Defaults: 600 s quiet sits above the gap between merges in a landing burst (a few minutes), so
 # a burst is one apply, and adds 10 min to a lone fix; 3600 s bound is twice the interval, so a
 # continuous burst restarts at most once an hour, and no sha waits longer than that plus a lap and
-# the drain (the interval counts from the last apply, before the first sha was seen, so it ends
+# the idle wait (the interval counts from the last apply, before the first sha was seen, so it ends
 # within the bound). TTDEV_APPLY_QUIET_SEC=0 turns coalescing off.
 # Stagger (spec 08 I31): boxes that follow one branch see a push within a lap of each other, so
 # without it they all restart (and run the startup check with fabric) at the same minute. Each box
@@ -371,7 +373,7 @@ fi
 # No-restart apply (spec 08 I29). A diff from the installed sha that touches only files no running
 # broker, job subprocess, staged script or host config ever reads moves the tree and installed.sha
 # and restarts nothing: every restart reruns the full startup check, fabric pass included, and a
-# restart that changes no loaded byte buys nothing for that exposure. It drains nothing either: it
+# restart that changes no loaded byte buys nothing for that exposure. It holds nothing either: it
 # runs here, after the coalescing and the rate limit above but before the device-op bar, the
 # dispatch hold and the idle gate below, since nothing it touches is read by a job, an op or the
 # broker. An explicit allowlist, and fail-safe: any other path, a path git has to quote (no pattern
@@ -462,15 +464,14 @@ if [ -z "$why_restart" ]; then
     au_log applied "no restart: changes only ${NO_RESTART_PATHS}${staged}"
     exit 0
 fi
-# Logged before any gate below holds or drains, so the journal says what the restart is for.
+# Logged before any gate below, so the journal says what the restart is for.
 echo "autoupdate: restart needed: $why_restart" >&2
 
 # An in-flight device operation is an ABSOLUTE bar — not the bounded defer below.
 # Restarting the broker mid-reset lets KillMode=control-group SIGTERM the running
 # tt-smi, leaving 32 ASICs half-reset, which is the state that costs a power-cycle.
 # A device op is not bounded by the broker: a reset scope that outlives its timeout is
-# left running. So the waits below hold dispatch for an op at most OP_CAP, then let go
-# of it and leave the update to the next lap; never restart over one (wait_job_boundary).
+# left running. The update never restarts over one; it is left to the next lap.
 INHIBIT=/run/tt-device-broker/device-op.lock
 if [ -f "$INHIBIT" ]; then
     op_pid=""; op_name=""
@@ -516,24 +517,6 @@ h = json.load(sys.stdin)
 age = h.get("held_age_sec")
 print(int(bool(h.get("held"))), h.get("fsm_state") or "unknown", age if isinstance(age, int) else -1)' 2>/dev/null
 }
-# A running no-timeout-except-on-contention job, from the broker's /health: prints "<running jobs>
-# <its job id> <seconds before its time limit ends, 0 past it>", nothing if no answer or none runs.
-broker_preempt() {
-    curl -fsS --max-time 5 --unix-socket "$SOCK" http://localhost/health 2>/dev/null \
-        | "$VENV/bin/python" -I -c 'import json, sys
-h = json.load(sys.stdin)
-left = h.get("preempt_limit_left_sec")
-if h.get("preempt_job_id") and isinstance(left, int) and isinstance(h.get("running"), int):
-    print(h["running"], h["preempt_job_id"], max(0, left))' 2>/dev/null
-}
-# Whether /health still names job $1 as the running preemptable job: prints 1 (it does), 0 (it
-# answers without it: the job has ended), nothing if no answer.
-broker_names_preempt_job() {
-    curl -fsS --max-time 5 --unix-socket "$SOCK" http://localhost/health 2>/dev/null \
-        | "$VENV/bin/python" -I -c 'import json, sys
-h = json.load(sys.stdin)
-print(int(h.get("preempt_job_id") == sys.argv[1]))' "$1" 2>/dev/null
-}
 # Succeeds (and names why in $recovery_why) while the update should wait for the recovery.
 recovery_gate() {
     local held="" state="" age="" now since="" sha="" waited apply_by out
@@ -578,62 +561,30 @@ au_exit() {
         || au_log failed "apply stopped before the restart (exit $rc); installed.sha unchanged, the next lap retries"
 }
 
-# Dispatch hold (spec 08 I18, spec 01 I18). Taken before anything is counted, then a short
-# settle so a dispatch already past the broker's check shows up as a child. A lap that restarts
-# nothing drops it at once; an applying lap keeps it until `systemctl restart` returns (the trap drops
-# it on every exit, and systemd removes it with the RuntimeDirectory anyway). Written whole under
-# a temporary name and renamed into place: the broker removes a hold it cannot parse, so it must
-# never see this one empty or half-written.
+# Dispatch hold (spec 08 I18, spec 01 I18), taken only once the box has been seen idle. An applying
+# lap keeps it until `systemctl restart` returns (the trap drops it on every exit, and systemd removes
+# it with the RuntimeDirectory anyway). Written whole under a temporary name and renamed into place:
+# the broker removes a hold it cannot parse, so it must never see this one empty or half-written.
+# A live hold is one more waiting job to the broker (spec 01 I20), so it is never held over a running
+# job: that would preempt it.
 HOLD=/run/tt-device-broker/dispatch-hold
 hold_write() {
     [ -d "${HOLD%/*}" ] || return 0
     local t; au_now t
     { echo "$$ $t" > "$HOLD.$$" && mv -f "$HOLD.$$" "$HOLD"; } 2>/dev/null || true
 }
-if [ -d "${HOLD%/*}" ]; then
-    trap 'rm -f "$HOLD" "$HOLD.$$" 2>/dev/null || true' EXIT
-    hold_write
-    sleep "${TTDEV_HOLD_SETTLE_SEC:-2}"
-fi
+[ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" 2>/dev/null || true' EXIT
 
-# Idle gate (spec 08 I24), always on, with no setting. A running job is re-adopted across a restart
+# Idle gate (spec 08 I24), always on. A running job is re-adopted across a restart
 # (tests/test_readopt.py), but the restart still costs it: the socket drops for seconds under a
 # polling client, a client that reads the drop as a failure kills the job (and owes a kill reset),
-# and the new broker holds the queue for its startup checks until the re-adopted job ends. So an
-# update never restarts the broker under a running job: a busy lap drains (spec 08 I20) at once,
-# holding dispatch so nothing new starts, and applies at that job's end, polling every 5 s. The
+# and the new broker holds the queue for its startup checks until the re-adopted job ends. Holding
+# dispatch over a running job is worse: the broker counts a live hold as a waiting job (spec 01 I20)
+# and preempts a no-time-limit job for it. So an update waits for an idle moment: nothing running and
+# nothing queued, or only a preemptable job that its holder's idle command (below) says has no work
+# in flight. The lap that finds the box busy touches nothing and tries again a minute later; no time
+# bound forces an apply, so a box busy around the clock simply updates at its next idle gap. The
 # in-flight device-op bar above is separate, and absolute.
-#
-# The wait under the hold is bounded by the broker's hard job limit, MAX_TIMEOUT_SEC (1500) plus its
-# kill grace GRACEFUL_KILL_GRACE_SEC (60), counted from the start of the youngest running job scope
-# (a job with no readable start counts as just started). A broker job still running past it (a child,
-# a job scope, or a device holder inside one: a re-adopted job) never gets a restart: the lap releases
-# dispatch and the next lap retries, so the update applies at that job's end. A capped job ends by
-# the broker's limit kill, at most JOB_CAP after its start. A no-timeout-except-on-contention job
-# (spec 01 I20) is not killed for time: it ends by itself, or on contention past its time limit, and
-# the hold is contention (the broker counts a live hold as one waiting job, never dispatched). So
-# when the broker reports the only running job as one, the bound is the time left before its limit
-# plus PREEMPT_TAIL (the broker's preempt grace, its kill grace and a margin for the job's exit),
-# from this wait's start; never shorter than the job cap's own bound. Once that job has ended (its
-# scope gone, or /health no longer names it), the broker's post-job gate runs before the job
-# boundary (a kill reset, the full check with fabric): what is left is held as that gate for at most
-# GATE_CAP from the job's end, so a lap whose hold preempted the job applies under the same hold.
-# A limit too far off for limit + PREEMPT_TAIL to fit under JOB_CAP is never held through: the lap
-# releases dispatch at once, before the hold can preempt anything, and a later lap nearer the limit
-# applies. Only a device holder outside every broker job, which no broker kill ends, stops holding
-# the update at the bound, so a box busy around the clock still updates.
-JOB_CAP=1560
-# PREEMPT_GRACE_SEC (60) + PREEMPT_KILL_GRACE_SEC (10) + 30 s for the job's exit to show.
-PREEMPT_TAIL=100
-# A device op's own bound, DEVICE_RESET_TIMEOUT_SEC (600) plus the same kill grace: how long an op
-# with no job running may keep the hold (see wait_job_boundary). It bounds the wait, never the
-# bar: past it the lap releases dispatch and restarts nothing (I7); the next lap retries.
-OP_CAP=660
-# The post-job gate after a preemption: a kill reset (OP_CAP) and the full check with fabric,
-# FABRIC_CHECK_TIMEOUT_SEC (180) + FULL_CHECK_PER_CHIP_SEC (3) on 32 chips. Past it the lap
-# releases dispatch and restarts nothing (I7); the next lap retries.
-GATE_CAP=936
-UPTIME=/proc/uptime
 count_busy() {
     local mp p uu q out cg l
     au_cap mp systemctl show tt-device-broker -p MainPID --value 2>/dev/null
@@ -669,25 +620,7 @@ count_busy() {
     done
     busy=$(( kids + holders + ${scopes:-0} + queued ))
 }
-# Seconds the youngest running job scope has run (j_age), from systemd's own record of its start:
-# a re-adopted job keeps its scope, so its age survives broker restarts. 0 when none can be read.
-youngest_job_age() {
-    local up="" u t a out l re='ttdev-job-[^ ]*\.scope' units=""
-    j_age=""
-    { IFS= read -r up < "$UPTIME"; } 2>/dev/null; up="${up%% *}"; up="${up%.*}"
-    # Every unit name in the list, as `grep -o` picks them out of each line.
-    au_cap out systemctl list-units --type=scope --state=running --no-legend --no-pager 'ttdev-job-*' 2>/dev/null
-    while IFS= read -r l; do
-        while [[ $l =~ $re ]]; do units="$units ${BASH_REMATCH[0]}"; l="${l#*"${BASH_REMATCH[0]}"}"; done
-    done <<< "$out"
-    for u in $units; do
-        au_cap t systemctl show "$u" -p ActiveEnterTimestampMonotonic --value 2>/dev/null
-        if [ -n "$up" ] && [ "${t:-0}" -gt 0 ] 2>/dev/null; then a=$(( up - t / 1000000 )); else a=0; fi
-        { [ -z "$j_age" ] || [ "$a" -lt "$j_age" ]; } && j_age="$a"
-    done
-    [ -n "$j_age" ] || j_age=0
-}
-# The device-op bar above, asked again while a drain waits: the broker can start a device op (a
+# The device-op bar above, asked again before the restart: the broker can start a device op (a
 # gate pass, a reset) on its own while dispatch is held, and the apply must not restart over it.
 # op_lock_live: the broker itself runs the op (the device-op lock names a live pid), inside its own
 # cgroup, so a restart SIGTERMs it. reset_scope_listed: a ttdev-reset-* scope, its own systemd unit,
@@ -705,138 +638,128 @@ reset_scope_listed() {
     [[ $out == *ttdev-reset-* ]]
 }
 op_in_flight() { op_lock_live || reset_scope_listed; }
-job_scope_listed() {  # the unit named in a listed line, as `| grep -q` found it, with no grep
-    local out
-    au_cap out systemctl list-units --type=scope --state=running --no-legend --no-pager "ttdev-job-$1.scope" 2>/dev/null
-    [[ $out == *"ttdev-job-$1.scope"* ]]
+# Whether the running job is one the broker may preempt, from /health's "preempt" field (set only for a
+# running no-timeout-except-on-contention job): none | preemptable | preempting (a waiter is handing it over).
+read_preempt() {
+    local h pg='"preempt": *"PREEMPTING' pb='"preempt": *"PREEMPTABLE'
+    au_cap h curl -s --max-time 5 --unix-socket "$SOCK" http://localhost/health 2>/dev/null
+    preempt_state=none
+    if [[ $h =~ $pg ]]; then preempt_state=preempting; elif [[ $h =~ $pb ]]; then preempt_state=preemptable; fi
 }
-# Whether the preemptable job the drain holds for has ended: its scope, listed when the wait began,
-# is gone, or /health answers without naming it. No answer and no scope to read: not known to.
-preempt_job_ended() {
-    if [ "$p_scope" = 1 ] && ! job_scope_listed "$p_job"; then return 0; fi
-    local out
-    au_cap out broker_names_preempt_job "$p_job"
-    [ "$out" = 0 ]
+# The optional TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash, with a 15 s limit, once a
+# preemptable job runs. Exit 0 says its holder has no work in flight and nothing holds the box. Any
+# other exit, a timeout, or no command set, says busy: the safe default.
+IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
+IDLE_CMD_TIMEOUT=15
+idle_cmd_says_idle() {  # sets $idle_why when it does not
+    local rc=0
+    [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
+    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >/dev/null 2>&1 </dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        124|137) idle_why="the idle command timed out after ${IDLE_CMD_TIMEOUT}s" ;;
+        *) idle_why="the idle command exited $rc" ;;
+    esac
+    return 1
 }
-# Wait, under the dispatch hold, for the job boundary: nothing running and no device op in flight.
-# Returns 0 there, 0 when the broker is down and runs no op of its own (a down broker protects no
-# job by waiting, and the restart is what starts it again; a reset scope outlives it in its own unit
-# and the new broker's startup waits that out before the queue opens), and 0 at JOB_CAP when only a
-# device holder outside every broker job is left; 1 at JOB_CAP when a broker job is still running or
-# a device op is in flight. A device op with no job running holds the wait for at most OP_CAP from
-# when it is first seen alone, then 1 too: the broker does not bound every op (a reset that outlives
-# its timeout is left running in its scope), and an update never restarts over one (I7). The only
-# running job preemptable: 1 at once when its limit is too far off to hold through (no kill on a lap
-# that cannot apply), and once it has ended the broker's post-job gate holds the wait for at most
-# GATE_CAP, then 1. $1 names the wait in the log; a return of 1 names why in $drain_why.
-wait_job_boundary() {
-    local w_start w_now w_bound w_why p_out st op_since="" p_running="" p_job="" p_left="" p_scope=0 p_end=""
-    drain_why=""
-    youngest_job_age
-    w_bound=$(( JOB_CAP - j_age )); [ "$w_bound" -gt 0 ] || w_bound=0
-    w_why="job cap ${JOB_CAP}s, youngest job ${j_age}s in"
-    # Spec 01 I20, spec 08 I20: the only running job is preemptable, so the hold preempts it once
-    # past its limit; keep the hold that long.
-    au_cap p_out broker_preempt
-    read -r p_running p_job p_left <<EOF
-$p_out
-EOF
-    if [ "${p_running:-0}" = 1 ] && [ -n "${p_job:-}" ] && [ "${p_left:--1}" -ge 0 ] 2>/dev/null; then
-        if [ $(( p_left + PREEMPT_TAIL )) -gt "$JOB_CAP" ]; then
-            # Held through, the hold would preempt the job at its limit and then let go at the cap:
-            # a kill on a lap that cannot apply. Let go now; nothing is contention before the limit.
-            echo "autoupdate: $1: the only running job $p_job is preemptable and ${p_left}s before its limit: limit + ${PREEMPT_TAIL}s is past the job cap (${JOB_CAP}s), so it is not held through; dispatch released, a later lap nearer the limit applies" >&2
-            drain_why="preemptable job ${p_left}s before its limit, past the job cap (${JOB_CAP}s)"
-            return 1
-        fi
-        p_left=$(( p_left + PREEMPT_TAIL ))
-        [ "$p_left" -le "$w_bound" ] || w_bound=$p_left
-        job_scope_listed "$p_job" && p_scope=1
-        w_why="$w_why; preemptable job $p_job: limit + ${PREEMPT_TAIL}s, then its post-job gate for at most ${GATE_CAP}s"
-    else
-        p_job=""
+# A busy box defers: no drain, preempt or restart, and a hold taken is released (spec 08 I20, I24).
+defer_busy() {  # <where> <which test said busy>
+    rm -f "$HOLD" 2>/dev/null || true
+    echo "autoupdate: $1: busy ($2; children=$kids holders=$holders scopes=${scopes:-0} queued=$queued); nothing drained or restarted, any hold released, the next lap retries" >&2
+    au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued) $1: $2; no drain, preempt or restart, any hold released, the next lap retries"
+    exit 0
+}
+# The busy test, on the counts count_busy just made. Idle: returns with handover=0. A running job the
+# broker may preempt, with the idle command passing: handover=1 (the broker's own preempt hands it
+# over, below). Anything else defers, without a drain or a preempt.
+busy_gate() {  # <where>
+    local running=$(( kids + holders + ${scopes:-0} ))
+    handover=0
+    if [ "$queued" -gt 0 ]; then defer_busy "$1" "a job is queued"; fi
+    [ "$running" -gt 0 ] || return 0
+    if [ "$kids" -eq 0 ] && [ "${scopes:-0}" -eq 0 ] && [ "$jobholders" -eq 0 ]; then
+        defer_busy "$1" "a device holder outside any broker job"
     fi
-    au_now w_start
-    echo "autoupdate: $1: busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued) -> draining: dispatch held, the running job finishes, then the update applies (bound ${w_bound}s: $w_why)" >&2
+    read_preempt
+    [ "$preempt_state" != none ] || defer_busy "$1" "a non-preemptable job is running"
+    idle_cmd_says_idle || defer_busy "$1" "$idle_why"
+    handover=1
+}
+# The wait for a preemptable job to end under the hold: the broker preempts it for the hold (the job
+# gets PREEMPT_GRACE_SEC to end itself, then SIGTERM, PREEMPT_KILL_GRACE_SEC later SIGKILL). Until the
+# preempt starts, the idle command is asked again every poll: a job that became busy, or a queued job,
+# releases the hold and defers with no preempt. Counted in polls, about POLL_SEC apart.
+# The job is gone when no job scope or device holder is left, not when no broker child is: the broker
+# then runs its post-job gate (probe children, a device op under the device-op lock) and, after a
+# SIGKILL, a kill reset. Before the gate takes the device-op lock the broker, with no child and no
+# lock, ends the job's leftover processes (SURVIVOR_TERM_GRACE_SEC, then SURVIVOR_KILL_WAIT_SEC after a
+# SIGKILL) and reads the PCIe counts (PCIE_SNAPSHOT_TIMEOUT_SEC) and the tenant heartbeats
+# (JOB_END_HEARTBEAT_READ_SEC), a span that looks quiet. The lap waits it out under the hold
+# until the broker has been quiet for QUIET_POLLS polls (each at least POLL_SEC, more than that span),
+# and for at most POST_GATE_SEC from the job's end: past it the hold is released and the
+# lap defers, never restarting over an op (I7). POST_GATE_SEC is a kill reset, DEVICE_RESET_TIMEOUT_SEC (600)
+# and 60 s for its kill, then the full check with fabric, FABRIC_CHECK_TIMEOUT_SEC (180) plus
+# FULL_CHECK_PER_CHIP_SEC (3) on 32 chips: 660 + 276.
+POLL_SEC=2
+START_POLLS=15   # the preempt starts about 10 s after the hold; defer if it has not by ~30 s
+END_POLLS=50     # then the job ends within the broker's grace (60 s) and kill grace (10 s): ~100 s
+POST_GATE_SEC=936
+QUIET_POLLS=15
+await_handover() {
+    local started=0 polls=0 quiet=0 gone="" now
     while :; do
-        count_busy
-        running=$(( kids + holders + ${scopes:-0} ))
-        if [ "$running" -eq 0 ] && ! op_in_flight; then
-            au_now w_now
-            echo "autoupdate: $1: drained after $(( w_now - w_start ))s (queued=$queued wait for the new broker)" >&2
-            return 0
-        fi
-        au_now w_now
-        if ! op_lock_live; then
-            au_cap st systemctl is-active tt-device-broker 2>/dev/null
-            case "$st" in
-                active|activating|deactivating|reloading) ;;
-                *)  echo "autoupdate: $1: the broker is down after $(( w_now - w_start ))s; applying (the restart starts it, and its startup waits out any reset scope before the queue opens)" >&2
-                    return 0 ;;
-            esac
-        fi
-        if [ -n "$p_job" ] && [ -z "$p_end" ] && preempt_job_ended; then
-            p_end="$w_now"
-            echo "autoupdate: $1: the preemptable job $p_job ended after $(( w_now - w_start ))s; the broker's post-job gate is waited out under the hold for at most ${GATE_CAP}s" >&2
-        fi
-        if [ -n "$p_end" ] && [ "${scopes:-0}" -eq 0 ] && [ "$jobholders" -eq 0 ] && { [ "$kids" -gt 0 ] || op_in_flight; }; then
-            # The broker's own post-job gate: its probes are its children, and its reset holds the op lock.
-            if [ $(( w_now - p_end )) -ge "$GATE_CAP" ]; then
-                echo "autoupdate: $1: the broker's post-job gate is still running ${GATE_CAP}s after the preempted job ended; never restarted over (I7): dispatch released, the next lap retries" >&2
-                drain_why="post-job gate still running ${GATE_CAP}s after the preemption"
-                return 1
-            fi
-        elif [ "$running" -eq 0 ] && op_in_flight; then   # the job count first: it costs no process
-            if [ -z "$op_since" ]; then
-                op_since="$w_now"
-                echo "autoupdate: $1: a device op is in flight after $(( w_now - w_start ))s with no job running; it is waited out under the hold for at most ${OP_CAP}s" >&2
-            fi
-            if [ $(( w_now - op_since )) -ge "$OP_CAP" ]; then
-                echo "autoupdate: $1: a device op is still in flight ${OP_CAP}s on; never restarted over (I7): dispatch released, the next lap retries" >&2
-                return 1
-            fi
-        else
-            op_since=""
-            if [ $(( w_now - w_start )) -ge "$w_bound" ]; then
-                if op_in_flight; then
-                    echo "autoupdate: $1: a device op is still in flight at the job cap after $(( w_now - w_start ))s; dispatch released, the next lap retries" >&2
-                    return 1
-                fi
-                if [ "$kids" -eq 0 ] && [ "${scopes:-0}" -eq 0 ] && [ "$jobholders" -eq 0 ] && [ "$holders" -gt 0 ]; then
-                    echo "autoupdate: $1: a device holder outside any broker job is past the job cap (${JOB_CAP}s) after $(( w_now - w_start ))s (children=$kids holders=$holders scopes=${scopes:-0}); it no longer holds the update, applying" >&2
-                    return 0
-                fi
-                echo "autoupdate: $1: the running job is past the job cap (${JOB_CAP}s) after $(( w_now - w_start ))s (children=$kids holders=$holders job_holders=$jobholders scopes=${scopes:-0}); a running broker job always holds the update: dispatch released, the next lap retries" >&2
-                return 1
-            fi
-        fi
-        sleep 5
-        # Refreshed, so the broker's overdue bound on a hold counts from the last poll: a drain
-        # that hangs lets go of dispatch on its own, one that polls keeps it.
+        sleep "$POLL_SEC"
+        # The broker drops a hold older than DISPATCH_HOLD_MAX_SEC (900 s), less than this wait can
+        # last: written afresh at each poll, it ages from the last one, and a hung updater still lets go.
         hold_write
+        count_busy
+        if [ $(( holders + ${scopes:-0} )) -eq 0 ]; then
+            au_now now
+            [ -n "$gone" ] || gone="$now"
+            if [ "$kids" -eq 0 ] && ! op_in_flight; then
+                quiet=$((quiet+1))
+                [ "$quiet" -lt "$QUIET_POLLS" ] || return 0
+            else
+                quiet=0
+                [ $(( now - gone )) -lt "$POST_GATE_SEC" ] \
+                    || defer_busy "while waiting for the broker's post-job gate" "still running ${POST_GATE_SEC}s after the job ended"
+            fi
+            continue
+        fi
+        gone=""; quiet=0
+        polls=$((polls+1))
+        if [ "$started" -eq 0 ]; then
+            read_preempt
+            if [ "$preempt_state" = preempting ]; then
+                started=1; polls=0
+            else
+                [ "$queued" -eq 0 ] || defer_busy "while waiting for the handover" "a job was queued"
+                idle_cmd_says_idle || defer_busy "while waiting for the handover" "$idle_why"
+                [ "$polls" -lt "$START_POLLS" ] || defer_busy "while waiting for the handover" "the broker did not start the preempt in time"
+            fi
+        elif [ "$polls" -ge "$END_POLLS" ]; then
+            defer_busy "while waiting for the handover" "the preempted job did not end in time"
+        fi
     done
 }
-# For the autoupdate_apply event below: whether this lap ran into a busy broker, and how long it drained.
-idle=true; drained_s=0
 count_busy
-if [ "$busy" -ne 0 ]; then
-    idle=false; au_now d_t0
-    if ! wait_job_boundary drain; then
-        rm -f "$HOLD" 2>/dev/null || true
-        au_log deferred "${drain_why:-broker job or device op still running at the job cap (${JOB_CAP}s)}; dispatch released, the next lap retries"
-        exit 0
-    fi
-    au_now d_t1; drained_s=$(( d_t1 - d_t0 ))
-    # The apply's own stretch, under the broker's overdue bound, starts now.
-    hold_write
-fi
+busy_gate "before the dispatch hold"
+# Idle, or a preemptable job whose holder says it is idle: take the dispatch hold, then count again
+# under it. A short settle first, so a dispatch already past the broker's check shows up as a child. A
+# job that appeared in between releases the hold now, well inside the broker's preempt trigger, and the
+# lap defers.
+hold_write
+sleep "${TTDEV_HOLD_SETTLE_SEC:-2}"
+count_busy
+busy_gate "under the dispatch hold"
+[ "$handover" -eq 0 ] || await_handover
 
-# The recovery deferral once more, and for the last time (spec 08 I23): the drain above can wait
-# out a whole job, and the broker starts holds on its own meanwhile. Nothing is installed yet. From
-# the install on, pip and apply-host-config change the broker's venv, units and timer, and a lap
-# that stopped after them would leave the old broker running on the new code (it imports some
-# modules lazily, at a fault's onset) until a later lap. So a lap defers here or not at all, and
-# one that defers drops the dispatch hold and leaves the tree and installed.sha alone.
+# The recovery deferral once more, and for the last time (spec 08 I23): the broker starts holds on
+# its own meanwhile. Nothing is installed yet. From the install on, pip and apply-host-config change
+# the broker's venv, units and timer, and a lap that stopped after them would leave the old broker
+# running on the new code (it imports some modules lazily, at a fault's onset) until a later lap.
+# So a lap defers here or not at all, and one that defers drops the dispatch hold and leaves the
+# tree and installed.sha alone.
 if recovery_gate; then
     rm -f "$HOLD" 2>/dev/null || true
     echo "autoupdate: broker recovery began before the install ($recovery_why); deferring" >&2
@@ -848,9 +771,9 @@ fi
 echo "autoupdate: applying ${remote_sha:0:9}" >&2
 trap au_exit EXIT
 
-# Reset to the sha this lap decided on, NOT to origin/$BR: the drain above can wait for
-# minutes, and a branch that moved in the meantime would otherwise install something this lap
-# never looked at and never announced — and installed.sha would then name the wrong commit.
+# Reset to the sha this lap decided on, NOT to origin/$BR: a branch that moved meanwhile would
+# otherwise install something this lap never looked at and never announced — and installed.sha
+# would then name the wrong commit.
 git -C "$clone" reset --hard -q "$remote_sha" \
     || { echo "autoupdate: reset failed" >&2; exit 1; }
 
@@ -927,24 +850,22 @@ bash "$clone/deploy/apply-host-config.sh" "$clone" \
     || { echo "autoupdate: host-config apply failed (required); not marking current" >&2; exit 1; }
 # Nothing slow runs between the last busy look and the restart, so this goes first.
 chmod -R a+rX "$VENV" 2>/dev/null || true
-# The old defer marker is obsolete (the drain replaced it); removed once, fine if absent.
+# The old defer marker is obsolete; removed once, fine if absent.
 rm -f "$ROOT/pending.defer"
-# Last look before the restart (spec 08 I24). The install ran under the dispatch hold, but a job
-# can still be running here: a tenant that opened the device on its own, or a dispatch after an
-# install slow enough for the broker to drop the hold as overdue. It is waited out the same way;
-# a broker job still running at the job cap, or a device op still in flight at its bound (the job
-# cap, or OP_CAP with no job running), restarts nothing and leaves installed.sha on the old sha, so
-# the next lap retries.
+# Last look before the restart (spec 08 I24). The install ran under the dispatch hold, but a job can
+# still be running here: a tenant that opened the device on its own, or a dispatch after an install
+# slow enough for the broker to drop the hold as overdue. Nothing is drained or waited for: the lap
+# releases the hold and restarts nothing, leaving installed.sha on the old sha, so the next lap
+# applies again at an idle moment. The hold is rewritten first (it only stands overdue after a long
+# install) and the look comes after it, so a job that starts in between is seen; a hold left up for
+# a moment preempts nothing, the broker waits its grace first.
 hold_write
 count_busy
 if [ $(( kids + holders + ${scopes:-0} )) -ne 0 ] || op_in_flight; then
-    idle=false; au_now d_t0
-    if ! wait_job_boundary "restart point"; then
-        echo "autoupdate: not restarting, not marking current" >&2
-        au_log deferred "${drain_why:-broker job or device op still running at restart time (job cap ${JOB_CAP}s)}"
-        exit 0
-    fi
-    au_now d_t1; drained_s=$(( drained_s + d_t1 - d_t0 ))
+    rm -f "$HOLD" 2>/dev/null || true
+    echo "autoupdate: not restarting, not marking current" >&2
+    au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; no drain, preempt or restart, the next lap retries"
+    exit 0
 fi
 # No recovery deferral from here on (spec 08 I23): the install has already changed the broker's
 # code, and an old broker left running on it is worse than a restart. A hold that began during the
@@ -978,7 +899,7 @@ fi
 EVENTS="${TT_DEVICE_MCP_HEALTH_DIR:-/var/lib/tt-device-broker/health}/health_events.jsonl"
 au_cap now date +%s.%N
 au_cap iso date -u -d "@${now%.*}" +%Y-%m-%dT%H:%M:%SZ
-printf '{"ts": %s, "iso": "%s", "kind": "autoupdate_apply", "from_sha": "%s", "to_sha": "%s", "idle": %s, "drained_s": %s, "restart_rc": %s}\n' \
-    "$now" "$iso" "$installed_sha" "$remote_sha" "$idle" "$drained_s" "$restart_rc" \
+printf '{"ts": %s, "iso": "%s", "kind": "autoupdate_apply", "from_sha": "%s", "to_sha": "%s", "restart_rc": %s}\n' \
+    "$now" "$iso" "$installed_sha" "$remote_sha" "$restart_rc" \
     >> "$EVENTS" 2>/dev/null \
     || echo "autoupdate: warning: could not append autoupdate_apply to $EVENTS" >&2

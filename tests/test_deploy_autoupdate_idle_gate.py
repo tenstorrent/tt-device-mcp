@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The auto-update's two busy gates (spec 08 I7, I20, I24).
+"""The auto-update applies only at an idle moment (spec 08 I7, I18, I20, I24).
 
-A running JOB holds an update back (spec 08 I24): it is re-adopted across a restart, but the
-restart still drops its client's socket (a client may kill the job for it, which owes a kill reset)
-and holds the queue for the new broker's startup checks until it ends. So a busy lap drains at once:
-it holds dispatch, the running job finishes, and the update applies at that job boundary, bounded
-by the broker's hard job limit counted from the job's start. An in-flight DEVICE OP bars the update
-outright: re-adoption covers a job, not a tt-smi that KillMode=control-group SIGTERMs mid-reset,
-which is a half-reset mesh and a chassis power cycle.
+A running job holds an update back: the restart drops its client's socket (a client may kill the job
+for it, which owes a kill reset) and holds the queue for the new broker's startup checks. Holding
+dispatch over a running job is worse, because the broker counts a live hold as one more waiting job
+and preempts a no-time-limit job for it. So a busy lap touches nothing (no hold, no drain, no
+preempt, no restart), logs `decision=deferred reason=busy ...` and tries again a minute later, and
+no time bound forces an apply. An in-flight DEVICE OP bars the update outright: a tt-smi that
+KillMode=control-group SIGTERMs mid-reset is a half-reset mesh and a chassis power cycle.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -29,18 +30,17 @@ _SCRIPT = Path(__file__).resolve().parent.parent / "deploy" / "tt-device-autoupd
 
 
 def test_the_idle_gate_is_always_on_with_no_setting():
-    # spec 08 I24: no setting turns the gate off or sets its bound; the old defer knobs are gone.
+    # spec 08 I24: no setting turns the gate off or bounds it; the old defer knobs are gone.
     text = _SCRIPT.read_text()
-    assert 'if [ "$busy" -ne 0 ]; then' in text
-    assert "\nJOB_CAP=1560\n" in text
-    assert "TTDEV_MAX_DEFER_SEC" not in text
+    assert text.count('busy_gate "') == 2 and "TTDEV_MAX_DEFER_SEC" not in text
     assert "applying anyway" not in text and "idle gate off" not in text
 
 
-def test_the_job_cap_is_the_brokers_hard_limit_plus_its_kill_grace():
-    from tt_device_mcp import constants, server
-
-    assert server.MAX_TIMEOUT_SEC + constants.GRACEFUL_KILL_GRACE_SEC == 1560, "JOB_CAP in the script drifted"
+def test_no_drain_bound_or_preempt_wait_is_left_in_the_updater():
+    """Nothing can force an apply on a busy box, so no bound, drain or preempt code is left."""
+    text = _SCRIPT.read_text()
+    for gone in ("JOB_CAP", "PREEMPT_TAIL", "GATE_CAP", "OP_CAP", "broker_preempt", "wait_job_boundary", "draining"):
+        assert gone not in text, gone
 
 
 def test_an_in_flight_device_op_still_bars_the_update():
@@ -48,15 +48,22 @@ def test_an_in_flight_device_op_still_bars_the_update():
     text = _SCRIPT.read_text()
     op_bar = text.index("device op in flight")
     assert "exit 0" in text[op_bar : op_bar + 200]
-    assert text.index("ttdev-reset-") < text.index("JOB_CAP=")
+    assert text.index("ttdev-reset-") < text.index("count_busy\nbusy_gate")
 
 
-# --- spec 08 I18: the dispatch hold, and what counts as busy --------------------------------------
-# The gate runs for real, cut from the script between the hold and the "applying" line, under
-# stand-ins for systemd, pgrep, /proc/uptime and the /proc scan. A stub `systemctl restart` stands
-# in for the restart that ends an applying lap and records whether the hold was still there.
+def test_the_dispatch_hold_is_written_only_after_an_idle_count():
+    text = _SCRIPT.read_text()
+    gate = text[text.index("\ncount_busy\nbusy_gate") : text.index("# The recovery deferral once more")]
+    assert gate.index('busy_gate "before the dispatch hold"') < gate.index("hold_write")
+    assert gate.count("hold_write") == 1
 
-_UPTIME = 100_000
+
+# --- the gate, run for real ------------------------------------------------------------------------
+# Cut from the script between the hold and the "applying" line, under stand-ins for systemd, pgrep,
+# the /proc scan and the sleep. `kid` (a file) makes pgrep list a child of the broker; `scopes` is
+# what systemd lists as running job scopes; `queued` persists that many queued specs.
+
+_BUSY = ("children=", "holders=", "scopes=", "queued=")
 
 
 def _gate(
@@ -64,14 +71,14 @@ def _gate(
     *,
     scopes="",
     queued=0,
+    kid=False,
     stand_ins="",
     lap_stand_ins=True,
     env=None,
-    hold_dir=True,
     main_pid=4242,
     install=None,
-    job_age=None,
     broker_state="active",
+    idle_timeout=None,
 ):
     """`install`: also run the last look before the restart (spec 08 I24), with this shell text standing in for the
     install between the gate and it; the restart then follows the STATE write."""
@@ -83,54 +90,48 @@ def _gate(
         look = text.index("# Last look before the restart (spec 08 I24)")
         state_write = text.index('echo "$remote_sha" > "$STATE"', look)
         gate += 'echo "autoupdate: applying"\n' + install + "\n" + text[look:state_write]
+    if idle_timeout is not None:
+        assert gate.count("IDLE_CMD_TIMEOUT=15\n") == 1
+        gate = gate.replace("IDLE_CMD_TIMEOUT=15\n", f"IDLE_CMD_TIMEOUT={idle_timeout}\n")
     hold = tmp_path / "run" / "dispatch-hold"
-    if hold_dir:
-        hold.parent.mkdir()
+    hold.parent.mkdir()
     assert gate.count("HOLD=/run/tt-device-broker/dispatch-hold\n") == 1
     gate = gate.replace("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={hold}\n")
-    uptime = tmp_path / "uptime"
-    uptime.write_text(f"{_UPTIME}.42 123.45\n")
-    assert gate.count("UPTIME=/proc/uptime\n") == 1
-    gate = gate.replace("UPTIME=/proc/uptime\n", f"UPTIME={uptime}\n")
-    # No real /proc holders, and no scan of the host's processes on every poll of a long drain.
-    # nullglob for this one expansion only: an empty stand-in /proc has nothing to scan, as an empty
-    # /proc would (not its unmatched pattern). Every other glob in the cut runs as in production.
+    # No real /proc holders. nullglob for this one expansion only: an empty stand-in /proc has nothing to scan, as an
+    # empty /proc would (not its unmatched pattern). Every other glob in the cut runs as in production.
     assert gate.count("for p in /proc/[0-9]*; do") == 1
     gate = gate.replace(
         "for p in /proc/[0-9]*; do",
         f'shopt -s nullglob; procs=({tmp_path}/proc/[0-9]*); shopt -u nullglob; for p in "${{procs[@]}}"; do',
     )
-    enter = "" if job_age is None else str((_UPTIME - job_age) * 1_000_000)
     trace = tmp_path / "trace"
     logs = tmp_path / "logs"
     (logs / "queued").mkdir(parents=True)
     for i in range(queued):
         (logs / "queued" / f"{i}.json").write_text("{}")
+    if kid:
+        (tmp_path / "kid").write_text("")
+    if scopes:
+        (tmp_path / "scope").write_text(scopes)
     root = tmp_path / "root"
     root.mkdir()
-    # The stand-ins read their files with the read builtin, never $(cat ...): a lap polls every 5 s
-    # for up to the job cap, and each fork on a poll is hundreds per test.
     prelude = f"""set -u
-ROOT={root}; BR=main; remote_sha=abc123; INHIBIT={tmp_path / "device-op.lock"}; STATE={root / "installed.sha"}
-{_clock(text)}on_restart() {{ :; }}
-seen() {{ local h; if [ -e "$HOLD" ]; then read -r h < "$HOLD"; echo "$1 held $h" >> {trace}; else echo "$1 free" >> {trace}; fi; }}
+SOCK={tmp_path / "broker.sock"}; ROOT={root}; BR=main; remote_sha=abc123; INHIBIT={tmp_path / "device-op.lock"}; STATE={root / "installed.sha"}
+{_clock(text)}seen() {{ local h; if [ -e "$HOLD" ]; then read -r h < "$HOLD"; echo "$1 held $h" >> {trace}; else echo "$1 free" >> {trace}; fi; }}
 sleep() {{ seen "sleep $*"; }}
-pgrep() {{ seen pgrep; }}
+pgrep() {{ seen pgrep; [ -e {tmp_path / "kid"} ] && echo 777; return 0; }}
 ls() {{ :; }}  # no real /proc holders
-job_scopes() {{ [ -n "{scopes}" ] && echo "{scopes}"; }}
+curl() {{ cat {tmp_path / "health"} 2>/dev/null; }}  # the broker's /health: whatever the test wrote
 recovery_gate() {{ recovery_why=""; return 1; }}  # a healthy broker: spec 08 I23 has its own tests
-broker_preempt() {{ :; }}  # no preemptable job runs (or no answer)
-broker_names_preempt_job() {{ :; }}  # no answer
 systemctl() {{
     case "$*" in
-        *list-units*ttdev-job-*) seen scopes; job_scopes ;;
-        *ActiveEnterTimestampMonotonic*) echo "{enter}" ;;
+        *list-units*ttdev-job-*) [ -e {tmp_path / "scope"} ] && cat {tmp_path / "scope"} ;;
         is-active*) echo {broker_state} ;;
         show*) echo {main_pid} ;;
-        restart*) on_restart; seen restart ;;
+        restart*) seen restart ;;
     esac
 }}
-{LAP_STAND_INS if lap_stand_ins else ""}{stand_ins}
+{LAP_STAND_INS if lap_stand_ins else ''}{stand_ins}
 """
     tail = 'echo "autoupdate: applying"\n' if install is None else 'echo "$remote_sha" > "$STATE"\n'
     script = prelude + gate + tail + "systemctl restart tt-device-broker\n"
@@ -145,15 +146,297 @@ systemctl() {{
     return done, lines, hold
 
 
-def test_the_hold_is_taken_before_anything_is_counted(tmp_path):
+def _log(tmp_path):
+    log = tmp_path / "logs" / "autoupdate.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _deferred(tmp_path, done, trace, hold, *, where="before the dispatch hold", held=False):
+    """The lap deferred: no drain, preempt or restart, any hold released, and one `deferred ... busy` decision logged.
+    `held`: the lap took the hold first (a test run under it said busy), so its trace shows the hold and the settle."""
+    assert done.returncode == 0, done.stderr
+    assert "applying" not in done.stdout + done.stderr, done.stderr
+    assert not hold.exists() and not list(hold.parent.glob("dispatch-hold*")), "a deferring lap wrote a dispatch hold"
+    assert held or not any(" held " in t for t in trace), f"a deferring lap held dispatch: {trace}"
+    assert not any(t.startswith("restart") for t in trace), f"a deferring lap restarted the broker: {trace}"
+    assert held or not any(t.startswith("sleep") for t in trace), f"a deferring lap waited (drained): {trace}"
+    log = _log(tmp_path)
+    assert len(log) == 1 and "decision=deferred" in log[0] and " reason=busy (" in log[0], log
+    assert where in log[0] and "no drain, preempt or restart, any hold released" in log[0], log[0]
+    assert all(k in log[0] for k in _BUSY), log[0]
+    assert not (tmp_path / "root" / "installed.sha").exists()
+
+
+def test_a_running_broker_job_defers_the_lap_with_no_hold(tmp_path):
+    done, trace, hold = _gate(tmp_path, kid=True)
+    _deferred(tmp_path, done, trace, hold)
+    assert "children=1" in done.stderr and "nothing drained or restarted, any hold released" in done.stderr, done.stderr
+
+
+def test_a_running_job_scope_defers_the_lap_with_no_hold(tmp_path):
+    """A re-adopted job is no child of the broker: its ttdev-job scope is what shows it."""
+    done, trace, hold = _gate(tmp_path, scopes="ttdev-job-428.scope loaded active running")
+    _deferred(tmp_path, done, trace, hold)
+    assert "children=0" in done.stderr and "scopes=1" in done.stderr, done.stderr
+
+
+def test_a_queued_job_defers_the_lap_with_no_hold(tmp_path):
+    """A queued spec is about to be a running job: the update waits for the queue to empty too."""
+    done, trace, hold = _gate(tmp_path, queued=2)
+    _deferred(tmp_path, done, trace, hold)
+    assert "queued=2" in done.stderr and "children=0" in done.stderr, done.stderr
+    assert len(list((tmp_path / "logs" / "queued").glob("*.json"))) == 2, "the queued specs were touched"
+
+
+def _stream_holder(tmp_path):
+    """The box's stream: a worker's tenant holding the device inside a broker job's scope cgroup, with the broker's
+    scope list unreadable (no child, no listed scope). A stream always holds a broker job."""
+    proc = tmp_path / "proc" / "4321"
+    proc.mkdir(parents=True)
+    (proc / "cgroup").write_text("0::/system.slice/ttdev-job-029.scope\n")
+    stand_ins = """
+ls() { [ "$2" = "%s/fd" ] && echo "lrwx------ 1 u u 64 Oct 21 13:00 3 -> /dev/tenstorrent/0"; return 0; }
+stat() { echo 1000; }
+""" % proc
+    return _gate(tmp_path, stand_ins=stand_ins)
+
+
+def test_a_stream_holding_the_device_defers_the_lap_with_no_hold(tmp_path):
+    """The stream-hold signal the box status shows is read from the broker's own jobs: the stream's job is running, so
+    its holder is counted and the lap defers, never draining or ending the worker."""
+    done, trace, hold = _stream_holder(tmp_path)
+    _deferred(tmp_path, done, trace, hold)
+    assert "holders=1" in done.stderr and "children=0" in done.stderr, done.stderr
+
+
+def test_a_busy_box_is_never_forced_by_the_time_it_has_waited(tmp_path):
+    """Every lap defers, however many came before: no bound, setting or old defer knob lets one apply."""
+    for lap, env in enumerate(({}, {"TTDEV_MAX_DEFER_SEC": "0"}, {"TTDEV_MAX_DEFER_SEC": "86400"}, {})):
+        d = tmp_path / f"lap{lap}"
+        d.mkdir()
+        done, trace, hold = _gate(d, kid=True, env=env)
+        _deferred(d, done, trace, hold)
+
+
+# --- a preemptable job and the optional idle command (spec 08 I24) -------------------------------
+# A serving worker is a preemptable broker job that stays RUNNING while it has no work. The box's own
+# idle command (TTDEV_UPDATE_IDLE_CMD) says whether its holder has work in flight; /health's "preempt"
+# field says the running job is preemptable. `n` counts the sleeps, so a stand-in can change the box
+# between polls: `events` maps a sleep number to shell text run at that sleep.
+
+
+_JOB_SCOPE = "ttdev-job-j1.scope loaded active running broker job j1"
+
+
+def _preemptable_box(tmp_path, idle_cmd, *, label="PREEMPTABLE 5min", events=None, extra="", **kw):
+    (tmp_path / "health").write_text('{"preempt": "%s", "preempt_job_id": "j1"}' % label)
+    runs = tmp_path / "idle-runs"
+    env = {"TTDEV_UPDATE_IDLE_CMD": f"echo x >> {runs}; {idle_cmd}"} if idle_cmd is not None else {}
+    cases = "".join(f"        {n}) {text} ;;\n" for n, text in (events or {}).items())
+    stand_ins = f"""{extra}n=0
+sleep() {{ seen "sleep $*"; n=$((n+1)); case $n in
+{cases}        *) : ;; esac; }}
+"""
+    done, trace, hold = _gate(tmp_path, kid=True, scopes=_JOB_SCOPE, env=env, stand_ins=stand_ins, **kw)
+    return done, trace, hold, len(runs.read_text().split()) if runs.exists() else 0
+
+
+def _job_ends(tmp_path):
+    return f"rm -f {tmp_path / 'scope'}"
+
+
+def _health(tmp_path, label):
+    return f"""echo '{{"preempt": "{label}"}}' > {tmp_path / "health"}"""
+
+
+def test_an_idle_preemptable_job_is_handed_over_by_the_brokers_preempt_and_the_update_applies(tmp_path):
+    """The idle command passes before the hold, under it and at each poll until the preempt starts; the job then ends
+    and the lap goes on to install and restart, its hold standing."""
+    events = {3: _health(tmp_path, "PREEMPTING 50s"), 4: _job_ends(tmp_path) + f"; rm -f {tmp_path / 'kid'}"}
+    done, trace, hold, runs = _preemptable_box(tmp_path, "true", events=events)
+    assert done.returncode == 0, done.stderr
+    assert "applying" in done.stdout + done.stderr and any(t.startswith("restart") for t in trace), trace
+    assert any(t.startswith("restart held") for t in trace), "the restart came without the dispatch hold"
+    assert runs == 3, "the idle command runs before the hold, under it and once before the preempt starts"
+    assert not _log(tmp_path), "an applying lap logs no deferral"
+
+
+def test_an_idle_command_that_says_busy_defers_and_leaves_no_hold(tmp_path):
+    done, trace, hold, runs = _preemptable_box(tmp_path, "exit 1")
+    _deferred(tmp_path, done, trace, hold)
+    assert "the idle command exited 1" in done.stderr and runs == 1, (done.stderr, runs)
+
+
+def test_an_idle_command_that_times_out_defers(tmp_path):
+    done, trace, hold, runs = _preemptable_box(tmp_path, "sleep 30", idle_timeout=1)
+    _deferred(tmp_path, done, trace, hold)
+    assert "the idle command timed out after 1s" in done.stderr, done.stderr
+
+
+def test_a_preemptable_job_with_no_idle_command_set_defers(tmp_path):
+    """Unset is the safe default: a running preemptable job counts as busy."""
+    done, trace, hold, _ = _preemptable_box(tmp_path, None)
+    _deferred(tmp_path, done, trace, hold)
+    assert "no idle command is set" in done.stderr, done.stderr
+
+
+def test_a_non_preemptable_job_defers_without_asking_the_idle_command(tmp_path):
+    (tmp_path / "health").write_text('{"fsm_state": "healthy"}')
+    runs = tmp_path / "idle-runs"
+    done, trace, hold = _gate(tmp_path, kid=True, env={"TTDEV_UPDATE_IDLE_CMD": f"echo x >> {runs}"})
+    _deferred(tmp_path, done, trace, hold)
+    assert "a non-preemptable job is running" in done.stderr and not runs.exists(), done.stderr
+
+
+def test_a_queued_job_beside_an_idle_preemptable_job_defers(tmp_path):
+    done, trace, hold, runs = _preemptable_box(tmp_path, "true", queued=1)
+    _deferred(tmp_path, done, trace, hold)
+    assert "a job is queued" in done.stderr and runs == 0, (done.stderr, runs)
+
+
+@pytest.mark.parametrize(
+    "passes, where",
+    [(1, "under the dispatch hold"), (2, "while waiting for the handover")],
+)
+def test_an_idle_command_turning_busy_before_the_preempt_releases_the_hold_with_no_preempt(tmp_path, passes, where):
+    """It passed before the hold; it says busy under the hold, or at a poll before the broker's preempt starts: the hold
+    goes at once and the lap defers, so the broker never preempts the job."""
+    idle = f"[ $(wc -l < {tmp_path / 'idle-runs'}) -le {passes} ]"
+    done, trace, hold, runs = _preemptable_box(tmp_path, idle)
+    _deferred(tmp_path, done, trace, hold, where=where, held=True)
+    assert "the idle command exited 1" in done.stderr and runs == passes + 1, (done.stderr, runs)
+    assert not any(t.startswith("restart") for t in trace), trace
+
+
+def test_a_preempt_that_never_starts_releases_the_hold_and_defers(tmp_path):
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true")
+    _deferred(tmp_path, done, trace, hold, where="while waiting for the handover", held=True)
+    assert "did not start the preempt in time" in done.stderr, done.stderr
+
+
+def test_a_preempted_job_that_never_ends_releases_the_hold_and_defers(tmp_path):
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", label="PREEMPTING 10s")
+    _deferred(tmp_path, done, trace, hold, where="while waiting for the handover", held=True)
+    assert "the preempted job did not end in time" in done.stderr, done.stderr
+
+
+def test_a_post_job_gate_outlasting_the_job_wait_is_waited_out_and_the_update_applies(tmp_path):
+    """After the preempted job ends, the broker's post-job gate runs as broker children for longer than the job wait:
+    the lap holds on until they end, then applies."""
+    gate_polls = 80
+    events = {
+        3: _health(tmp_path, "PREEMPTING 50s"),
+        4: _job_ends(tmp_path),
+        gate_polls: f"rm -f {tmp_path / 'kid'}",
+    }
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", events=events)
+    assert done.returncode == 0, done.stderr
+    assert "applying" in done.stdout + done.stderr and any(t.startswith("restart held") for t in trace), trace
+    assert sum(t.startswith("sleep") for t in trace) > gate_polls, "the lap did not wait out the gate"
+    assert not _log(tmp_path), "an applying lap logs no deferral"
+
+
+def test_a_device_op_after_the_job_ended_is_waited_out_before_the_install(tmp_path):
+    """The post-job gate holds the device-op lock with a live pid: nothing is installed until it clears."""
+    lock = tmp_path / "device-op.lock"
+    events = {
+        3: _health(tmp_path, "PREEMPTING 50s"),
+        4: f"{_job_ends(tmp_path)}; rm -f {tmp_path / 'kid'}; echo \"$$ gate\" > {lock}",
+        70: f"rm -f {lock}; echo op-cleared >> {tmp_path / 'trace'}",
+    }
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", events=events)
+    assert done.returncode == 0, done.stderr
+    assert "op-cleared" in trace and any(t.startswith("restart held") for t in trace), trace
+    assert trace.index("op-cleared") < next(i for i, t in enumerate(trace) if t.startswith("restart")), trace
+
+
+def test_a_quiet_gap_after_the_job_shorter_than_the_brokers_pre_gate_reads_is_not_the_gates_end(tmp_path):
+    """After the job ends the broker ends leftover processes and reads the PCIe counts and the tenant heartbeats with
+    no child and no lock; the gate's lock comes after. Twelve quiet polls (24 s, that span) are no reason to install."""
+    lock = tmp_path / "device-op.lock"
+    events = {
+        3: _health(tmp_path, "PREEMPTING 50s"),
+        4: f"{_job_ends(tmp_path)}; rm -f {tmp_path / 'kid'}",
+        16: f"echo \"$$ gate\" > {lock}; echo gate-took-lock >> {tmp_path / 'trace'}",
+        50: f"rm -f {lock}; echo op-cleared >> {tmp_path / 'trace'}",
+    }
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", events=events)
+    assert done.returncode == 0, done.stderr
+    assert "gate-took-lock" in trace, "the lap went on to the install before the gate took its lock"
+    assert (
+        trace.index("gate-took-lock")
+        < trace.index("op-cleared")
+        < next(i for i, t in enumerate(trace) if t.startswith("restart"))
+    ), trace
+    assert any(t.startswith("restart held") for t in trace), trace
+    assert not _log(tmp_path), "an applying lap logs no deferral"
+
+
+def test_the_hold_is_written_afresh_at_each_poll_of_the_post_job_wait(tmp_path):
+    """The broker drops a hold older than DISPATCH_HOLD_MAX_SEC, less than the post-job wait can last."""
+    marker = f"echo job-ended >> {tmp_path / 'trace'}"
+    events = {
+        3: _health(tmp_path, "PREEMPTING 50s"),
+        4: f"{_job_ends(tmp_path)}; {marker}",
+        30: f"rm -f {tmp_path / 'kid'}",
+    }
+    extra = 'N=0; au_now() { N=$((N+1)); printf -v "$1" %s $((1000000000 + N)); }\n'
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", events=events, extra=extra)
+    assert done.returncode == 0, done.stderr
+    waits = trace[trace.index("job-ended") :]
+    stamps = {t.split()[-1] for t in waits if t.startswith("sleep 2 held ")}
+    assert len(stamps) > 5, f"the hold was not rewritten during the post-job wait: {waits}"
+    assert not _log(tmp_path), "an applying lap logs no deferral"
+
+
+@pytest.mark.parametrize("op", ["children", "lock"])
+def test_a_post_job_gate_outliving_the_cap_releases_the_hold_and_defers(tmp_path, op):
+    """Each au_now reading is 100 s on: the gate is still running past POST_GATE_SEC from the job's end."""
+    lock = tmp_path / "device-op.lock"
+    end = _job_ends(tmp_path) + ("" if op == "children" else f"; rm -f {tmp_path / 'kid'}; echo \"$$ gate\" > {lock}")
+    events = {3: _health(tmp_path, "PREEMPTING 50s"), 4: end}
+    extra = 'N=0; au_now() { N=$((N+1)); printf -v "$1" %s $((1000 + N * 100)); }\n'
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", events=events, extra=extra)
+    _deferred(tmp_path, done, trace, hold, where="while waiting for the broker's post-job gate", held=True)
+    assert "still running 936s after the job ended" in done.stderr, done.stderr
+
+
+def test_the_handover_waits_cover_the_brokers_grace_and_the_idle_command_is_bounded():
+    from tt_device_mcp.constants import (
+        DEVICE_RESET_TIMEOUT_SEC,
+        FABRIC_CHECK_TIMEOUT_SEC,
+        FULL_CHECK_PER_CHIP_SEC,
+        PREEMPT_GRACE_SEC,
+        PREEMPT_KILL_GRACE_SEC,
+        SURVIVOR_KILL_WAIT_SEC,
+        SURVIVOR_TERM_GRACE_SEC,
+    )
+    from tt_device_mcp.server import JOB_END_HEARTBEAT_READ_SEC, PCIE_SNAPSHOT_TIMEOUT_SEC
+
+    text = _SCRIPT.read_text()
+    poll, end, cap = (
+        int(re.search(rf"^{k}=(\d+)", text, re.M).group(1)) for k in ("POLL_SEC", "END_POLLS", "POST_GATE_SEC")
+    )
+    assert poll * end >= PREEMPT_GRACE_SEC + PREEMPT_KILL_GRACE_SEC
+    assert cap >= DEVICE_RESET_TIMEOUT_SEC + FABRIC_CHECK_TIMEOUT_SEC + 32 * FULL_CHECK_PER_CHIP_SEC
+    quiet = int(re.search(r"^QUIET_POLLS=(\d+)", text, re.M).group(1))
+    # What the broker does with no child and no lock before its post-job gate: the quiet window outlasts it.
+    pre_gate = SURVIVOR_TERM_GRACE_SEC + SURVIVOR_KILL_WAIT_SEC + PCIE_SNAPSHOT_TIMEOUT_SEC + JOB_END_HEARTBEAT_READ_SEC
+    assert quiet * poll > pre_gate
+    assert "IDLE_CMD_TIMEOUT=15\n" in text and 'timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD"' in text
+
+
+def test_an_idle_box_takes_the_hold_applies_and_keeps_it_until_the_restart(tmp_path):
     done, trace, hold = _gate(tmp_path)
     assert done.returncode == 0, done.stderr
-    assert trace[0].startswith("sleep 7 held "), f"the settle did not run under the hold: {trace}"
-    pid, epoch = trace[0].split()[-2:]
-    assert int(pid) > 0 and abs(int(epoch) - time.time()) < 60, trace[0]
-    counted = [t for t in trace if t.split()[0] in ("pgrep", "scopes")]
-    assert counted and all(" held " in t for t in counted), f"something was counted without the hold: {trace}"
+    assert "applying" in done.stdout, done.stderr
+    assert trace[0] == "pgrep free", f"the box was not counted before the hold: {trace}"
+    assert trace[1].startswith("sleep 7 held "), f"the settle did not run under the hold: {trace}"
+    pid, epoch = trace[1].split()[-2:]
+    assert int(pid) > 0 and abs(int(epoch) - time.time()) < 60, trace[1]
+    assert trace[2].startswith("pgrep held "), f"the box was not counted again under the hold: {trace}"
     assert trace[-1].startswith("restart held "), trace
+    assert not _log(tmp_path), "an apply logs its decision after the restart, not in the gate"
 
 
 def test_the_hold_appears_whole(tmp_path):
@@ -161,32 +444,35 @@ def test_the_hold_appears_whole(tmp_path):
     it is written under another name and renamed into place."""
     done, trace, hold = _gate(tmp_path, stand_ins='mv() { seen "mv $*"; command mv "$@"; }')
     assert done.returncode == 0, done.stderr
-    assert trace[0].startswith(f"mv -f {hold}.") and trace[0].endswith(f" {hold} free"), trace
-    assert trace[1].startswith("sleep 7 held "), f"the rename did not put the hold in place: {trace}"
+    assert trace[1].startswith(f"mv -f {hold}.") and trace[1].endswith(f" {hold} free"), trace
+    assert trace[2].startswith("sleep 7 held "), f"the rename did not put the hold in place: {trace}"
     assert not list(hold.parent.glob("dispatch-hold.*")), "the lap left a temporary hold file behind"
 
 
-def test_a_queued_job_alone_applies_at_once_under_the_hold(tmp_path):
-    """A queued spec is not running work: under the hold it cannot start, so this is a job boundary, and it waits,
-    persisted, for the new broker."""
-    clock = '\nau_now() { printf -v "$1" %s 1700000000; }\npgrep() { seen pgrep; command sleep 1.05; }\n'
-    done, trace, hold = _gate(tmp_path, queued=1, stand_ins=clock)
+def test_a_job_arriving_under_the_hold_releases_it_at_once_with_no_preempt(tmp_path):
+    """A dispatch already past the broker's check shows up as a child during the settle: the lap lets go of the hold
+    right then (a live hold is one more waiting job, which preempts a no-time-limit job) and defers."""
+    arrives = f"sleep() {{ seen \"sleep $*\"; : > {tmp_path / 'kid'}; }}"
+    done, trace, hold = _gate(tmp_path, stand_ins=arrives)
     assert done.returncode == 0, done.stderr
-    assert "queued=1" in done.stderr and "drained after 0s" in done.stderr, done.stderr
-    assert "applying" in done.stdout
-    assert trace[-1].startswith("restart held "), trace
-    assert (tmp_path / "logs" / "queued" / "0.json").exists()
+    assert trace[1].startswith("sleep 7 held "), trace  # the hold stood for the settle only
+    assert [t.split()[0] for t in trace] == ["pgrep", "sleep", "pgrep"], trace
+    assert not hold.exists(), "the hold outlived the lap that deferred"
+    assert not any(t.startswith("restart") for t in trace), trace
+    assert "applying" not in done.stdout + done.stderr
+    log = _log(tmp_path)
+    assert len(log) == 1 and "decision=deferred" in log[0] and "under the dispatch hold" in log[0], log
+    assert "children=1" in done.stderr and "no drain, preempt or restart, any hold released" in log[0], log
 
 
-def test_an_idle_box_applies_and_keeps_the_hold_until_the_restart(tmp_path):
-    done, trace, hold = _gate(tmp_path)
-    assert done.returncode == 0, done.stderr
-    assert "draining" not in done.stderr
-    assert [t for t in trace if t.startswith("restart")] and trace[-1].startswith("restart held "), trace
-    # Nothing between the gate and the restart lets go of it.
+def test_the_hold_is_released_inside_the_brokers_preempt_trigger():
+    """The broker preempts a no-time-limit job once a hold has stood a while (spec 01 I20): the settle that the hold
+    stands for stays far under it."""
     text = _SCRIPT.read_text()
-    apply = text[text.index('echo "autoupdate: applying') : text.index("systemctl restart tt-device-broker")]
-    assert "$HOLD" not in apply
+    assert 'sleep "${TTDEV_HOLD_SETTLE_SEC:-2}"' in text
+    from tt_device_mcp import constants
+
+    assert 2 < constants.PREEMPT_GRACE_SEC
 
 
 def test_the_cut_runs_with_the_production_glob_options(tmp_path):
@@ -200,196 +486,34 @@ def test_the_cut_runs_with_the_production_glob_options(tmp_path):
         assert len(re.findall(rf"^{opt}\s+off$", done.stderr, re.M)) == 2, done.stderr
 
 
-# --- spec 08 I20/I24: a busy box drains at once, and applies at the job boundary -------------------
-# A model broker stands behind pgrep: one job runs for `job_ticks` polls, and whenever no job runs
-# and no hold stands it dispatches the next queued one at once, as a queue of back-to-back jobs does.
-# With `scope`, the running job shows as a ttdev-job scope (privsep, or a re-adopted job) instead of
-# a broker child. The restart stub asks the model once more first: a job dispatched between the
-# last idle count and the restart, or one still running, is a job the restart cuts off. A fake clock
-# moves only when the lap sleeps.
-
-_T0 = 1_700_000_000
-
-
-def _broker(tmp_path, *, running, queue, job_ticks=3, on_sleep="", scope=False, jump=None):
-    """`jump=(a, b)`: a sleep that ends past a s and short of b s ends at b s instead. A long bound then costs a dozen
-    polls, not hundreds, and its exact time in the log still shows any early let-go."""
-    m = tmp_path / "model"
-    m.mkdir()
-    (m / "running").write_text(str(running))
-    (m / "queue").write_text(str(queue))
-    (m / "t").write_text("0")
-    trace = tmp_path / "trace"
-    leap = f"if [ $v -gt {jump[0]} ] && [ $v -lt {jump[1]} ]; then v={jump[1]}; fi; " if jump else ""
-    child = "" if scope else '[ "$r" -gt 0 ] && echo 777'
-    scopes = (
-        '\njob_scopes() { local r; read -r r < $M/running; [ "$r" -gt 0 ] && echo "ttdev-job-428.scope loaded active running"; }'
-        if scope
-        else ""
-    )
-    return f"""
-M={m}
-# One poll: the job advances, the count reads the broker, and only then does the broker dispatch
-# again, as it does a second after a job ends.
-pgrep() {{
-    seen pgrep
-    local r q; read -r r < $M/running; read -r q < $M/queue
-    if [ "$r" -gt 0 ]; then r=$((r-1)); fi
-    {child}
-    if [ "$r" -eq 0 ] && [ "$q" -gt 0 ] && [ ! -e "$HOLD" ]; then
-        q=$((q-1)); r={job_ticks}; echo dispatch >> {trace}
-    fi
-    echo $r > $M/running; echo $q > $M/queue
-    return 0
-}}{scopes}
-on_restart() {{
-    local r q; read -r r < $M/running; read -r q < $M/queue
-    if [ "$r" -eq 0 ] && [ "$q" -gt 0 ] && [ ! -e "$HOLD" ]; then echo dispatch >> {trace}; r=1; fi
-    if [ "$r" -gt 0 ]; then echo "job cut by restart" >> {trace}; fi
-}}
-au_now() {{ local v; read -r v < $M/t; printf -v "$1" %s $(( {_T0} + v )); }}
-sleep() {{ local v; seen "sleep $*"; read -r v < $M/t; v=$(( v + ${{1%.*}} )); {leap}echo $v > $M/t; {on_sleep} }}
-"""
-
-
-def _drain(tmp_path, *, running, queue, job_ticks=3, on_sleep="", scope=False, env=None, jump=None, **kw):
-    """The gate against the model broker; its queued jobs are persisted specs too."""
-    stand_ins = _broker(
-        tmp_path, running=running, queue=queue, job_ticks=job_ticks, on_sleep=on_sleep, scope=scope, jump=jump
-    )
-    env = {"TTDEV_HOLD_SETTLE_SEC": "0", **(env or {})}
-    return _gate(tmp_path, stand_ins=stand_ins + kw.pop("stand_ins", ""), queued=queue, env=env, **kw)
-
-
-def _polls_held(trace):
-    polls = [t for t in trace if t.startswith("pgrep")]
-    return polls and all(" held " in t for t in polls)
-
-
-def test_a_running_job_scope_holds_dispatch_and_the_update_applies_when_it_ends(tmp_path):
-    """A ttdev-job scope runs (a long serving job) when an update is pending. No restart until the scope ends, no new
-    job starts meanwhile, and the restart follows the job's end in the same lap, one 5 s poll later at most."""
-    done, trace, hold = _drain(tmp_path, running=4, queue=2, scope=True, job_age=300)
+def test_a_stopped_broker_has_no_children_to_count(tmp_path):
+    """MainPID 0 is a stopped broker, and `pgrep -P 0` lists init and kthreadd."""
+    init_kids = "pgrep() { seen pgrep; echo 1; echo 2; }\n"
+    done, trace, hold = _gate(tmp_path, main_pid=0, stand_ins=init_kids)
     assert done.returncode == 0, done.stderr
-    assert "scopes=1" in done.stderr and "draining" in done.stderr, done.stderr
-    assert "(bound 1260s: job cap 1560s, youngest job 300s in)" in done.stderr, done.stderr
-    assert "drained after 10s" in done.stderr, done.stderr
-    assert "dispatch" not in trace, f"a queued job started under the drain: {trace}"
-    assert "job cut by restart" not in trace, trace
-    restarts = [i for i, t in enumerate(trace) if t.startswith("restart")]
-    assert restarts == [len(trace) - 1] and trace[-1].startswith("restart held "), trace
-    assert _polls_held(trace), f"the drain let go of dispatch: {trace}"
-    # The poll that saw the scope gone is the last thing before the restart: no sleep in between.
-    assert not trace[-2].startswith("sleep"), trace
-    assert (tmp_path / "model" / "queue").read_text().strip() == "2", "the queued jobs wait for the new broker"
-
-    # Without the drain, the same lap with no hold to take is the old race, and the model catches it.
-    control = tmp_path / "control"
-    control.mkdir()
-    done, trace, _ = _drain(control, running=4, queue=2, scope=True, hold_dir=False)
-    assert "dispatch" in trace, f"the model no longer shows the back-to-back dispatch it guards: {trace}"
-
-
-def test_a_busy_box_drains_at_once_and_applies_at_the_job_boundary(tmp_path):
-    done, trace, hold = _drain(tmp_path, running=4, queue=2)
-    assert done.returncode == 0, done.stderr
-    assert "deferring" not in done.stderr and "drained after 10s" in done.stderr, done.stderr
-    assert "dispatch" not in trace and "job cut by restart" not in trace, trace
-    assert trace[-1].startswith("restart held "), trace
-    assert len([t for t in trace if t.startswith("pgrep")]) == 4 and _polls_held(trace), trace
-    assert not hold.exists(), "the hold outlived the restart"
-
-
-def test_old_defer_settings_do_not_turn_the_drain_off(tmp_path):
-    """Boxes may still carry a long TTDEV_MAX_DEFER_SEC in their defaults:
-    it is read by nothing, and the lap still drains at once and applies at the job boundary."""
-    old = {"TTDEV_MAX_DEFER_SEC": "86400"}
-    for name, max_defer in (("unset", None), ("zero", "0"), ("long", None)):
-        case = tmp_path / name
-        case.mkdir()
-        env = old if name == "long" else ({} if max_defer is None else {"TTDEV_MAX_DEFER_SEC": max_defer})
-        done, trace, _ = _drain(case, running=10, queue=1, scope=True, env=env)
-        assert done.returncode == 0, done.stderr
-        assert "drained after 40s" in done.stderr, f"{name}: {done.stderr}"
-        assert "job cut by restart" not in trace and "dispatch" not in trace, f"{name}: {trace}"
-        assert trace[-1].startswith("restart held "), f"{name}: {trace}"
-
-
-def test_a_back_to_back_queue_cannot_slip_a_job_into_the_restart(tmp_path):
-    """The idle check used to race dispatch: a job dispatched a second after the count read
-    children=0 was cut off by the restart (rc 120). Under the drain's hold it never starts."""
-    done, trace, hold = _drain(tmp_path, running=2, queue=5, job_ticks=1)
-    assert done.returncode == 0, done.stderr
-    assert "draining" in done.stderr, done.stderr
-    assert "dispatch" not in trace and "job cut by restart" not in trace, trace
+    assert "applying" in done.stdout and not any(t.startswith("pgrep") for t in trace), trace
     assert trace[-1].startswith("restart held "), trace
 
-    # The same lap with no hold to take is the old race, and the model catches it.
-    control = tmp_path / "control"
-    control.mkdir()
-    done, trace, _ = _drain(control, running=2, queue=5, job_ticks=1, hold_dir=False)
-    assert "job cut by restart" in trace, f"the model no longer shows the race it guards: {trace}"
+    running = tmp_path / "running"
+    running.mkdir()
+    done, trace, hold = _gate(running, stand_ins=init_kids)
+    _deferred(running, done, trace, hold)
+    assert "children=2" in done.stderr, done.stderr
 
 
-def _no_restart(done, trace, hold):
-    """The lap restarted nothing, released dispatch and left the update for the next lap."""
-    assert done.returncode == 0, done.stderr
-    assert "a running broker job always holds the update" in done.stderr, done.stderr
-    assert "dispatch released, the next lap retries" in done.stderr
-    assert "job-limit kill" not in done.stderr, "the log claims a kill bound a no-timeout job lacks"
-    assert "applying" not in done.stdout and "no longer holds the update" not in done.stderr, done.stderr
-    assert not any(t.startswith("restart") for t in trace), f"a running job got a restart: {trace}"
-    assert "job cut by restart" not in trace, trace
-    assert not hold.exists(), "a lap that restarts nothing kept dispatch held"
-
-
-def test_a_job_past_its_cap_never_gets_a_restart(tmp_path):
-    """A running ttdev-job scope holds the update at any age."""
-    # Already past the cap: no wait under the hold, and no restart.
-    past = tmp_path / "past"
-    past.mkdir()
-    done, trace, hold = _drain(past, running=10_000, queue=1, scope=True, job_age=1600)
-    _no_restart(done, trace, hold)
-    assert "(bound 0s:" in done.stderr and "past the job cap (1560s) after 0s" in done.stderr, done.stderr
-    assert not [t for t in trace if t.startswith("sleep 5")], f"a lap past the cap held dispatch: {trace}"
-    assert "dispatch" not in trace, trace
-
-    # Far past the cap, many laps in a row: none restarts.
-    for lap in range(3):
-        again = tmp_path / f"again{lap}"
-        again.mkdir()
-        _no_restart(*_drain(again, running=10_000, queue=1, scope=True, job_age=7200 + 60 * lap))
-
-    # 60 s short of the cap: the lap holds dispatch those 60 s, then lets go, still no restart.
-    near = tmp_path / "near"
-    near.mkdir()
-    done, trace, hold = _drain(near, running=10_000, queue=1, scope=True, job_age=1500)
-    _no_restart(done, trace, hold)
-    assert "(bound 60s:" in done.stderr and "past the job cap (1560s) after 60s" in done.stderr, done.stderr
-    assert int((near / "model" / "t").read_text()) == 60
-    assert _polls_held(trace), "the drain let go of dispatch before the cap"
-
-    # No readable start counts as just started: the whole cap, from the drain's start.
-    fresh = tmp_path / "fresh"
-    fresh.mkdir()
-    done, trace, hold = _drain(fresh, running=10_000, queue=1, scope=True, jump=(0, 1500))
-    _no_restart(done, trace, hold)
-    assert "past the job cap (1560s) after 1560s" in done.stderr, done.stderr
-    assert _polls_held(trace), "the drain let go of dispatch before the cap"
-
-    # A broker child past the cap (no scope: a per-user broker's job) holds it the same way.
-    child = tmp_path / "child"
-    child.mkdir()
-    done, trace, hold = _drain(child, running=10_000, queue=1, jump=(0, 1500))
-    _no_restart(done, trace, hold)
-    assert "past the job cap (1560s) after 1560s" in done.stderr, done.stderr
-
-    # Once the job has ended, the next lap finds the box idle and applies.
-    after = tmp_path / "after"
-    after.mkdir()
-    done, trace, _ = _drain(after, running=0, queue=1, scope=True)
-    assert done.returncode == 0 and "applying" in done.stdout, done.stderr
-    assert trace[-1].startswith("restart held ") and "dispatch" not in trace, trace
+def test_a_device_holder_outside_any_broker_job_defers_the_lap_too(tmp_path):
+    """A tenant that opened the device on its own is no broker job, but a restart still must not meet it: no bound
+    forces the apply over it either."""
+    proc = tmp_path / "proc" / "4321"
+    proc.mkdir(parents=True)
+    (proc / "cgroup").write_text("0::/user.slice/user-1000.slice/session-3.scope\n")
+    stand_ins = """
+ls() { [ "$2" = "%s/fd" ] && echo "lrwx------ 1 u u 64 Oct 21 13:00 3 -> /dev/tenstorrent/0"; return 0; }
+stat() { echo 1000; }
+""" % proc
+    done, trace, hold = _gate(tmp_path, stand_ins=stand_ins)
+    _deferred(tmp_path, done, trace, hold)
+    assert "holders=1" in done.stderr, done.stderr
 
 
 def test_a_deferred_lap_never_writes_to_the_host_journal(tmp_path):
@@ -403,134 +527,9 @@ def test_a_deferred_lap_never_writes_to_the_host_journal(tmp_path):
     shim.chmod(0o755)
     lap = tmp_path / "lap"
     lap.mkdir()
-    done, trace, hold = _drain(
-        lap, running=10_000, queue=1, scope=True, job_age=1600, env={"PATH": f"{bin_dir}:/usr/bin:/bin"}
-    )
-    _no_restart(done, trace, hold)
-    assert "decision=deferred" in (lap / "logs" / "autoupdate.log").read_text(), "the lap logged no decision"
+    done, trace, hold = _gate(lap, kid=True, env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    _deferred(lap, done, trace, hold)
     assert not calls.exists(), f"the lap called the real logger: {calls.read_text()}"
-
-
-def _holder(tmp_path, cgroup, jump=(0, 1500)):
-    """One device holder (uid 1000) in `cgroup`, and no broker child or listed job scope."""
-    proc = tmp_path / "proc" / "4321"
-    proc.mkdir(parents=True)
-    (proc / "cgroup").write_text(f"0::{cgroup}\n")
-    stand_ins = """
-ls() { [ "$2" = "%s/fd" ] && echo "lrwx------ 1 u u 64 Oct 21 13:00 3 -> /dev/tenstorrent/0"; return 0; }
-stat() { echo 1000; }
-""" % proc
-    return _drain(tmp_path, running=0, queue=1, stand_ins=stand_ins, jump=jump)
-
-
-def test_a_re_adopted_job_never_gets_a_restart(tmp_path):
-    """A re-adopted job is no child of the broker: its ttdev-job scope counts as busy, and so do its
-    device holders, read from their cgroup, even when the scope list cannot be read."""
-    # The scope as systemd lists it, with no broker child: what a restart re-adopts.
-    listed = tmp_path / "listed"
-    listed.mkdir()
-    done, trace, hold = _drain(listed, running=10_000, queue=1, scope=True, job_age=2400)
-    assert "children=0" in done.stderr and "scopes=1" in done.stderr, done.stderr
-    _no_restart(done, trace, hold)
-
-    # Only its holder is seen, inside the job's scope cgroup: still a broker job.
-    unlisted = tmp_path / "unlisted"
-    unlisted.mkdir()
-    done, trace, hold = _holder(unlisted, "/system.slice/ttdev-job-029.scope")
-    assert "holders=1 job_holders=1 scopes=0" in done.stderr, done.stderr
-    _no_restart(done, trace, hold)
-
-
-def test_a_device_holder_outside_any_broker_job_stops_holding_the_update_at_the_cap(tmp_path):
-    """A tenant that opened the device on its own is no broker job: no broker kill ends it, so it
-    holds the update for the bound only, and the restart does not touch it."""
-    done, trace, _ = _holder(tmp_path, "/user.slice/user-1000.slice/session-3.scope")
-    assert done.returncode == 0, done.stderr
-    assert "a device holder outside any broker job is past the job cap (1560s) after 1560s" in done.stderr
-    assert "applying" in done.stdout and trace[-1].startswith("restart held "), trace
-
-
-def test_a_device_op_in_flight_holds_a_drained_apply(tmp_path):
-    """The broker may start a device op while dispatch is held; the apply waits it out."""
-    inhibit = tmp_path / "device-op.lock"
-    inhibit.write_text(f"{os.getpid()} health_gate\n")
-    count = tmp_path / "sleeps"
-    on_sleep = f'echo x >> {count}; [ "$(wc -l < {count})" -ge 3 ] && rm -f {inhibit};'
-    done, trace, hold = _drain(tmp_path, running=0, queue=1, on_sleep=on_sleep)
-    assert done.returncode == 0, done.stderr
-    assert "draining" in done.stderr, done.stderr
-    assert trace[-1].startswith("restart held "), trace
-    # The settle's sleep, then drain polls until the op ended on the third sleep.
-    assert len(count.read_text().splitlines()) == 3, "the apply did not wait for the device op"
-    assert "dispatch" not in trace
-
-
-def test_a_device_op_in_flight_still_bars_the_restart_past_the_cap(tmp_path):
-    """The cap ends the wait for a job, never for a device op: a reset in flight at the cap
-    restarts nothing, drops the hold, and leaves the update for the next lap."""
-    inhibit = tmp_path / "device-op.lock"
-    inhibit.write_text(f"{os.getpid()} tt_device_reset\n")
-    done, trace, hold = _drain(tmp_path, running=10_000, queue=1, scope=True, job_age=1600)
-    assert done.returncode == 0, done.stderr
-    assert "device op is still in flight at the job cap" in done.stderr, done.stderr
-    assert "applying" not in done.stdout + done.stderr
-    assert not any(t.startswith("restart") for t in trace), trace
-    assert not hold.exists(), "a lap that restarts nothing kept dispatch held"
-
-    # A reset scope counts the same while the broker runs.
-    scope = tmp_path / "scope"
-    scope.mkdir()
-    done, trace, hold = _drain(scope, running=10_000, queue=1, scope=True, job_age=1600, stand_ins=_RESET_SCOPE)
-    assert "device op is still in flight at the job cap" in done.stderr, done.stderr
-    assert not any(t.startswith("restart") for t in trace), trace
-
-    # The broker's own op bars it with the broker reading down too: a live pid is a live op.
-    down = tmp_path / "down"
-    down.mkdir()
-    (down / "device-op.lock").write_text(f"{os.getpid()} tt_device_reset\n")
-    done, trace, hold = _drain(down, running=10_000, queue=1, scope=True, job_age=1600, broker_state="failed")
-    assert "device op is still in flight at the job cap" in done.stderr, done.stderr
-    assert not any(t.startswith("restart") for t in trace), trace
-
-
-# A ttdev-reset scope systemd lists on every look: one the broker timed out and left running.
-_RESET_SCOPE = """
-_sc=$(declare -f systemctl | sed '1d')
-eval "systemctl_job() $_sc"
-systemctl() { case "$*" in *list-units*ttdev-reset-*) echo "ttdev-reset-7.scope loaded active running" ;; *) systemctl_job "$@" ;; esac; }
-"""
-
-
-def test_a_down_broker_with_only_a_reset_scope_left_is_restarted(tmp_path):
-    """A down broker runs no op of its own, and a reset scope is its own unit, which the restart does not stop: the new
-    broker's startup waits it out before its queue opens."""
-    done, trace, hold = _drain(
-        tmp_path, running=10_000, queue=1, scope=True, job_age=1600, broker_state="failed", stand_ins=_RESET_SCOPE
-    )
-    assert done.returncode == 0, done.stderr
-    assert "the broker is down after 0s; applying" in done.stderr, done.stderr
-    assert trace[-1].startswith("restart held "), trace
-
-
-def test_a_down_broker_ends_the_drain(tmp_path):
-    """A stopped or failed broker protects no job by waiting, and the drain blocks the reconcile
-    that would start it: the lap applies, and its restart starts the broker (the scope is
-    re-adopted, as it would be by the reconcile's own start)."""
-    done, trace, hold = _drain(tmp_path, running=10_000, queue=1, scope=True, broker_state="failed")
-    assert done.returncode == 0, done.stderr
-    assert "the broker is down after 0s; applying" in done.stderr, done.stderr
-    assert trace[-1].startswith("restart held "), trace
-
-
-def test_the_drain_refreshes_the_hold(tmp_path):
-    """The broker drops a hold past DISPATCH_HOLD_MAX_SEC; a drain that is still polling must not
-    lose it, so every poll rewrites it, and the apply starts on a fresh one."""
-    done, trace, hold = _drain(tmp_path, running=6, queue=1)
-    assert done.returncode == 0, done.stderr
-    epochs = [int(t.split()[-1]) for t in trace if t.startswith("pgrep held ")]
-    assert epochs[0] == _T0 and epochs[-1] > epochs[0], trace
-    assert epochs == sorted(epochs)
-    assert int(trace[-1].split()[-1]) == epochs[-1], "the apply did not start on a fresh hold"
 
 
 def test_the_apply_ends_in_a_full_broker_restart():
@@ -546,183 +545,49 @@ def test_the_apply_ends_in_a_full_broker_restart():
 # --- spec 08 I24: the last look before the restart -------------------------------------------------
 
 
-def test_a_job_running_at_the_restart_point_is_waited_out_to_its_cap(tmp_path):
-    """The gate saw an idle box, but a job is running by the time the install is done: the lap
-    waits for it under the hold, as a drain does, and applies at its end."""
-    done, trace, hold = _drain(tmp_path, running=0, queue=0, install="echo 30 > $M/running")
+def _no_restart_at_the_restart_point(tmp_path, done, trace, hold):
     assert done.returncode == 0, done.stderr
-    assert "restart point: busy" in done.stderr and "restart point: drained after 140s" in done.stderr
-    assert "job cut by restart" not in trace, trace
-    assert trace[-1].startswith("restart held "), trace
-    assert (tmp_path / "root" / "installed.sha").read_text().strip() == "abc123"
-    looks = [t for t in trace if t.startswith("pgrep")][1:]
-    assert looks and all(" held " in t for t in looks), f"the last look let go of dispatch: {trace}"
-
-
-def _op_at_the_restart_point(tmp_path, *, op_polls):
-    """The install starts a device op with no job running; the op ends after `op_polls` polls of
-    the last look, and the trace records the moment it does."""
-    inhibit = tmp_path / "device-op.lock"
-    start_op = f"echo {os.getpid()} tt_device_reset > {inhibit}"
-    count = tmp_path / "op-polls"
-    trace = tmp_path / "trace"
-    on_sleep = (
-        f"[ -e {inhibit} ] && echo x >> {count}; "
-        f'[ -e {inhibit} ] && [ "$(wc -l < {count})" -ge {op_polls} ] && rm -f {inhibit} && echo "op ended" >> {trace};'
-    )
-    return _drain(tmp_path, running=0, queue=0, scope=True, install=start_op, on_sleep=on_sleep)
-
-
-def test_a_device_op_at_the_restart_point_blocks_the_restart_until_it_ends(tmp_path):
-    """A device op the last look finds with no job running is waited out under the hold (never
-    restarted over, I7); once it ends the broker is idle and the update applies."""
-    done, trace, hold = _op_at_the_restart_point(tmp_path, op_polls=4)
-    assert done.returncode == 0, done.stderr
-    assert "waited out under the hold for at most 660s" in done.stderr, done.stderr
-    assert "not restarting" not in done.stderr, done.stderr
-    assert "op ended" in trace and trace[-1].startswith("restart held "), trace
-    assert trace.index("op ended") < len(trace) - 1, "the broker restarted over a device op"
-    assert (tmp_path / "root" / "installed.sha").read_text().strip() == "abc123"
-    looks = [t for t in trace if t.startswith("pgrep")]
-    assert looks and all(" held " in t for t in looks), f"the op wait let go of dispatch: {trace}"
-
-
-def test_a_device_op_at_the_restart_point_blocks_the_restart(tmp_path):
-    """A job past its cap and a device op at the last look: no restart, installed.sha stays old."""
-    inhibit = tmp_path / "device-op.lock"
-    start_op = f"echo 10000 > $M/running; echo {os.getpid()} tt_device_reset > {inhibit}"
-    done, trace, hold = _drain(tmp_path, running=0, queue=0, scope=True, job_age=1600, install=start_op)
-    assert done.returncode == 0, done.stderr
-    assert "applying" in done.stdout and "not restarting, not marking current" in done.stderr, done.stderr
-    assert not any(t.startswith("restart") for t in trace), trace
-    assert not (tmp_path / "root" / "installed.sha").exists(), "a restart that did not run was marked current"
-
-
-def _never_ending_op(tmp_path, *, lock, install=True, running=0, job_age=None, jump=None):
-    """A device op that never ends: the broker's own (a live-pid device-op lock) when `lock`, else
-    only a ttdev-reset scope systemd keeps listing. `install`: it shows at the restart point."""
-    inhibit = tmp_path / "device-op.lock"
-    start = f"echo {os.getpid()} tt_device_reset > {inhibit}" if lock else ":"
-    stand_ins = "" if lock else _RESET_SCOPE
-    if running:
-        start += "; echo %d > $M/running" % running
-    if not install:
-        if lock:
-            inhibit.write_text(f"{os.getpid()} tt_device_reset\n")
-        return _drain(tmp_path, running=running, queue=1, stand_ins=stand_ins, scope=True, job_age=job_age, jump=jump)
-    return _drain(
-        tmp_path, running=0, queue=0, stand_ins=stand_ins, scope=True, job_age=job_age, install=start, jump=jump
-    )
-
-
-def _lap_seconds(tmp_path):
-    return int((tmp_path / "model" / "t").read_text())
-
-
-def _last_hold_epoch(trace):
-    return max(int(t.split()[-1]) for t in trace if " held " in t)
-
-
-def test_an_op_that_never_ends_at_the_restart_point_is_never_restarted_over(tmp_path):
-    """The broker's own op (live-pid lock, in its cgroup: a restart SIGTERMs it) or a reset scope the broker timed out
-    and left running, never ending at the restart point."""
-    for name, lock in (("lock", True), ("scope", False)):
-        d = tmp_path / name
-        d.mkdir()
-        done, trace, hold = _never_ending_op(d, lock=lock, jump=(0, 600))
-        assert done.returncode == 0, (name, done.stderr)
-        assert "never restarted over (I7)" in done.stderr, (name, done.stderr)
-        assert "not restarting, not marking current" in done.stderr, (name, done.stderr)
-        assert not any(t.startswith("restart") for t in trace), (name, trace)
-        assert not (d / "root" / "installed.sha").exists(), (name, "a restart that did not run was marked current")
-        assert _lap_seconds(d) == 660, (name, "the op wait is not bounded by OP_CAP")
-        assert _last_hold_epoch(trace) - _T0 <= 660, (name, "the hold was rewritten past the bound")
-
-
-def test_an_op_with_no_job_holds_dispatch_for_op_cap_not_the_job_cap(tmp_path):
-    """With no job running, a never-ending op keeps the hold for OP_CAP (under the broker's DISPATCH_HOLD_MAX_SEC of 900
-    s), never for the job cap of 1560 s, before the install and after; either way nothing restarts over it."""
-    for name, kw in (
-        ("drain-lock", {"lock": True, "install": False}),
-        ("drain-scope", {"lock": False, "install": False}),
-        ("restart-point-lock", {"lock": True}),
-        ("restart-point-scope", {"lock": False}),
-    ):
-        d = tmp_path / name
-        d.mkdir()
-        done, trace, hold = _never_ending_op(d, **kw, jump=(0, 600))
-        assert done.returncode == 0, (name, done.stderr)
-        assert _lap_seconds(d) == 660, (name, _lap_seconds(d), done.stderr)
-        assert not any(t.startswith("restart") for t in trace), (name, trace)
-        if kw.get("install") is False:
-            assert not hold.exists(), (name, "a drain that restarts nothing kept dispatch held")
-
-
-def test_a_running_job_holds_the_update_past_every_cap_and_an_idle_broker_applies(tmp_path):
-    """A running broker job always holds the update, past the job cap and past OP_CAP, with a device op in flight beside
-    it too: no cap lets the lap restart over it, before the install or after."""
-    for name, kw, secs in (
-        ("drain-lock-past", {"lock": True, "install": False, "job_age": 1600}, 0),
-        ("drain-scope-near", {"lock": False, "install": False, "job_age": 1500}, 60),
-        ("restart-point-lock-past", {"lock": True, "job_age": 1600}, 0),
-        ("restart-point-scope-near", {"lock": False, "job_age": 1500}, 60),
-    ):
-        d = tmp_path / name
-        d.mkdir()
-        done, trace, hold = _never_ending_op(d, running=10_000, **kw)
-        assert done.returncode == 0, (name, done.stderr)
-        assert "device op is still in flight at the job cap" in done.stderr, (name, done.stderr)
-        assert not any(t.startswith("restart") for t in trace), (name, trace)
-        assert "job cut by restart" not in trace, (name, trace)
-        assert not (d / "root" / "installed.sha").exists(), (name, "a restart that did not run was marked current")
-        assert _lap_seconds(d) == secs, (name, _lap_seconds(d), done.stderr)
-
-    idle = tmp_path / "idle"
-    idle.mkdir()
-    done, trace, _ = _drain(idle, running=0, queue=1, scope=True, install="")
-    assert done.returncode == 0 and "applying" in done.stdout, done.stderr
-    assert trace[-1].startswith("restart held ") and "dispatch" not in trace, trace
-    assert (idle / "root" / "installed.sha").read_text().strip() == "abc123"
-
-
-def test_the_op_cap_is_the_reset_timeout_plus_its_kill_grace():
-    from tt_device_mcp import constants
-
-    assert "\nOP_CAP=660\n" in _SCRIPT.read_text()
-    assert constants.DEVICE_RESET_TIMEOUT_SEC + constants.GRACEFUL_KILL_GRACE_SEC == 660, "OP_CAP drifted"
-
-
-def test_a_job_that_ends_at_the_restart_point_is_waited_out(tmp_path):
-    done, trace, hold = _drain(tmp_path, running=0, queue=0, install="echo 4 > $M/running")
-    assert done.returncode == 0, done.stderr
-    assert "job cut by restart" not in trace, trace
-    assert trace[-1].startswith("restart held "), trace
-    assert (tmp_path / "root" / "installed.sha").read_text().strip() == "abc123"
-
-
-def test_a_job_past_its_cap_at_the_restart_point_gets_no_restart(tmp_path):
-    """A job scope past the cap found by the last look: no restart, installed.sha stays old."""
-    install = "echo 10000 > $M/running"
-    done, trace, hold = _drain(tmp_path, running=0, queue=0, scope=True, job_age=1600, install=install)
-    assert done.returncode == 0, done.stderr
-    assert "restart point: the running job is past the job cap" in done.stderr, done.stderr
     assert "not restarting, not marking current" in done.stderr, done.stderr
-    assert not any(t.startswith("restart") for t in trace), trace
+    assert not any(t.startswith("restart") for t in trace), f"the broker was restarted over a busy box: {trace}"
+    assert not any(t.startswith("sleep") and "held" in t for t in trace[3:]), f"the last look waited: {trace}"
+    assert not hold.exists(), "a lap that restarts nothing kept dispatch held"
     assert not (tmp_path / "root" / "installed.sha").exists(), "a restart that did not run was marked current"
+    log = _log(tmp_path)
+    assert len(log) == 1 and "decision=deferred" in log[0] and "at the restart point" in log[0], log
+    assert "no drain, preempt or restart" in log[0], log
 
 
-def test_a_stopped_broker_has_no_children_to_count(tmp_path):
-    """MainPID 0 is a stopped broker, and `pgrep -P 0` lists init and kthreadd."""
-    init_kids = "pgrep() { seen pgrep; echo 1; echo 2; }\n"
-    done, trace, hold = _gate(tmp_path, main_pid=0, stand_ins=init_kids)
+def test_a_job_running_at_the_restart_point_gets_no_restart_and_no_wait(tmp_path):
+    """The gate saw an idle box, but a job runs by the time the install is done: the lap lets go of the hold and
+    leaves installed.sha on the old sha, so the next idle lap applies. It never waits the job out."""
+    done, trace, hold = _gate(tmp_path, install=f": > {tmp_path / 'kid'}")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+    assert "children=1" in _log(tmp_path)[0], _log(tmp_path)
+
+
+def test_a_device_op_at_the_restart_point_gets_no_restart(tmp_path):
+    """A device op the last look finds with no job running is never restarted over (I7): no wait, no restart."""
+    inhibit = tmp_path / "device-op.lock"
+    done, trace, hold = _gate(tmp_path, install=f"echo {os.getpid()} tt_device_reset > {inhibit}")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+
+
+def test_a_reset_scope_at_the_restart_point_gets_no_restart(tmp_path):
+    scope = """
+_sc=$(declare -f systemctl | sed '1d')
+eval "systemctl_job() $_sc"
+systemctl() { case "$*" in *list-units*ttdev-reset-*) echo "ttdev-reset-7.scope loaded active running" ;; *) systemctl_job "$@" ;; esac; }
+"""
+    done, trace, hold = _gate(tmp_path, stand_ins=scope, install=":")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+
+
+def test_an_idle_box_at_the_restart_point_is_restarted_under_a_fresh_hold(tmp_path):
+    done, trace, hold = _gate(tmp_path, install=":")
     assert done.returncode == 0, done.stderr
-    assert "draining" not in done.stderr and not any(t.startswith("pgrep") for t in trace), trace
     assert trace[-1].startswith("restart held "), trace
-
-    running = tmp_path / "running"
-    running.mkdir()
-    done, _, _ = _gate(running, stand_ins=init_kids, scopes="ttdev-job-1.scope loaded active running", job_age=1600)
-    assert "draining" in done.stderr and "children=2" in done.stderr, done.stderr
+    assert (tmp_path / "root" / "installed.sha").read_text().strip() == "abc123"
+    assert not _log(tmp_path)
 
 
 def test_nothing_slow_runs_between_the_last_busy_look_and_the_restart():
@@ -740,13 +605,13 @@ def test_the_obsolete_pending_defer_marker_is_removed_once():
 # --- the autoupdate_apply event: a restart the update caused, traceable from the journal ----------
 
 
-def _apply_event(tmp_path, health_dir, idle="true", drained_s=0, restart_rc=0):
+def _apply_event(tmp_path, health_dir, restart_rc=0):
     """The script from its restart on, with a stub restart that exits `restart_rc`, under the
     broker's own journal-dir variable."""
     text = _SCRIPT.read_text()
     block = text[text.index("systemctl restart tt-device-broker\n") :]
     script = (
-        f"set -u\ninstalled_sha=old111; remote_sha=new222; src_desc=test; idle={idle}; drained_s={drained_s}\n"
+        "set -u\ninstalled_sha=old111; remote_sha=new222; src_desc=test\n"
         f"LAST_APPLY_NRESTARTS={tmp_path}/last-apply.nrestarts\n"
         f"RECOVERY_PENDING={tmp_path}/recovery.defer\n"
         f"systemctl() {{ return {restart_rc}; }}\n" + _clock(text) + "au_log() { :; }\n" + block
@@ -756,8 +621,6 @@ def _apply_event(tmp_path, health_dir, idle="true", drained_s=0, restart_rc=0):
 
 
 def _events(health):
-    import json
-
     return [json.loads(line) for line in (health / "health_events.jsonl").read_text().splitlines()]
 
 
@@ -765,13 +628,14 @@ def test_apply_appends_one_autoupdate_apply_event_in_the_broker_schema(tmp_path)
     health = tmp_path / "health"
     health.mkdir()
     (health / "health_events.jsonl").write_text('{"kind": "x"}\n')
-    done = _apply_event(tmp_path, health, idle="false", drained_s=37)
+    done = _apply_event(tmp_path, health)
     assert done.returncode == 0, done.stderr
     recs = _events(health)
     assert len(recs) == 2
     rec = recs[1]
     assert rec["kind"] == "autoupdate_apply"
-    assert (rec["from_sha"], rec["to_sha"], rec["idle"], rec["drained_s"]) == ("old111", "new222", False, 37)
+    assert (rec["from_sha"], rec["to_sha"]) == ("old111", "new222")
+    assert "idle" not in rec and "drained_s" not in rec, rec
     assert rec["restart_rc"] == 0 and "broker restarted at new222" in done.stderr, done.stderr
     assert isinstance(rec["ts"], float) and rec["iso"].endswith("Z") and len(rec["iso"]) == 20
 
@@ -799,151 +663,16 @@ def test_a_failed_event_write_only_warns(tmp_path):
     assert "warning: could not append autoupdate_apply" in done.stderr
 
 
-def _recorded_lap(tmp_path, **kw):
-    """The real gate and last look against the model broker; the stub restart records what the event would carry."""
-    rec = tmp_path / "lap"
-    on_restart = f'\non_restart() {{ echo "idle=$idle drained_s=$drained_s" > {rec}; }}\n'
-    done, trace, _ = _drain(tmp_path, stand_ins=on_restart, **kw)
-    assert done.returncode == 0, done.stderr
-    assert trace[-1].startswith("restart held "), trace
-    return rec.read_text().strip()
+_DEPLOY = _SCRIPT.parent
 
 
-@pytest.mark.parametrize(
-    "running,queue,want",
-    [(0, 0, "idle=true drained_s=0"), (4, 2, "idle=false drained_s=10")],
-    ids=["idle-no-drain", "busy-drain-time"],
-)
-def test_a_lap_reports_idle_and_its_drain_time(tmp_path, running, queue, want):
-    assert _recorded_lap(tmp_path, running=running, queue=queue, install="") == want
-
-
-def test_a_wait_at_the_restart_point_adds_to_the_drain_time(tmp_path):
-    lap = _recorded_lap(tmp_path, running=0, queue=0, install="echo 30 > $M/running")
-    assert lap == "idle=false drained_s=140"
-
-
-# --- spec 01 I20, spec 08 I20: the hold preempts a no-timeout-except-on-contention job ------------
-# The broker counts a live hold as a waiting job for a preemptable job past its limit: the preempt
-# grace (60 s) then SIGTERM, SIGKILL 10 s later. The model broker ends the job that long after its
-# limit, as the broker does with nothing else queued; the lap keeps the hold through it.
-
-
-def _preemptable(limit_left, ends_after, running=1):
-    """broker_preempt reports one running preemptable job `limit_left` s before its limit; the model
-    job ends `ends_after` s into the drain (the broker's preemption)."""
-    stub = f'\nbroker_preempt() {{ echo "{running} 990 {limit_left}"; }}\n'
-    end = f"read -r t < $M/t; [ $t -ge {ends_after} ] && echo 0 > $M/running;"
-    return stub, end
-
-
-def test_a_preemptable_job_past_its_limit_is_drained_by_the_hold(tmp_path):
-    """Nothing queued, the job past its limit and past the job cap: today's lap would let go at once and retry
-    forever."""
-    stub, end = _preemptable(limit_left=0, ends_after=70)
-    done, trace, hold = _drain(
-        tmp_path, running=10_000, queue=0, scope=True, job_age=1600, stand_ins=stub, on_sleep=end
-    )
-    assert done.returncode == 0, done.stderr
-    assert "(bound 100s: job cap 1560s, youngest job 1600s in; preemptable job 990" in done.stderr, done.stderr
-    assert "drained after 70s" in done.stderr, done.stderr
-    assert _polls_held(trace), "the drain let go of dispatch before the preemption"
-    assert trace[-1].startswith("restart held "), trace
-
-
-def test_a_preemptable_job_before_its_limit_keeps_the_hold_until_the_limit_and_the_preemption(tmp_path):
-    stub, end = _preemptable(limit_left=300, ends_after=370)
-    done, trace, hold = _drain(
-        tmp_path, running=10_000, queue=0, scope=True, job_age=1500, stand_ins=stub, on_sleep=end, jump=(10, 290)
-    )
-    assert done.returncode == 0, done.stderr
-    assert "(bound 400s:" in done.stderr and "drained after 370s" in done.stderr, done.stderr
-    assert _polls_held(trace)
-    assert trace[-1].startswith("restart held "), trace
-
-
-@pytest.mark.parametrize("limit_left", [1461, 1480, 5000])
-def test_a_limit_too_far_off_for_the_job_cap_is_never_held_through(tmp_path, limit_left):
-    """limit + 100 s past the job cap: held through, the hold would preempt the job at its limit and still let go at the
-    cap, a kill on a lap that cannot apply."""
-    stub, _ = _preemptable(limit_left=limit_left, ends_after=10**9)
-    kill = f'read -r t < $M/t; [ -e "$HOLD" ] && [ $t -ge {limit_left + 60} ] && echo "hold-driven kill" >> $M/kills;'
-    done, trace, hold = _drain(tmp_path, running=10_000, queue=0, scope=True, job_age=10, stand_ins=stub, on_sleep=kill)
-    assert done.returncode == 0, done.stderr
-    assert not (tmp_path / "model" / "kills").exists(), "the hold preempted a job on a lap that deferred"
-    assert "is not held through; dispatch released" in done.stderr, done.stderr
-    assert _lap_seconds(tmp_path) < 60, done.stderr
-    assert not any(t.startswith("restart") for t in trace), trace
-    assert not hold.exists(), "a lap that restarts nothing kept dispatch held"
-
-
-def test_a_limit_that_just_fits_the_job_cap_is_held_through(tmp_path):
-    stub, end = _preemptable(limit_left=1460, ends_after=1530)
-    done, trace, hold = _drain(
-        tmp_path, running=10_000, queue=0, scope=True, job_age=10, stand_ins=stub, on_sleep=end, jump=(0, 1400)
-    )
-    assert done.returncode == 0, done.stderr
-    assert "(bound 1560s:" in done.stderr and "drained after 1530s" in done.stderr, done.stderr
-    assert _polls_held(trace) and trace[-1].startswith("restart held "), trace
-
-
-def _preempted_then_gate(tmp_path, *, gate_ends, seen_by, jump=None):
-    """The only running job, past its limit, is preempted 70 s in; then the broker's post-job gate (a kill reset, the
-    full check) runs as its child under the device-op lock until `gate_ends`."""
-    lock = tmp_path / "device-op.lock"
-    unit = "990" if seen_by == "scope" else "428"
-    names = 'local r; read -r r < $M/running; [ "$r" -gt 0 ] && echo 1 || echo 0' if seen_by == "health" else ":"
-    stub = f"""
-broker_preempt() {{ echo "1 990 0"; }}
-broker_names_preempt_job() {{ {names}; }}
-job_scopes() {{ local r; read -r r < $M/running; [ "$r" -gt 0 ] && echo "ttdev-job-{unit}.scope loaded active running"; }}
-pgrep() {{ seen pgrep; [ -e $M/gate ] && echo 778; return 0; }}
-"""
-    on_sleep = (
-        f"read -r t < $M/t; read -r r < $M/running; if [ $t -ge 70 ] && [ $r -gt 0 ]; then echo 0 > $M/running;"
-        f" touch $M/gate; echo {os.getpid()} post_job_gate > {lock}; fi;"
-        f" if [ $t -ge {gate_ends} ]; then rm -f $M/gate {lock}; fi;"
-    )
-    return _drain(
-        tmp_path, running=10_000, queue=0, scope=True, job_age=1600, stand_ins=stub, on_sleep=on_sleep, jump=jump
-    )
-
-
-@pytest.mark.parametrize("seen_by", ["health", "scope"])
-def test_a_preempted_job_whose_post_job_gate_runs_long_still_applies_under_the_same_hold(tmp_path, seen_by):
-    """The hold preempted the job; its post-job gate (op lock live, a broker child) runs to 300 s, past limit + 70 + 30
-    s."""
-    done, trace, hold = _preempted_then_gate(tmp_path, gate_ends=300, seen_by=seen_by, jump=(75, 290))
-    assert done.returncode == 0, done.stderr
-    assert "the preemptable job 990 ended after 70s" in done.stderr, done.stderr
-    assert "drained after 300s" in done.stderr, done.stderr
-    assert "dispatch released" not in done.stderr, done.stderr
-    assert _polls_held(trace), "the drain let go of dispatch during the post-job gate"
-    assert trace[-1].startswith("restart held "), trace
-
-
-def test_a_post_job_gate_that_never_ends_lets_go_at_the_gate_cap(tmp_path):
-    done, trace, hold = _preempted_then_gate(tmp_path, gate_ends=10**9, seen_by="health", jump=(75, 950))
-    assert done.returncode == 0, done.stderr
-    assert "post-job gate is still running 936s after the preempted job ended" in done.stderr, done.stderr
-    assert 70 + 936 <= _lap_seconds(tmp_path) < 70 + 936 + 5, done.stderr  # 5 s polls
-    assert not any(t.startswith("restart") for t in trace), trace
-    assert not hold.exists(), "a lap that restarts nothing kept dispatch held"
-
-
-def test_the_gate_cap_is_a_kill_reset_plus_a_full_check_on_32_chips():
-    from tt_device_mcp import constants
-
-    assert "\nGATE_CAP=936\n" in _SCRIPT.read_text()
-    full = constants.FABRIC_CHECK_TIMEOUT_SEC + constants.FULL_CHECK_PER_CHIP_SEC * 32
-    assert constants.DEVICE_RESET_TIMEOUT_SEC + constants.GRACEFUL_KILL_GRACE_SEC + full == 936, "GATE_CAP drifted"
-
-
-@pytest.mark.parametrize("report", ["", "2 990 0"])
-def test_a_job_past_the_cap_still_defers_unless_the_only_running_job_is_preemptable(tmp_path, report):
-    """No preemptable job (or a second job running beside it): the job cap's bound, as before."""
-    stub = f'\nbroker_preempt() {{ [ -n "{report}" ] && echo "{report}"; }}\n'
-    done, trace, hold = _drain(tmp_path, running=10_000, queue=1, scope=True, job_age=1600, stand_ins=stub)
-    _no_restart(done, trace, hold)
-    assert "(bound 0s: job cap 1560s, youngest job 1600s in)" in done.stderr, done.stderr
-    assert "past the job cap (1560s) after 0s" in done.stderr, done.stderr
+def test_the_validator_build_runs_at_idle_priority_with_bounded_parallelism():
+    """The build that follows an update must not compete with a box that serves: idle class on CPU
+    and disk, the lowest cgroup weights, and a bounded `-j` (a quarter of the cores by default)."""
+    unit = (_DEPLOY / "tt-device-fabric-validator.service").read_text()
+    for line in ("Nice=19", "CPUSchedulingPolicy=idle", "IOSchedulingClass=idle", "CPUWeight=1", "IOWeight=1"):
+        assert re.search(rf"^{re.escape(line)}$", unit, re.M), line
+    build = (_DEPLOY / "install-fabric-validator.sh").read_text()
+    assert re.search(r'^JOBS="\$\{TTDEV_VALIDATOR_JOBS:-\$\(\( \(\$\(nproc\) \+ 3\) / 4 \)\)\}"$', build, re.M)
+    assert '-j "$JOBS"' in build
+    assert " -j $(nproc)" not in build and '-j"$(nproc)' not in build

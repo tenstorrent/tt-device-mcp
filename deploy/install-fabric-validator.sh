@@ -168,10 +168,13 @@ for arch in $archs; do
 done
 log "prepared runtime/hw/toolchain for: $(echo $archs | tr '\n' ' ')"
 
-# Named targets only — a full tt-metal build is far more than we need.
+# Named targets only — a full tt-metal build is far more than we need. Bounded parallelism, a quarter
+# of the cores by default (TTDEV_VALIDATOR_JOBS overrides): the build runs on a box that serves, and
+# the unit's idle scheduling class only yields a core, not the memory and cache a wide build fills.
+JOBS="${TTDEV_VALIDATOR_JOBS:-$(( ($(nproc) + 3) / 4 ))}"
 cmake --build "$BUILD/build" \
     --target "$TTDEV_VALIDATOR_TARGET" "$TTDEV_DISPATCH_TARGET" "$TTDEV_PREJOB_DISPATCH_TARGET" \
-    -j "$(nproc)" >&2
+    -j "$JOBS" >&2
 
 for rel in "$TTDEV_VALIDATOR_BIN_REL" "$TTDEV_DISPATCH_BIN_REL" "$TTDEV_PREJOB_DISPATCH_BIN_REL"; do
     [ -x "$BUILD/$rel" ] || { log "build finished but $rel is missing"; exit 1; }
