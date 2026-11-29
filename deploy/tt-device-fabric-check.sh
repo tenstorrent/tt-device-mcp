@@ -146,14 +146,19 @@ save_to_last() {
 # (tenstorrent-hugepages.service), after the hugetlbfs mount is up with 0 pages. A validator run then
 # dies with "Failed to pin pages for hugepage" having tested no link, so say why without running it.
 # An unreadable pool, or no function that needs a page, waits for nothing (as the broker's own check).
+# The same walk groups the functions by PCI host bridge (a tray) for the dispatch stage below.
 HP_NR="${TTDEV_HUGEPAGES_1G_NR:-/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages}"
 PCI_DEVICES="${TTDEV_PCI_DEVICES_DIR:-/sys/bus/pci/devices}"
 hp_need=0
+declare -A tray=()
+no_tray=""
 for fn in "$PCI_DEVICES"/*; do
     [ "$(cat "$fn/vendor" 2>/dev/null)" = "0x1e52" ] || continue
     if [ ! -e "$fn/iommu_group" ] || [ "$(cat "$fn/iommu_group/type" 2>/dev/null)" = "identity" ]; then
         hp_need=$((hp_need + 1))
     fi
+    root="$(readlink -f "$fn" | sed -n 's#.*/\(pci[0-9a-f]\{4\}:[0-9a-f]\{2\}\)/.*#\1#p')"
+    if [ -n "$root" ]; then tray[$root]="${tray[$root]:+${tray[$root]},}${fn##*/}"; else no_tray=1; fi
 done
 hp_have="$(cat "$HP_NR" 2>/dev/null)"
 if [ "$hp_need" -gt 0 ] && [[ "$hp_have" =~ ^[0-9]+$ ]] && [ "$hp_have" -lt "$hp_need" ]; then
@@ -314,26 +319,79 @@ DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/dist
     exit 0
 }
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
+[[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds: the shared cap below counts them
 DOUT="$(mktemp)" || cannot_check "cannot create a temp file for the dispatch probe"
 trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 
-log "fabric healthy; dispatching a program to every chip via the mesh (typ 14s, cap ${DTMO}s)"
+# One run of the probe. $1: the TT_VISIBLE_DEVICES list of one tray; none = the whole mesh.
+# Every run shares one cap of DTMO seconds and gets the time left of it, so the stage never outlasts
+# DTMO however many trays it runs; a run with no time left is capped without starting.
 # The operation timeout is what turns a hang into a verdict. Without it a wedged core sits in
 # metal's own 180s-per-device wait, outlasts the cap, and all we learn is that we timed out; with
 # it metal throws by name and the probe exits non-zero having actually measured something.
-TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
-    timeout --signal=KILL "$DTMO" "$DBIN" >"$DOUT" 2>&1
-drc=$?
+dispatch_end=$((SECONDS + DTMO))
+dispatch() {
+    local left=$((dispatch_end - SECONDS))
+    if [ "$left" -le 0 ]; then
+        : >"$DOUT"
+        drc=137
+        return
+    fi
+    (
+        [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
+        TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
+            exec timeout --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
+    )
+    drc=$?
+}
+
+# Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
+# one run after another, so at most 8 chips come up together and every chip still runs a program. The
+# links were measured above with the whole mesh open. Within a tray the 8 chips come up together: the
+# pinned build's probe opens a fixed 2x4 mesh and has no per-chip start delay, and opening chips one at
+# a time costs ~14s each (above). Anything but 2+ bridges of exactly the probe's 8 chips dispatches to
+# the whole mesh.
+PROBE_CHIPS=8
+groups=()
+[ -n "$no_tray" ] || mapfile -t groups < <(for root in "${!tray[@]}"; do echo "$root ${tray[$root]}"; done | sort)
+split=""
+uneven=""
+for g in "${groups[@]}"; do
+    IFS=, read -ra chips <<<"${g#* }"
+    n="${#chips[@]}"
+    split="${split:+$split, }${g%% *}:$n"
+    [ "$n" = "$PROBE_CHIPS" ] || uneven=1
+done
+if [ "${#groups[@]}" -lt 2 ] || [ -n "$uneven" ]; then
+    log "tray-by-tray dispatch needs >= 2 PCI host bridges of $PROBE_CHIPS chips each, found ${split:-none}; dispatching to the whole mesh"
+    groups=()
+fi
+
+where=""
+if [ "${#groups[@]}" -eq 0 ]; then
+    log "fabric healthy; dispatching a program to every chip via the mesh (typ 14s, cap ${DTMO}s)"
+    dispatch
+else
+    log "fabric healthy; dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
+    for g in "${groups[@]}"; do
+        where=" on tray ${g%% *}"
+        log "dispatch${where}: ${g#* }"
+        dispatch "${g#* }"
+        [ "$drc" -eq 0 ] || break
+        log "dispatch OK${where}"
+    done
+    [ "$drc" -eq 0 ] && where=" (${#groups[@]} trays one at a time)"
+fi
 
 case "$drc" in
-    0)   log "dispatch OK: every chip ran a program"; topo_ok; exit 0 ;;
+    0)   log "dispatch OK: every chip ran a program${where}"; topo_ok; exit 0 ;;
     # Killed at the cap. We did NOT measure a wedge — we failed to measure at all, and this is the
     # exact verdict that reset this host in a loop when the probe itself was the slow thing. A real
     # dispatch hang comes back through the operation timeout as a non-zero exit above, so nothing
     # is lost by refusing to guess here.
     137) save_to_last "$DOUT"
          log "dispatch probe last output: $(grep -vE '^\s*$' "$DOUT" | sed -n '$p' | cut -c1-160)"
-         cannot_check "dispatch probe hit its ${DTMO}s cap without a verdict (typical is 14s)" ;;
+         cannot_check "dispatch probe hit its ${DTMO}s cap without a verdict${where} (typical is 14s)" ;;
     *)   # what() carries the cause; "terminate called" sits above it and names only the type.
          reason=""
          for pat in 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*'; do
@@ -345,6 +403,6 @@ case "$drc" in
          grep -vE '^\s*$' "$DOUT" | tail -n 20 | sed 's/^/fabric-check|  /' >&2
          save_to_last "$DOUT"
          log "the bus and the links are fine and the mesh still cannot run a program -> UNHEALTHY, the broker will reset"
-         log "dispatch FAILED on a green fabric (rc=$drc)${reason:+: $reason}"
+         log "dispatch FAILED on a green fabric${where} (rc=$drc)${reason:+: $reason}"
          exit 1 ;;
 esac
