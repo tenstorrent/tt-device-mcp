@@ -2602,7 +2602,7 @@ async def test_one_hold_bound_tick_ends_a_readopted_preemptable_job_end_to_end(m
         srv.readopted_scopes.clear()
         srv._startup_verify_task.cancel()
         if p.poll() is None:
-            _REAL_KILLPG(p.pid, signal.SIGKILL)
+            p.kill()  # a no-op on a child the broker's SIGKILL already ended: poll() is None until the reaper runs
         reaper.join(timeout=5)
 
 

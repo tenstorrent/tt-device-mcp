@@ -1459,6 +1459,13 @@ async def test_a_gate_that_outlives_its_deadline_and_then_raises_is_still_retrie
         assert task.done(), "the background gate task never finished"
         del task
 
+        # task.done() can be observed while _on_done is still only queued on the loop
+        # (same-tick completion races the poll sleep's callback), so wait for the
+        # callback's effect, not the task's done flag: the dirty mark, on the FSM.
+        for _ in range(500):
+            if srv.fsm.record.why == "gate_error":
+                break
+            await asyncio.sleep(0.02)
         assert srv.fsm.record.why == "gate_error", (
             f"the done-callback did not mark the device dirty once the background gate raised: "
             f"{srv.fsm.record.why!r}"
