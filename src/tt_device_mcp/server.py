@@ -208,6 +208,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     link_signals,
     load_removed_chips,
     mark_boot,
+    mesh_reset_off,
     note_broker_stopping,
     note_cycle_possible,
     note_power_cycle_trigger,
@@ -236,7 +237,6 @@ from tt_device_mcp.health import (
 from tt_device_mcp.health import (
     hugepages_shortfall as health_hugepages_shortfall,
 )
-from tt_device_mcp.health.recovery.base import mesh_reset_off
 from tt_device_mcp.holder_identity import describe_identity, read_holder_identities
 from tt_device_mcp.job_log_store import exit_signal, find_job_log, prune_job_logs, read_log_tail
 from tt_device_mcp.job_preflight import preflight_output_dirs
