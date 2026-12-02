@@ -107,6 +107,12 @@ async def pci_rescan(context: str = "", write: Optional[Callable[[], object]] = 
         raise
 
 
+def mesh_reset_off() -> bool:
+    """The host config's opt-in that keeps the broker from ever running a tt-smi Galaxy tray reset (spec 04
+    I76). OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves resets on."""
+    return os.environ.get("TT_DEVICE_MCP_MESH_RESET_OFF", "0").strip() == "1"
+
+
 def pci_wedged_refusal(context: str, log) -> str:
     """Why a PCI-dependent rung may not run now (the PCI-wedged latch is set), or "". Journaled and
     logged: the rung is skipped and counts as failed at once."""
@@ -1469,6 +1475,13 @@ class RecoveryMechanism:
             log(f"reset refused: {fenced}")
             health_event("reset_fenced", argv=argv, owner=owner, reason=fenced)
             return None, f"reset refused: {fenced}"
+        # Spec 04 I76: a host that opted out of mesh resets never runs one, whoever asks (the gate, the
+        # ladder, the last-chance sweep, the operator's reset tool): refused as a fence is, nothing spawned.
+        if mesh_reset_off() and ipmi_guard.is_mesh_reset(argv):
+            why = "mesh resets are off by host config (TT_DEVICE_MCP_MESH_RESET_OFF=1)"
+            log(f"reset refused: {why}")
+            health_event("reset_fenced", argv=argv, owner=owner, reason=why)
+            return None, f"reset refused: {why}"
         # Spec 04 I76: a reset re-enumerates its chips through the kernel's PCI lock, which a blocked
         # PCI write holds; while PCI-wedged it cannot run and counts as failed at once.
         wedged = pci_wedged_refusal(f"reset ({' '.join(argv)})", log)

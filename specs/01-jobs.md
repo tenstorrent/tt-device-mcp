@@ -249,7 +249,7 @@ the queue and a running job outlive the broker process.
   value turns the bound off: garbage, non-finite or non-positive reads as the default. With
   `TT_DEVICE_MCP_FORCE_ESCALATE=0` a job failing below the device's 10-min hold bound says
   nothing was escalated and that the watchdog runs the ladder at that bound; past it the
-  escalation still starts (spec 04 I76), unless the host set `TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1`:
+  escalation still starts (spec 04 I76), unless the host set `TT_DEVICE_MCP_MESH_RESET_OFF=1`:
   then the error says the forced ladder at the bound is off by host config and the device stays held.
 - **I20** — A job submitted with `no_timeout_except_on_contention` (CLI
   `--no-timeout-except-on-contention`, alias `--preemptable`; `Job.preemptable`) has no

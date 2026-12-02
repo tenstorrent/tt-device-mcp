@@ -236,6 +236,7 @@ from tt_device_mcp.health import (
 from tt_device_mcp.health import (
     hugepages_shortfall as health_hugepages_shortfall,
 )
+from tt_device_mcp.health.recovery.base import mesh_reset_off
 from tt_device_mcp.holder_identity import describe_identity, read_holder_identities
 from tt_device_mcp.job_log_store import exit_signal, find_job_log, prune_job_logs, read_log_tail
 from tt_device_mcp.job_preflight import preflight_output_dirs
@@ -4784,12 +4785,17 @@ def log_rung_inventory() -> None:
         ),
         (
             "forced-escalation",
-            _force_escalate_enabled() and not _bound_escalation_off(),
-            "TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1 — no forced ladder at or past the 10-min hold bound; the "
+            _force_escalate_enabled() and not _mesh_reset_off(),
+            "TT_DEVICE_MCP_MESH_RESET_OFF=1 — no forced ladder at or past the 10-min hold bound; the "
             "hold stays until a full health check passes (spec 04 I76)"
-            if _bound_escalation_off()
+            if _mesh_reset_off()
             else "TT_DEVICE_MCP_FORCE_ESCALATE=0 — below the 10-min hold bound only; the bound's ladder and "
             "host rung (spec 04 I76) ignore it",
+        ),
+        (
+            "mesh-reset",
+            not _mesh_reset_off(),
+            "TT_DEVICE_MCP_MESH_RESET_OFF=1 — no tt-smi Galaxy tray reset runs from any path (spec 04 I76)",
         ),
         # The host rung has two distinct OFF causes and the inventory must name the right one: an
         # operator who armed a rung the process cannot execute would otherwise read their own "=0"
@@ -4853,11 +4859,11 @@ _DISPROVEN_LIFT_NOTE = (
 def _hold_escalation_note(off_bus: int = 0) -> str:
     """What happens next to a hold, stated only as far as it is armed (spec 03 I55): a message that
     promises an escalation the host switched off sends the operator to wait for nothing."""
-    if _bound_escalation_off():
+    if _mesh_reset_off():
         # Spec 04 I76: the host config turned the bound's forced ladder off; only a passing full check lifts.
         return (
             f"The forced ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold bound is OFF by "
-            "host config (TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1): the hold stays until a full health check, "
+            "host config (TT_DEVICE_MCP_MESH_RESET_OFF=1): the hold stays until a full health check, "
             "fabric included, passes."
         )
     if _force_escalate_enabled():
@@ -6356,6 +6362,67 @@ async def _dirty_idle_gate_latched_reset() -> bool:
         return outcome != OUTCOME_WAITING
 
 
+# With the mesh reset off (spec 04 I76) nothing resets a held device, so only a check brings it back: the full check
+# re-runs at this interval while the hold stands, and only a pass lifts it (spec 03 I78).
+MESH_RESET_OFF_RECHECK_SEC = 120
+_mesh_reset_off_recheck_monotonic: float = 0.0
+
+
+def _mesh_reset_off_recheck_armed(*, under_lock: bool = False) -> bool:
+    """A held device on a host with the mesh reset off, idle (nothing queued or owed, no device op), every expected chip
+    on the bus. A hold the read-only relift already re-verifies (a clean self-heal or fabric hold) is left to it.
+    ``under_lock``: the caller holds the device-op lock itself, so its own op is no reason to decline."""
+    if not _mesh_reset_off() or fsm.state is not ServerState.RECOVERING or not _queue_idle():
+        return False
+    if device_op_active and not under_lock:
+        return False
+    selfheal, fabric, _generic = _idle_relift_armed()
+    if (selfheal or fabric) and not fsm.record.dirty:
+        return False
+    indices = _present_chip_indices()
+    return bool(indices) and len(indices) >= health_monitor.expected(len(indices)) and not _device_liveness_reason()
+
+
+async def _attempt_mesh_reset_off_recheck() -> None:
+    """Re-run the full health check, fabric included, on an idle hold when the host keeps the mesh reset off, and lift
+    only on a pass (spec 04 I76, spec 03 I78). It never resets: a failed or unverifiable check leaves the hold as it
+    is and the next tick re-checks after ``MESH_RESET_OFF_RECHECK_SEC``. Skipped while a reset scope cycles, a tenant or
+    a reaped job's leftover holds the device. Never raises."""
+    global _mesh_reset_off_recheck_monotonic
+    now = time.monotonic()
+    if _mesh_reset_off_recheck_monotonic and (now - _mesh_reset_off_recheck_monotonic) < MESH_RESET_OFF_RECHECK_SEC:
+        return
+    _mesh_reset_off_recheck_monotonic = now
+
+    def _log(msg: str) -> None:
+        if logger:
+            logger.info(f"MESH-RESET-OFF-RECHECK {msg}")
+
+    try:
+        if await asyncio.to_thread(recovery_mechanism.scope_active):
+            return
+        scan = await asyncio.to_thread(enumerate_device_holders)
+        if galaxy_recovery._tenant_active(scan) or await asyncio.to_thread(_reaped_leftover_reason, scan):
+            return
+        async with _device_op("mesh-reset-off-recheck"):
+            if not _mesh_reset_off_recheck_armed(under_lock=True):
+                return
+            expected = health_monitor.expected(len(_present_chip_indices()))
+            _log(f"{fsm.record.why} hold, no reset allowed — running the full check")
+            healthy, evidence = await _full_check_gate(expected, _log, recovery=select_recovery())
+            if not healthy:
+                return
+            if fsm.state is not ServerState.RECOVERING or device_fault_reported:
+                _log("the check passed but the hold changed or the runtime named a fault — holding")
+                return
+            if _clear_device_dirty(verified=True, why="idle recheck: full check passed, mesh reset off"):
+                _log("the full check passed — hold lifted without a reset")
+                health_event("device_relift", evidence=evidence)
+    except Exception as e:  # noqa: BLE001 - a detached task must never raise unretrieved
+        if logger:
+            logger.error(f"MESH-RESET-OFF-RECHECK error: {e}")
+
+
 def _maybe_spawn_idle_relift() -> None:
     """Start one idle relift as its own task when a re-verifiable hold is up and none is in flight.
     Detached from the sampler by design (see _relift_task): awaiting a possibly-60s eth read or a
@@ -6373,6 +6440,9 @@ def _maybe_spawn_idle_relift() -> None:
         return
     if _dirty_idle_gate_armed():
         _relift_task = asyncio.create_task(_attempt_dirty_idle_gate())
+        return
+    if _mesh_reset_off_recheck_armed():
+        _relift_task = asyncio.create_task(_attempt_mesh_reset_off_recheck())
         return
     selfheal, fabric, generic = _idle_relift_armed()
     if not ((selfheal or fabric or generic) and not device_op_active):
@@ -9336,7 +9406,7 @@ def _hold_next_rung(now_epoch: float) -> Optional[hold_report.RungCandidate]:
         if floor is not None:
             candidates = [c if c.at >= floor else replace(c, at=floor) for c in candidates]
         bound_feed = bound
-        if _bound_escalation_off():
+        if _mesh_reset_off():
             # Spec 04 I76: the host's opt-out declines every forced spawn at or past the bound, so no
             # watchdog candidate there is armed (the sampler's own I70 rung is not a spawn: kept).
             cutoff = started + bound_sec
@@ -9953,11 +10023,11 @@ def _force_escalate_enabled() -> bool:
     return os.environ.get("TT_DEVICE_MCP_FORCE_ESCALATE", "1").strip() != "0"
 
 
-def _bound_escalation_off() -> bool:
-    """The host config's opt-in that turns off the forced ladder at and past the 10-min hold bound (spec 04
-    I76). OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves the bound on.
-    The hold then stays until a full health check, fabric included, passes (spec 03 I78)."""
-    return os.environ.get("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "0").strip() == "1"
+def _mesh_reset_off() -> bool:
+    """The host config's opt-in that turns off every tt-smi Galaxy tray reset, so no forced ladder at and past the 10-min
+    hold bound either (spec 04 I76). OFF by default and only the exact value 1 sets it. The hold then stays until a
+    full health check, fabric included, passes (spec 03 I78)."""
+    return mesh_reset_off()
 
 
 async def _force_escalate_stuck_hold() -> None:
@@ -10748,7 +10818,7 @@ def _hold_bound_health(now: Optional[datetime] = None) -> Optional[dict]:
         # The one hold past the bound with no deadline of its own: it waits for the tenant to leave.
         out["next_step"] = "tenant_blocked"
         out["blocked_by"] = _describe_bound_blocker(_hold_bound_tenant_blocker)
-    if _bound_escalation_off():
+    if _mesh_reset_off():
         # Spec 04 I76: no forced ladder at the bound by host config; the hold waits for a passing full check.
         out["forced_ladder_off"] = True
         if out["next_step"] != "startup_check":
@@ -10946,7 +11016,7 @@ def _maybe_spawn_forced_escalation() -> bool:
     below_bound = _hold_age_now() < _hold_bound_sec()
     if not _force_escalate_enabled() and below_bound:
         return False
-    if _bound_escalation_off() and not below_bound:
+    if _mesh_reset_off() and not below_bound:
         return False
     if _host_action_blocks_escalation():
         return False
@@ -12575,10 +12645,10 @@ def _escalate_held_job_past_bound(job: "Job", held_sec: float, bound: float, rea
                 f"watchdog runs the ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold "
                 f"bound (spec 04 I76)"
             )
-        if _bound_escalation_off() and _hold_age_now() >= _hold_bound_sec():
+        if _mesh_reset_off() and _hold_age_now() >= _hold_bound_sec():
             return (
                 "the forced ladder at the hold bound is OFF by host config "
-                "(TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1); the device stays held until a full health check passes"
+                "(TT_DEVICE_MCP_MESH_RESET_OFF=1); the device stays held until a full health check passes"
             )
         device_hold_escalation_kind = "tenant_hold_bound"
         device_hold_escalation_trigger = f"the {int(bound)}s tenant-hold bound (job {job.id})"

@@ -1462,9 +1462,9 @@ def test_a_held_job_past_its_bound_under_the_kill_switch_says_the_bound_still_ru
 @pytest.mark.asyncio
 @pytest.mark.parametrize("age_sec", [BOUND + 5, 3 * BOUND])
 async def test_the_host_opt_out_declines_every_forced_run_at_and_past_the_bound(monkeypatch, clear_job_state, age_sec):
-    """TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1 (spec 04 I76) leaves a hold at or past the bound with no forced
+    """TT_DEVICE_MCP_MESH_RESET_OFF=1 (spec 04 I76) leaves a hold at or past the bound with no forced
     ladder and no host rung: the hold stays, and /health says the ladder is off by config."""
-    monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "1")
+    monkeypatch.setenv("TT_DEVICE_MCP_MESH_RESET_OFF", "1")
     escalations, _alerts, events = _arm_fabric_only_deadline_hold(
         monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=age_sec / 60
     )
@@ -1487,8 +1487,9 @@ async def test_the_host_opt_out_declines_every_forced_run_at_and_past_the_bound(
 
 @pytest.mark.asyncio
 async def test_the_host_opt_out_leaves_the_runs_below_the_bound_to_the_kill_switch(monkeypatch, clear_job_state):
-    """The opt-out is for the bound only: below it a forced run still follows FORCE_ESCALATE."""
-    monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "1")
+    """The spawn gate is for the bound only: below it a forced run still follows FORCE_ESCALATE (the reset it would
+    run is refused at the funnel, tests/test_mesh_reset_off.py)."""
+    monkeypatch.setenv("TT_DEVICE_MCP_MESH_RESET_OFF", "1")
     escalations, _alerts, _events = _arm_fabric_only_deadline_hold(
         monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=5
     )
@@ -1503,9 +1504,9 @@ async def test_the_host_opt_out_leaves_the_runs_below_the_bound_to_the_kill_swit
 async def test_only_the_exact_opt_in_value_turns_the_bound_ladder_off(monkeypatch, clear_job_state, value):
     """Off by default, and no other value than 1 counts: the bound's ladder still runs."""
     if value is None:
-        monkeypatch.delenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", raising=False)
+        monkeypatch.delenv("TT_DEVICE_MCP_MESH_RESET_OFF", raising=False)
     else:
-        monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", value)
+        monkeypatch.setenv("TT_DEVICE_MCP_MESH_RESET_OFF", value)
     escalations, _alerts, events = _arm_fabric_only_deadline_hold(
         monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=BOUND / 60 + 0.1
     )
