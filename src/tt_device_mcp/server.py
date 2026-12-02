@@ -1264,6 +1264,8 @@ _recovery_deps = RecoveryDeps(
     freeze_device_readers=lambda reason: _freeze_device_readers(reason),
     broker_check_readers=lambda: _broker_device_readers(),
     stop_check_readers_on_aer=lambda reason, kill=True: _stop_check_readers_on_aer(reason, kill),
+    # Spec 03 I118: the AER watch's ramp-guard latch, live from the watch thread.
+    fabric_ramp_latch=lambda: getattr(fsm.aer_watch, "ramp_pause", None) or {},
     kill_stopped_check_readers=lambda stopped: _kill_stopped_check_readers(stopped),
     stop_device_users=lambda reason: _stop_device_users(reason),
     signal_device_holders=lambda reason, stopped=(): _signal_device_holders(
