@@ -4784,8 +4784,11 @@ def log_rung_inventory() -> None:
         ),
         (
             "forced-escalation",
-            _force_escalate_enabled(),
-            "TT_DEVICE_MCP_FORCE_ESCALATE=0 — below the 10-min hold bound only; the bound's ladder and "
+            _force_escalate_enabled() and not _bound_escalation_off(),
+            "TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1 — no forced ladder at or past the 10-min hold bound; the "
+            "hold stays until a full health check passes (spec 04 I76)"
+            if _bound_escalation_off()
+            else "TT_DEVICE_MCP_FORCE_ESCALATE=0 — below the 10-min hold bound only; the bound's ladder and "
             "host rung (spec 04 I76) ignore it",
         ),
         # The host rung has two distinct OFF causes and the inventory must name the right one: an
@@ -4850,6 +4853,13 @@ _DISPROVEN_LIFT_NOTE = (
 def _hold_escalation_note(off_bus: int = 0) -> str:
     """What happens next to a hold, stated only as far as it is armed (spec 03 I55): a message that
     promises an escalation the host switched off sends the operator to wait for nothing."""
+    if _bound_escalation_off():
+        # Spec 04 I76: the host config turned the bound's forced ladder off; only a passing full check lifts.
+        return (
+            f"The forced ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold bound is OFF by "
+            "host config (TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1): the hold stays until a full health check, "
+            "fabric included, passes."
+        )
     if _force_escalate_enabled():
         ceiling_min = max(1, round(_stuck_hold_ceiling_sec() / 60))
         cooldown = recovery_mechanism.power_cycle_cooldown_state if recovery_mechanism is not None else None
@@ -9325,10 +9335,17 @@ def _hold_next_rung(now_epoch: float) -> Optional[hold_report.RungCandidate]:
     def done(candidates: list) -> Optional[hold_report.RungCandidate]:
         if floor is not None:
             candidates = [c if c.at >= floor else replace(c, at=floor) for c in candidates]
+        bound_feed = bound
+        if _bound_escalation_off():
+            # Spec 04 I76: the host's opt-out declines every forced spawn at or past the bound, so no
+            # watchdog candidate there is armed (the sampler's own I70 rung is not a spawn: kept).
+            cutoff = started + bound_sec
+            candidates = [c for c in candidates if max(c.at, now_epoch) < cutoff]
+            bound_feed = []  # the bound's own mark is the ceiling, never before the cutoff
         # Spec 04 I65: a power cycle fires no earlier than the governor's backstop and cooldown allow.
         gates = getattr(m, "power_cycle_gates", None) if m is not None else None
         waits = gates(now_epoch) if callable(gates) else []
-        return hold_report.next_rung(hold_report.gate_power_cycle(fed + candidates + bound, waits))
+        return hold_report.next_rung(hold_report.gate_power_cycle(fed + candidates + bound_feed, waits))
 
     def routed(c: hold_report.RungCandidate, kind: str) -> Optional[hold_report.RungCandidate]:
         """``c`` as a forced run of ``kind`` takes it at its time (the floor applied; a past one at the
@@ -9934,6 +9951,13 @@ def _force_escalate_enabled() -> bool:
     operator kill-switch. On by default because a hold that outlived the ceiling with no tenant on the
     device must terminate — the alternative is the 21 h silent hold this exists to end."""
     return os.environ.get("TT_DEVICE_MCP_FORCE_ESCALATE", "1").strip() != "0"
+
+
+def _bound_escalation_off() -> bool:
+    """The host config's opt-in that turns off the forced ladder at and past the 10-min hold bound (spec 04
+    I76). OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves the bound on.
+    The hold then stays until a full health check, fabric included, passes (spec 03 I78)."""
+    return os.environ.get("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "0").strip() == "1"
 
 
 async def _force_escalate_stuck_hold() -> None:
@@ -10724,6 +10748,12 @@ def _hold_bound_health(now: Optional[datetime] = None) -> Optional[dict]:
         # The one hold past the bound with no deadline of its own: it waits for the tenant to leave.
         out["next_step"] = "tenant_blocked"
         out["blocked_by"] = _describe_bound_blocker(_hold_bound_tenant_blocker)
+    if _bound_escalation_off():
+        # Spec 04 I76: no forced ladder at the bound by host config; the hold waits for a passing full check.
+        out["forced_ladder_off"] = True
+        if out["next_step"] != "startup_check":
+            out["next_step"] = "off_by_config"
+            out.pop("blocked_by", None)
     if cooling:
         out["cooldown_until"] = datetime.fromtimestamp(cd["until"]).isoformat(timespec="seconds")
     return out
@@ -10910,9 +10940,13 @@ def _maybe_spawn_forced_escalation() -> bool:
     flight. Detached from the sampler (like the relift): the reset/climb it runs takes tens of seconds,
     and awaiting it inline would blind the sampler's dead-chip tripwire. Declines while a requested
     host reboot or power cycle is pending, so the caller's window latch stays unspent. The operator
-    kill-switch governs only runs below the 10-min hold bound (spec 04 I76)."""
+    kill-switch governs only runs below the 10-min hold bound (spec 04 I76); the host's bound opt-out
+    declines every run at or past it."""
     global _forced_escalation_task
-    if not _force_escalate_enabled() and _hold_age_now() < _hold_bound_sec():
+    below_bound = _hold_age_now() < _hold_bound_sec()
+    if not _force_escalate_enabled() and below_bound:
+        return False
+    if _bound_escalation_off() and not below_bound:
         return False
     if _host_action_blocks_escalation():
         return False
@@ -12540,6 +12574,11 @@ def _escalate_held_job_past_bound(job: "Job", held_sec: float, bound: float, rea
                 f"forced escalation below the hold bound is OFF (TT_DEVICE_MCP_FORCE_ESCALATE=0); the "
                 f"watchdog runs the ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold "
                 f"bound (spec 04 I76)"
+            )
+        if _bound_escalation_off() and _hold_age_now() >= _hold_bound_sec():
+            return (
+                "the forced ladder at the hold bound is OFF by host config "
+                "(TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1); the device stays held until a full health check passes"
             )
         device_hold_escalation_kind = "tenant_hold_bound"
         device_hold_escalation_trigger = f"the {int(bound)}s tenant-hold bound (job {job.id})"

@@ -1459,6 +1459,64 @@ def test_a_held_job_past_its_bound_under_the_kill_switch_says_the_bound_still_ru
         assert spawned == [] and "10-min hold bound" in said
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age_sec", [BOUND + 5, 3 * BOUND])
+async def test_the_host_opt_out_declines_every_forced_run_at_and_past_the_bound(monkeypatch, clear_job_state, age_sec):
+    """TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1 (spec 04 I76) leaves a hold at or past the bound with no forced
+    ladder and no host rung: the hold stays, and /health says the ladder is off by config."""
+    monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "1")
+    escalations, _alerts, events = _arm_fabric_only_deadline_hold(
+        monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=age_sec / 60
+    )
+    _watchdog(monkeypatch)
+    for _ in range(3):  # the watchdog asks again every sampler tick; a declined spawn burns nothing
+        _tick(10)
+        await _drain()
+    assert srv._maybe_spawn_forced_escalation() is False
+    assert escalations == [] and "host_rung" not in events and "hold_deadline_forced_escalation" not in events
+    assert srv.fsm.state != ServerState.HEALTHY, "no lift without a passing full health check: the hold stays"
+    health = srv._hold_bound_health()
+    assert health["next_step"] == "off_by_config" and health["forced_ladder_off"] is True
+    assert srv._hold_next_rung(time.time()) is None, "no rung is advertised that the broker will not run"
+    assert "OFF by host config" in srv._hold_escalation_note() and "full health check" in srv._hold_escalation_note()
+    said = srv._escalate_held_job_past_bound(
+        type("J", (), {"id": "7", "owner": "tenant"})(), 2 * BOUND, 2 * BOUND, "device held"
+    )
+    assert "OFF by host config" in said and "stays held" in said
+
+
+@pytest.mark.asyncio
+async def test_the_host_opt_out_leaves_the_runs_below_the_bound_to_the_kill_switch(monkeypatch, clear_job_state):
+    """The opt-out is for the bound only: below it a forced run still follows FORCE_ESCALATE."""
+    monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "1")
+    escalations, _alerts, _events = _arm_fabric_only_deadline_hold(
+        monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=5
+    )
+    _watchdog(monkeypatch)
+    assert srv._maybe_spawn_forced_escalation() is True
+    await _drain()
+    assert escalations, "a run below the bound spawns as before"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "true"])
+async def test_only_the_exact_opt_in_value_turns_the_bound_ladder_off(monkeypatch, clear_job_state, value):
+    """Off by default, and no other value than 1 counts: the bound's ladder still runs."""
+    if value is None:
+        monkeypatch.delenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", raising=False)
+    else:
+        monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", value)
+    escalations, _alerts, events = _arm_fabric_only_deadline_hold(
+        monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=BOUND / 60 + 0.1
+    )
+    _watchdog(monkeypatch)
+    srv._check_hold_deadline()
+    await _drain()
+    assert escalations == ["present-forced"] and events.count("host_rung") == 1
+    assert srv._hold_bound_health()["next_step"] != "off_by_config"
+    assert "forced_ladder_off" not in srv._hold_bound_health()
+
+
 def _arm_disproven_lift_hold(monkeypatch, *, age_sec):
     """A present-mesh hold whose topology-mismatch lift its first job disproved (spec 03 I42): the latch
     is set and stands until a clean pass on the full topology."""

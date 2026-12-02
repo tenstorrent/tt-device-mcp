@@ -240,6 +240,16 @@ def test_the_force_escalate_kill_switch_warns_that_the_hold_bound_ignores_it(mon
     )
 
 
+def test_the_bound_escalation_opt_out_is_named_as_the_cause_in_the_boot_inventory(monkeypatch, said):
+    """TT_DEVICE_MCP_BOUND_ESCALATION_OFF=1 turns off the forced ladder at the 10-min bound (spec 04 I76): the
+    boot warning names it, and the kill switch's below-the-bound wording is not shown instead."""
+    monkeypatch.setenv("TT_DEVICE_MCP_BOUND_ESCALATION_OFF", "1")
+    srv.log_rung_inventory()
+    warnings = [m for lvl, m in said if lvl == "warning" and "RUNG OFF forced-escalation" in m]
+    assert warnings and "BOUND_ESCALATION_OFF=1" in warnings[0] and "no forced ladder" in warnings[0]
+    assert "below the 10-min" not in warnings[0]
+
+
 @pytest.mark.asyncio
 async def test_a_non_root_server_with_the_sudo_rule_has_no_host_rung(monkeypatch, said):
     """Spec 04 I115/I14: the `sudo -n ipmitool` rule reaches the BMC for the mesh reset, but the OS-first
