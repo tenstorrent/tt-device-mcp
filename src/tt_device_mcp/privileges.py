@@ -32,6 +32,12 @@ SYSTEMD_DIR = "/run/systemd/system"
 IPMI_DEVICE_NODES = ("/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0")
 
 
+# Per-host opt-in (spec 04 I118): TT_DEVICE_MCP_RECOVERY_LIMIT=glx_reset limits the broker's automatic recovery to
+# `tt-smi -glx_reset`. Read from the environment, which is fixed for the life of the process.
+RECOVERY_LIMIT_ENV = "TT_DEVICE_MCP_RECOVERY_LIMIT"
+RECOVERY_LIMIT_GLX_RESET = "glx_reset"
+
+
 # One definition per probe. Both readers — the accessors below and the boot line — go through
 # these, so the line an operator reads cannot describe a different host from the one the rungs
 # were armed against.
@@ -99,6 +105,21 @@ def latch() -> dict:
     return dict(_LATCHED)
 
 
+def glx_reset_only() -> bool:
+    """Whether this host limits automatic recovery to `tt-smi -glx_reset` (spec 04 I118): no per-chip bridge reset, no
+    host power cycle. Not a probe of the host but the operator's setting, so it sits with the capabilities it removes.
+    """
+    return os.environ.get(RECOVERY_LIMIT_ENV, "").strip().lower() == RECOVERY_LIMIT_GLX_RESET
+
+
+def power_cycle_hint(what: str) -> str:
+    """What an operator can do about a hold only a power cycle clears: ``what`` names the automatic cycle that the
+    opt-in would enable. Under the glx_reset-only limit no opt-in helps, so only the manual cycle is offered."""
+    if glx_reset_only():
+        return f"{RECOVERY_LIMIT_ENV}={RECOVERY_LIMIT_GLX_RESET} allows no power cycle, so power-cycle it manually (BMC/ipmitool)."
+    return f"set TT_DEVICE_MCP_AUTO_POWER_CYCLE=1 to let the broker {what}, or power-cycle it manually (BMC/ipmitool)."
+
+
 def is_root() -> bool:
     """Whether this process runs with full authority over the host's devices and services."""
     return _state()["root"]
@@ -117,6 +138,8 @@ def can_setpci() -> bool:
     the write. The SBR targets the parent bridge's config space, which the kernel allows only to
     root, so the binary alone is not the capability.
     """
+    if glx_reset_only():
+        return False
     state = _state()
     return state["setpci_bin"] and state["root"]
 
@@ -136,8 +159,9 @@ def can_power_cycle() -> bool:
     """Whether the host rung (the OS-first BMC power cycle) can fire: root plus :func:`can_ipmi`.
 
     The cycle writes the root-owned request file under /run and starts a system unit, so a non-root
-    server cannot fire it whatever the sudoers rule allows (spec 04 I14, I115)."""
-    return is_root() and can_ipmi()
+    server cannot fire it whatever the sudoers rule allows (spec 04 I14, I115). Never under the glx_reset-only limit
+    (spec 04 I118)."""
+    return not glx_reset_only() and is_root() and can_ipmi()
 
 
 def snapshot() -> dict:

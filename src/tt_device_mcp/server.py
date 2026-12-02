@@ -4739,6 +4739,14 @@ def _opted_out(var: str) -> str:
     return f"{var}=0" if os.environ.get(var, "1").strip() == "0" else ""
 
 
+def _recovery_limited() -> str:
+    """The glx_reset-only limit as an inventory cause (spec 04 I118), or "" when this host does not set it: the rungs
+    it removes are off for that reason, not for a missing right."""
+    return (
+        f"{privileges.RECOVERY_LIMIT_ENV}={privileges.RECOVERY_LIMIT_GLX_RESET}" if privileges.glx_reset_only() else ""
+    )
+
+
 # A server that cannot fire the host rung though nobody opted out of it (spec 04 I76): its hold bound has
 # no step after the ladder, and it says so at startup, in /health and at the bound, never silently.
 RECOVERY_UNAVAILABLE = "recovery unavailable: no reset/power-cycle rights"
@@ -4746,7 +4754,7 @@ RECOVERY_UNAVAILABLE = "recovery unavailable: no reset/power-cycle rights"
 
 def _recovery_unavailable() -> str:
     """``RECOVERY_UNAVAILABLE`` and its cause, or "" when the power-cycle rung can fire or the operator opted out."""
-    if _opted_out("TT_DEVICE_MCP_AUTO_POWER_CYCLE") or _auto_power_cycle_enabled():
+    if _recovery_limited() or _opted_out("TT_DEVICE_MCP_AUTO_POWER_CYCLE") or _auto_power_cycle_enabled():
         return ""
     return f"{RECOVERY_UNAVAILABLE} ({_no_bmc_reason()})"
 
@@ -4794,9 +4802,11 @@ def log_rung_inventory() -> None:
         (
             "auto-power-cycle",
             _auto_power_cycle_enabled(),
-            _opted_out("TT_DEVICE_MCP_AUTO_POWER_CYCLE") or f"{_no_bmc_reason()} — the cold rung cannot fire",
+            _recovery_limited()
+            or _opted_out("TT_DEVICE_MCP_AUTO_POWER_CYCLE")
+            or f"{_no_bmc_reason()} — the cold rung cannot fire",
         ),
-        ("bridge-reset", bridge_reset_enabled(), bridge_reset_unavailable_reason()),
+        ("bridge-reset", bridge_reset_enabled(), _recovery_limited() or bridge_reset_unavailable_reason()),
         ("self-heal-relift", _selfheal_relift_enabled(), "TT_DEVICE_MCP_SELFHEAL_RELIFT=0"),
         ("tenant-hold", _tenant_hold_enabled(), "TT_DEVICE_MCP_TENANT_HOLD=0"),
     ]
@@ -7466,7 +7476,7 @@ def _auto_power_cycle_enabled() -> bool:
     the PCIe bus. Nothing below it can: the per-chip rung needs a parent bridge the departed chip no longer has. Without
     this rung a dropped ASIC is unrecoverable in software, which is the permanent hold this default exists to end. It
     needs a reachable BMC + ipmitool; where those are absent the fire raises and the ladder reports it rather than
-    silently holding. Opt OUT with TT_DEVICE_MCP_AUTO_POWER_CYCLE=0.
+    silently holding. Opt OUT with TT_DEVICE_MCP_AUTO_POWER_CYCLE=0. Off under the glx_reset-only limit (spec 04 I118).
 
     Enabled means ARMED AND FIREABLE. A host with no ipmitool cannot cold-cycle, and reporting the
     rung as on there would make the ladder look terminating when its last step cannot run — the
@@ -7513,8 +7523,9 @@ def _emit_all_off_bus_power_cycle_required(log, off_bus: int, expected: int, *, 
     )
     log(
         f"ALL {expected} chips are off the PCIe bus [{context}] — a whole-bus wedge only a power "
-        f"cycle clears. No opted-in rung can recover this: set TT_DEVICE_MCP_AUTO_POWER_CYCLE=1 to let the "
-        f"broker cold-cycle the chassis, or power-cycle it manually (BMC/ipmitool). Device stays HELD."
+        f"cycle clears. No opted-in rung can recover this: "
+        + privileges.power_cycle_hint("cold-cycle the chassis")
+        + " Device stays HELD."
     )
 
 
@@ -10469,7 +10480,7 @@ async def _hold_bound_host_rung(age: float, log, skipped: str = "", *, sweep: bo
     action = "power-cycle"
     if not _auto_power_cycle_enabled():
         _hold_bound_rung_pending, _hold_bound_cycle_age = False, age
-        why = _recovery_unavailable() or "the operator opted out of the power cycle"
+        why = _recovery_unavailable() or _recovery_limited() or "the operator opted out of the power cycle"
         if _hold_bound_unarmed_paged != device_hold_episode_since:
             _hold_bound_unarmed_paged = device_hold_episode_since
             event = {
@@ -19104,7 +19115,11 @@ def _preflight_required_capabilities(socket_path: Optional[str]) -> tuple[list[s
     # at all — no queue, no gating, every tenant back on bare metal — which is a worse outage
     # than a ladder that stops one rung short. The rung reads as OFF everywhere else (see
     # _auto_power_cycle_enabled), so the shortfall is stated, not assumed.
-    if os.environ.get("TT_DEVICE_MCP_AUTO_POWER_CYCLE", "1").strip() != "0" and not privileges.can_power_cycle():
+    if (
+        not privileges.glx_reset_only()
+        and os.environ.get("TT_DEVICE_MCP_AUTO_POWER_CYCLE", "1").strip() != "0"
+        and not privileges.can_power_cycle()
+    ):
         warns.append(
             f"TT_DEVICE_MCP_AUTO_POWER_CYCLE is armed but {_no_bmc_reason()} — the "
             "BMC power-cycle rung is OFF. The ladder has no host rung; a chip "

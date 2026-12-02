@@ -44,7 +44,9 @@ def gone_chip_bridge_reset_enabled() -> bool:
     it off the parent walk is the only path, so a node-less endpoint yields no bridge and no reset
     fires — exactly the prior behavior. It fires a Secondary Bus Reset on a class of drop the
     broker did not reset before, so it stays opt-in until validated on a reserved box.
-    TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET=1 opts in."""
+    TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET=1 opts in. Never under the glx_reset-only limit (spec 04 I118)."""
+    if privileges.glx_reset_only():
+        return False
     return os.environ.get("TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET", "0").strip() == "1"
 
 

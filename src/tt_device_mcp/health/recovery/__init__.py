@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from tt_device_mcp import constants, metrics
+from tt_device_mcp import constants, metrics, privileges
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION
@@ -39,7 +39,7 @@ from tt_device_mcp.health.monitors.heartbeat import (
 from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.health.recovery import base as _base
-from tt_device_mcp.health.recovery import pcie_guard
+from tt_device_mcp.health.recovery import ipmi_guard, pcie_guard
 from tt_device_mcp.health.recovery.base import (
     RESET_COOLDOWN_SEC,
     RecoveryMechanism,
@@ -187,6 +187,21 @@ class Evidence:
     # Chips on the bus whose ARC is not ready (ENODATA on a bound, link-up endpoint, spec 04 I24): counted neither off
     # the bus nor frozen. On a present mesh they take the mesh reset at once (spec 04 I105), never the below-floor hold.
     arc_not_ready: int = 0
+
+
+def _reset_args_override(journal_skip_once: Callable[[str, str], None]) -> list[str]:
+    """The ``TT_DEVICE_MCP_RESET_ARGS`` argv, or [] when unset. Under the glx_reset-only limit (spec 04 I118) an
+    override that is not itself a ``tt-smi -glx_reset`` command is ignored, journalled once: it could be a per-chip
+    ``tt-smi -r``, and the limit allows nothing but the mesh reset."""
+    override = os.environ.get("TT_DEVICE_MCP_RESET_ARGS", "").strip().split()
+    if override and privileges.glx_reset_only() and not ipmi_guard.is_mesh_reset(override):
+        journal_skip_once(
+            "reset_args_glx_reset_only",
+            f"TT_DEVICE_MCP_RESET_ARGS={' '.join(override)!r} ignored: TT_DEVICE_MCP_RECOVERY_LIMIT=glx_reset allows "
+            "only `tt-smi -glx_reset`",
+        )
+        return []
+    return override
 
 
 @dataclass
@@ -472,9 +487,9 @@ class Recovery(ABC):
     def reset_argv(self, indices: list) -> list:
         """The ``tt-smi`` reset command for this platform. ``TT_DEVICE_MCP_RESET_ARGS`` (a full
         argv override) always wins, ahead of the platform's own command."""
-        override = os.environ.get("TT_DEVICE_MCP_RESET_ARGS", "").strip()
+        override = _reset_args_override(self.deps.journal_skip_once)
         if override:
-            return override.split()
+            return override
         return self._platform_reset_argv(indices)
 
     @abstractmethod
@@ -1294,8 +1309,19 @@ def _declared_reset_mode(journal_skip_once: Callable[[str, str], None]) -> Optio
     """The operator's declared mode, or None if undeclared. A value naming no known mode is not a
     declaration — silently reading it as per-target is how a typo ships the reset that cannot
     recover a Galaxy, and it would override a correct derivation. ``loudbox`` is accepted as the
-    host class it names: operators declare what the box IS, and a loudbox resets per PCIe target."""
+    host class it names: operators declare what the box IS, and a loudbox resets per PCIe target.
+
+    Under the glx_reset-only limit (spec 04 I118) the platform is the Galaxy one whatever is declared: the per-target
+    ladder resets chip by chip with ``tt-smi -r``, which that limit excludes."""
     mode = os.environ.get("TT_DEVICE_MCP_RESET_MODE", "").strip().lower()
+    if privileges.glx_reset_only():
+        if mode and mode != RESET_MODE_GALAXY:
+            journal_skip_once(
+                "reset_mode_glx_reset_only",
+                f"TT_DEVICE_MCP_RESET_MODE={mode!r} ignored: TT_DEVICE_MCP_RECOVERY_LIMIT=glx_reset resets only with "
+                "`tt-smi -glx_reset`, which is the galaxy platform",
+            )
+        return RESET_MODE_GALAXY
     if mode == "loudbox":
         return RESET_MODE_TARGET
     if mode in (RESET_MODE_GALAXY, RESET_MODE_TARGET):
@@ -1330,7 +1356,7 @@ def reset_mode_known(deps: RecoveryDeps, mechanism: "Optional[RecoveryMechanism]
     said this host is a Galaxy whose `-r` cannot recover it, the mode is no longer unknown and
     the loud unknown-mode warning would be repeating a question that has been answered."""
     return bool(
-        os.environ.get("TT_DEVICE_MCP_RESET_ARGS", "").strip()
+        _reset_args_override(deps.journal_skip_once)
         or _declared_reset_mode(deps.journal_skip_once)
         or (mechanism is not None and mechanism.cpld_forces_galaxy)
         or _is_galaxy(deps.board_types_provider(), deps.glx_board_types_provider()) is not None

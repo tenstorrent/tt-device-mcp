@@ -34,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from tt_device_mcp import privileges
 from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.recovery.power_cycle_reason import PowerCycleReason
 
@@ -73,7 +74,10 @@ def _argv(name: str) -> Optional[list]:
 
 
 def power_cycle_argv() -> Optional[list]:
-    """``TT_DEVICE_MCP_POWER_CYCLE_CMD`` split like shell words, or None when unset or unparseable."""
+    """``TT_DEVICE_MCP_POWER_CYCLE_CMD`` split like shell words, or None when unset or unparseable, or under the
+    glx_reset-only limit (spec 04 I118), which ignores it."""
+    if privileges.glx_reset_only():
+        return None
     return _argv("TT_DEVICE_MCP_POWER_CYCLE_CMD")
 
 

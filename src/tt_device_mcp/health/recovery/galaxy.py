@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from tt_device_mcp import metrics, pre_reset_scan
+from tt_device_mcp import metrics, pre_reset_scan, privileges
 from tt_device_mcp.constants import PRE_RESET_ZOMBIE_WAIT_SEC
 from tt_device_mcp.device_holders import discount_broker_internal, holder_comm, is_tenant, username_for_uid
 from tt_device_mcp.health import pcie_quiet
@@ -1079,7 +1079,8 @@ class GalaxyRecovery(Recovery):
             off_bus=ev.off_bus,
             frozen_chips=ev.frozen_chips,
             expected=ev.expected,
-            sbr_candidates=ev.sbr_candidates,
+            # Spec 04 I118: under the glx_reset-only limit no chip is a bridge-reset candidate.
+            sbr_candidates=0 if privileges.glx_reset_only() else ev.sbr_candidates,
             galaxy_floor=_galaxy_reset_min_dead_chips(ev.expected),
             reboot_floor=_reboot_min_dead_chips(ev.expected),
             eth_frozen=ev.eth_frozen,
@@ -1866,7 +1867,12 @@ class GalaxyRecovery(Recovery):
 
         ``sweep``: the last-chance sweep right before the power cycle (spec 04 I58). Every target gets its bridge write
         there, whatever rounds it had earlier in this hold. The I76 bound's ladder does the same (spec 04 I89): it runs
-        every rung, spent or not."""
+        every rung, spent or not.
+
+        Under the glx_reset-only limit (spec 04 I118) no bridge write is made: False, with nothing recorded."""
+        if privileges.glx_reset_only():
+            health_event("sbr_skipped_glx_reset_only", sweep=sweep)
+            return False
         targets = {str(c) for c in set(self.deps.isolated_chips()) | set(removed_chip_ids())}
         since = self.deps.device_hold_episode_since() or ""
         spent = [] if sweep or self._bound else sorted(targets & self._sbr_done(since), key=int)
@@ -2005,6 +2011,9 @@ class GalaxyRecovery(Recovery):
         ``beats`` reads all-ones. A chip gone from the bus counts only with the gone-chip opt-in, as in the rung."""
         if not off_ids:
             return []
+        if privileges.glx_reset_only():
+            health_event("sbr_owed_skipped_glx_reset_only", chips=sorted(off_ids, key=str))
+            return []
         done = self._sbr_done(hold_since)
         isolated = set(self.deps.isolated_chips()) | set(removed_chip_ids())
         pci_map = self.deps.device_pci_map()
@@ -2028,6 +2037,10 @@ class GalaxyRecovery(Recovery):
         as after the valve's remove; after a failed one they stay stopped until their own timeouts end them (spec 03
         I86). Returns the chips removed; the rest are not reset, and the hold stands."""
         why = f"chip(s) {','.join(sorted(chips, key=int))} off the bus with their PCIe node present"
+        if privileges.glx_reset_only():
+            # The remove only prepares a bridge reset, which this host does not run (spec 04 I118).
+            health_event("below_floor_linkdown_isolated", context=context, chips=[], skipped="glx_reset_only")
+            return []
         if self.deps.isolate_chip is None:
             log(f"below-floor rungs ({context}): {why} — no isolate hook, SBR skipped")
             health_event("below_floor_linkdown_isolated", context=context, chips=[], failed=sorted(chips, key=int))
@@ -2565,6 +2578,8 @@ class GalaxyRecovery(Recovery):
             log(f"no POST_RESET and re-init on the chips present: {reason} — the full check decides")
             health_event("present_chips_reinit", fired=False, reason=reason, **fields)
 
+        if privileges.glx_reset_only():
+            return skip("the glx_reset-only limit allows no step but tt-smi -glx_reset (I118)")
         if mech.last_reset_rescan_withheld:
             return skip("the rescan after the reset was withheld (I69)")
         try:
@@ -4589,8 +4604,7 @@ class GalaxyRecovery(Recovery):
         )
         log(
             f"a reset {cause} — {off_bus}/{expected} chip(s) off the PCIe bus [{context}]. Only a power "
-            f"cycle brings them back: set TT_DEVICE_MCP_AUTO_POWER_CYCLE=1 to let the broker cycle the "
-            f"chassis, or power-cycle it manually (BMC/ipmitool). Device stays HELD."
+            f"cycle brings them back: " + privileges.power_cycle_hint("cycle the chassis") + " Device stays HELD."
         )
 
     def _note_whole_tray_drop(self, beats: dict, off_bus: int, expected: int, log) -> bool:

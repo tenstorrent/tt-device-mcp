@@ -137,6 +137,13 @@ fi
 # key is dropped from /etc/default below.
 AUTO_POWER_CYCLE="${TTDEV_AUTO_POWER_CYCLE:-}"
 [ -z "$AUTO_POWER_CYCLE" ] && [ -r "$UNIT" ] && AUTO_POWER_CYCLE="$(sed -n 's/^Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=//p' "$UNIT" 2>/dev/null | head -1)"
+# Opt-in limit on the broker's automatic recovery. server.py reads TT_DEVICE_MCP_RECOVERY_LIMIT; the one
+# value it knows is "glx_reset": automatic recovery then runs only `tt-smi -glx_reset`, and every reset it
+# still does passes the full health check before a hold lifts (spec 04 I118). Unset renders no line and
+# recovery is unchanged; any other value (for example "off") is ignored by the broker. The unit-read
+# fallback keeps the opt-in across updates.
+RECOVERY_LIMIT="${TTDEV_RECOVERY_LIMIT:-}"
+[ -z "$RECOVERY_LIMIT" ] && [ -r "$UNIT" ] && RECOVERY_LIMIT="$(sed -n 's/^Environment=TT_DEVICE_MCP_RECOVERY_LIMIT=//p' "$UNIT" 2>/dev/null | head -1)"
 # The pre-job dispatch probe opt-in. server.py reads TT_DEVICE_MCP_PREJOB_DISPATCH ("1" arms it),
 # default OFF: the gate proves the mesh runs a kernel before admitting a tenant, but a probe slower
 # than its timeout on a given host reads as a false wedge — and that class of false verdict has cost
@@ -169,6 +176,7 @@ expected_env=""; [ -n "$EXPECTED_CHIPS" ] && expected_env="Environment=TT_DEVICE
 autopc_env=""; [ -n "$AUTO_POWER_CYCLE" ] && autopc_env="Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=$AUTO_POWER_CYCLE"
 prejobdispatch_env=""; [ -n "$PREJOB_DISPATCH" ] && prejobdispatch_env="Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=$PREJOB_DISPATCH"
 pollers_env=""; [ -n "$POLLER_SERVICES" ] && pollers_env="Environment=TT_DEVICE_MCP_POLLER_SERVICES=$POLLER_SERVICES"
+recoverylimit_env=""; [ -n "$RECOVERY_LIMIT" ] && recoverylimit_env="Environment=TT_DEVICE_MCP_RECOVERY_LIMIT=$RECOVERY_LIMIT"
 ethpython_env=""; [ -n "$ETH_PYTHON" ] && ethpython_env="Environment=TTDEV_ETH_CHECK_PYTHON=$ETH_PYTHON"
 
 # Backfill keys the running version expects into /etc/default — a host installed
@@ -198,6 +206,7 @@ if [ -z "$RENDER_ONLY" ]; then
     ensure_default TTDEV_EXPECTED_CHIPS "$EXPECTED_CHIPS"
     sed -i '/^TTDEV_AUTO_REBOOT=/d' /etc/default/tt-device-broker 2>/dev/null || true
     ensure_default TTDEV_AUTO_POWER_CYCLE "$AUTO_POWER_CYCLE"
+    ensure_default TTDEV_RECOVERY_LIMIT "$RECOVERY_LIMIT"
     ensure_default TTDEV_PREJOB_DISPATCH "$PREJOB_DISPATCH"
     ensure_default TTDEV_ETH_CHECK_PYTHON "$ETH_PYTHON"
     ensure_default TTDEV_POLLER_SERVICES "$POLLER_SERVICES"
@@ -258,6 +267,7 @@ $floor_env
 $relift_env
 $expected_env
 $autopc_env
+$recoverylimit_env
 $prejobdispatch_env
 $pollers_env
 $ethpython_env

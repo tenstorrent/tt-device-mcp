@@ -240,3 +240,35 @@ def test_the_unit_lifts_the_memlock_limit_jobs_inherit(tmp_path):
     unit = _render(tmp_path, _GALAXY)
     service = unit.split("[Service]", 1)[1].split("[Install]", 1)[0]
     assert "LimitMEMLOCK=infinity" in service.splitlines()
+
+
+def test_recovery_limit_unset_renders_no_line(tmp_path):
+    # The default: no limit, so every other box's recovery is exactly as before.
+    assert "TT_DEVICE_MCP_RECOVERY_LIMIT" not in _render(tmp_path, _GALAXY)
+
+
+def test_recovery_limit_set_reaches_the_unit(tmp_path):
+    # Spec 04 I118: the /etc/default value must reach the unit under the name the broker reads, before ExecStart so it
+    # is in the broker's env.
+    unit = _render(tmp_path, dict(_GALAXY, TTDEV_RECOVERY_LIMIT="glx_reset", TTDEV_AUTO_POWER_CYCLE="1"))
+    line = "Environment=TT_DEVICE_MCP_RECOVERY_LIMIT=glx_reset"
+    assert line in unit
+    assert unit.index(line) < unit.index("ExecStart=")
+
+
+def test_recovery_limit_survives_a_render_from_the_installed_unit(tmp_path):
+    # The auto-update re-render reads the installed unit when /etc/default lacks the key: the limit must not be
+    # silently dropped by it.
+    conf = tmp_path / "default"
+    conf.write_text("".join(f"{k}={v}\n" for k, v in _GALAXY.items()))
+    unit_in = tmp_path / "installed.service"
+    unit_in.write_text("[Service]\nEnvironment=TT_DEVICE_MCP_RECOVERY_LIMIT=glx_reset\n")
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "TTDEV_ETC_DEFAULT": str(conf),
+        "TTDEV_UNIT_PATH": str(unit_in),
+        "TTDEV_DMI_PRODUCT_FILE": str(tmp_path / "absent.product_name"),
+    }
+    r = subprocess.run(["bash", str(_SCRIPT), "--print-unit", str(_REPO)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "Environment=TT_DEVICE_MCP_RECOVERY_LIMIT=glx_reset" in r.stdout
