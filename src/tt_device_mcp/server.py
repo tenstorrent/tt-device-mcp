@@ -6438,11 +6438,12 @@ def _maybe_spawn_idle_relift() -> None:
         if not device_op_active:
             _relift_task = asyncio.create_task(_attempt_down_offbus_recheck())
         return
-    if _dirty_idle_gate_armed():
-        _relift_task = asyncio.create_task(_attempt_dirty_idle_gate())
-        return
+    # Before the dirty idle gate: with the mesh reset off its latched rung is always refused and stays armed.
     if _mesh_reset_off_recheck_armed():
         _relift_task = asyncio.create_task(_attempt_mesh_reset_off_recheck())
+        return
+    if _dirty_idle_gate_armed():
+        _relift_task = asyncio.create_task(_attempt_dirty_idle_gate())
         return
     selfheal, fabric, generic = _idle_relift_armed()
     if not ((selfheal or fabric or generic) and not device_op_active):

@@ -253,3 +253,25 @@ async def test_the_recheck_waits_while_a_tenant_job_is_queued_or_a_chip_is_off_t
     monkeypatch.setattr(srv, "_device_liveness_reason", lambda: "")
     monkeypatch.setattr(srv, "_queue_idle", lambda: False)
     assert not srv._mesh_reset_off_recheck_armed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["eth_frozen", "job_killed"])
+async def test_the_idle_tick_picks_the_recheck_over_the_dirty_idle_gate(monkeypatch, tmp_path, clear_job_state, why):
+    _idle_hold(monkeypatch, tmp_path, PASS, why=why, dirty=True)
+    ran = []
+
+    async def recheck():
+        ran.append("recheck")
+
+    async def gate():
+        ran.append("gate")
+
+    monkeypatch.setattr(srv, "_attempt_mesh_reset_off_recheck", recheck)
+    monkeypatch.setattr(srv, "_attempt_dirty_idle_gate", gate)
+    monkeypatch.setattr(srv, "_maybe_spawn_eth_rearm", lambda: None)
+    monkeypatch.setattr(srv, "_down_offbus_recheck_armed", lambda: False)
+    monkeypatch.setattr(srv, "_relift_task", None)
+    srv._maybe_spawn_idle_relift()
+    await srv._relift_task
+    assert ran == ["recheck"]
