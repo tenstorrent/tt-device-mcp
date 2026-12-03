@@ -317,6 +317,21 @@ async def test_a_live_holder_past_the_bound_is_never_signalled(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_infrastructure_holder_does_not_hold_the_post_kill_wait(monkeypatch):
+    """An infrastructure holder never exits: waiting on it would cost the whole reap bound on every post-kill reset."""
+    monkeypatch.setattr(srv, "POST_KILL_REAP_WAIT_SEC", 5)
+    monkeypatch.setattr(srv, "POST_KILL_SETTLE_SEC", 0)
+    monkeypatch.setattr(
+        srv,
+        "enumerate_device_holders",
+        lambda: HolderScan(holders=[DeviceHolder(pid=FAKE_PID, uid=0, infra=True)]),
+    )
+    q = await srv._post_kill_quiesce(CHIPS, _Log())
+    assert q["reap_wait_sec"] < 5 and q["killed"] == [], q
+    assert srv._post_kill_route(q, CHIPS, True) != "holder_left"
+
+
+@pytest.mark.asyncio
 async def test_a_live_holder_past_the_bound_keeps_the_hold(
     killed, events, monkeypatch, armed_power_cycle  # noqa: F811
 ):

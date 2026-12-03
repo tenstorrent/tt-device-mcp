@@ -5225,16 +5225,17 @@ def _post_kill_job_left(job: dict) -> dict:
 
 
 def _post_kill_blocking_holders(scan) -> list:
-    """Spec 03 I89: the device holders the post-kill reset waits on, each with its verdict; never the broker's own. A
-    pid the driver names that the scan could not attribute (root reads an exited process's fd table as empty) and a
-    holder that is a zombie are ruled on by the pre-reset scan's rules (spec 04 I92, ``classify_gap_pids``): an exited
-    zombie whose file is open nowhere else, by a complete walk, holds nothing; a zombie with a live holding thread or
-    unknown threads, a live or unreadable gap pid, and an exited zombie the walk cannot clear all hold."""
+    """Spec 03 I89: the device holders the post-kill reset waits on, each with its verdict; never the broker's own nor
+    an infrastructure holder's. A pid the driver names that the scan could not attribute (root reads an exited
+    process's fd table as empty) and a holder that is a zombie are ruled on by the pre-reset scan's rules (spec 04
+    I92, ``classify_gap_pids``): an exited zombie whose file is open nowhere else, by a complete walk, holds nothing;
+    a zombie with a live holding thread or unknown threads, a live or unreadable gap pid, and an exited zombie the
+    walk cannot clear all hold."""
 
     def _ours(pid: int) -> bool:
         return pid == os.getpid() or is_broker_internal(pid) or in_broker_scope(pid, (RESET_SCOPE_PREFIX,))
 
-    held = [h.pid for h in scan.holders if not _ours(h.pid)]
+    held = [h.pid for h in scan.holders if not h.infra and not _ours(h.pid)]
     zombie_held = [pid for pid in held if holder_state(pid) in ("Z", "X")]
     gaps = {pid: why for why, pid in pid_gap_rows(scan) if not _ours(pid)}
     v = classify_gap_pids([*gaps, *zombie_held], [h.pid for h in scan.holders], zombie_of=zombie_info)
@@ -6556,14 +6557,14 @@ def _kill_stopped_check_readers(stopped: list) -> list:
 
 
 def _stop_device_users(reason: str) -> list:
-    """Spec 03 I96: SIGSTOP every user of the device the dead-chip watch is about to cut off, before its PCI remove: the
-    running job's process groups (its leader's and every group its scope holds), then every other process the holder
-    scan finds with the device open (a telemetry server outside the broker, a stray tool). A stop issues no further read
-    and closes no fd, so the driver never reaches the still-attached chip (I84), and a stopped reader never runs again:
-    the SIGKILL after the remove ends it without resuming it, and a remove that fails leaves it stopped for the power
-    cycle. That matters on a driver that leaves user BAR mappings in place on remove. From the watch thread: no event
-    loop, only /proc reads before the signals. Never the broker itself. Returns ``[{"pgid": n} | {"pid": n, "user":
-    u}]``, the stopped. Never raises."""
+    """Spec 03 I96: SIGSTOP every user of the device the dead-chip watch is about to cut off, before its PCI remove:
+    the running job's process groups (its leader's and every group its scope holds), then every other process the
+    holder scan finds with the device open (a stray tool; never an infrastructure holder such as a telemetry server).
+    A stop issues no further read and closes no fd, so the driver never reaches the still-attached chip (I84), and a
+    stopped reader never runs again: the SIGKILL after the remove ends it without resuming it, and a remove that fails
+    leaves it stopped for the power cycle. That matters on a driver that leaves user BAR mappings in place on remove.
+    From the watch thread: no event loop, only /proc reads before the signals. Never the broker itself. Returns
+    ``[{"pgid": n} | {"pid": n, "user": u}]``, the stopped. Never raises."""
     own = os.getpgrp()
     groups = set()
     proc, job_id = current_process, current_job_id
@@ -6589,7 +6590,7 @@ def _stop_device_users(reason: str) -> list:
     except Exception:  # noqa: BLE001 - the groups above are stopped; the kill rescans
         holders = []
     for h in holders:
-        if h.pid in (os.getpid(), 0, 1):
+        if h.pid in (os.getpid(), 0, 1) or h.infra:  # an infrastructure holder is never stopped (spec 04 I6)
             continue
         try:
             os.kill(h.pid, signal.SIGSTOP)
@@ -6601,10 +6602,11 @@ def _stop_device_users(reason: str) -> list:
 
 
 def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[Callable[..., None]] = None) -> tuple:
-    """SIGKILL every process holding the device, the broker's own readers, the job and ``stopped``
-    (:func:`_stop_device_users`'s groups and pids, spec 03 I96). Blocking (/proc reads), no event loop: the watch thread
-    calls it directly, :func:`_kill_device_holders` from a worker thread. ``journal`` replaces the synchronous append of
-    a killed check's owed pass (the watch passes the detached writer). Returns ``(killed, survivors)``. Never raises."""
+    """SIGKILL every process holding the device except infrastructure holders, the broker's own readers, the job and
+    ``stopped`` (:func:`_stop_device_users`'s groups and pids, spec 03 I96). Blocking (/proc reads), no event loop:
+    the watch thread calls it directly, :func:`_kill_device_holders` from a worker thread. ``journal`` replaces the
+    synchronous append of a killed check's owed pass (the watch passes the detached writer). Returns ``(killed,
+    survivors)``. Never raises."""
     killed = []
     survivors = []
     try:
@@ -6614,6 +6616,8 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     for h in scan.holders:
         if h.pid == os.getpid():
             continue  # the broker never signals itself (spec 03 I84)
+        if h.infra:
+            continue  # nor an infrastructure holder (spec 04 I6)
         try:
             if not is_tenant(h):
                 # Infrastructure we kill here can sit mid-exit for seconds, named by the driver with
@@ -6722,7 +6726,8 @@ def _record_holders_killed(reason: str, killed: list, survivors: list) -> None:
 
 
 async def _kill_device_holders(reason: str) -> list:
-    """SIGKILL every process holding the device, because their mappings outlive the endpoint.
+    """SIGKILL every process holding the device, infrastructure holders excepted, because their mappings outlive
+    the endpoint.
 
     This is the one place the broker kills a foreign user's process without asking, and the reason is that the
     alternative is worse for that same user: a chip has left the bus, and anything still touching it — through a mapping
@@ -6742,8 +6747,8 @@ async def _kill_device_holders(reason: str) -> list:
 
 def _inflight_reader(h) -> bool:
     """Spec 03 I83: a holder the in-flight cut may signal. Never the broker's own processes (its
-    internal pids, its children) nor the reset's scope: the reset still owns the chips."""
-    if is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
+    internal pids, its children, infrastructure holders) nor the reset's scope: the reset still owns the chips."""
+    if h.infra or is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
         return False
     return h.pid != os.getpid() and not descends_from(h.pid, os.getpid())
 
@@ -6808,8 +6813,8 @@ def _note_dead_kill_refused(reason: str, chips: list) -> list:
         scan = None
     for h in scan.holders if scan is not None else []:
         start = _read_proc_starttime(h.pid)
-        if h.pid == os.getpid() or start is None:
-            continue  # the broker itself, or already gone
+        if h.pid == os.getpid() or h.infra or start is None:
+            continue  # the broker itself, an infrastructure holder (never signalled), or already gone
         _kill_refused_pids[h.pid] = start
         pids.append(h.pid)
     proc = current_process

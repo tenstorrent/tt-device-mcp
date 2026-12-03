@@ -83,7 +83,15 @@ each rung fires only when the gentler one failed or cannot apply.
   daemons) are infrastructure, not tenants, and never block, with two exceptions that count as
   tenants whatever their uid (`device_holders.is_tenant`): a process in a broker job or exec scope
   (`ttdev-job-*.scope`, `ttdev-exec-*.scope` — a killed or finished job's straggler still winding
-  down is still that job), and a uid named in `TT_DEVICE_MCP_TENANT_UIDS`. A stale fd to a deleted
+  down is still that job), and a uid named in `TT_DEVICE_MCP_TENANT_UIDS`. A holder in a container's
+  cgroup is a tenant too, unless its executable is an infrastructure holder: `tt_telemetry_server`
+  (a telemetry server run as a cluster DaemonSet holds the device for as long as the node is up) or
+  a name in `TT_DEVICE_MCP_INFRA_HOLDERS`. The name is the basename of `/proc/<pid>/exe`, or the
+  15-character `comm` when the link is unreadable. It exempts only the container rule: a process in a broker job or
+  exec scope, or with a tenant uid, is still a tenant. Such a holder is neither a tenant nor a
+  reader: reclaim signals tenants only, the pre-reset holder scan (including the pre-power-cycle one
+  that yields to contained holders) leaves it out and raises no hold for it, and the dead-chip stop and
+  kill skip it, so nothing in the ladder or an escalation ever signals it. A stale fd to a deleted
   device node is not a holder.
 
   **The scan asks tt-kmd before it infers.** `/proc/driver/tenstorrent/<n>/pids` is the driver's
@@ -3553,6 +3561,7 @@ sees a silent fabric pass.
 | I7 tenant blocks automatic action | `tests/test_device_safety.py::test_governor_never_reboots_over_a_tenant`, `tests/test_device_safety.py::test_stuck_hold_escalation_holds_under_a_foreign_tenant`, `tests/test_device_safety.py::test_stuck_hold_escalation_holds_when_the_holder_scan_is_incomplete` |
 | I7 a deferral names its blocker (job, tenant, or incomplete scan with its gaps); the forced pass emits none | `tests/test_device_safety.py::test_stuck_hold_deferral_names_an_incomplete_scan_and_its_gaps`, `::test_stuck_hold_deferral_names_the_tenant_holder`, `::test_stuck_hold_deferral_names_a_running_broker_job`, `::test_forced_stuck_hold_waives_an_incomplete_scan_and_emits_no_deferral`, `::test_stuck_offbus_hold_deferral_names_an_incomplete_scan`, `tests/test_device_holders.py::test_holder_comm_and_state_read_unknown_for_a_gone_pid` |
 | I6 a broker-scoped holder or a `TT_DEVICE_MCP_TENANT_UIDS` uid is a tenant below the uid floor, in the gate, reclaim, the ladder and dispatch | `tests/test_tenant_scope.py::test_the_driver_record_marks_a_scoped_holder`, `::test_the_reset_gate_refuses_over_a_scoped_service_account_holder`, `::test_the_reset_gate_refuses_over_a_configured_tenant_uid`, `::test_reclaim_signals_a_scoped_service_account_holder`, `::test_the_ladder_counts_a_scoped_straggler_of_a_killed_job_as_a_tenant`, `::test_dispatch_waits_for_a_scoped_service_account_holder`, `::test_tenant_uids_env_never_makes_root_a_tenant`, `::test_an_unresolved_tenant_name_is_retried_not_cached` |
+| I6 a contained infrastructure holder (a telemetry server) is not a tenant for being in a container: with a uid below the tenant floor no gate, reclaim, hold, dispatch, pre-reset scan, post-kill wait or dead-chip stop/kill waits on it or signals it; a broker-scoped one and any other contained process still are | `tests/test_tenant_scope.py::test_a_contained_telemetry_server_is_found_by_comm_when_exe_is_unreadable`, `::test_another_contained_root_process_is_still_a_tenant`, `::test_a_telemetry_server_in_a_broker_scope_is_still_a_tenant`, `::test_infra_holders_env_adds_a_name_and_never_removes_the_default`, `::test_the_post_job_gate_releases_beside_a_contained_telemetry_server`, `::test_a_telemetry_server_with_a_tenant_uid_is_still_a_tenant`, `::test_the_pre_reset_scan_never_signals_a_contained_telemetry_server`, `::test_pre_reset_scan_still_kills_another_contained_root_reader_that_yields`, `::test_the_dead_chip_kill_and_stop_skip_a_telemetry_server`, `::test_no_reclaim_and_no_dead_chip_refusal_record_signals_a_telemetry_server` |
 | Reclaim removes the tenant without relaxing I6/I7 | `tests/test_device_holders.py::test_reclaim_signals_only_tenant_holders`, `tests/test_device_holders.py::test_reclaim_escalates_term_to_kill`, `tests/test_device_holders.py::test_reclaim_reports_a_survivor_rather_than_claiming_success`, `tests/test_device_holders.py::test_reclaim_with_nothing_to_reclaim_does_not_rescan_again` |
 | Reclaim never retargets onto a holder that appears after it began | `tests/test_device_holders.py::test_reclaim_never_retargets_onto_a_new_holder_that_appears_after_it_began` |
 | Reclaim self-exclusion (never signals itself or its own process group) | `tests/test_device_holders.py::test_reclaim_never_signals_itself_or_its_own_process_group` |
