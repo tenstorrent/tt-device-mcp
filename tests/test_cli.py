@@ -306,9 +306,29 @@ def test_common_zone_shortlist_is_real_and_small():
     assert cli.zone_offsets("Asia/Kolkata") == "UTC+5:30"  # half-hour
 
 
-def test_zone_from_name_accepts_city_and_rejects_non_zones():
-    sys.path.insert(0, SRC_PATH)
+@pytest.fixture
+def zone_table(tmp_path, monkeypatch):
+    """A fixed zone1970.tab for `canonical_zones()`, so the lookup test does not depend on the host's
+    tzdata: a host without zone1970.tab falls back to `available_timezones()`, which lists US/Pacific
+    and its kin. `canonical_zones()` is cached per process, so the cache is cleared on both sides."""
     from tt_device_mcp import cli
+
+    tab = tmp_path / "zone1970.tab"
+    tab.write_text(
+        "# tzdata zone table\n"
+        "US\t+340308-1181434\tAmerica/Los_Angeles\tPacific\n"
+        "US\t+404251-0740023\tAmerica/New_York\tEastern (most areas)\n"
+        "RS,BA,HR,ME,MK,SI\t+4450+02030\tEurope/Belgrade\n"
+        "JP\t+353916+1394441\tAsia/Tokyo\n"
+    )
+    monkeypatch.setattr(cli, "_ZONE_TAB", str(tab))
+    cli.canonical_zones.cache_clear()
+    yield cli
+    cli.canonical_zones.cache_clear()
+
+
+def test_zone_from_name_accepts_city_and_rejects_non_zones(zone_table):
+    cli = zone_table
 
     assert cli.zone_from_name("Los_Angeles") == "America/Los_Angeles"
     assert cli.zone_from_name("Belgrade") == "Europe/Belgrade"

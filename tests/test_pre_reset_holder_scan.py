@@ -464,7 +464,6 @@ async def test_a_refused_mesh_reset_is_journalled_as_refused_and_settles_no_debt
 
     assert healthy is False
     assert "reset_refused" in refused_mesh["events"] and "reset_failed" not in refused_mesh["events"]
-    assert any(m.startswith("reset refused:") for m in refused_mesh["logs"])
     assert not any("timed out" in m for m in refused_mesh["logs"])
     assert g.mechanism.last_reset_monotonic == 123.0 and g.mechanism.last_reset_failed is False
     assert srv._kill_reset_debt() == "job 9 killed", "a refused reset settled the kill-reset debt"

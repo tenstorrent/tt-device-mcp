@@ -859,7 +859,9 @@ cooldown (spec 04 I65) holds longer.
   it is armed, and the off-bus hold message promises the whole-tray power cycle (spec 04 I37) only
   while the auto power cycle is armed; otherwise it says the broker cannot power-cycle the drop.
   With `TT_DEVICE_MCP_FORCE_ESCALATE=0` they say that the ladder still runs at the
-  10-min hold bound (spec 04 I76), never that the hold has no automatic exit. An
+  10-min hold bound (spec 04 I76), never that the hold has no automatic exit; with the host's
+  `TT_DEVICE_MCP_MESH_RESET_OFF=1` they say the forced ladder at the bound is off by host
+  config and the hold stays until a full health check passes (re-run at a bounded interval, with no reset). An
   unkillable reaped leftover fencing every reset shows as `leftover_fence` with its fault class,
   deadline and escalation stage (spec 04 I70).
 - **I56 A measured fabric failure on a present mesh resets on the first idle relift, no grace.**
@@ -908,7 +910,7 @@ cooldown (spec 04 I65) holds longer.
   systemd read that fails counts as not stopping). Time to recover: unchanged for every fault
   class; the check costs at most three bounded systemd reads, only after a signal death.
 - **I66 — No broker poller reads a lost chip, or any chip while a reset step owns them.** Each read
-  of a chip's KMD sysfs telemetry (`tt_heartbeat`, `tt_aiclk`, ...) is a PCIe read of its BAR; on a
+  of a chip's KMD sysfs telemetry (`tt_heartbeat`, `tt_aiclk`, its hwmon power and temperature, ...) is a PCIe read of its BAR; on a
   chip that left the bus or hung it waits for the completion timeout, stalls a CPU core, and enough
   of them escalate to a machine check that resets the host. `health/chip_state.py` gates every
   poller read (`read_heartbeats`, `chip_sample`, `chip_snapshot`, so the sampler, `/health`,
@@ -1111,7 +1113,8 @@ cooldown (spec 04 I65) holds longer.
   cases, against 3 of 49 abnormal ends with no reset; the 8-chip reset showed no such effect.
   The job's processes are found by its scope, by its tag (a child that called setsid or
   double-forked keeps both) and by the exact (pid, starttime) of each process its end's survivor
-  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own.
+  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own or an
+  infrastructure holder (spec 04 I6), which never exits and is never waited on.
   A pid the driver names that the scan could not attribute (root reads an exited process's fd
   table as empty, so the pid is a scan gap), and a holder that is a zombie, are ruled on by the
   pre-reset scan's own rules (spec 04 I92, `classify_gap_pids`), not a copy of them: a zombie whose
@@ -1191,8 +1194,10 @@ cooldown (spec 04 I65) holds longer.
   the relift's own present-mesh rung with no grace (I56, the fabric was measured bad), under the
   same guards and once per episode. Its full post-reset check, fabric and descriptor included,
   alone releases and ends the latch; a failure climbs to the host rung at once (spec 04 I79), and
-  the 10-min bound (spec 04 I76) asks for no second host rung. A fabric-unverified hold with no
-  latch (a 77) keeps its owners (I29, I40). Time to recover (class D, dirty latched hold, empty
+  the 10-min bound (spec 04 I76) asks for no second host rung. With the mesh reset off
+  (`TT_DEVICE_MCP_MESH_RESET_OFF=1`) the idle recheck of spec 04 I76 takes precedence over this gate,
+  for the latched hold too: it is re-checked, fabric included, with no reset. A fabric-unverified hold
+  with no latch (a 77) keeps its owners (I29, I40). Time to recover (class D, dirty latched hold, empty
   queue): the reset starts on the first idle tick (at most 10 s), the full check after it takes
   about 5 min, and on failure the host rung follows at once. Paced case: when a mesh reset started
   less than the 120 s present-mesh grace ago, the rung waits (no reset) and that tick does not spend
@@ -2764,6 +2769,7 @@ refuses.
 | I66 (zero sysfs reads of a lost, still-attached chip by each reader: the sampler over an hour, `/health`, the probe, the eth body; no poll clock makes it due, a decision read reads it once) | `tests/test_reader_audit.py::test_the_sampler_reads_a_lost_attached_chip_zero_times_in_an_hour`, `tests/test_reader_audit.py::test_health_reads_no_lost_chip_and_the_probe_stands_back_on_it`, `tests/test_reader_audit.py::test_the_eth_reader_is_not_built_while_a_lost_chip_is_attached`, `tests/test_reader_audit.py::test_no_clock_makes_a_lost_chip_due_only_a_decision_read_does_once` |
 | I66 (a failed, timed-out or skipped remove seals the chip; a sealed chip is read only in the grace or on a new node; a removed chip is not sealed) | `tests/test_reader_audit.py::test_a_remove_that_failed_timed_out_or_was_skipped_seals_the_chip`, `tests/test_reader_audit.py::test_a_sealed_chip_is_read_by_no_decision_only_by_the_grace_or_a_new_node`, `tests/test_reader_audit.py::test_a_node_the_mark_found_none_for_is_read_once_it_appears`, `tests/test_reader_audit.py::test_a_removed_chip_is_not_sealed` |
 | I66 (a hung present chip is held once and never removed; no hold under a reset or a whole-mesh stall; the hold lifts only on a full check with every cabled link) | `tests/test_reader_audit.py::test_a_hung_present_chip_is_held_once_and_never_removed`, `tests/test_reader_audit.py::test_no_hung_chip_hold_under_a_reset_or_a_whole_mesh_stall`, `tests/test_reader_audit.py::test_a_hung_chip_hold_lifts_only_on_a_full_check_with_every_cabled_link` |
+| I66 (the job-end snapshot's hwmon power, temperature and limits, no other snapshot reads them: read under the same gate, a lost or fenced chip not read, a missing file null) | `tests/test_chip_power_snapshot.py::test_the_snapshot_records_power_temperature_and_limits_in_their_units`, `tests/test_chip_power_snapshot.py::test_a_missing_file_or_hwmon_folder_records_null`, `tests/test_chip_power_snapshot.py::test_a_lost_chip_s_hwmon_files_are_never_read`, `tests/test_chip_power_snapshot.py::test_a_fence_set_mid_hwmon_stops_the_next_read`, `tests/test_chip_power_snapshot.py::test_a_default_snapshot_does_no_hwmon_read` |
 | I65 (a release wakes a held job at once; a wake while still held never dispatches; wakes cannot spin the gate) | `tests/test_tenant_hold_wake.py::test_startup_release_dispatches_a_held_job_within_a_second`, `tests/test_tenant_hold_wake.py::test_a_wake_while_still_held_does_not_dispatch`, `tests/test_tenant_hold_wake.py::test_a_release_from_another_thread_wakes_the_hold` |
 | I55 (a rung fired from a clean exit opens the hold episode first; a failed post-reset check never releases) | `tests/test_dispatch_failure_reset.py::test_a_clean_exit_dispatch_failure_whose_reset_fails_stays_held` |
 | I61 (a timed-out read is read once more after the settle; a measured retry carries on as a first-try measurement, no reset, no fabric pass) | `tests/test_eth_timeout_retry.py::test_a_timed_out_read_that_measures_on_retry_needs_no_reset_or_fabric_pass`, `tests/test_eth_timeout_retry.py::test_a_frozen_retry_holds_as_a_first_try_frozen_read_does` |
@@ -2793,6 +2799,7 @@ refuses.
 | I89 (the post-kill reset waits for the job's processes, a setsid child included; a job zombie does not block it) | `tests/test_post_kill_settle.py::test_the_reset_waits_for_the_jobs_processes_to_exit`, `tests/test_post_kill_settle.py::test_a_setsid_child_that_ignores_term_is_killed_at_the_bound_and_logged` |
 | I89 (driver-named gaps and zombie holders are ruled by 04 I92's rules: an exited zombie ends the wait at once; a zombie with a live holding thread, a live gap pid and an exited zombie whose file is open elsewhere are holders with their verdict, route holder_left, never signalled) | `tests/test_post_kill_settle.py::test_an_exited_zombie_the_driver_still_names_ends_the_wait_at_once`, `tests/test_post_kill_settle.py::test_a_zombie_leader_with_a_live_thread_holding_the_node_is_a_holder`, `tests/test_post_kill_settle.py::test_an_unattributed_live_gap_pid_is_reported_and_never_signalled`, `tests/test_post_kill_settle.py::test_an_exited_zombie_whose_node_is_open_in_a_forked_child_still_holds` |
 | I89 (a live holder past the bound is never signalled and keeps the hold; a job process alive at the bound is SIGKILLed and logged with pid and cmdline) | `tests/test_post_kill_settle.py::test_a_live_holder_past_the_bound_is_never_signalled`, `tests/test_post_kill_settle.py::test_a_live_holder_past_the_bound_keeps_the_hold`, `tests/test_post_kill_settle.py::test_a_setsid_child_that_ignores_term_is_killed_at_the_bound_and_logged` |
+| I89 (an infrastructure holder is not waited on: no reap wait and the route is not `holder_left`) | `tests/test_post_kill_settle.py::test_an_infrastructure_holder_does_not_hold_the_post_kill_wait` |
 | I89 (the settle runs before the reset; the waits fit the 10-min ladder bound) | `tests/test_post_kill_settle.py::test_the_settle_delay_is_applied_before_the_reset`, `tests/test_post_kill_settle.py::test_the_defaults_wait_and_settle_inside_the_ladder_bound` |
 | I89 (an unreadable chip takes its own bridge-reset rung, not the mesh reset; a whole tray or every chip off goes to the power cycle) | `tests/test_post_kill_settle.py::test_an_unreadable_chip_routes_to_its_bridge_reset`, `tests/test_post_kill_settle.py::test_an_unreadable_chip_takes_its_own_rung_not_the_mesh_reset`, `tests/test_post_kill_settle.py::test_a_whole_tray_off_routes_to_the_power_cycle`, `tests/test_post_kill_settle.py::test_all_chips_off_routes_to_the_power_cycle` |
 | I89 (release still needs a just-passed full check with fabric; a failed or unrun fabric pass keeps the hold; the power cycle still fires) | `tests/test_post_kill_settle.py::test_release_still_needs_the_full_check_with_fabric`, `tests/test_post_kill_settle.py::test_a_post_kill_fabric_that_fails_or_cannot_check_keeps_the_hold`, `tests/test_post_kill_settle.py::test_a_failed_post_kill_check_still_climbs_to_the_power_cycle` |

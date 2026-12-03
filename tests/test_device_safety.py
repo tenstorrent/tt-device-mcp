@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import shlex
 import sys
 import time
 from datetime import datetime, timedelta
@@ -15288,7 +15289,13 @@ async def test_the_dispatch_recheck_off_switch_tenant_and_errors(monkeypatch):
     "command, exit_code, expected",
     [
         ("cd /nonexistent-t161", 1, 1),
-        ("python3 -c 'raise PermissionError(13)' 2>/dev/null", 1, 1),
+        # This interpreter, not a `python3` the job's PATH may lack; the id stays the command's old text.
+        pytest.param(
+            shlex.quote(sys.executable) + " -c 'raise PermissionError(13)' 2>/dev/null",
+            1,
+            1,
+            id="python3 -c 'raise PermissionError(13)' 2>/dev/null-1-1",
+        ),
         ("tt-device-mcp-no-such-command-t175", 127, 127),
         ("exit 137", 137, None),  # a SIGKILLed child, as the shell reports it
     ],

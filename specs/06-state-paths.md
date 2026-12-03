@@ -238,6 +238,7 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_TENANT_HOLD` | 1 | Hold tenant jobs at the door while degraded (vs fail-fast) | 03 |
 | `TT_DEVICE_MCP_TENANT_HOLD_POLL_SEC` | 60 | Held-job re-check cadence when no release wakes it (03 I65) | 03 |
 | `TT_DEVICE_MCP_TENANT_HOLD_MAX_SEC` | hold deadline (1200) | Longest a held job waits before it fails and the hold escalates; no value disables it | 01 |
+| `TT_DEVICE_MCP_INFRA_HOLDERS` | unset | Comma-separated executable names added to the built-in `tt_telemetry_server`: a holder running one is not a tenant for running inside a container cgroup. The uid rules and a broker job or exec scope still make a tenant | 04 |
 | `TT_DEVICE_MCP_TENANT_UIDS` | unset | Comma-separated uids or user names below 1000 whose device holders count as tenants. Root is ignored; a name that does not resolve is retried on the next scan | 04 |
 | `TT_DEVICE_MCP_HOLD_DEADLINE_SEC` | 2× stuck ceiling (1200) | Hold age flagged STUCK to the durable timeline | 03 |
 | `TT_DEVICE_MCP_STUCK_HOLD_SEC` | 600 | General hold ceiling before forced escalation; values above 600 read as 600 (04 I76) | 03 |
@@ -247,6 +248,7 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_PRESENT_MESH_RESET_GRACE_SEC` | 300 | Present-mesh eth/fabric hold grace before reset | 03 |
 | `TT_DEVICE_MCP_GENERIC_HOLD_ESCALATE` | 1 | Kill switch: generic holds join the idle escalation | 03 |
 | `TT_DEVICE_MCP_FORCE_ESCALATE` | 1 | Kill switch: forced escalation below the 10-min hold bound; the bound (04 I76) ignores it | 03 |
+| `TT_DEVICE_MCP_MESH_RESET_OFF` | 0 | Opt-in, only the value `1`: no `tt-smi` Galaxy tray reset runs from any path (refused at the reset funnel), so no forced ladder at the 10-min hold bound either; the hold stays and is re-checked until a full health check passes (04 I76) | 03 |
 | `TT_DEVICE_MCP_ETH_FREEZE_HOLD` | 1 | Frozen-eth verdict holds instead of resetting | 03 |
 | `TT_DEVICE_MCP_HOLD_REARM_SEC` | 1800 | Re-arm window for hold-escalation alerts | 03 |
 | `TT_DEVICE_MCP_RESET_MODE` | unset (derived from boards) | Declared platform: `galaxy`/`per-target`/`loudbox` | 04 |
@@ -298,6 +300,7 @@ Behavior).
 | `TTDEV_BRANCH` | `main` | Branch autoupdate tracks — the **only** settable part of the update source (08 I16); the repository itself is a constant in `autoupdate.sh`, not configuration |
 | `TTDEV_AUTOUPDATE` | `1` | Autoupdate master switch. Read at install to seed the config file, and by every lap; `sudo TTDEV_AUTOUPDATE=0 ./install.sh` turns a host off outright (after `sudo`, which resets the environment) |
 | `TTDEV_UPDATE_IDLE_CMD` | unset | Optional. A command the updater runs (root, via `bash`, 15 s limit) when the only running job is a preemptable serving worker: exit 0 = its holder has no work in flight and nothing holds the box, so the update may take the broker's preempt; anything else, a timeout or unset = busy (spec 08 I24) |
+| `TTDEV_UPDATE_WINDOW_FILE` | unset | Optional. Path of a file the serving owner creates to give the update a window and removes to take it back. While it exists, an update may end a running preemptable serving worker, if `TTDEV_UPDATE_IDLE_CMD` says idle. Unset or absent: a running job is never ended by an update (spec 08 I24) |
 | `TTDEV_RECOVERY_DEFER_SEC` | 1200 (capped at 1800; 0 off) | Seconds an update waits while the broker is held or recovering: it applies once the hold is that old or the update has waited that long (spec 08 I23). Delays only the update's restart, never a recovery step |
 | `TTDEV_MIN_APPLY_INTERVAL_SEC` | 1800 (0 = off) | Minimum seconds between autoupdate applies (each one restarts the broker and runs the startup fabric pass); a newer sha waits, so a burst of pushes is one restart. Last apply kept in `$ROOT/last-apply`, its `NRestarts` baseline in `$ROOT/last-apply-nrestarts`; a broken broker (not active, crash-looping, held, failing health) is never rate-limited; one in its startup check stays limited for at most 600 s after the apply. By-hand escape: `rm $ROOT/last-apply` (the sourced config file wins over an env override) (spec 08 I21) |
 | `TTDEV_APPLY_QUIET_SEC` | 600 (0 = coalescing off) | Burst coalescing: a new autoupdate sha waits until the branch head has stayed the same this long, or `TTDEV_APPLY_BOUND_SEC` has passed since the oldest unapplied sha was first seen, whichever is first; record in `$ROOT/pending-head`; a broken broker is not coalesced. A code default for tests; boxes set nothing (spec 08 I21) |

@@ -417,7 +417,7 @@ def test_the_cut_never_selects_the_broker_the_reset_or_their_children(monkeypatc
 
 
 def test_reclaim_select_replaces_the_tenant_rule(monkeypatch):
-    """Root-owned infrastructure is no tenant, yet the in-flight cut must reach it; select says so."""
+    """A root holder below the tenant floor is no tenant, yet the in-flight cut must reach it; select says so."""
     scan = HolderScan(holders=[DeviceHolder(pid=7, uid=0), DeviceHolder(pid=8, uid=0)], complete=True)
     signals = []
     res = reclaim_foreign_holders(

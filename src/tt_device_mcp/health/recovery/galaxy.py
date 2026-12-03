@@ -71,6 +71,7 @@ from tt_device_mcp.health.recovery.base import (
     HOLD_ESCALATION_REARM_SEC,
     PCI_SYSFS_WRITE_TIMEOUT_SEC,
     drop_returned_isolated,
+    mesh_reset_off,
     pci_rescan,
     reenumerate_withheld,
 )
@@ -4587,6 +4588,14 @@ class GalaxyRecovery(Recovery):
             auto_power_cycle_enabled=self.deps.auto_power_cycle_enabled(),
             host_at_risk=True,
         )
+        if off_bus == 0 and mesh_reset_off():
+            # The host forbids mesh resets, so none ran and no chip is off the bus: no power cycle is
+            # called for. The hold lifts only when the no-reset full check, fabric included, passes.
+            log(
+                f"mesh resets are off by host config and no chip is off the PCIe bus [{context}]: "
+                f"device stays HELD; the no-reset full check with fabric decides the lift."
+            )
+            return
         log(
             f"a reset {cause} — {off_bus}/{expected} chip(s) off the PCIe bus [{context}]. Only a power "
             f"cycle brings them back: set TT_DEVICE_MCP_AUTO_POWER_CYCLE=1 to let the broker cycle the "

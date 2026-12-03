@@ -208,6 +208,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     link_signals,
     load_removed_chips,
     mark_boot,
+    mesh_reset_off,
     note_broker_stopping,
     note_cycle_possible,
     note_power_cycle_trigger,
@@ -4784,9 +4785,15 @@ def log_rung_inventory() -> None:
         ),
         (
             "forced-escalation",
-            _force_escalate_enabled(),
-            "TT_DEVICE_MCP_FORCE_ESCALATE=0 — below the 10-min hold bound only; the bound's ladder and "
-            "host rung (spec 04 I76) ignore it",
+            _force_escalate_enabled() and not mesh_reset_off(),
+            (
+                "TT_DEVICE_MCP_MESH_RESET_OFF=1 — no tt-smi Galaxy tray reset runs from any path, so no forced "
+                "ladder at or past the 10-min hold bound; the hold stays until a full health check passes "
+                "(spec 04 I76)"
+                if mesh_reset_off()
+                else "TT_DEVICE_MCP_FORCE_ESCALATE=0 — below the 10-min hold bound only; the bound's ladder and "
+                "host rung (spec 04 I76) ignore it"
+            ),
         ),
         # The host rung has two distinct OFF causes and the inventory must name the right one: an
         # operator who armed a rung the process cannot execute would otherwise read their own "=0"
@@ -4850,6 +4857,13 @@ _DISPROVEN_LIFT_NOTE = (
 def _hold_escalation_note(off_bus: int = 0) -> str:
     """What happens next to a hold, stated only as far as it is armed (spec 03 I55): a message that
     promises an escalation the host switched off sends the operator to wait for nothing."""
+    if mesh_reset_off():
+        # Spec 04 I76: the host config turned the bound's forced ladder off; only a passing full check lifts.
+        return (
+            f"The forced ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold bound is OFF by "
+            "host config (TT_DEVICE_MCP_MESH_RESET_OFF=1): the hold stays until a full health check, "
+            "fabric included, passes."
+        )
     if _force_escalate_enabled():
         ceiling_min = max(1, round(_stuck_hold_ceiling_sec() / 60))
         cooldown = recovery_mechanism.power_cycle_cooldown_state if recovery_mechanism is not None else None
@@ -4950,7 +4964,8 @@ def _fold_rung_outcome(outcome: str, log) -> None:
     would reopen the door over it (the last-chance sweep did this on a verify whose fabric pass could not run). The hold
     stays, and the fabric relift owns it. A TERMINAL rung on a hold whose only cause is a fabric pass that could not run
     measured no fault: the episode stays RECOVERING for the relift's backoff (03 I48) and its bound (03 I40), never the
-    DOWN no idle path re-checks."""
+    DOWN no idle path re-checks. So does any TERMINAL rung while the mesh reset is off (spec 04 I76), unless the hold
+    is an off-bus episode, which keeps its DOWN and its own re-check (spec 03 I52)."""
     if outcome == OUTCOME_RECOVERED and _post_reset_debt():
         log("the rung's verify passed, but a reset still owes a passing fabric pass — held fabric-unverified")
         return
@@ -4960,6 +4975,9 @@ def _fold_rung_outcome(outcome: str, log) -> None:
         return
     if outcome == OUTCOME_TERMINAL and _fabric_77_only_hold():
         log("the rung left the fabric unverified (77), not failed — holding; re-checks continue")
+        return
+    if outcome == OUTCOME_TERMINAL and mesh_reset_off() and not _offbus_hold_open():
+        log("a TERMINAL rung with the mesh reset off by host config — holding; the full check re-runs while held")
         return
     fsm.on_outcome(outcome)
 
@@ -5225,16 +5243,17 @@ def _post_kill_job_left(job: dict) -> dict:
 
 
 def _post_kill_blocking_holders(scan) -> list:
-    """Spec 03 I89: the device holders the post-kill reset waits on, each with its verdict; never the broker's own. A
-    pid the driver names that the scan could not attribute (root reads an exited process's fd table as empty) and a
-    holder that is a zombie are ruled on by the pre-reset scan's rules (spec 04 I92, ``classify_gap_pids``): an exited
-    zombie whose file is open nowhere else, by a complete walk, holds nothing; a zombie with a live holding thread or
-    unknown threads, a live or unreadable gap pid, and an exited zombie the walk cannot clear all hold."""
+    """Spec 03 I89: the device holders the post-kill reset waits on, each with its verdict; never the broker's own nor
+    an infrastructure holder's. A pid the driver names that the scan could not attribute (root reads an exited
+    process's fd table as empty) and a holder that is a zombie are ruled on by the pre-reset scan's rules (spec 04
+    I92, ``classify_gap_pids``): an exited zombie whose file is open nowhere else, by a complete walk, holds nothing;
+    a zombie with a live holding thread or unknown threads, a live or unreadable gap pid, and an exited zombie the
+    walk cannot clear all hold."""
 
     def _ours(pid: int) -> bool:
         return pid == os.getpid() or is_broker_internal(pid) or in_broker_scope(pid, (RESET_SCOPE_PREFIX,))
 
-    held = [h.pid for h in scan.holders if not _ours(h.pid)]
+    held = [h.pid for h in scan.holders if not h.infra and not _ours(h.pid)]
     zombie_held = [pid for pid in held if holder_state(pid) in ("Z", "X")]
     gaps = {pid: why for why, pid in pid_gap_rows(scan) if not _ours(pid)}
     v = classify_gap_pids([*gaps, *zombie_held], [h.pid for h in scan.holders], zombie_of=zombie_info)
@@ -6346,6 +6365,67 @@ async def _dirty_idle_gate_latched_reset() -> bool:
         return outcome != OUTCOME_WAITING
 
 
+# With the mesh reset off (spec 04 I76) nothing resets a held device, so only a check brings it back: the full check
+# re-runs at this interval while the hold stands, and only a pass lifts it (spec 03 I78).
+MESH_RESET_OFF_RECHECK_SEC = 120
+_mesh_reset_off_recheck_monotonic: float = 0.0
+
+
+def _mesh_reset_off_recheck_armed(*, under_lock: bool = False) -> bool:
+    """A held device on a host with the mesh reset off, idle (nothing queued or owed, no device op), every expected chip
+    on the bus. A hold the read-only relift already re-verifies (a clean self-heal or fabric hold) is left to it.
+    ``under_lock``: the caller holds the device-op lock itself, so its own op is no reason to decline."""
+    if not mesh_reset_off() or fsm.state is not ServerState.RECOVERING or not _queue_idle():
+        return False
+    if device_op_active and not under_lock:
+        return False
+    selfheal, fabric, _generic = _idle_relift_armed()
+    if (selfheal or fabric) and not fsm.record.dirty:
+        return False
+    indices = _present_chip_indices()
+    return bool(indices) and len(indices) >= health_monitor.expected(len(indices)) and not _device_liveness_reason()
+
+
+async def _attempt_mesh_reset_off_recheck() -> None:
+    """Re-run the full health check, fabric included, on an idle hold when the host keeps the mesh reset off, and lift
+    only on a pass (spec 04 I76, spec 03 I78). It never resets: a failed or unverifiable check leaves the hold as it
+    is and the next tick re-checks after ``MESH_RESET_OFF_RECHECK_SEC``. Skipped while a reset scope cycles, a tenant or
+    a reaped job's leftover holds the device. Never raises."""
+    global _mesh_reset_off_recheck_monotonic
+    now = time.monotonic()
+    if _mesh_reset_off_recheck_monotonic and (now - _mesh_reset_off_recheck_monotonic) < MESH_RESET_OFF_RECHECK_SEC:
+        return
+    _mesh_reset_off_recheck_monotonic = now
+
+    def _log(msg: str) -> None:
+        if logger:
+            logger.info(f"MESH-RESET-OFF-RECHECK {msg}")
+
+    try:
+        if await asyncio.to_thread(recovery_mechanism.scope_active):
+            return
+        scan = await asyncio.to_thread(enumerate_device_holders)
+        if galaxy_recovery._tenant_active(scan) or await asyncio.to_thread(_reaped_leftover_reason, scan):
+            return
+        async with _device_op("mesh-reset-off-recheck"):
+            if not _mesh_reset_off_recheck_armed(under_lock=True):
+                return
+            expected = health_monitor.expected(len(_present_chip_indices()))
+            _log(f"{fsm.record.why} hold, no reset allowed — running the full check")
+            healthy, evidence = await _full_check_gate(expected, _log, recovery=select_recovery())
+            if not healthy:
+                return
+            if fsm.state is not ServerState.RECOVERING or device_fault_reported:
+                _log("the check passed but the hold changed or the runtime named a fault — holding")
+                return
+            if _clear_device_dirty(verified=True, why="idle recheck: full check passed, mesh reset off"):
+                _log("the full check passed — hold lifted without a reset")
+                health_event("device_relift", evidence=evidence)
+    except Exception as e:  # noqa: BLE001 - a detached task must never raise unretrieved
+        if logger:
+            logger.error(f"MESH-RESET-OFF-RECHECK error: {e}")
+
+
 def _maybe_spawn_idle_relift() -> None:
     """Start one idle relift as its own task when a re-verifiable hold is up and none is in flight.
     Detached from the sampler by design (see _relift_task): awaiting a possibly-60s eth read or a
@@ -6360,6 +6440,10 @@ def _maybe_spawn_idle_relift() -> None:
     if _down_offbus_recheck_armed():
         if not device_op_active:
             _relift_task = asyncio.create_task(_attempt_down_offbus_recheck())
+        return
+    # Before the dirty idle gate: with the mesh reset off its latched rung is always refused and stays armed.
+    if _mesh_reset_off_recheck_armed():
+        _relift_task = asyncio.create_task(_attempt_mesh_reset_off_recheck())
         return
     if _dirty_idle_gate_armed():
         _relift_task = asyncio.create_task(_attempt_dirty_idle_gate())
@@ -6556,14 +6640,14 @@ def _kill_stopped_check_readers(stopped: list) -> list:
 
 
 def _stop_device_users(reason: str) -> list:
-    """Spec 03 I96: SIGSTOP every user of the device the dead-chip watch is about to cut off, before its PCI remove: the
-    running job's process groups (its leader's and every group its scope holds), then every other process the holder
-    scan finds with the device open (a telemetry server outside the broker, a stray tool). A stop issues no further read
-    and closes no fd, so the driver never reaches the still-attached chip (I84), and a stopped reader never runs again:
-    the SIGKILL after the remove ends it without resuming it, and a remove that fails leaves it stopped for the power
-    cycle. That matters on a driver that leaves user BAR mappings in place on remove. From the watch thread: no event
-    loop, only /proc reads before the signals. Never the broker itself. Returns ``[{"pgid": n} | {"pid": n, "user":
-    u}]``, the stopped. Never raises."""
+    """Spec 03 I96: SIGSTOP every user of the device the dead-chip watch is about to cut off, before its PCI remove:
+    the running job's process groups (its leader's and every group its scope holds), then every other process the
+    holder scan finds with the device open (a stray tool; never an infrastructure holder such as a telemetry server).
+    A stop issues no further read and closes no fd, so the driver never reaches the still-attached chip (I84), and a
+    stopped reader never runs again: the SIGKILL after the remove ends it without resuming it, and a remove that fails
+    leaves it stopped for the power cycle. That matters on a driver that leaves user BAR mappings in place on remove.
+    From the watch thread: no event loop, only /proc reads before the signals. Never the broker itself. Returns
+    ``[{"pgid": n} | {"pid": n, "user": u}]``, the stopped. Never raises."""
     own = os.getpgrp()
     groups = set()
     proc, job_id = current_process, current_job_id
@@ -6589,7 +6673,7 @@ def _stop_device_users(reason: str) -> list:
     except Exception:  # noqa: BLE001 - the groups above are stopped; the kill rescans
         holders = []
     for h in holders:
-        if h.pid in (os.getpid(), 0, 1):
+        if h.pid in (os.getpid(), 0, 1) or h.infra:  # an infrastructure holder is never stopped (spec 04 I6)
             continue
         try:
             os.kill(h.pid, signal.SIGSTOP)
@@ -6601,10 +6685,11 @@ def _stop_device_users(reason: str) -> list:
 
 
 def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[Callable[..., None]] = None) -> tuple:
-    """SIGKILL every process holding the device, the broker's own readers, the job and ``stopped``
-    (:func:`_stop_device_users`'s groups and pids, spec 03 I96). Blocking (/proc reads), no event loop: the watch thread
-    calls it directly, :func:`_kill_device_holders` from a worker thread. ``journal`` replaces the synchronous append of
-    a killed check's owed pass (the watch passes the detached writer). Returns ``(killed, survivors)``. Never raises."""
+    """SIGKILL every process holding the device except infrastructure holders, the broker's own readers, the job and
+    ``stopped`` (:func:`_stop_device_users`'s groups and pids, spec 03 I96). Blocking (/proc reads), no event loop:
+    the watch thread calls it directly, :func:`_kill_device_holders` from a worker thread. ``journal`` replaces the
+    synchronous append of a killed check's owed pass (the watch passes the detached writer). Returns ``(killed,
+    survivors)``. Never raises."""
     killed = []
     survivors = []
     try:
@@ -6614,6 +6699,8 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     for h in scan.holders:
         if h.pid == os.getpid():
             continue  # the broker never signals itself (spec 03 I84)
+        if h.infra:
+            continue  # nor an infrastructure holder (spec 04 I6)
         try:
             if not is_tenant(h):
                 # Infrastructure we kill here can sit mid-exit for seconds, named by the driver with
@@ -6722,7 +6809,8 @@ def _record_holders_killed(reason: str, killed: list, survivors: list) -> None:
 
 
 async def _kill_device_holders(reason: str) -> list:
-    """SIGKILL every process holding the device, because their mappings outlive the endpoint.
+    """SIGKILL every process holding the device, infrastructure holders excepted, because their mappings outlive
+    the endpoint.
 
     This is the one place the broker kills a foreign user's process without asking, and the reason is that the
     alternative is worse for that same user: a chip has left the bus, and anything still touching it — through a mapping
@@ -6742,8 +6830,8 @@ async def _kill_device_holders(reason: str) -> list:
 
 def _inflight_reader(h) -> bool:
     """Spec 03 I83: a holder the in-flight cut may signal. Never the broker's own processes (its
-    internal pids, its children) nor the reset's scope: the reset still owns the chips."""
-    if is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
+    internal pids, its children, infrastructure holders) nor the reset's scope: the reset still owns the chips."""
+    if h.infra or is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
         return False
     return h.pid != os.getpid() and not descends_from(h.pid, os.getpid())
 
@@ -6808,8 +6896,8 @@ def _note_dead_kill_refused(reason: str, chips: list) -> list:
         scan = None
     for h in scan.holders if scan is not None else []:
         start = _read_proc_starttime(h.pid)
-        if h.pid == os.getpid() or start is None:
-            continue  # the broker itself, or already gone
+        if h.pid == os.getpid() or h.infra or start is None:
+            continue  # the broker itself, an infrastructure holder (never signalled), or already gone
         _kill_refused_pids[h.pid] = start
         pids.append(h.pid)
     proc = current_process
@@ -9325,10 +9413,17 @@ def _hold_next_rung(now_epoch: float) -> Optional[hold_report.RungCandidate]:
     def done(candidates: list) -> Optional[hold_report.RungCandidate]:
         if floor is not None:
             candidates = [c if c.at >= floor else replace(c, at=floor) for c in candidates]
+        bound_feed = bound
+        if mesh_reset_off():
+            # Spec 04 I76: the host's opt-out declines every forced spawn at or past the bound, so no
+            # watchdog candidate there is armed (the sampler's own I70 rung is not a spawn: kept).
+            cutoff = started + bound_sec
+            candidates = [c for c in candidates if max(c.at, now_epoch) < cutoff]
+            bound_feed = []  # the bound's own mark is the ceiling, never before the cutoff
         # Spec 04 I65: a power cycle fires no earlier than the governor's backstop and cooldown allow.
         gates = getattr(m, "power_cycle_gates", None) if m is not None else None
         waits = gates(now_epoch) if callable(gates) else []
-        return hold_report.next_rung(hold_report.gate_power_cycle(fed + candidates + bound, waits))
+        return hold_report.next_rung(hold_report.gate_power_cycle(fed + candidates + bound_feed, waits))
 
     def routed(c: hold_report.RungCandidate, kind: str) -> Optional[hold_report.RungCandidate]:
         """``c`` as a forced run of ``kind`` takes it at its time (the floor applied; a past one at the
@@ -10724,6 +10819,12 @@ def _hold_bound_health(now: Optional[datetime] = None) -> Optional[dict]:
         # The one hold past the bound with no deadline of its own: it waits for the tenant to leave.
         out["next_step"] = "tenant_blocked"
         out["blocked_by"] = _describe_bound_blocker(_hold_bound_tenant_blocker)
+    if mesh_reset_off():
+        # Spec 04 I76: no forced ladder at the bound by host config; the hold waits for a passing full check.
+        out["forced_ladder_off"] = True
+        if out["next_step"] != "startup_check":
+            out["next_step"] = "off_by_config"
+            out.pop("blocked_by", None)
     if cooling:
         out["cooldown_until"] = datetime.fromtimestamp(cd["until"]).isoformat(timespec="seconds")
     return out
@@ -10910,9 +11011,13 @@ def _maybe_spawn_forced_escalation() -> bool:
     flight. Detached from the sampler (like the relift): the reset/climb it runs takes tens of seconds,
     and awaiting it inline would blind the sampler's dead-chip tripwire. Declines while a requested
     host reboot or power cycle is pending, so the caller's window latch stays unspent. The operator
-    kill-switch governs only runs below the 10-min hold bound (spec 04 I76)."""
+    kill-switch governs only runs below the 10-min hold bound (spec 04 I76); the host's bound opt-out
+    declines every run at or past it."""
     global _forced_escalation_task
-    if not _force_escalate_enabled() and _hold_age_now() < _hold_bound_sec():
+    below_bound = _hold_age_now() < _hold_bound_sec()
+    if not _force_escalate_enabled() and below_bound:
+        return False
+    if mesh_reset_off() and not below_bound:
         return False
     if _host_action_blocks_escalation():
         return False
@@ -12540,6 +12645,11 @@ def _escalate_held_job_past_bound(job: "Job", held_sec: float, bound: float, rea
                 f"forced escalation below the hold bound is OFF (TT_DEVICE_MCP_FORCE_ESCALATE=0); the "
                 f"watchdog runs the ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold "
                 f"bound (spec 04 I76)"
+            )
+        if mesh_reset_off() and _hold_age_now() >= _hold_bound_sec():
+            return (
+                "the forced ladder at the hold bound is OFF by host config "
+                "(TT_DEVICE_MCP_MESH_RESET_OFF=1); the device stays held until a full health check passes"
             )
         device_hold_escalation_kind = "tenant_hold_bound"
         device_hold_escalation_trigger = f"the {int(bound)}s tenant-hold bound (job {job.id})"
