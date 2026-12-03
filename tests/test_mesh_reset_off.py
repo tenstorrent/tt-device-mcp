@@ -10,6 +10,8 @@ last-chance sweep before a power cycle, and the operator's reset tool. Each is r
 full check with fabric lifts it (spec 03 I78 is unchanged): with no reset to run, an idle hold is re-checked at a
 bounded interval and lifts on a pass alone. No test reaches a real reset."""
 
+from datetime import datetime
+
 import pytest
 from starlette.testclient import TestClient
 
@@ -160,9 +162,12 @@ def test_the_operator_reset_tool_runs_no_mesh_reset_when_off(monkeypatch, tmp_pa
 PASS = (True, {"fabric": {"ok": True}})
 
 
-def _idle_hold(monkeypatch, tmp_path, verdict, *, why="job_killed", off=True, dirty=None):
-    """A held, idle 32-chip device whose full check returns ``verdict``; any mesh reset fails the test."""
+def _idle_hold(monkeypatch, tmp_path, verdict, *, why="job_killed", off=True, dirty=None, latched=False):
+    """A held, idle 32-chip device whose full check returns ``verdict``; any mesh reset fails the test.
+    ``latched``: the monitor's I42 latch (``topology_hw_fault``) is set, as on a measured fabric fault."""
     _switch(monkeypatch, off)
+    if latched:
+        monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "hardware fault: needs an operator")
     fsm_dirty(srv, "gate/post-job: eth/fabric fault on a present mesh", why=why, dirty=dirty)
     calls = []
 
@@ -182,7 +187,7 @@ def _idle_hold(monkeypatch, tmp_path, verdict, *, why="job_killed", off=True, di
     monkeypatch.setattr(srv.health_monitor, "expected", lambda present: 32)
     monkeypatch.setattr(srv, "_device_liveness_reason", lambda: "")
     monkeypatch.setattr(srv, "enumerate_device_holders", lambda: HolderScan(holders=[], complete=True))
-    monkeypatch.setattr(srv, "_reaped_leftover_reason", lambda scan: "")
+    monkeypatch.setattr(srv, "_reaped_leftover_reason", lambda scan=None: "")
     monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: False)
     monkeypatch.setattr(srv, "_mesh_reset_off_recheck_monotonic", 0.0)
     return calls
@@ -256,9 +261,10 @@ async def test_the_recheck_waits_while_a_tenant_job_is_queued_or_a_chip_is_off_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("why", ["eth_frozen", "job_killed"])
+@pytest.mark.parametrize("why", [srv.FABRIC_RELIFT_WHY, "job_killed"], ids=["latched-fabric-unverified", "job-killed"])
 async def test_the_idle_tick_picks_the_recheck_over_the_dirty_idle_gate(monkeypatch, tmp_path, clear_job_state, why):
-    _idle_hold(monkeypatch, tmp_path, PASS, why=why, dirty=True)
+    _idle_hold(monkeypatch, tmp_path, PASS, why=why, dirty=True, latched=why == srv.FABRIC_RELIFT_WHY)
+    assert srv._dirty_idle_gate_armed(), "the gate would take this hold if the recheck did not come first"
     ran = []
 
     async def recheck():
@@ -275,3 +281,31 @@ async def test_the_idle_tick_picks_the_recheck_over_the_dirty_idle_gate(monkeypa
     srv._maybe_spawn_idle_relift()
     await srv._relift_task
     assert ran == ["recheck"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdict, lifts",
+    [(PASS, True), ((True, {"fabric": {"ok": None}}), False), ((True, {"fabric": {"ok": False}}), False)],
+    ids=["passes", "fabric-77", "fabric-failed"],
+)
+async def test_a_latched_hold_refused_at_the_funnel_lifts_only_on_a_passing_recheck(
+    monkeypatch, tmp_path, clear_job_state, verdict, lifts
+):
+    calls = _idle_hold(monkeypatch, tmp_path, verdict, why=srv.FABRIC_RELIFT_WHY, dirty=True, latched=True)
+    monkeypatch.setattr(srv, "device_hold_episode_since", datetime.now().isoformat())
+    monkeypatch.setattr(srv, "read_heartbeats", lambda **kw: {str(i): 100 for i in range(32)})  # every chip on the bus
+    monkeypatch.setenv("TT_DEVICE_MCP_RESET_MODE", "galaxy")
+    launched = _unstub(monkeypatch)
+    # The gate's own rung call, without folding its outcome: the funnel refuses the reset, so the rung recovers nothing.
+    outcome = await srv.galaxy_recovery.escalate(
+        "present", list(range(32)), 32, lambda m: None, measured_fault=True, stand_down=srv._startup_verify_owns_hold
+    )
+    assert outcome != srv.OUTCOME_RECOVERED
+    assert not _mesh_launches(launched)
+    assert srv.fsm.state is srv.ServerState.RECOVERING and srv.health_monitor.topology_hw_fault
+    assert not calls, "the refused rung ran no check that could lift the hold"
+    await srv._attempt_mesh_reset_off_recheck()
+    assert calls and calls[0].get("run_fabric") is True
+    assert (srv.fsm.state is srv.ServerState.HEALTHY) is lifts
+    assert not _mesh_launches(launched)

@@ -1193,8 +1193,10 @@ cooldown (spec 04 I65) holds longer.
   the relift's own present-mesh rung with no grace (I56, the fabric was measured bad), under the
   same guards and once per episode. Its full post-reset check, fabric and descriptor included,
   alone releases and ends the latch; a failure climbs to the host rung at once (spec 04 I79), and
-  the 10-min bound (spec 04 I76) asks for no second host rung. A fabric-unverified hold with no
-  latch (a 77) keeps its owners (I29, I40). Time to recover (class D, dirty latched hold, empty
+  the 10-min bound (spec 04 I76) asks for no second host rung. With the mesh reset off
+  (`TT_DEVICE_MCP_MESH_RESET_OFF=1`) the idle recheck of spec 04 I76 takes precedence over this gate,
+  for the latched hold too: it is re-checked, fabric included, with no reset. A fabric-unverified hold
+  with no latch (a 77) keeps its owners (I29, I40). Time to recover (class D, dirty latched hold, empty
   queue): the reset starts on the first idle tick (at most 10 s), the full check after it takes
   about 5 min, and on failure the host rung follows at once. Paced case: when a mesh reset started
   less than the 120 s present-mesh grace ago, the rung waits (no reset) and that tick does not spend
