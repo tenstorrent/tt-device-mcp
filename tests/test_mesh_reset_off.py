@@ -309,3 +309,35 @@ async def test_a_latched_hold_refused_at_the_funnel_lifts_only_on_a_passing_rech
     assert calls and calls[0].get("run_fabric") is True
     assert (srv.fsm.state is srv.ServerState.HEALTHY) is lifts
     assert not _mesh_launches(launched)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", [True, False], ids=["switch-on", "switch-unset"])
+async def test_a_refused_rung_does_not_fold_the_hold_into_a_down_no_idle_path_rechecks(
+    monkeypatch, tmp_path, clear_job_state, off
+):
+    calls = _idle_hold(monkeypatch, tmp_path, PASS, why=srv.FABRIC_RELIFT_WHY, dirty=True, latched=True, off=off)
+    monkeypatch.setattr(srv, "device_hold_episode_since", datetime.now().isoformat())
+    monkeypatch.setattr(srv, "read_heartbeats", lambda **kw: {str(i): 100 for i in range(32)})
+    monkeypatch.setenv("TT_DEVICE_MCP_RESET_MODE", "galaxy")
+    _unstub(monkeypatch)
+    outcome = await srv.galaxy_recovery.escalate(
+        "present", list(range(32)), 32, lambda m: None, measured_fault=True, stand_down=srv._startup_verify_owns_hold
+    )
+    assert outcome == srv.OUTCOME_TERMINAL
+    srv._fold_rung_outcome(outcome, lambda m: None)
+    if not off:
+        assert srv.fsm.state is srv.ServerState.DOWN
+        return
+    assert srv.fsm.state is srv.ServerState.RECOVERING
+    assert srv._mesh_reset_off_recheck_armed()
+    await srv._attempt_mesh_reset_off_recheck()
+    assert calls and srv.fsm.state is srv.ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_refused_rung_on_an_offbus_episode_keeps_its_down(monkeypatch, tmp_path, clear_job_state):
+    _idle_hold(monkeypatch, tmp_path, PASS, why=srv.FABRIC_RELIFT_WHY, dirty=True, latched=True, off=True)
+    monkeypatch.setattr(srv, "_offbus_hold_open", lambda: True)
+    srv._fold_rung_outcome(srv.OUTCOME_TERMINAL, lambda m: None)
+    assert srv.fsm.state is srv.ServerState.DOWN

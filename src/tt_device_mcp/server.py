@@ -4966,7 +4966,8 @@ def _fold_rung_outcome(outcome: str, log) -> None:
     would reopen the door over it (the last-chance sweep did this on a verify whose fabric pass could not run). The hold
     stays, and the fabric relift owns it. A TERMINAL rung on a hold whose only cause is a fabric pass that could not run
     measured no fault: the episode stays RECOVERING for the relift's backoff (03 I48) and its bound (03 I40), never the
-    DOWN no idle path re-checks."""
+    DOWN no idle path re-checks. So does any TERMINAL rung while the mesh reset is off (spec 04 I76), unless the hold
+    is an off-bus episode, which keeps its DOWN and its own re-check (spec 03 I52)."""
     if outcome == OUTCOME_RECOVERED and _post_reset_debt():
         log("the rung's verify passed, but a reset still owes a passing fabric pass — held fabric-unverified")
         return
@@ -4976,6 +4977,11 @@ def _fold_rung_outcome(outcome: str, log) -> None:
         return
     if outcome == OUTCOME_TERMINAL and _fabric_77_only_hold():
         log("the rung left the fabric unverified (77), not failed — holding; re-checks continue")
+        return
+    if outcome == OUTCOME_TERMINAL and mesh_reset_off() and not _offbus_hold_open():
+        # Spec 04 I76: with the mesh reset off the full ladder cannot run, so a TERMINAL is no failed ladder. DOWN is
+        # rechecked only for an off-bus cause, so the hold stays RECOVERING for the idle recheck of the full check.
+        log("a TERMINAL rung with the mesh reset off by host config — holding; the full check re-runs while held")
         return
     fsm.on_outcome(outcome)
 
