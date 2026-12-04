@@ -430,10 +430,16 @@ else
 fi
 # The pin's prefix name: its SHA plus a hash of its patches (spec 08 I27).
 pinned_key="$("$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --key 2>/dev/null)" || pinned_key=""
-# Either of the pin's two build slots (spec 08 I27).
-pinned_bin=build/tools/scaleout/run_cluster_validation
-if [ -n "$pinned_key" ] && [ ! -x "/opt/tt-device-broker/validator/$pinned_key/$pinned_bin" ] \
-        && [ ! -x "/opt/tt-device-broker/validator/$pinned_key.build/$pinned_bin" ]; then
+# Either of the pin's two build slots (spec 08 I27), with every binary the pin names: a pin that adds
+# a binary keeps its key, and its old build must still count as unbuilt.
+pinned_bins="$(. "$ROOT/fabric-validator.pin" && echo "$TTDEV_VALIDATOR_BIN_REL $TTDEV_DISPATCH_BIN_REL" \
+    "$TTDEV_MESH_DISPATCH_BIN_REL $TTDEV_PREJOB_DISPATCH_BIN_REL")" || pinned_bins=""
+slot_built() {
+    local b
+    for b in $pinned_bins; do [ -x "$1/$b" ] || return 1; done
+}
+if [ -n "$pinned_key" ] && [ -n "$pinned_bins" ] && ! slot_built "/opt/tt-device-broker/validator/$pinned_key" \
+        && ! slot_built "/opt/tt-device-broker/validator/$pinned_key.build"; then
     echo "apply-host-config: fabric validator for $pinned_key not built; starting build out of band" >&2
     systemctl reset-failed tt-device-fabric-validator.service 2>/dev/null || true
     systemctl start --no-block tt-device-fabric-validator.service 2>/dev/null || true

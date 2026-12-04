@@ -3,11 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """The fabric-check wrapper's dispatch stage runs the probe tray by tray.
 
-On a machine of 2 or more PCI host bridges of 8 chips (the probe's 2x4 mesh) the probe runs once per
-bridge with only that bridge's chips visible, one after another, so at most 8 chips come up at once
-instead of the whole galaxy. It must still give every chip a program and fail on any one of them, and
-the link stage before it is unchanged. Any other machine dispatches to the whole mesh. Runs the wrapper
-against a stand-in validator, probe and PCI tree: no device is opened.
+On a machine of 2 or more PCI host bridges of 8 chips (the tray probe's 2x4 mesh) the tray probe runs
+once per bridge with only that bridge's chips visible, one after another, so at most 8 chips come up at
+once instead of the whole galaxy. It must still give every chip a program and fail on any one of them,
+and the link stage before it is unchanged. Any other machine runs the whole-mesh gtest probe once.
+Runs the wrapper against a stand-in validator, probe and PCI tree: no device is opened.
 """
 
 import subprocess
@@ -46,19 +46,27 @@ def _pci_tree(tmp_path, per_bridge):
     return bus, bdfs
 
 
-def _run(tmp_path, bus, fail_on="", probe_rc=1, probe_sleep=0, **env_extra):
-    """The wrapper with a validator that passes and a dispatch probe that records the TT_VISIBLE_DEVICES
-    of each call, takes ``probe_sleep`` seconds and exits ``probe_rc`` when that list contains ``fail_on``."""
+_TEST = "MeshWorkloadTestSuite.MeshWorkloadCBUpdate"
+
+
+def _run(tmp_path, bus, fail_on="", probe_rc=1, probe_sleep=0, skipped=False, **env_extra):
+    """The wrapper with a validator that passes and one stand-in for both dispatch probes. It records
+    the TT_VISIBLE_DEVICES and arguments of each call, takes ``probe_sleep`` seconds, exits ``probe_rc``
+    when that list contains ``fail_on``, and otherwise exits 0 with the gtest's OK line (or, when
+    ``skipped``, with gtest's SKIPPED line instead). Tray runs must get no arguments and whole-mesh
+    runs the gtest's."""
     root = tmp_path / "root"
     root.mkdir()
     fake = tmp_path / "run_cluster_validation"
     fake.write_text("#!/bin/sh\necho validator-ran\n")
     fake.chmod(0o755)
     calls = tmp_path / "dispatch-calls"
-    probe = tmp_path / "distributed_program_dispatch"
+    args = tmp_path / "dispatch-args"
+    probe = tmp_path / "distributed_unit_tests"
     probe.write_text(
         "#!/bin/bash\n"
         f'echo "${{TT_VISIBLE_DEVICES-UNSET}}" >>"{calls}"\n'
+        f'echo "${{TT_VISIBLE_DEVICES-UNSET}}|$*|slow=${{TT_METAL_SLOW_DISPATCH_MODE-unset}}" >>"{args}"\n'
         'echo "probe opened ${TT_VISIBLE_DEVICES-the whole mesh}"\n'
         f"sleep {probe_sleep}\n"
         f'if [ -n "{fail_on}" ] && [[ "${{TT_VISIBLE_DEVICES-}}" == *"{fail_on}"* ]]; then\n'
@@ -66,7 +74,8 @@ def _run(tmp_path, bus, fail_on="", probe_rc=1, probe_sleep=0, **env_extra):
         '  echo "  what():  TT_THROW: chip did not run the program"\n'
         f"  exit {probe_rc}\n"
         "fi\n"
-        "exit 0\n"
+        + (f'echo "[  SKIPPED ] {_TEST} (0 ms)"\n' if skipped else f'echo "[       OK ] {_TEST} (581 ms)"\n')
+        + "exit 0\n"
     )
     probe.chmod(0o755)
     env = {
@@ -75,12 +84,20 @@ def _run(tmp_path, bus, fail_on="", probe_rc=1, probe_sleep=0, **env_extra):
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),
         "TTDEV_DISPATCH_BIN": str(probe),
+        "TTDEV_MESH_DISPATCH_BIN": str(probe),
         "TTDEV_PCI_DEVICES_DIR": str(bus),
         "TTDEV_HUGEPAGES_1G_NR": str(tmp_path / "no-pool"),
         **env_extra,
     }
     r = subprocess.run(["bash", str(_SCRIPT)], env=env, capture_output=True, text=True, timeout=30)
     seen = calls.read_text().splitlines() if calls.exists() else []
+    gtest = f"--gtest_filter={_TEST} --gtest_catch_exceptions=0 --gtest_brief=0 --gtest_color=no"
+    for line in args.read_text().splitlines() if args.exists() else []:
+        visible, argv, slow = line.split("|")
+        if visible == "UNSET":
+            assert (argv, slow) == (gtest, "slow=unset"), line
+        else:
+            assert argv == "", line
     return r, seen
 
 
@@ -138,3 +155,26 @@ def test_the_trays_share_one_cap(tmp_path):
     assert len(seen) == 2, "the second tray gets only what the first left of the cap"
     assert names_dispatch_cap(r.stderr)
     assert f"without a verdict on tray {sorted(bdfs)[1]}" in r.stderr
+
+
+@pytest.mark.parametrize("split", [[1, 1, 1, 1], [4], [2]], ids=["4-bridges-of-1", "one-bridge-of-4", "n300"])
+def test_any_machine_size_gets_one_whole_mesh_run(tmp_path, split):
+    """The probe test opens whatever mesh the machine has, so a box of any size gets one run over
+    every chip, with the probe's own test named, and passes on its OK line."""
+    bus, _ = _pci_tree(tmp_path, split)
+    r, seen = _run(tmp_path, bus, TT_METAL_SLOW_DISPATCH_MODE="1")
+    assert r.returncode == 0, r.stderr
+    assert seen == ["UNSET"]
+    assert "dispatch OK: every chip ran a program" in r.stderr
+
+
+def test_a_probe_that_exits_0_without_running_its_test_is_cannot_check(tmp_path):
+    """gtest exits 0 when its test skips itself; that measured nothing, so it is neither a pass nor a
+    dispatch failure."""
+    bus, _ = _pci_tree(tmp_path, [4])
+    r, seen = _run(tmp_path, bus, skipped=True)
+    assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC, r.stderr
+    assert seen == ["UNSET"]
+    assert "dispatch probe ran no test" in r.stderr
+    assert not names_dispatch_failure(r.stderr)
+    assert "dispatch OK" not in r.stderr

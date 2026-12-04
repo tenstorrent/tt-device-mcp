@@ -172,10 +172,11 @@ validator_built() {
     local cur="$R/validator/current"
     [ -x "$cur/build/tools/scaleout/run_cluster_validation" ] \
         && [ -x "$cur/build/programming_examples/distributed/distributed_program_dispatch" ] \
+        && [ -x "$cur/build/test/tt_metal/distributed/distributed_unit_tests" ] \
         && [ -x "$cur/build/programming_examples/metal_example_add_2_integers_in_compute" ] \
         && { [ -z "$FABRIC_DESCRIPTOR" ] || [ -f "$FABRIC_DESCRIPTOR" ]; }
 }
-if ! validator_built; then
+if [ ! -e "$R/validator/current" ] && ! validator_built; then
     echo "==> build the pinned fabric validator before the broker starts (first install: can take tens of minutes)"
     systemctl start tt-device-fabric-validator.service \
         || { echo "install: fabric validator build failed — broker NOT started. Check: journalctl -u tt-device-fabric-validator -e" >&2; exit 1; }

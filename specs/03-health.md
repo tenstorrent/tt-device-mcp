@@ -2098,15 +2098,20 @@ cooldown (spec 04 I65) holds longer.
   `gate_sec`. The exit-0 path logs `skipped`.
 
 - **I117 — The fabric check's dispatch test runs one tray at a time.** After the validator closes,
-  `deploy/tt-device-fabric-check.sh` runs its dispatch probe (`distributed_program_dispatch`, one 2x4
+  `deploy/tt-device-fabric-check.sh` runs its tray probe (`distributed_program_dispatch`, one 2x4
   mesh) once per PCI host bridge, each run seeing only that bridge's chips (`TT_VISIBLE_DEVICES`),
   and starts the next only after the previous process has exited. On a Galaxy that is 4 runs of 8
   chips in place of one run that brings up all 32 chips at once. Within a run the 8 chips come up
-  together: the pinned validator build's probe opens a fixed 2x4 mesh with no per-chip start delay,
-  and opening chips one at a time costs about 14 s each. It is the code's default, with no
+  together: the tray probe opens a fixed 2x4 mesh with no per-chip start delay, and opening chips
+  one at a time costs about 14 s each. It is the code's default, with no
   switch, drop-in or config. It applies only when the box has two or more bridges of exactly 8 chips
-  each; any other shape (one bridge, uneven bridges, no chips seen) dispatches to the whole mesh as
-  before. Nothing else changes: links are still counted with the whole mesh open, every chip still
+  each; any other shape (one bridge, uneven bridges, no chips seen) runs the whole-mesh probe once
+  instead: one test of the pinned build's `distributed_unit_tests`,
+  `MeshWorkloadTestSuite.MeshWorkloadCBUpdate`, whose fixture opens the system mesh at whatever shape
+  the machine has (1, 2, 4, 8 chips ...) and reads back the CB config dispatch wrote to every worker
+  core of every chip. It runs with `--gtest_catch_exceptions=0`, so a wedge aborts with its `what()`
+  as the tray probe does. It passes only on exit 0 with the test's own `[       OK ]` line; exit 0
+  without it (skipped, not found) is cannot-check (`dispatch probe ran no test`). Nothing else changes: links are still counted with the whole mesh open, every chip still
   gets a program, a failed or capped tray ends the loop and fails or cannot-checks the whole check
   with the tray named (`dispatch FAILED on a green fabric on tray <bridge>`), and only a pass on every
   tray lets the check pass (I55). All runs share one cap (`TTDEV_DISPATCH_TIMEOUT`, 90 s): each gets
@@ -2848,7 +2853,7 @@ refuses.
 | I114 | `tests/test_fabric_nonroot_scratch.py::test_nonroot_writes_only_under_its_own_state_dir`, `tests/test_fabric_nonroot_scratch.py::test_nonroot_unwritable_state_fails_closed_without_starting`, `tests/test_fabric_nonroot_scratch.py::test_root_path_unchanged`, `tests/test_fabric_nonroot_scratch.py::test_host_side_throw_is_unavailable_not_a_device_fault`, `tests/test_fabric_nonroot_scratch.py::test_host_side_words_never_mask_a_device_fault`, `tests/test_fabric_nonroot_scratch.py::test_check_child_gets_no_core_dump` |
 | I115 | `tests/test_device_safety.py::test_a_clean_post_job_gate_runs_the_fabric_check_light`, `tests/test_device_safety.py::test_a_post_job_gate_after_a_job_that_did_not_exit_0_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_dirty_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_clean_hold_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_device_fault_reported_during_the_job_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_an_unhealthy_last_fabric_verdict_keeps_the_traffic_pass`, `tests/test_preemptable.py::test_the_runner_marks_only_an_exit_0_job_for_the_light_fabric_check`, `tests/test_device_safety.py::test_the_startup_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_drops_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_signals_the_operator_override_env`, `tests/test_device_safety.py::test_a_light_fabric_run_fails_on_fewer_links_than_the_cabling_expects`, `tests/test_fabric_check_reason.py::test_a_light_wrapper_run_still_reaches_the_dispatch_probe`, `tests/test_fabric_check_reason.py::test_a_light_run_with_a_descriptor_sends_no_traffic_and_says_so`, `tests/test_fabric_check_reason.py::test_a_light_run_with_no_descriptor_keeps_traffic_and_does_not_claim_light`, `tests/test_fabric_check_reason.py::test_a_light_topology_mismatch_reruns_with_traffic_and_does_not_claim_light` |
 | I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped` |
-| I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap` |
+| I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap`, `tests/test_fabric_tray_dispatch.py::test_any_machine_size_gets_one_whole_mesh_run`, `tests/test_fabric_tray_dispatch.py::test_a_probe_that_exits_0_without_running_its_test_is_cannot_check` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

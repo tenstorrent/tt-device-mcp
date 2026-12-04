@@ -34,6 +34,7 @@ _BINS = (
     "build/tools/scaleout/run_cluster_validation",
     "build/programming_examples/distributed/distributed_program_dispatch",
     "build/programming_examples/metal_example_add_2_integers_in_compute",
+    "build/test/tt_metal/distributed/distributed_unit_tests",
 )
 
 _HOOK = """check_live() {
@@ -308,8 +309,9 @@ def _pin(tmp: Path, sha: str, patches: str = "") -> Path:
         f"TTDEV_VALIDATOR_SHA={sha}\n"
         "TTDEV_VALIDATOR_TOOLCHAIN=cmake/tc.cmake\n"
         "TTDEV_VALIDATOR_TARGET=a\nTTDEV_DISPATCH_TARGET=b\nTTDEV_PREJOB_DISPATCH_TARGET=c\n"
+        "TTDEV_MESH_DISPATCH_TARGET=d\n"
         f"TTDEV_VALIDATOR_BIN_REL={_BINS[0]}\nTTDEV_DISPATCH_BIN_REL={_BINS[1]}\n"
-        f"TTDEV_PREJOB_DISPATCH_BIN_REL={_BINS[2]}\n"
+        f"TTDEV_PREJOB_DISPATCH_BIN_REL={_BINS[2]}\nTTDEV_MESH_DISPATCH_BIN_REL={_BINS[3]}\n"
     )
     return pin
 
@@ -452,8 +454,12 @@ def test_validator_refuses_when_current_resolves_inside_the_build_slot(tmp_path)
 def test_host_config_counts_either_build_slot_as_built():
     text = _APPLY.read_text()
     assert '"$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --key' in text
-    assert '"/opt/tt-device-broker/validator/$pinned_key/$pinned_bin"' in text
-    assert '"/opt/tt-device-broker/validator/$pinned_key.build/$pinned_bin"' in text
+    assert '! slot_built "/opt/tt-device-broker/validator/$pinned_key"' in text
+    assert '! slot_built "/opt/tt-device-broker/validator/$pinned_key.build"' in text
+    # A pin that adds a binary keeps its key: every binary it names must be present.
+    pin = (_APPLY.parent / "fabric-validator.pin").read_text()
+    for var in re.findall(r"^(TTDEV_\w+_BIN_REL)=", pin, re.M):
+        assert f"${var}" in text, var
     # Every patch the shipped pin names is staged beside it.
     pin = (_APPLY.parent / "fabric-validator.pin").read_text()
     for name in re.search(r'^TTDEV_VALIDATOR_PATCHES="([^"]*)"', pin, re.M).group(1).split():

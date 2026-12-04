@@ -306,18 +306,19 @@ case "$rc" in "$EXIT_CANNOT_CHECK" | "$EXIT_HARDWARE_FAULT") rc=1 ;; esac
 # Runs LAST and only on a green fabric — the gentler, cheaper measurement first, and a fabric that
 # already failed has its answer.
 #
-# The probe is the pinned build's own mesh example, not a python snippet: it opens the whole mesh in
-# ONE process and dispatches to every chip in 14s, where opening eight chips one at a time from
-# python costs ~14s EACH. That difference is the whole design. The first version of this check was
+# The probe is a pinned-build binary picked by the machine's shape, not a python snippet. A galaxy runs
+# tray by tray (below) with tt-metal's distributed example, which opens a fixed 2x4 mesh: one tray's 8
+# chips. Every other machine runs one test of tt-metal's mesh workload suite on the whole mesh: its
+# fixture opens the system mesh at whatever shape the machine has, runs data-movement and compute
+# kernels on every worker core of every chip, and reads back each core's CB config. Either one opens
+# its chips in ONE process; opening eight chips one at a time from python costs ~14s EACH. That
+# difference is the whole design. The first version of this check was
 # the python loop, and on a healthy mesh it took ~120s, tripped its own cap, and was read as a wedge
 # — it reset the box repeatedly for being slow. A probe that cannot finish comfortably inside its
 # cap cannot be trusted to say anything.
-DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/distributed_program_dispatch}"
-[ -x "$DBIN" ] || {
-    log "pinned dispatch probe not built ('$DBIN'); fabric verdict stands on its own"
-    topo_ok
-    exit 0
-}
+TRAY_BIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/distributed_program_dispatch}"
+MESH_BIN="${TTDEV_MESH_DISPATCH_BIN:-$CURRENT/build/test/tt_metal/distributed/distributed_unit_tests}"
+MESH_TEST=MeshWorkloadTestSuite.MeshWorkloadCBUpdate
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
 [[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds: the shared cap below counts them
 DOUT="$(mktemp)" || cannot_check "cannot create a temp file for the dispatch probe"
@@ -329,6 +330,11 @@ trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 # The operation timeout is what turns a hang into a verdict. Without it a wedged core sits in
 # metal's own 180s-per-device wait, outlasts the cap, and all we learn is that we timed out; with
 # it metal throws by name and the probe exits non-zero having actually measured something.
+# The whole-mesh run is a gtest. It lets the operation timeout's exception escape (catch_exceptions=0)
+# so a wedge aborts at once with what(), as the example does, instead of the fixture's teardown
+# waiting on the wedged mesh past the cap. It exits 0 on a skipped test too (the suite skips itself
+# in slow dispatch mode), so its pass is exit 0 AND the test's own OK line; exit 0 without it is no
+# verdict (drc 200).
 dispatch_end=$((SECONDS + DTMO))
 dispatch() {
     local left=$((dispatch_end - SECONDS))
@@ -338,19 +344,27 @@ dispatch() {
         return
     fi
     (
-        [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
+        if [ "$#" -eq 0 ]; then
+            unset TT_METAL_SLOW_DISPATCH_MODE
+            set -- "$MESH_BIN" --gtest_filter="$MESH_TEST" --gtest_catch_exceptions=0 \
+                --gtest_brief=0 --gtest_color=no
+        else
+            export TT_VISIBLE_DEVICES="$1"
+            set -- "$TRAY_BIN"
+        fi
         TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
-            exec timeout --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
+            exec timeout --signal=KILL "$left" "$@" >"$DOUT" 2>&1
     )
     drc=$?
+    [ "$#" -gt 0 ] || [ "$drc" -ne 0 ] || grep -qF "[       OK ] $MESH_TEST" "$DOUT" || drc=200
 }
 
 # Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
 # one run after another, so at most 8 chips come up together and every chip still runs a program. The
 # links were measured above with the whole mesh open. Within a tray the 8 chips come up together: the
-# pinned build's probe opens a fixed 2x4 mesh and has no per-chip start delay, and opening chips one at
-# a time costs ~14s each (above). Anything but 2+ bridges of exactly the probe's 8 chips dispatches to
-# the whole mesh.
+# tray probe opens a fixed 2x4 mesh with no per-chip start delay, and opening chips one at a time
+# costs ~14s each (above). Anything but 2+ bridges of exactly the tray probe's 8 chips dispatches to
+# the whole mesh with the whole-mesh probe.
 PROBE_CHIPS=8
 groups=()
 [ -n "$no_tray" ] || mapfile -t groups < <(for root in "${!tray[@]}"; do echo "$root ${tray[$root]}"; done | sort)
@@ -367,9 +381,16 @@ if [ "${#groups[@]}" -lt 2 ] || [ -n "$uneven" ]; then
     groups=()
 fi
 
+if [ "${#groups[@]}" -eq 0 ]; then DBIN="$MESH_BIN"; else DBIN="$TRAY_BIN"; fi
+[ -x "$DBIN" ] || {
+    log "pinned dispatch probe not built ('$DBIN'); fabric verdict stands on its own"
+    topo_ok
+    exit 0
+}
+
 where=""
 if [ "${#groups[@]}" -eq 0 ]; then
-    log "fabric healthy; dispatching a program to every chip via the mesh (typ 14s, cap ${DTMO}s)"
+    log "fabric healthy; dispatching a program to every chip via the mesh (cap ${DTMO}s)"
     dispatch
 else
     log "fabric healthy; dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
@@ -393,9 +414,12 @@ case "$drc" in
     124|137) save_to_last "$DOUT"
          log "dispatch probe last output: $(grep -vE '^\s*$' "$DOUT" | sed -n '$p' | cut -c1-160)"
          cannot_check "dispatch probe hit its ${DTMO}s cap without a verdict${where} (typical is 14s)" ;;
+    # Exit 0 without the test's OK line: the test was skipped or not found, so nothing was measured.
+    200) save_to_last "$DOUT"
+         cannot_check "dispatch probe ran no test: $MESH_TEST did not report OK (skipped or not found)" ;;
     *)   # what() carries the cause; "terminate called" sits above it and names only the type.
          reason=""
-         for pat in 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*'; do
+         for pat in 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*' '[^ ]+:[0-9]+: Failure'; do
              reason="$(grep -m1 -oE "$pat" "$DOUT")"
              [ -n "$reason" ] && break
          done

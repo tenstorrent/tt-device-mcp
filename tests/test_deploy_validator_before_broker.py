@@ -43,12 +43,13 @@ def test_incomplete_build_fails_the_install():
     assert stmts, "a build that leaves current incomplete must fail the install"
 
 
-def test_built_check_covers_all_three_pinned_binaries():
+def test_built_check_covers_every_pinned_binary():
     text = _INSTALLER.read_text()
     for binary in (
         "build/tools/scaleout/run_cluster_validation",
         "build/programming_examples/distributed/distributed_program_dispatch",
+        "build/test/tt_metal/distributed/distributed_unit_tests",
         "build/programming_examples/metal_example_add_2_integers_in_compute",
     ):
         assert binary in text
-    assert "if ! validator_built; then" in text, "an already-built host (upgrade) must not wait"
+    assert 'if [ ! -e "$R/validator/current" ] && ! validator_built; then' in text, "an upgrade must not wait"
