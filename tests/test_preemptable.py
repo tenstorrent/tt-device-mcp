@@ -28,7 +28,7 @@ import pytest
 
 import tt_device_mcp.server as srv
 from tests.conftest import fsm_healthy, patch_recovery
-from tt_device_mcp import exit_witness
+from tt_device_mcp import exit_witness, metrics
 from tt_device_mcp.cli import overview_lines
 from tt_device_mcp.device_holders import HolderScan
 from tt_device_mcp.exit_witness import (
@@ -291,9 +291,10 @@ async def test_no_signal_before_the_minute_then_the_whole_tree_is_killed(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rc", [0, 3])
+@pytest.mark.parametrize("rc", [0, 1, 3, 75])
 async def test_a_job_that_ends_itself_inside_the_minute_is_a_normal_end(monkeypatch, tmp_path, clear_job_state, rc):
-    """The point of the minute: a job that sees the waiter and shuts down ends as any job does, never signalled."""
+    """The point of the minute: a job that sees the waiter and shuts down ends as any job does, never signalled. Exit 75
+    (EX_TEMPFAIL) there is the job handing the device back: it reads `handed_back`, and its gate is a failed job's."""
     fsm_healthy(srv)
     _free_device_lock(monkeypatch)
     _no_workspace_activation(monkeypatch)
@@ -328,12 +329,59 @@ async def test_a_job_that_ends_itself_inside_the_minute_is_a_normal_end(monkeypa
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
 
-    assert job.status is (srv.JobStatus.COMPLETED if rc == 0 else srv.JobStatus.FAILED), job.status.value
+    expected = {0: srv.JobStatus.COMPLETED, 75: srv.JobStatus.HANDED_BACK}.get(rc, srv.JobStatus.FAILED)
+    assert job.status is expected, job.status.value
     assert job.exit_code == rc and "shutting-down" in job.output
     assert job.preempt_yielded is True
     assert sent == [], f"a job that ended itself inside the minute was signalled: {sent}"
     assert gate == ([] if rc == 0 else [{"job_failed": True}]), gate
     assert dirty == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preemptable", [True, False])
+async def test_exit_75_with_no_job_waiting_is_failed(monkeypatch, clear_job_state, preemptable):
+    """Exit 75 is a hand-back only under contention: with nobody waiting it is an ordinary nonzero exit."""
+    fsm_healthy(srv)
+    _free_device_lock(monkeypatch)
+    _no_workspace_activation(monkeypatch)
+    gate = _recording_post_job_gate(monkeypatch)
+    # The preemptable one runs past its limit first, so only the missing waiter keeps it from being a hand-back.
+    command, limit = ("sleep 1.5; exit 75", 1) if preemptable else ("exit 75", 30)
+    job = srv.Job(
+        id="945",
+        owner="server",
+        workspace="/tmp",
+        command=command,
+        queued_at="t",
+        timeout_sec=limit,
+        preemptable=preemptable,
+    )
+    srv.jobs["945"] = job
+    await srv.get_job_queue().put("945")
+    await _run_until_finished(job, limit_sec=10)
+
+    assert job.status is srv.JobStatus.FAILED, job.status.value
+    assert job.exit_code == 75 and job.preempt_yielded is False
+    assert gate == [{"job_failed": True}], gate
+
+
+def test_a_handed_back_job_is_counted_and_logged_under_its_own_label(tmp_path):
+    """The label reaches the job log trailer and the jobs_total outcome; the failed counter does not count it."""
+    metrics.reset_for_tests()
+    stats = srv.Stats()
+    stats.record_job_completion(srv.JobStatus.HANDED_BACK, wait_sec=None)
+    assert stats.jobs_failed == 0
+    assert 'tt_device_broker_jobs_total{outcome="handed_back"} 1.0' in metrics.render().decode()
+
+    job = srv.Job(id="946", owner="server", workspace="/tmp", command="true", queued_at="t", preemptable=True)
+    job.status, job.exit_code = srv.JobStatus.HANDED_BACK, 75
+    log = tmp_path / "946.log"
+    log.write_text("")
+    srv.write_job_log_footer(str(log), job)
+    assert "STATUS:      handed_back" in log.read_text()
+    # Same health input as a failed job's clean software exit (spec 03 I36).
+    assert srv._clean_software_exit_code(job) == 75
 
 
 @pytest.mark.asyncio

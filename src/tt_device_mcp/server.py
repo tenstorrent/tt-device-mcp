@@ -732,6 +732,8 @@ class Stats:
             metrics.job_completed("hung")
         elif status == JobStatus.PREEMPTED:
             metrics.job_completed("preempted")
+        elif status == JobStatus.HANDED_BACK:
+            metrics.job_completed("handed_back")
 
         if wait_sec is not None:
             self.wait_times.append(wait_sec)
@@ -855,6 +857,9 @@ class JobStatus(Enum):
     HUNG = "hung"
     KILLED = "killed"
     PREEMPTED = "preempted"  # a preemptable job stopped because another job was waiting
+    # A preemptable job that, under contention, ended itself with EX_TEMPFAIL inside the minute (spec 01 I20).
+    # Its health handling is exactly a failed job's; only the label differs.
+    HANDED_BACK = "handed_back"
     EXPIRED = "expired"  # a persisted queued job whose client went down with the host; never ran (spec 01 I6)
 
 
@@ -11243,6 +11248,8 @@ def _bounded_hung_silence(value) -> Optional[int]:
 # anchored on the waiter's own queue time, so this only bounds how late a gap between waiters is
 # seen; the kill itself is timed to the minute's end.
 PREEMPT_POLL_SEC = 1.0
+# The exit code (sysexits.h EX_TEMPFAIL) a preemptable job returns when it hands the device back to a waiting job.
+EX_TEMPFAIL = 75
 
 
 # Spec 01 I20: a pending update is contention too. While the auto-updater holds dispatch (a live,
@@ -12807,7 +12814,11 @@ def _clean_software_exit_code(job: "Job") -> Optional[int]:
     timed-out, hung, killed or preempted job has that status instead). A job with no exit code of its own did not end
     by itself (a runner error ended it), so it never qualifies; the runner also excludes a job it ended on its own
     error after the spawn. Spec 03 I36."""
-    if job.status != JobStatus.FAILED or not isinstance(job.exit_code, int) or job.exit_code == 0:
+    if (
+        job.status not in (JobStatus.FAILED, JobStatus.HANDED_BACK)
+        or not isinstance(job.exit_code, int)
+        or job.exit_code == 0
+    ):
         return None
     if _is_wedge_risk_exit(job.status, job.exit_code):
         return None
@@ -13458,6 +13469,7 @@ async def cleanup_finished_jobs():
                 JobStatus.TIMEOUT,
                 JobStatus.KILLED,
                 JobStatus.PREEMPTED,
+                JobStatus.HANDED_BACK,
             ):
                 if job.finished_at:
                     finished = datetime.fromisoformat(job.finished_at)
@@ -14979,6 +14991,8 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                         job.status = JobStatus.COMPLETED if job.exit_code == 0 else JobStatus.FAILED
                         # Spec 01 I20: it saw the waiter and ended itself inside the minute.
                         job.preempt_yielded = job.preemptable and _preempt_contended(limit_end)
+                        if job.preempt_yielded and job.exit_code == EX_TEMPFAIL:
+                            job.status = JobStatus.HANDED_BACK
                 # Spec 01 I70: a job recovery killed turns KILLED with its cause in the same step, the
                 # log line first; a reader never sees it FAILED, or with its stderr as the cause.
                 if job_id in reset_killed_job_ids:
@@ -15241,14 +15255,19 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 # grace ran out: it exits with a plain code, so the clean-exit shortcut (03 I36) would hand the same
                 # wedged mesh to the next job, and every job fails the same way.
                 init_fault = None
-                if not killed_by_reset and not known and not topo and job.status == JobStatus.FAILED:
+                if (
+                    not killed_by_reset
+                    and not known
+                    and not topo
+                    and job.status in (JobStatus.FAILED, JobStatus.HANDED_BACK)
+                ):
                     init_fault = _scan_output_for_runtime_init_fault(job_log_file)
                     if init_fault is None and job.doomed_monotonic is not None:
                         init_fault = "runtime reported the device unrecoverable"
                 # Spec 03 I116: a job that ended without exit 0 on its own (a plain nonzero exit, or a signal death
                 # that left no other trace) owes the same one reset before the full traffic pass.
                 nonzero_end = (
-                    job.status in (JobStatus.FAILED, JobStatus.KILLED)
+                    job.status in (JobStatus.FAILED, JobStatus.HANDED_BACK, JobStatus.KILLED)
                     and isinstance(job.exit_code, int)
                     and job.exit_code != 0
                 )
