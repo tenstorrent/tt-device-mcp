@@ -84,7 +84,9 @@ scan sees still holds the device. If every process of the job exits through its 
 another exit status, or one the broker cannot prove (it reads this from the kernel's exit
 records, which may need root), the usual fast between-jobs check runs. Otherwise (SIGKILL needed, any process killed by a
 signal, or the exits could not be witnessed) the device is reset and passes the full
-health check, fabric included, before the waiting job starts. If every waiting job
+health check, fabric included, before the waiting job starts. A job that ends itself
+inside the minute with exit code 75 (`EX_TEMPFAIL`) ends `handed_back`, not `failed`; it
+gets the same checks before the next job as a failed job. If every waiting job
 leaves inside the minute, nothing happens and a later one starts a fresh minute. A job
 that queues before x waits until x.
 
