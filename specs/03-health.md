@@ -94,10 +94,18 @@ cooldown (spec 04 I65) holds longer.
   A fourth verdict: no live link trained below the link it should have (`hostpci._judge_link`).
   Expected is the lower of the two ends' caps, `max_link_width`/`max_link_speed` of the endpoint
   and of its upstream port (the node `..` resolves to). The endpoint's cap alone is wrong: on a
-  Galaxy most chips are x8 endpoints behind x1 root ports and train x1 by design. A link narrower
+  Galaxy most chips are x8 endpoints behind x1 root ports and train x1 by design. The expected
+  speed is also no higher than the speed the upstream port is set to train to: its Link Control 2
+  Target Link Speed (`hostpci._port_target_link_speed`), which a host that caps a port to a slower
+  generation lowers while `max_link_speed` keeps reading the port's capability. That field is read
+  from the port's own config space, never the chip's (I101: the port answers it itself, so the quiet
+  window does not gate it); a reserved value, a capability without Link Control 2, a port that reads
+  all-ones or an unreadable file is no evidence and leaves the other caps. It is part of a mark's
+  link, so a changed cap replaces the mark. A link below its capped speed still fails: Gen3 under a
+  Gen4 cap is degraded, and a Gen4 link under an uncapped port is too. A link narrower
   or slower than expected is UNHEALTHY, and so is one below the best that same link showed on an
   earlier passing check, banked per BDF in `pcie_link_baseline.json` (a high-water mark, like
-  the chip baseline). A mark belongs to the link it was taken on (upstream port and both caps):
+  the chip baseline). A mark belongs to the link it was taken on (upstream port, both caps and the port's target speed):
   when those differ it is replaced, not judged, so re-enumerated chips never inherit another
   link's mark. A failing check banks nothing; an unreadable bank is an empty one (the caps still
   judge) and is rewritten by the next pass. Speed is judged only for device ids in
@@ -107,7 +115,7 @@ cooldown (spec 04 I65) holds longer.
   on width only and its speed kept as evidence. A link that reads down is reported down, not
   degraded. A degraded link takes the usual host-pci path: held, never released while it fails,
   and the bounded recovery of 04 (ladder, then power cycle) retrains it. The extra reads are
-  two sysfs files per upstream port and one small file: about 2 ms per pass on 32 chips.
+  two sysfs files and one 256-byte config read per upstream port, and one small file: about 2 ms per pass on 32 chips.
 
   The BAR rule is `flags != 0 && start == 0`. `flags` non-zero is what says the BAR exists — an
   unimplemented BAR reads all zeros across start, end and flags, and a 64-bit BAR leaves its
@@ -2662,6 +2670,7 @@ refuses.
 | I9 host PCI: unbound driver and unassigned BAR are both UNHEALTHY, reported together | `tests/test_hostpci.py::test_a_chip_bound_to_another_driver_is_unhealthy`, `::test_a_chip_with_no_driver_at_all_is_named`, `::test_an_implemented_but_unplaced_bar_is_unhealthy`, `::test_both_faults_are_reported_together` |
 | I9 host PCI: a link that reads down (speed Unknown or width 63) is UNHEALTHY; an unreadable attribute is not | `tests/test_hostpci.py::test_a_link_that_reads_down_fails_the_verdict`, `::test_a_down_link_is_reported_down_not_degraded`, `::test_a_link_with_no_readable_reading_or_cap_is_no_evidence` |
 | I9 host PCI: a live link below the lower of both ends' caps is UNHEALTHY; x1 by design is not | `tests/test_hostpci.py::test_a_link_x1_by_design_is_healthy`, `::test_a_link_below_the_lower_cap_fails_the_verdict`, `::test_an_unreadable_port_cap_leaves_the_endpoint_cap` |
+| I9 host PCI: expected speed honours the port's own Target Link Speed (a Gen4 cap); below it fails, unreadable is no evidence, a changed cap replaces the mark | `tests/test_hostpci.py::test_a_gen4_capped_port_with_a_gen4_link_is_healthy`, `::test_a_link_below_the_gen4_cap_fails`, `::test_an_uncapped_or_unreadable_target_leaves_gen4_failing`, `::test_a_dead_port_reads_no_target`, `::test_a_new_cap_resets_the_banked_mark`, `::test_the_capability_walk_passes_one_that_is_not_pci_express_and_a_short_read_is_no_evidence` |
 | I9 host PCI: speed judged only for listed device ids, width always | `tests/test_hostpci.py::test_speed_is_judged_only_where_it_cannot_drop_on_its_own`, `::test_width_is_judged_on_a_device_whose_speed_is_not` |
 | I9 host PCI link bank: banked on a pass, ratchets up, keyed to its link, unreadable is empty | `tests/test_hostpci.py::test_a_passing_check_banks_each_link_and_a_later_drop_below_it_fails`, `::test_the_bank_only_ratchets_up`, `::test_a_mark_taken_on_another_link_is_replaced_not_judged`, `::test_an_unreadable_bank_is_no_evidence_and_is_rewritten`, `::test_the_bank_is_not_rewritten_when_nothing_changed` |
 | I9 host PCI: a degraded link holds and never releases | `tests/test_eth_timeout_retry.py::test_a_degraded_pcie_link_holds_and_never_releases` |
