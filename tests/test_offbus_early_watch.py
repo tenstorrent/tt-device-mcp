@@ -106,7 +106,7 @@ def test_link_signals_reads_uncorrectable_aer_up_the_chip_path(tmp_path):
 
 def test_link_signals_with_no_class_dir_reads_as_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(pci, "SYSFS_CLASS_DIR", tmp_path / "absent")
-    assert pci.link_signals() == {"chips": [], "aer": {}, "aer_kind": {}, "paths": {}}
+    assert pci.link_signals() == {"chips": [], "aer": {}, "aer_kind": {}, "aer_noise": {}, "paths": {}}
 
 
 def test_link_signals_counts_each_aer_class_apart(tmp_path):
@@ -126,6 +126,24 @@ def test_link_signals_counts_each_aer_class_apart(tmp_path):
     assert sig["aer"] == {"0000:02:00.0": 5, "0000:00:01.1": 1}
     assert sig["aer_kind"]["0000:02:00.0"] == {"advisory_nonfatal": 3, "nonfatal": 2, "fatal": 0}
     assert sig["aer_kind"]["0000:00:01.1"] == {"advisory_nonfatal": 0, "nonfatal": 0, "fatal": 1}
+
+
+def test_link_signals_counts_routine_link_noise_apart_from_the_counted_aer(tmp_path):
+    """Spec 03 I118: the routine corrected rows (not NonFatalErr, not the total) are a separate per-function
+    count, never folded into the I92 counted ``aer``; a function with no readable file has none."""
+    root = tmp_path / "pci" / "0000:00:01.1"
+    ep = root / "0000:02:00.0"
+    ep.mkdir(parents=True)
+    (root / "aer_dev_correctable").write_text(
+        "RxErr 1\nBadTLP 2\nBadDLLP 3\nRollover 0\nTimeout 4\nHeaderOF 5\nNonFatalErr 7\nTOTAL_ERR_COR 22\n"
+    )
+    c = pci.SYSFS_CLASS_DIR / "tenstorrent!0"
+    c.mkdir()
+    (c / "device").symlink_to(ep)
+
+    sig = pci.link_signals()
+    assert sig["aer_noise"] == {"0000:00:01.1": 10}, "an unreadable endpoint file has no entry"
+    assert sig["aer"]["0000:00:01.1"] == 7, "the counted signal keeps only the Advisory Non-Fatal row"
 
 
 @pytest.mark.parametrize(

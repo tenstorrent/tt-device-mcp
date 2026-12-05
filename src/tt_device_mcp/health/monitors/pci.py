@@ -361,9 +361,29 @@ def _aer_kinds(dev: Path) -> Optional[dict]:
     return kinds if seen else None
 
 
+_LINK_NOISE_ROWS = frozenset({"RxErr", "BadTLP", "BadDLLP", "Rollover", "Timeout"})
+
+
+def _aer_link_noise(dev: Path) -> Optional[int]:
+    """The routine corrected link-noise records one PCI function counted: the ``aer_dev_correctable`` rows named in
+    ``_LINK_NOISE_ROWS``, never ``NonFatalErr`` (counted by :func:`_aer_kinds`) or the kernel's total. None when the
+    file cannot be read. Kept apart from ``aer``: these rows are routine on a
+    healthy link, so only the fabric check's ramp pause reads them (spec 03 I118), never the stop triggers."""
+    total = 0
+    try:
+        for line in (dev / "aer_dev_correctable").read_text().splitlines():
+            row = line.split()
+            if len(row) == 2 and row[1].isdigit() and row[0] in _LINK_NOISE_ROWS:
+                total += int(row[1])
+    except OSError:
+        return None
+    return total
+
+
 def link_signals() -> dict:
     """The kernel's own record of PCIe trouble on every chip's path, for the sampler's early off-bus watch (spec 03
-    I79): ``{"chips": [index, ...], "aer": {bdf: total}, "aer_kind": {bdf: {class: count}}, "paths": {...}}``.
+    I79): ``{"chips": [index, ...], "aer": {bdf: total}, "aer_kind": {bdf: {class: count}}, "aer_noise": {bdf: count},
+    "paths": {...}}``.
 
     ``chips`` is the KMD node list; ``aer`` covers each chip's endpoint and every port above it up to the root port,
     keyed by PCI address, so a link drop the port above a chip counted shows even when the chip's own counters did not
@@ -375,11 +395,12 @@ def link_signals() -> dict:
     chips: list = []
     aer: dict = {}
     kind: dict = {}
+    noise: dict = {}
     paths: dict = {}
     try:
         entries = sorted(SYSFS_CLASS_DIR.iterdir())
     except OSError:
-        return {"chips": chips, "aer": aer, "aer_kind": kind, "paths": paths}
+        return {"chips": chips, "aer": aer, "aer_kind": kind, "aer_noise": noise, "paths": paths}
     for ent in entries:
         idx = ent.name.rsplit("!", 1)[-1]
         if not idx.isdigit():
@@ -397,8 +418,11 @@ def link_signals() -> dict:
                 aer[dev.name] = None if kinds is None else sum(kinds.values())
                 if kinds is not None:
                     kind[dev.name] = kinds
+                n = _aer_link_noise(dev)
+                if n is not None:
+                    noise[dev.name] = n
             dev = dev.parent
-    return {"chips": chips, "aer": aer, "aer_kind": kind, "paths": paths}
+    return {"chips": chips, "aer": aer, "aer_kind": kind, "aer_noise": noise, "paths": paths}
 
 
 def config_vendor_id(bdf: str) -> Optional[int]:
