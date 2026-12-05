@@ -177,6 +177,26 @@ def chip_snapshot(hwmon: bool = False) -> dict:
     return chips
 
 
+def asic_temps() -> dict:
+    """Each chip's ASIC temperature (deg C, or None) from its hwmon ``temp1_input`` alone: one attribute read per
+    chip, none for a chip confirmed lost or fenced (spec 03 I97), and no telemetry-table or link-config read."""
+    out: dict[str, Optional[float]] = {}
+    try:
+        entries = sorted(SYSFS_CLASS_DIR.iterdir())
+    except OSError:
+        return out
+    for ent in entries:
+        idx = ent.name.rsplit("!", 1)[-1]
+        if not idx.isdigit() or chip_state.read_blocked(idx):
+            continue
+        try:
+            hdir = _hwmon_dir((ent / "device").resolve())
+            out[idx] = None if hdir is None else round(int(_read_attr(hdir / "temp1_input")) / 1000, 1)
+        except (OSError, ValueError):
+            out[idx] = None
+    return out
+
+
 def chip_snapshot_event(event: str, **fields) -> dict:
     """Write a full chip snapshot to its own journal, keyed to what triggered it.
 

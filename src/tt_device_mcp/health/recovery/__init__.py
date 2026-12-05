@@ -325,6 +325,10 @@ class RecoveryDeps:
     # leaves them stopped for the dead-chip valve (I94). None: no watch.
     broker_check_readers: Optional[Callable[[], list]] = None
     stop_check_readers_on_aer: Optional[Callable[..., list]] = None
+    # Spec 03 I118: the fabric check's ramp-guard latch, read live by the check's abort closure.
+    # The watch thread sets it on a chip endpoint's corrected-only AER rise below the stop count
+    # while the broker's own fabric check runs; None: no ramp guard.
+    fabric_ramp_latch: Optional[Callable[[], dict]] = None
     # Spec 03 I92: SIGKILL, of the readers an earlier stop left stopped (its ``[{"pid", "user"}]``),
     # only those still running; never a reader started after it (server._kill_stopped_check_readers).
     kill_stopped_check_readers: Optional[Callable[[list], list]] = None

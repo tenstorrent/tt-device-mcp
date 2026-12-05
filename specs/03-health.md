@@ -2118,6 +2118,32 @@ cooldown (spec 04 I65) holds longer.
   the time left of it, so the stage never outlasts the cap and a hang in a late tray is cannot-check,
   not unhealthy. The added time is the per-run open and close of the extra trays.
 
+- **I118 — The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint.**
+  A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
+  fabric check runs is the signature that preceded every traced single-chip off-bus drop of this class:
+  the drop came seconds into all-link traffic, after a ~14-record rise in 2 s. While the check runs, a
+  corrected-only rise on a chip endpoint below I92's stop count does not stop the readers: the watch
+  latches it (`AER_RAMP_PAUSE_COUNT` (2) to `AER_STOP_COUNT`-1 corrected-only records on one endpoint
+  in `AER_STOP_WINDOW_SEC`), and the check's abort closure SIGSTOPs the traffic child — the pause —
+  giving the path time to settle so the chip stays on the bus. `AER_RAMP_PAUSE_QUIET_SEC` (2.5 s)
+  without a rise, counted from the last poll that still saw one, resumes it (SIGCONT), all within
+  `AER_RAMP_PAUSE_MAX_SEC` (10 s) per pause. A second rise while paused, or a pause past the budget,
+  aborts the run: the traffic group is killed (never left stopped, and never taken for a PCI-wedged
+  reader, I76 and I84: a chip that may be off the bus is not read again, so the kill is the trade of
+  the abort), and the check returns a FAIL with its own cause, `aer_ramp_abort` (journal event
+  `fabric_check_aborted`), never a pass on fewer links and never a no-verdict. The device stays held
+  and the bounded recovery owns it. I92 is untouched: every stop it had stays. A rise on a root port
+  stops the readers at one record whatever its class, and so does any uncorrectable record on any
+  port, a rise with no class data, and a corrected rise at or above `AER_STOP_COUNT` on an endpoint.
+  The latch never outlives its check: it clears when the check stops or the burst's window empties.
+  Every fabric check logs one `fabric_check_aer` health event — per-chip AER deltas (endpoint and
+  root port, `pcie_aer.delta`), the check phase (an interrupted check records against its own
+  baseline, with `interrupted=true`), and each chip's `asic_temp_c` at the check's start and at its end
+  or abort — pass, fail or abort alike. The temperatures are one hwmon file read per chip off the
+  loop, no chip snapshot, and a read-blocked chip is skipped. The pause adds about 5 s in the normal
+  case (one pause, path settles: the rise leaves the `AER_STOP_WINDOW_SEC` watch window, then
+  `AER_RAMP_PAUSE_QUIET_SEC` without one); the whole check never exceeds its own timeout budget.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -2856,6 +2882,7 @@ refuses.
 | I115 | `tests/test_device_safety.py::test_a_clean_post_job_gate_runs_the_fabric_check_light`, `tests/test_device_safety.py::test_a_post_job_gate_after_a_job_that_did_not_exit_0_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_dirty_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_clean_hold_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_device_fault_reported_during_the_job_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_an_unhealthy_last_fabric_verdict_keeps_the_traffic_pass`, `tests/test_preemptable.py::test_the_runner_marks_only_an_exit_0_job_for_the_light_fabric_check`, `tests/test_device_safety.py::test_the_startup_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_drops_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_signals_the_operator_override_env`, `tests/test_device_safety.py::test_a_light_fabric_run_fails_on_fewer_links_than_the_cabling_expects`, `tests/test_fabric_check_reason.py::test_a_light_wrapper_run_still_reaches_the_dispatch_probe`, `tests/test_fabric_check_reason.py::test_a_light_run_with_a_descriptor_sends_no_traffic_and_says_so`, `tests/test_fabric_check_reason.py::test_a_light_run_with_no_descriptor_keeps_traffic_and_does_not_claim_light`, `tests/test_fabric_check_reason.py::test_a_light_topology_mismatch_reruns_with_traffic_and_does_not_claim_light` |
 | I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped` |
 | I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap` |
+| I118 | `tests/test_aer_ramp_pause.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
