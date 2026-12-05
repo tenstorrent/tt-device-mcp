@@ -203,6 +203,11 @@ _TARGET_LINK_SPEEDS = {
 }
 
 
+# A port's Target Link Speed is honoured as a cap only at or above this (the Gen4 cap in use). A lower one is what the
+# kernel's failed-link-retrain quirk leaves behind (2.5 GT/s), and a link trained there must still fail.
+MIN_HONOURED_PORT_TARGET_GTS = 16.0
+
+
 def _port_target_link_speed(port: Path) -> Optional[str]:
     """The speed ``port`` is told to train its link to (Link Control 2, Target Link Speed), as a sysfs-style speed like
     ``16.0 GT/s PCIe``, or None when it cannot be read. A host that caps a port to a slower generation sets this field,
@@ -387,9 +392,9 @@ def _judge_link(dev: Path, port: Optional[Path], rec: dict, banked: dict, links:
     """Why this function's live link is below the link it should have, or "" when it is not.
 
     Expected is the lower of the endpoint's and the upstream port's cap (for speed, also the speed the port is set to
-    train to, :func:`_port_target_link_speed`), and also no lower than the best this same link showed on a passing
-    check. Records the expected link in ``rec`` and this link's reading in ``links`` (banked by the caller only when
-    the whole check passes). An
+    train to, :func:`_port_target_link_speed`, when it is at least ``MIN_HONOURED_PORT_TARGET_GTS``), and also no
+    lower than the best this same link showed on a passing check. Records the expected link in ``rec`` and this
+    link's reading in ``links`` (banked by the caller only when the whole check passes). An
     unreadable attribute is no evidence: a link with no readable width is not judged on width."""
     width, speed = _link_width(rec.get("link_width")), _link_speed(rec.get("link_speed"))
     # The port's own caps: config reads the port answers itself, never the chip below it (spec 03 I101).
@@ -403,8 +408,10 @@ def _judge_link(dev: Path, port: Optional[Path], rec: dict, banked: dict, links:
     port_target = _port_target_link_speed(port) if port is not None else None
     if port_target is not None:
         rec["link_speed_port_target"] = port_target
-    width_cap = _cap(_link_width(rec.get("link_width_max")), _link_width(port_width))
     speed_target = _link_speed(port_target)
+    if speed_target is not None and speed_target < MIN_HONOURED_PORT_TARGET_GTS:
+        speed_target = None  # below the floor: recorded above, but no deliberate cap
+    width_cap = _cap(_link_width(rec.get("link_width_max")), _link_width(port_width))
     speed_cap = _cap(_link_speed(rec.get("link_speed_max")), _link_speed(port_speed), speed_target)
     judge_speed = _read(dev / "device") in SPEED_JUDGED_DEVICE_IDS
     if width_cap is not None:
