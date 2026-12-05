@@ -14,6 +14,7 @@ fabric runner that invokes the abort closure it was handed.
 import asyncio
 import contextlib
 import signal  # the pause/resume signal assertions
+from datetime import datetime
 
 import pytest
 
@@ -21,6 +22,7 @@ from tests.conftest import patch_health_event, patch_recovery
 from tests.test_aer_check_stop import _sig, rig  # noqa: F401 - the fixture
 from tests.test_hold_bound import _watchdog
 from tests.test_hold_episode_carry import _gate_passes, _isolate, _open_hold, _restore_broker_state  # noqa: F401
+from tests.test_mesh_reset_off import PASS, _idle_hold, _mesh_launches, _unstub
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import monitor as mon
@@ -452,3 +454,70 @@ def test_asic_temps_reads_only_the_hwmon_temp_and_skips_blocked_chips(monkeypatc
     monkeypatch.setattr(pci.chip_state, "read_blocked", lambda idx: idx == "1")
     monkeypatch.setattr(pci, "chip_snapshot", lambda *a, **k: pytest.fail("a full chip snapshot was read"))
     assert pci.asic_temps() == {"0": 41.5}
+
+
+@pytest.mark.asyncio
+async def test_an_aborted_ramp_with_the_mesh_reset_off_reaches_no_reset(check_env, tmp_path, clear_job_state):
+    """With TT_DEVICE_MCP_MESH_RESET_OFF=1 the ramp's abort is a failed full check on a hold, and the hold's rung and
+    recheck never launch a tray reset (spec 04 I76 over 03 I118): the rung is refused at the funnel (the hold stays
+    RECOVERING, never DOWN), the aborted recheck keeps it, and only a later passing full check lifts it."""
+    m, build, monkeypatch, signals = check_env
+    abort_calls, ramp_events, verdicts = [], [], []
+    _idle_hold(monkeypatch, tmp_path, PASS, why=srv.FABRIC_RELIFT_WHY, dirty=True, latched=True)
+
+    async def observe(expected, log, **kw):
+        """The gate's full check with the real fabric check in it: its verdict is the ramp's."""
+        ok, detail = await m.verify_fabric_health(60)
+        verdicts.append(ok)
+        return ok is True, {"snapshot": {"ok": True}, "fabric": {"ok": ok, "detail": detail}}
+
+    monkeypatch.setattr(srv.fsm, "observe", observe)
+    monkeypatch.setattr(srv, "device_hold_episode_since", datetime.now().isoformat())
+    monkeypatch.setattr(srv, "read_heartbeats", lambda **kw: {str(i): 100 for i in range(32)})
+    monkeypatch.setenv("TT_DEVICE_MCP_RESET_MODE", "galaxy")
+    launched = _unstub(monkeypatch)  # the real reset funnel back in; only the process launch is recorded
+    funnel_calls = []
+    real_funnel = srv.recovery_mechanism.reset_with_quiesce
+
+    async def funnel(argv, *a, **k):
+        funnel_calls.append(list(argv))
+        return await real_funnel(argv, *a, **k)
+
+    async def no_cycle(*a, **k):
+        raise AssertionError("a host power cycle was requested on a host with the mesh reset off")
+
+    monkeypatch.setattr(srv.recovery_mechanism, "reset_with_quiesce", funnel)
+    monkeypatch.setattr(srv, "_auto_power_cycle_host", no_cycle)
+
+    async def rung():
+        """The hold's rung, then its outcome folded as the gate folds it: the funnel refuses, the hold stays."""
+        outcome = await srv.galaxy_recovery.escalate(
+            "present",
+            list(range(32)),
+            32,
+            lambda msg: None,
+            measured_fault=True,
+            stand_down=srv._startup_verify_owns_hold,
+        )
+        srv._fold_rung_outcome(outcome, lambda msg: None)
+        assert srv.fsm.state is ServerState.RECOVERING and srv._mesh_reset_off_recheck_armed()
+
+    await rung()
+
+    # The recheck's full check is aborted by the ramp: a failed check, the group killed, the hold kept.
+    _wire(monkeypatch, m, build(abort_calls, [("hit", 1.0), ("quiet", 0.5), ("hit", 1.0)]), ramp_events)
+    await srv._attempt_mesh_reset_off_recheck()
+    assert verdicts == [False], "the recheck's check was the aborted one"
+    assert (4242, signal.SIGKILL) in signals, signals
+    assert srv.fsm.state is ServerState.RECOVERING
+    assert "device_relift" not in [k for k, _ in ramp_events], ramp_events
+
+    await rung()  # the hold that follows the abort goes to its rung again: refused, still held
+
+    # A later recheck whose ramp stays quiet passes the full check and lifts the hold, still with no reset.
+    monkeypatch.setattr(srv, "_mesh_reset_off_recheck_monotonic", 0.0)
+    _wire(monkeypatch, m, build(abort_calls, [("quiet", 2.0)]), ramp_events)
+    await srv._attempt_mesh_reset_off_recheck()
+    assert verdicts == [False, True] and srv.fsm.state is ServerState.HEALTHY
+    assert funnel_calls, "the rung did reach the reset funnel, which refused it"
+    assert launched == [] and not _mesh_launches(launched), "no process of any reset was launched on the way"

@@ -2143,6 +2143,9 @@ cooldown (spec 04 I65) holds longer.
   loop, no chip snapshot, and a read-blocked chip is skipped. The pause adds about 5 s in the normal
   case (one pause, path settles: the rise leaves the `AER_STOP_WINDOW_SEC` watch window, then
   `AER_RAMP_PAUSE_QUIET_SEC` without one); the whole check never exceeds its own timeout budget.
+  An aborted ramp adds no reset path: on a host with `TT_DEVICE_MCP_MESH_RESET_OFF=1` (spec 04 I76) the
+  failed check keeps the hold in RECOVERING, the refused rung launches no tray reset, and only a later
+  idle recheck whose full check passes lifts it.
 
 ## Interfaces
 
