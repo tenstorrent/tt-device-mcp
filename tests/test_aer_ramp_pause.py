@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint (03 I118).
+"""The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint or root port (03 I118).
 
-A corrected-only rise on a chip's own endpoint below I92's stop count, while the broker's own check
-runs, does not stop the run: the watch latches a pause, and the check's abort closure SIGSTOPs the
-traffic child until the endpoint is quiet, resumes it, and on a repeat or a budget overrun kills the
-group and fails the check, so the hold stays. Every root-port rise keeps I92's stop. No device is
-touched and no process is spawned: the watch is driven by folded reads, the check body by a stubbed
-fabric runner that invokes the abort closure it was handed.
+A corrected-only rise below I92's stop count, while the broker's own check runs, does not stop the
+run: the watch latches a pause, and the check's abort closure SIGSTOPs the traffic child until the
+endpoint or root port is quiet, resumes it, and on a repeat or a budget overrun kills the group and
+fails the check, so the hold stays. Other root-port records keep I92's stop. No device is touched
+and no process is spawned: the watch is driven by folded reads, the check body by a stubbed fabric
+runner that invokes the abort closure it was handed.
 """
 
 import asyncio
@@ -58,18 +58,50 @@ def _esig(ep: int, adv: int, nf: int = 0) -> dict:
 # --- the watch side: what latches, what stops, what clears -------------------------
 
 
-@pytest.mark.parametrize("rise", [1, 2, 3, AER_STOP_COUNT, AER_STOP_COUNT + 6])
-def test_a_corrected_root_port_rise_of_any_size_still_stops(rig, rise):  # noqa: F811
-    """I92 unchanged: a corrected rise of +1, +2, +3 or >= the burst count on a root port during the
-    check is a stop, never a pause."""
+@pytest.mark.parametrize("rise", [2, AER_STOP_COUNT - 1])
+def test_a_corrected_root_port_rise_below_the_stop_count_latches_a_pause(rig, rise):  # noqa: F811
+    """I118: a small early corrected-only root-port rise pauses the ramp, never stops the check."""
+    w, clock, log, feed = rig
+    feed(_ksig(0, 0), _ksig(rise, rise))
+    assert w.poll_once() is None, "the baseline read"
+    clock.t += 1
+    assert w.poll_once() is None, "a corrected root-port rise below the stop count is not a stop"
+    assert w.ramp_pause and "root port" in w.ramp_pause["why"] and ROOT1 in w.ramp_pause["why"], w.ramp_pause
+    assert not log, log
+
+
+def test_one_corrected_root_port_record_still_stops(rig):  # noqa: F811
+    """I92: the single-record root-port stop stays unchanged."""
+    w, clock, log, feed = rig
+    feed(_ksig(0, 0), _ksig(1, 1))
+    assert w.poll_once() is None, "the baseline read"
+    clock.t += 1
+    reason = w.poll_once()
+    assert reason and "root port" in reason and ROOT1 in reason, reason
+    assert w.ramp_pause is None, "a stop is no pause"
+
+
+@pytest.mark.parametrize("rise", [AER_STOP_COUNT, AER_STOP_COUNT + 6])
+def test_a_corrected_root_port_burst_at_or_over_the_stop_count_still_stops(rig, rise):  # noqa: F811
+    """I92 unchanged: a corrected root-port rise of AER_STOP_COUNT or more during the check is a stop."""
     w, clock, log, feed = rig
     feed(_ksig(0, 0), _ksig(rise, rise))
     assert w.poll_once() is None, "the baseline read"
     clock.t += 1
     reason = w.poll_once()
-    assert reason and ROOT1 in reason, reason
-    assert ("root port" if rise < AER_STOP_COUNT else "AER burst") in reason, reason
+    assert reason and ROOT1 in reason and "AER burst" in reason, reason
     assert w.ramp_pause is None, "a stop is no pause"
+
+
+def test_a_root_port_pause_turns_into_a_stop_when_the_rise_reaches_the_stop_count(rig):  # noqa: F811
+    w, clock, log, feed = rig
+    feed(_ksig(0, 0), _ksig(2, 2), _ksig(AER_STOP_COUNT, AER_STOP_COUNT))
+    w.poll_once()  # the baseline read
+    clock.t += 0.5
+    assert w.poll_once() is None and w.ramp_pause, "the first rise pauses"
+    clock.t += 0.5
+    reason = w.poll_once()
+    assert reason and "AER burst" in reason and w.ramp_pause is None, reason
 
 
 @pytest.mark.parametrize("rise", [2, 3])

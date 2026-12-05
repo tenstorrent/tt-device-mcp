@@ -2113,13 +2113,14 @@ cooldown (spec 04 I65) holds longer.
   the time left of it, so the stage never outlasts the cap and a hang in a late tray is cannot-check,
   not unhealthy. The added time is the per-run open and close of the extra trays.
 
-- **I118 — The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint.**
-  A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
-  fabric check runs is the signature that preceded every traced single-chip off-bus drop of this class:
-  the drop came seconds into all-link traffic, after a ~14-record rise in 2 s. While the check runs, a
-  corrected-only rise on a chip endpoint below I92's stop count does not stop the readers: the watch
-  latches it (`AER_RAMP_PAUSE_COUNT` (2) to `AER_STOP_COUNT`-1 corrected-only records on one endpoint
-  in `AER_STOP_WINDOW_SEC`), and the check's abort closure SIGSTOPs the traffic child — the pause —
+- **I118 — The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint or its
+  upstream root port.** A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path
+  while the broker's own fabric check runs is the signature that preceded every traced single-chip
+  off-bus drop of this class: the drop came seconds into all-link traffic, after a ~14-record rise in
+  2 s. While the check runs, a corrected-only rise on a chip endpoint or its upstream root port below
+  I92's stop count does not stop the readers: the watch latches it (`AER_RAMP_PAUSE_COUNT` (2) to
+  `AER_STOP_COUNT`-1 corrected-only records on one function in `AER_STOP_WINDOW_SEC`), and the check's
+  abort closure SIGSTOPs the traffic child — the pause —
   giving the path time to settle so the chip stays on the bus. `AER_RAMP_PAUSE_QUIET_SEC` (2.5 s)
   without a rise, counted from the last poll that still saw one, resumes it (SIGCONT), all within
   `AER_RAMP_PAUSE_MAX_SEC` (10 s) per pause. A second rise while paused, or a pause past the budget,
@@ -2127,9 +2128,10 @@ cooldown (spec 04 I65) holds longer.
   reader, I76 and I84: a chip that may be off the bus is not read again, so the kill is the trade of
   the abort), and the check returns a FAIL with its own cause, `aer_ramp_abort` (journal event
   `fabric_check_aborted`), never a pass on fewer links and never a no-verdict. The device stays held
-  and the bounded recovery owns it. I92 is untouched: every stop it had stays. A rise on a root port
-  stops the readers at one record whatever its class, and so does any uncorrectable record on any
-  port, a rise with no class data, and a corrected rise at or above `AER_STOP_COUNT` on an endpoint.
+  and the bounded recovery owns it. I92's uncorrectable, unclassified and burst stops stay unchanged:
+  any uncorrectable record on any port, a rise with no class data, and a corrected rise at or above
+  `AER_STOP_COUNT` stop the readers. One root-port record still stops unless class data proves the
+  rise is corrected-only; the small corrected-only root-port rise above pauses instead.
   The latch never outlives its check: it clears when the check stops or the burst's window empties.
   Every fabric check logs one `fabric_check_aer` health event — per-chip AER deltas (endpoint and
   root port, `pcie_aer.delta`), the check phase (an interrupted check records against its own
