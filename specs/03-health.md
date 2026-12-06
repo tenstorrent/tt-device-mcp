@@ -2121,7 +2121,7 @@ cooldown (spec 04 I65) holds longer.
   the time left of it, so the stage never outlasts the cap and a hang in a late tray is cannot-check,
   not unhealthy. The added time is the per-run open and close of the extra trays.
 
-- **I118 — The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint.**
+- **I118 — The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint or link noise on its root port.**
   A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
   fabric check runs is the signature that preceded every traced single-chip off-bus drop of this class:
   the drop came seconds into all-link traffic, after a ~14-record rise in 2 s. While the check runs, a
@@ -2135,9 +2135,13 @@ cooldown (spec 04 I65) holds longer.
   reader, I76 and I84: a chip that may be off the bus is not read again, so the kill is the trade of
   the abort), and the check returns a FAIL with its own cause, `aer_ramp_abort` (journal event
   `fabric_check_aborted`), never a pass on fewer links and never a no-verdict. The device stays held
-  and the bounded recovery owns it. I92 is untouched: every stop it had stays. A rise on a root port
-  stops the readers at one record whatever its class, and so does any uncorrectable record on any
-  port, a rise with no class data, and a corrected rise at or above `AER_STOP_COUNT` on an endpoint.
+  and the bounded recovery owns it. The root-port side is a signal I92 does not count: the port's
+  routine corrected link-noise rows in `aer_dev_correctable` (RxErr, BadTLP, BadDLLP, Rollover,
+  Timeout; read apart from the counted `aer`), `AER_RAMP_PAUSE_ROOT_NOISE_COUNT` (4) of them within
+  `AER_STOP_WINDOW_SEC` on the port above a chip latch the same pause. I92 is untouched: every stop it
+  had stays. A counted record on a root port (advisory, uncorrectable or unclassified) stops the
+  readers at one record whatever its class, and so does any uncorrectable record on any port, a rise
+  with no class data, and a corrected rise at or above `AER_STOP_COUNT` on an endpoint.
   The latch never outlives its check: it clears when the check stops or the burst's window empties.
   Every fabric check logs one `fabric_check_aer` health event — per-chip AER deltas (endpoint and
   root port, `pcie_aer.delta`), the check phase (an interrupted check records against its own

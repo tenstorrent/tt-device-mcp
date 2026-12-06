@@ -80,10 +80,15 @@ AER_STOP_WINDOW_SEC = 2.0
 # Only the root port, only during the broker's own check: an endpoint's isolated record stays under AER_STOP_COUNT.
 AER_CHECK_ROOT_STOP_COUNT = 1
 # Spec 03 I118: the fabric check's traffic ramp pauses when a chip's endpoint counts this many
-# corrected-AER records within AER_STOP_WINDOW_SEC while the broker's own fabric check runs —
-# below AER_STOP_COUNT, a rise I92 never stopped on. A root-port rise keeps its I92 stop
+# corrected-AER records within AER_STOP_WINDOW_SEC while the broker's own fabric check runs — below
+# AER_STOP_COUNT, a rise I92 never stopped on. A root-port record I92 counts keeps its stop
 # (AER_CHECK_ROOT_STOP_COUNT), whatever its class and count.
 AER_RAMP_PAUSE_COUNT = 2
+# Spec 03 I118: the root-port side of the pause is the port's routine corrected link-noise rows (RxErr, BadTLP,
+# BadDLLP, Rollover, Timeout), which I92 does not count. A healthy link posts the odd one, so one or two prove
+# nothing; this many in AER_STOP_WINDOW_SEC is the burst size I92 already stops an endpoint on, here read as a
+# link retraining under the ramp's traffic. Counts on the port above a chip while the broker's check runs.
+AER_RAMP_PAUSE_ROOT_NOISE_COUNT = AER_STOP_COUNT
 # The ramp pause budget: how long the traffic ramp may stay SIGSTOPped waiting for the endpoint to go
 # quiet. A pause past it aborts the check as a FAIL (the hold stays), so the added check time stays
 # bounded and small — the normal case (one pause, endpoint settles) costs about 5 s: the rise stays in the
@@ -1743,10 +1748,10 @@ class CheckAerWatch:
         # {"chips", "reason", "since" (wall), "at" (watch clock), "readers"}; resolved by a later poll
         # within PENDING_STOP_CAP_SEC, or dropped once its readers are gone or a reset step starts (I92).
         self.pending_stop: Optional[dict] = None
-        # Spec 03 I118: the fabric check's ramp-guard latch, set on an endpoint corrected-AER rise
-        # at the AER_RAMP_PAUSE_COUNT threshold (below the I92 stop) while the check runs. The check's abort closure
-        # polls it: the first hit SIGSTOPs the traffic child (the pause), a burst past the
-        # budget or while already paused aborts the run. {"why": str, "at": watch clock, "hits": n}
+        # Spec 03 I118: the fabric check's ramp-guard latch, set on a chip endpoint's corrected-AER rise
+        # at the AER_RAMP_PAUSE_COUNT threshold (below the I92 stop) or a root port's link-noise rise at
+        # AER_RAMP_PAUSE_ROOT_NOISE_COUNT while the check runs. The check's abort closure polls it: the first hit SIGSTOPs the traffic
+        # child, a burst past the budget or while already paused aborts the run. {"why": str, "at": clock}
         self.ramp_pause: Optional[dict] = None
         # The confirm reads, one each per trigger chip (I96); replaced in tests.
         from tt_device_mcp.health import config_vendor_id, link_active
@@ -1805,6 +1810,7 @@ class CheckAerWatch:
         broker's own check runs (``checking``), AER_CHECK_ROOT_STOP_COUNT on a chip's root port is enough."""
         aer = sig.get("aer") or {}
         kinds = sig.get("aer_kind") or {}
+        noise = sig.get("aer_noise") or {}
         while self._reads and now - self._reads[0][0] > AER_STOP_WINDOW_SEC + AER_STOP_WINDOW_SLACK_SEC:
             self._reads.popleft()
         paths = sig.get("paths") or {}
@@ -1816,17 +1822,17 @@ class CheckAerWatch:
             v = aer.get(bdf)
             # The oldest read in the window that carries the function: both its total and its
             # per-class counters, so a rise splits into corrected and uncorrectable parts.
-            base = kbase = None
-            for _, r, k in self._reads:
+            base = kbase = nbase = None
+            for _, r, k, nz in self._reads:
                 if r.get(bdf) is not None:
-                    base, kbase = r[bdf], (k or {}).get(bdf)
+                    base, kbase, nbase = r[bdf], (k or {}).get(bdf), (nz or {}).get(bdf)
                     break
             if v is None or base is None:
                 continue
             need = AER_CHECK_ROOT_STOP_COUNT if bdf in roots else AER_STOP_COUNT
             if v - base < need:
                 # Spec 03 I118: an endpoint's corrected-only rise below the stop count is the only
-                # rise the ramp pause acts on; every rise I92 stopped on before still stops.
+                # counted rise the ramp pause acts on; every rise I92 stopped on before still stops.
                 now_k = kinds.get(bdf)
                 if (
                     checking
@@ -1839,12 +1845,21 @@ class CheckAerWatch:
                     == 0
                 ):
                     pause_hits[bdf] = v - base
+                elif (
+                    checking
+                    and bdf in roots
+                    and nbase is not None
+                    and noise.get(bdf) is not None
+                    and noise[bdf] - nbase >= AER_RAMP_PAUSE_ROOT_NOISE_COUNT
+                ):
+                    # No counted record on this root port (I92 would have stopped): its link-noise rows rose.
+                    pause_hits[bdf] = noise[bdf] - nbase
                 continue
             hits[bdf] = v - base
             # The first read in the window that counted the rise: the burst's first evidence.
-            rose = next((t for t, r, _ in self._reads if (r.get(bdf) or base) > base), now)
+            rose = next((t for t, r, _, _ in self._reads if (r.get(bdf) or base) > base), now)
             first = min(first, rose)
-        self._reads.append((now, aer, kinds))
+        self._reads.append((now, aer, kinds, noise))
         if not hits:
             if not pause_hits:
                 # Spec 03 I118: the rise stopped — the ramp pause latch clears with it.
@@ -1854,8 +1869,12 @@ class CheckAerWatch:
                 # abort closure reads a moved "at" as a *new* burst (an abort), so a burst
                 # still inside its window must not look like one.
                 rose = ", ".join(f"{b} +{n}" for b, n in pause_hits.items())
+                if pause_hits.keys() & roots:
+                    what = "link-noise rise on a chip's root port"
+                else:
+                    what = "corrected-AER rise on a chip endpoint"
                 self.ramp_pause = {
-                    "why": f"corrected-AER rise on a chip endpoint ({rose} in {AER_STOP_WINDOW_SEC:g}s)",
+                    "why": f"{what} ({rose} in {AER_STOP_WINDOW_SEC:g}s)",
                     "at": now,
                 }
             return None
@@ -1910,7 +1929,7 @@ class CheckAerWatch:
                 self._drop_pending("a reset or recovery step owns the chips")
             # The step's own errors and node churn: the read after it is the baseline (I66).
             self._reads.clear()
-            self._reads.append((now, sig.get("aer") or {}, sig.get("aer_kind") or {}))
+            self._reads.append((now, sig.get("aer") or {}, sig.get("aer_kind") or {}, sig.get("aer_noise") or {}))
             self._nodes = nodes
             self._paths.update(sig.get("paths") or {})
             return None

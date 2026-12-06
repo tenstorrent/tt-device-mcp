@@ -1344,8 +1344,9 @@ class HealthMonitor:
         latched_at = PCI_WRITER.latched_at
         wedged = {"why": ""}
         # Spec 03 I118: the traffic ramp guard. The watch thread (telemetry.CheckAerWatch)
-        # latches ramp_pause on an endpoint corrected-AER rise below the I92 stop threshold while
-        # this check runs. The abort closure below polls that latch: the first hit SIGSTOPs the
+        # latches ramp_pause on a chip endpoint's corrected-AER rise or a root port's link-noise
+        # rise, below the I92 stop threshold, while this check runs. The abort closure below polls that
+        # latch: the first hit SIGSTOPs the
         # traffic child (the pause), AER_RAMP_PAUSE_QUIET_SEC after the last rise resumes it, a new
         # burst while paused or a pause past AER_RAMP_PAUSE_MAX_SEC kills the traffic group and
         # FAILS the check (never a pass, the hold stays and bounded recovery owns the device).

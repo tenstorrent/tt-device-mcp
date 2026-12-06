@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint (03 I118).
+"""The fabric check's traffic ramp pauses on a chip endpoint's corrected-AER rise or a root port's link noise (03 I118).
 
-A corrected-only rise on a chip's own endpoint below I92's stop count, while the broker's own check
-runs, does not stop the run: the watch latches a pause, and the check's abort closure SIGSTOPs the
-traffic child until the endpoint is quiet, resumes it, and on a repeat or a budget overrun kills the
-group and fails the check, so the hold stays. Every root-port rise keeps I92's stop. No device is
+A corrected-only rise on a chip's own endpoint below I92's stop count, or a burst of routine link-noise
+rows on its root port, while the broker's own check runs, does not stop the run: the watch latches a
+pause, and the check's abort closure SIGSTOPs the traffic child until the path is quiet, resumes it,
+and on a repeat or a budget overrun kills the group and fails the check, so the hold stays. Every
+counted root-port rise keeps I92's stop. No device is
 touched and no process is spawned: the watch is driven by folded reads, the check body by a stubbed
 fabric runner that invokes the abort closure it was handed.
 """
@@ -28,6 +29,7 @@ from tt_device_mcp.health.monitor import HealthMonitor
 from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.telemetry import (
     AER_RAMP_PAUSE_MAX_SEC,
+    AER_RAMP_PAUSE_ROOT_NOISE_COUNT,
     AER_STOP_COUNT,
     AER_STOP_WINDOW_SEC,
 )
@@ -52,6 +54,14 @@ def _esig(ep: int, adv: int, nf: int = 0) -> dict:
     sig = _sig(0)
     sig["aer"][EP13] = ep
     sig["aer_kind"] = {EP13: {"advisory_nonfatal": adv, "nonfatal": nf, "fatal": 0}}
+    return sig
+
+
+def _nsig(noise: int, adv1: int = 0, nf1: int = 0) -> dict:
+    """A read with ``noise`` routine corrected link-noise records on chip 13's root port, and
+    ``adv1`` / ``nf1`` records I92 counts there (the counted total is their sum)."""
+    sig = _ksig(adv1 + nf1, adv1, nf1)
+    sig["aer_noise"] = {ROOT1: noise}
     return sig
 
 
@@ -118,6 +128,61 @@ def test_the_latch_keeps_its_first_at_through_the_burst(rig):  # noqa: F811
     clock.t += AER_STOP_WINDOW_SEC + 1.0
     feed(_esig(3, 3))
     assert w.poll_once() is None and w.ramp_pause is None, "quiet clears the latch"
+
+
+@pytest.mark.parametrize("rise", [AER_RAMP_PAUSE_ROOT_NOISE_COUNT, AER_RAMP_PAUSE_ROOT_NOISE_COUNT + 6])
+def test_a_root_port_link_noise_rise_latches_a_pause(rig, rise):  # noqa: F811
+    """I118: routine link-noise rows I92 does not count pause the ramp, never stop the check."""
+    w, clock, log, feed = rig
+    feed(_nsig(0), _nsig(rise))
+    assert w.poll_once() is None, "the baseline read"
+    clock.t += 1
+    assert w.poll_once() is None, "link noise is no stop"
+    assert w.ramp_pause and "link-noise" in w.ramp_pause["why"] and ROOT1 in w.ramp_pause["why"], w.ramp_pause
+    assert not log, log
+
+
+def test_a_root_port_link_noise_rise_below_the_count_latches_nothing(rig):  # noqa: F811
+    w, clock, log, feed = rig
+    feed(_nsig(0), _nsig(AER_RAMP_PAUSE_ROOT_NOISE_COUNT - 1))
+    w.poll_once()  # the baseline read
+    clock.t += 1
+    assert w.poll_once() is None and w.ramp_pause is None and not log
+
+
+def test_a_root_port_link_noise_rise_outside_the_window_latches_nothing(rig):  # noqa: F811
+    """The rise must fall inside AER_STOP_WINDOW_SEC: a slow drip of routine noise is no burst."""
+    w, clock, log, feed = rig
+    feed(_nsig(0), _nsig(1), _nsig(2), _nsig(3), _nsig(AER_RAMP_PAUSE_ROOT_NOISE_COUNT))
+    for _ in range(5):
+        assert w.poll_once() is None and w.ramp_pause is None
+        clock.t += AER_STOP_WINDOW_SEC
+
+
+def test_a_counted_root_port_record_beside_link_noise_still_stops(rig):  # noqa: F811
+    """I92 unchanged: one counted record stops the check even while link noise would pause it."""
+    w, clock, log, feed = rig
+    feed(_nsig(0), _nsig(AER_RAMP_PAUSE_ROOT_NOISE_COUNT, adv1=1))
+    w.poll_once()  # the baseline read
+    clock.t += 1
+    reason = w.poll_once()
+    assert reason and "root port" in reason and ROOT1 in reason, reason
+    assert w.ramp_pause is None, "a stop is no pause"
+
+
+def test_a_root_port_pause_that_keeps_rising_never_clears(rig):  # noqa: F811
+    """Link noise that keeps rising inside the window holds the latch, so the check's budget fails it."""
+    w, clock, log, feed = rig
+    n = AER_RAMP_PAUSE_ROOT_NOISE_COUNT
+    feed(_nsig(0), _nsig(n))
+    w.poll_once()  # the baseline read
+    clock.t += 0.5
+    assert w.poll_once() is None and w.ramp_pause
+    first_at = w.ramp_pause["at"]
+    for i in range(1, 6):
+        clock.t += 0.5
+        feed(_nsig(n + i * n))
+        assert w.poll_once() is None and w.ramp_pause and w.ramp_pause["at"] == first_at
 
 
 def test_an_uncorrectable_root_port_record_still_stops(rig):  # noqa: F811
@@ -207,7 +272,7 @@ def check_env(monkeypatch, health_deps):
 
     monkeypatch.setattr(mon.os, "killpg", killpg)
 
-    def build(abort_calls, plan, proc_returncode=None):
+    def build(abort_calls, plan, proc_returncode=None, where="a chip endpoint (chip 13 0000:02:00.0 +2 in 2s)"):
         """A fabric.check stub that calls abort() per the plan: (kind, seconds) tuples where
         kind is 'hit' (the latch holds a burst) or 'quiet' (latch empty); each plan second is
         two abort polls on the fake clock, as run_probe would poll them. ``proc_returncode``
@@ -223,7 +288,7 @@ def check_env(monkeypatch, health_deps):
                     hit_at[0] += 1.0  # a fresh burst latches a fresh "at": the watch clears
                     # the latch when the rise leaves its window, so a re-latch always moves it.
                     latch["value"] = {
-                        "why": "corrected-AER rise on a chip endpoint (chip 13 0000:02:00.0 +2 in 2s)",
+                        "why": f"corrected-AER rise on {where}",
                         "at": 100.0 + hit_at[0],
                     }
                 else:
@@ -320,6 +385,18 @@ async def test_a_pause_past_the_budget_aborts(check_env):
     m, build, monkeypatch, signals = check_env
     abort_calls, ramp_events = [], []
     check = build(abort_calls, [("hit", AER_RAMP_PAUSE_MAX_SEC + 3)])
+    _wire(monkeypatch, m, check, ramp_events)
+    ok, detail = await m.verify_fabric_health(60)
+    _assert_aborted(ok, detail, signals, ramp_events, m)
+
+
+@pytest.mark.asyncio
+async def test_a_root_port_pause_past_the_budget_aborts(check_env):
+    m, build, monkeypatch, signals = check_env
+    abort_calls, ramp_events = [], []
+    check = build(
+        abort_calls, [("hit", AER_RAMP_PAUSE_MAX_SEC + 3)], where="a chip's root port (0000:00:01.1 +4 in 2s)"
+    )
     _wire(monkeypatch, m, check, ramp_events)
     ok, detail = await m.verify_fabric_health(60)
     _assert_aborted(ok, detail, signals, ramp_events, m)
