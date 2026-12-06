@@ -777,6 +777,9 @@ cooldown (spec 04 I65) holds longer.
   hold on its own. The age counts from the episode's `since` as the FSM writes it
   (`%Y-%m-%dT%H:%M:%SZ`, UTC); a stamp in any other form has no age, and every 77 on it, a hugepage
   one too, then counts as a retry, so the retry bound still ends the hold.
+  A check killed by the AER stop with no chip lost (04 I119) is no 77 to back off from: its re-check
+  is due 30 s after the last tick began, at most `FABRIC_AER_KILL_RETRIES` (2) times per episode; when the
+  second is killed too the hold climbs (`_fabric_77_fallback`) rather than idling on the backoff.
 - **I49 — A fabric-unverified DOWN carried from an earlier boot is re-verified, never held forever.**
   The FSM record carries state, why, since and latches across a reboot, so a startup fabric pass
   that 77s lands its hold on a DOWN episode a previous boot left, which no idle path re-checks.

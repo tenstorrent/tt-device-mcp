@@ -288,6 +288,20 @@ def _normalized_board(raw) -> str:
 # it off its own evidence to keep the off-bus hold dirty rather than hold it as a plain 77.
 FABRIC_KILLED_BY_ISOLATION = "fabric check KILLED by dead-chip isolation"
 SNAPSHOT_KILLED_BY_ISOLATION = "tt-smi snapshot STOPPED by dead-chip isolation"
+# The two reasons the AER stop gives a check it ends (spec 03 I92, telemetry.CheckAerWatch). A killed pass whose
+# reason starts with one was cut short by an AER counter burst on a chip's path; whether a chip was also lost is read
+# from the chip state (spec 04 I119), never from the text.
+AER_BURST_REASON = "AER burst on chip(s)"
+AER_RISE_REASON = "AER rise on the root port of chip(s)"
+
+
+def fabric_killed_by_aer(detail: str) -> bool:
+    """Whether a fabric pass's verdict detail says the AER stop killed it (spec 04 I119)."""
+    text = detail or ""
+    if not text.startswith(FABRIC_KILLED_BY_ISOLATION):
+        return False
+    reason = text.split("): ", 1)[-1]
+    return reason.startswith((AER_BURST_REASON, AER_RISE_REASON))
 
 
 def _check_window_owner() -> str:
@@ -1232,6 +1246,10 @@ class HealthMonitor:
         }
         killed = (detail or "").startswith(FABRIC_KILLED_BY_ISOLATION)
         self._fabric_outcome = (time.monotonic(), "killed" if killed else self._fabric_verdict["result"])
+
+    def fabric_killed_by_aer(self) -> bool:
+        """Whether the last fabric pass ended as a kill by the AER stop: no verdict, a full pass owed (spec 04 I119)."""
+        return fabric_killed_by_aer(self._fabric_verdict.get("detail", ""))
 
     def fabric_outcome_since(self, since: float) -> str:
         """How the last fabric pass that returned at or after ``since`` (monotonic) ended: "pass",

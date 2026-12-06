@@ -2890,6 +2890,7 @@ def _reset_for_testing():
     global _dispatch_reset_spent, _kill_reset_owed, _kill_reset_owed_at, _pre_reset_blocker
     global _kill_reset_plain, _pre_pass_reset_sec
     global _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_77_recheck_monotonic
+    global _fabric_aer_kills
     global device_op_stage_started_at, device_held_since, device_hold_escalated_monotonic, tenant_job_degraded_since
     global device_hold_deadline_bucket
     global device_hold_escalate_bucket, device_hold_offbus_escalated, device_hold_offbus_tenant_wait
@@ -2932,6 +2933,7 @@ def _reset_for_testing():
     _fabric_77_recheck_since = None
     _fabric_77_rechecks = 0
     _fabric_77_recheck_monotonic = 0.0
+    _fabric_aer_kills = 0
     # Hold escalation: the deadline/alert buckets, the latches one escalation sets and what triggered it.
     device_op_stage_started_at = ""
     device_held_since = ""
@@ -5543,7 +5545,7 @@ def _fabric_77_bound_reached() -> bool:
             # The episode's one reset already came back UNKNOWN, or this boot is the host cycle a 77
             # climb fired: more retries measure nothing new; the climb is owed now (spec 04 I79).
             return True
-    if _fabric_77_streak >= FABRIC_77_MAX_RETRIES:
+    if _fabric_77_streak >= FABRIC_77_MAX_RETRIES or _fabric_aer_kills_spent():
         return True
     if opened is None:
         return False
@@ -5559,6 +5561,11 @@ _fabric_77_recheck_since: Optional[str] = None
 _fabric_77_rechecks: int = 0
 _fabric_77_recheck_monotonic: float = 0.0
 FABRIC_77_BACKOFF_SEC = [120, 300, 600, 1200]
+# Spec 04 I119: a check the AER stop killed with no chip lost measured no fault, so its re-check is due at the next relift
+# tick, not on the backoff. At most FABRIC_AER_KILL_RETRIES such immediate re-checks run per hold episode; the kill after
+# them takes the 77 bound's climb (I40) rather than idling toward the hold ceiling.
+FABRIC_AER_KILL_RETRIES = 2
+_fabric_aer_kills: int = 0
 # A 77 whose cause is the 1G hugepage pool not being filled yet (the wrapper's "hugepage pool not
 # ready", or UMD's own "Failed to pin pages for hugepage") re-checks every 30 s instead: boot fills the
 # pool seconds to a minute after the broker starts, and nothing about the device is in doubt meanwhile.
@@ -5573,10 +5580,27 @@ def _last_77_was_hugepages() -> bool:
     )
 
 
+def _fabric_aer_kill_open() -> bool:
+    """Whether the open 77-only hold's last fabric pass was killed by the AER stop with no chip lost (spec 04 I119)."""
+    return health_monitor.fabric_killed_by_aer() and not isolated_chips
+
+
+def _fabric_aer_kills_spent() -> bool:
+    """Whether this episode's immediate AER-kill re-checks are used up (spec 04 I119)."""
+    return _fabric_77_recheck_since == fsm.record.since and _fabric_aer_kills >= FABRIC_AER_KILL_RETRIES
+
+
+def _fabric_aer_kill_retry_open() -> bool:
+    """Whether an immediate re-check is owed: the last pass was an AER kill and this episode's retries remain (I119)."""
+    return _fabric_aer_kill_open() and not _fabric_aer_kills_spent()
+
+
 def _fabric_77_recheck_due() -> bool:
     """Whether the open 77-only hold is due its next fabric re-check (I48): the first step after the
     hold opened, then each further step after the last re-check that 77'd again. A hugepage 77 re-checks
     every FABRIC_77_HUGEPAGES_RECHECK_SEC."""
+    if _fabric_aer_kill_retry_open():
+        return True  # I119: an AER-killed check measured nothing; re-check now, a bounded number of times
     steps = [FABRIC_77_HUGEPAGES_RECHECK_SEC] if _last_77_was_hugepages() else FABRIC_77_BACKOFF_SEC
     if _fabric_77_climb_owed():
         steps = steps[:1]  # the climb is owed: its first step only, never the longer backoff (04 I79)
@@ -5614,10 +5638,13 @@ def _fabric_77_climb_retry_due() -> bool:
 def _note_fabric_77_recheck() -> None:
     """Record an idle re-check that 77'd again on the open hold, so the next one backs off (I48)."""
     global _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_77_recheck_monotonic
+    global _fabric_aer_kills
     if _fabric_77_recheck_since != fsm.record.since:
-        _fabric_77_recheck_since, _fabric_77_rechecks = fsm.record.since, 0
+        _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_aer_kills = fsm.record.since, 0, 0
     _fabric_77_rechecks += 1
     _fabric_77_recheck_monotonic = time.monotonic()
+    if _fabric_aer_kill_open():
+        _fabric_aer_kills += 1
 
 
 def _note_fabric_77_reset_passes(passes: int) -> None:
@@ -5701,7 +5728,7 @@ async def _attempt_idle_relift() -> None:
         return
     global last_relift_monotonic, _startup_fabric_owed_since
     interval = SELFHEAL_RELIFT_INTERVAL_SEC
-    if fabric and _fabric_77_only_hold() and _last_77_was_hugepages():
+    if fabric and _fabric_77_only_hold() and (_last_77_was_hugepages() or _fabric_aer_kill_retry_open()):
         interval = min(interval, FABRIC_77_HUGEPAGES_RECHECK_SEC)
     if last_relift_monotonic and (time.monotonic() - last_relift_monotonic) < interval:
         return

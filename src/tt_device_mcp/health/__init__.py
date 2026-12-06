@@ -44,6 +44,8 @@ from tt_device_mcp.health.evidence import (
     read_health_events,
 )
 from tt_device_mcp.health.monitor import (
+    AER_BURST_REASON,
+    AER_RISE_REASON,
     FABRIC_KILLED_BY_ISOLATION,
     HealthMonitor,
     _normalized_board,
@@ -211,6 +213,8 @@ __all__ = [
     "_ubb_bus_id_tables",
     # construction pieces ServerFsm.boot assembles into the process singletons
     "HealthMonitor",
+    "AER_BURST_REASON",  # spec 04 I119: the reasons the AER stop gives, read back off a killed pass
+    "AER_RISE_REASON",
     "FABRIC_KILLED_BY_ISOLATION",  # spec 03 I82: the gate holds a pass the isolation killed dirty
     "journal_interrupted_fabric_check",
     "note_broker_stopping",

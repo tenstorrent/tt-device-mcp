@@ -2297,7 +2297,11 @@ each rung fires only when the gentler one failed or cannot apply.
     a reset would rescan (I69): classes A, B and C keep their own paths;
   - no BMC guard finding in the episode (I91);
   - the first mesh reset belongs to this episode: launched under its stamp, or ended inside it (a
-    reset from an earlier episode spaces nothing).
+    reset from an earlier episode spaces nothing);
+  - the first reset's full check did not end as a kill by an AER burst that lost no chip (I119): a
+    check cut short by a corrected-error burst on a chip that stayed on the bus measured no settling
+    mesh, so the sweep runs at once. A check that failed, a kill that isolated or lost a chip, and a
+    kill by anything but the AER stop keep the wait.
 
   At the bound (I76) the wait is zero: the bound's ladder runs the sweep at once, so the power-cycle
   request is never later than a ladder at 600 s. A first reset that ended late waits only to the
@@ -2317,7 +2321,7 @@ each rung fires only when the gentler one failed or cannot apply.
   | Dirty boot / startup check (03 I75) | unchanged | unchanged |
 
   New wait: at most `MESH_RESET_MIN_GAP_SEC` (200 s) after the first reset ended, and always over by
-  the 600 s hold bound.
+  the 600 s hold bound; none after an AER-killed check that lost no chip (I119).
 
 - **I94 — A chip the bridge rung brings back counts recovered only with a live ARC heartbeat.** A bridge
   reset can re-create a chip's sysfs node with its ARC dead (no telemetry). Back on the bus is not
@@ -3201,6 +3205,28 @@ each rung fires only when the gentler one failed or cannot apply.
   still stated as "holding the cycle until <time>" with that end, shown on `/health` and asked again at
   it (I10). Cycles in a storm are spaced one interval apart; the full ladder still runs before each (I76)
   and nothing releases but a passing full check with fabric (I32).
+- **I119 — A fabric check killed by an AER burst that lost no chip is re-checked at once, a bounded
+  number of times, then the ladder climbs.** The AER stop (03 I118's watch) kills a broker fabric check
+  when a chip's corrected-error counter bursts, and the check then has no verdict (03 I48's 77 path):
+  fabric unknown, a full pass owed. When every chip is still on the bus, none isolated, none removed and
+  the chip count full, the kill measured no fault and no settling mesh, so waiting on the 77 backoff
+  (120, 300, 600, 1200 s) only idles the hold toward its 10-min bound. Instead:
+  - the next fabric check runs at the next relift tick, without the backoff step, and that tick is
+    due 30 s after the last one started (as for a hugepage 77), not the usual relift interval;
+  - at most `FABRIC_AER_KILL_RETRIES` (2) such immediate re-checks run per hold episode, counted per
+    episode and reset with it; when the second is killed too, the retries end and the hold takes the 77
+    path's climb at once (`_fabric_77_fallback`: the escalation to the present-mesh reset, then the
+    sweep and the power cycle as I76 and I87 state), never the idle;
+  - a kill with a chip isolated, off the bus or newly lost is not this case: it keeps the backoff and
+    the dead-chip containment path (I111);
+  - the first reset's spacing before the sweep is skipped on the same condition (I93).
+  Kept, unchanged: the AER kill itself and the containment of a chip that drops (a kill is never
+  suppressed to save time); the hold lifts only on a full check with every expected fabric link that has
+  just passed (I32), so a killed check, a 77 or fewer links than the cabling expects keeps it; the full
+  ladder at the 10-min bound and the full ladder with the last-chance sweep before every power cycle
+  (I76, I89); whole-tray and all-chips-off drops keep their direct power cycle. No env var, config key
+  or CLI option sets the retry count or turns the exemption off. Cost: a hold whose checks are killed
+  by the AER burst climbs after about two extra checks (about 65-80 s each) instead of idling to 10 min.
 
 ## Interfaces
 
@@ -3809,6 +3835,10 @@ sees a silent fabric pass.
 | I93 a failed first reset: the sweep's mesh reset waits out the gap (the hold stands), its full check runs; a fail asks for the power cycle, a pass lifts the hold; a first reset ending late waits only to the bound | `tests/test_mesh_reset_repeat.py::test_a_failed_first_reset_spaces_the_sweeps_mesh_reset_then_asks_for_the_power_cycle`, `tests/test_mesh_reset_repeat.py::test_a_spaced_sweep_whose_full_check_passes_lifts_the_hold`, `tests/test_mesh_reset_repeat.py::test_a_first_reset_ending_late_waits_only_to_the_bound`, `tests/test_dispatch_failure_reset.py::test_a_failed_post_reset_check_stays_held_and_climbs`, `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_stays_held_and_climbs` |
 | I93 no wait on a fabric link-short hold (I83), a chip off the bus, a BMC guard finding, a first reset from another episode or a spent sweep | `tests/test_mesh_reset_repeat.py::test_the_sweep_waits_only_on_a_present_mesh_after_this_episodes_reset`, `tests/test_fabric_links_missing.py::test_a_lost_link_that_a_reset_does_not_heal_stays_held`, `tests/test_fabric_links_missing.py::test_a_latched_hold_resets_and_a_post_reset_mismatch_fails_and_climbs` |
 | I93 at the 600 s bound the ladder runs at once, never waits for the gap, and a failing check asks for the power cycle | `tests/test_mesh_reset_repeat.py::test_the_bound_runs_the_ladder_and_asks_for_the_power_cycle_at_600s` |
+| I93 a first reset whose check was killed by an AER burst that lost no chip skips the gap; a failed check, a chip lost or isolated under the check, a non-AER kill and a check that ended without a kill keep it | `tests/test_aer_kill_recovery.py::test_the_sweep_skips_the_gap_after_an_aer_killed_check_that_lost_no_chip`, `tests/test_aer_kill_recovery.py::test_the_gap_stays_for_every_other_first_reset_outcome`, `tests/test_aer_kill_recovery.py::test_the_verify_notes_an_aer_kill_only_when_no_chip_was_lost` |
+| I119 an AER-killed check with no chip lost is re-checked at the next relift tick with no backoff, at most twice per episode, then the hold climbs instead of idling toward the bound | `tests/test_aer_kill_recovery.py::test_an_aer_killed_check_is_rechecked_at_once`, `tests/test_aer_kill_recovery.py::test_the_relift_tick_for_an_aer_kill_is_the_short_one`, `tests/test_aer_kill_recovery.py::test_the_immediate_retries_are_bounded_then_the_hold_climbs`, `tests/test_aer_kill_recovery.py::test_a_killed_check_with_a_lost_chip_keeps_the_backoff` |
+| I119 the AER reason texts the stop writes are the ones the monitor reads, and the retry count resets with the episode | `tests/test_aer_kill_recovery.py::test_the_telemetry_reasons_match_the_monitors_aer_markers`, `tests/test_aer_kill_recovery.py::test_only_an_aer_kill_reads_as_one`, `tests/test_aer_kill_recovery.py::test_the_retry_count_resets_with_the_episode` |
+| I119 a hold released after AER-killed checks still needs a later full fabric pass | `tests/test_aer_kill_recovery.py::test_a_release_after_aer_kills_still_needs_a_full_fabric_pass` |
 | I94 a chip the bridge rung re-creates with no live ARC heartbeat (missing, ENODATA, all-ones) stays isolated, its rung counts failed; a live heartbeat within the bounded wait recovers it; the hold reaches the off-bus one-shot in one sampler tick and lifts only through the full post-reset check, fabric included | `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_on_the_bus_with_a_dead_arc_stays_isolated`, `tests/test_bridge_reset_arc_dead.py::test_an_all_ones_heartbeat_is_not_a_live_arc`, `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_with_a_live_heartbeat_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_that_comes_up_within_the_wait_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_dead_reenumeration_reaches_the_one_shot_on_its_short_clock`, `tests/test_bridge_reset_arc_dead.py::test_the_arc_wait_is_bounded`, `tests/test_bridge_reset_arc_dead.py::test_a_pci_wedged_pass_reads_no_heartbeat` |
 | I95 no source string names the global rescan file; the scoped rescan writes only the Tenstorrent root port's bus, also for an off-bus chip's remembered port and at startup with the tray already off | `tests/test_scoped_pci_rescan.py::test_no_source_string_names_the_global_rescan_file`, `::test_the_scoped_rescan_writes_only_the_tenstorrent_root_ports_bus`, `::test_an_off_bus_chips_remembered_root_port_is_still_rescanned`, `::test_at_startup_with_the_tray_already_off_the_bus_the_recorded_port_is_rescanned` |
 | I95 every rescan rung (reset path, bridge batch, bare rescan of dead chips, tray-down and below-floor), the bridge reset and the health probe write only the Tenstorrent root port; with none, each fails, writes nothing and does not latch | `tests/test_scoped_pci_rescan.py::test_every_rescan_rung_reaches_only_the_tenstorrent_root_port`, `::test_with_no_tenstorrent_root_port_every_rescan_rung_fails_without_a_global_write`, `::test_the_bridge_reset_rescans_only_the_tenstorrent_root_port`, `::test_a_bridge_reset_with_no_tenstorrent_root_port_fails_without_a_global_write`, `::test_the_health_probe_rescans_only_the_tenstorrent_root_port`, `::test_the_health_probe_with_no_tenstorrent_root_port_writes_nothing` |

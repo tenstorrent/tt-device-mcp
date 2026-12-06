@@ -677,8 +677,12 @@ class RecoveryMechanism:
         # The episode whose unforced escalation already climbed past its spent mesh reset (I87).
         self.spent_climb_since: Optional[str] = None
         # The last Galaxy mesh reset this process launched: {"episode", "started", "ended"} (monotonic
-        # seconds). The last-chance sweep spaces the episode's second from it (spec 04 I93); None until one ran.
+        # seconds), plus ``aer_killed``: its post-reset check was killed by an AER burst that lost no chip, so the
+        # sweep does not space from it (spec 04 I119). The last-chance sweep spaces the episode's second from it
+        # (spec 04 I93); None until one ran.
         self.last_mesh_reset_run: Optional[dict] = None
+        # Whether the last post-reset verify ended as a fabric check the AER stop killed with no chip lost (I119).
+        self.verify_aer_killed: bool = False
         # The ``last_reset_monotonic`` of the last reset whose own post-reset check read every expected
         # chip present (enum+ARC passed); None until one did. A chip off the bus after that check dropped
         # later (under the fabric check): a new drop, not a regression of that reset (spec 04 I31).

@@ -2324,7 +2324,8 @@ class GalaxyRecovery(Recovery):
         one chip; the hold clock known; this hold phase's sweep not spent; not a fabric link-short hold
         (I79/I83: those go to the power cycle at once); every expected chip on the bus, none isolated or
         removed (classes A, B and C keep their own paths); no BMC guard finding (I91); and the first
-        mesh reset ran in this episode. The wait holds the device (the hold stands, no job runs); the
+        mesh reset ran in this episode and its check did not end as an AER-killed pass that lost no chip
+        (I119). The wait holds the device (the hold stands, no job runs); the
         sweep's own guards (tenant, a reset cycling in its scope, the I87 phase) are read after it."""
         argv = self.reset_argv(list(range(expected)))
         if expected <= 1 or "-glx_reset" not in argv or not ipmi_guard.is_mesh_reset(argv):
@@ -2342,6 +2343,10 @@ class GalaxyRecovery(Recovery):
         now = time.monotonic()
         # The first reset belongs to this episode: launched under its stamp, or ended inside it.
         if run["episode"] != hold_since and run["ended"] < now - age:
+            return False
+        if run.get("aer_killed"):
+            # Spec 04 I119: that reset's check was cut short by an AER burst with no chip lost. It measured no
+            # settling mesh, so there is no failed attempt to space from; the sweep and its full check run now.
             return False
         wait = mesh_repeat.gap_wait(
             since_first_end_sec=now - run["ended"], hold_age_sec=age, bound_sec=_stuck_hold_ceiling_sec()

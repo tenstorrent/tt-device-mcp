@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable, Optional
 from tt_device_mcp import constants, metrics
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
-from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION
+from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION, fabric_killed_by_aer
 from tt_device_mcp.health.monitors import fabric, pci
 from tt_device_mcp.health.monitors.heartbeat import (
     arc_live_chips,
@@ -965,7 +965,11 @@ class Recovery(ABC):
         that on the mechanism: a chip off the bus later dropped after this reset's own check, a new drop
         and not a regression of it (spec 04 I31). A pass whose fabric reached no verdict because a chip
         was lost under it (dead-chip isolation killed the check, spec 03 I82, or isolated a chip during
-        it) is a failed verify, never a 77 the eth-training wait could settle (spec 04 I84): returns False."""
+        it) is a failed verify, never a 77 the eth-training wait could settle (spec 04 I84): returns False. A pass
+        the AER stop killed with no chip lost is that same failed verify; it is also noted on the mechanism
+        (``verify_aer_killed``), so the sweep need not space itself from a reset that measured no settling mesh (I119).
+        """
+        self.mechanism.verify_aer_killed = False
         if not healthy:
             return healthy
         self.mechanism.verified_present_reset_at = self.mechanism.last_reset_monotonic
@@ -973,6 +977,11 @@ class Recovery(ABC):
             return healthy
         detail = str(evidence["fabric"].get("detail") or "")
         lost = sorted(set(map(str, self.deps.isolated_chips())) - isolated_before, key=int)
+        if fabric_killed_by_aer(detail) and not lost:
+            self.mechanism.verify_aer_killed = True
+            log("post-reset fabric check killed by an AER burst, no chip lost, no verdict — the verify failed")
+            health_event("post_reset_verify_aer_killed", reason=detail[:200])
+            return False
         if detail.startswith(FABRIC_KILLED_BY_ISOLATION):
             why = "dead-chip isolation killed the fabric check"
         elif lost:
@@ -1062,6 +1071,7 @@ class Recovery(ABC):
         the device verified healthy, None when the reset ran, enum+ARC verify and only the fabric stayed unverifiable (a
         persistent 77: held fabric-unverified, the caller must not climb on it), False otherwise."""
         started = time.monotonic()
+        self.mechanism.verify_aer_killed = False
         try:
             return await self._reset_and_verify_device_once(indices, log)
         finally:
@@ -1074,6 +1084,8 @@ class Recovery(ABC):
                     "started": started,
                     # The reset command's end, not its check's: the sweep's gap counts from here.
                     "ended": max(started, self.mechanism.last_reset_ended_monotonic),
+                    # Its check was killed by an AER burst that lost no chip: the sweep need not space (I119).
+                    "aer_killed": self.mechanism.verify_aer_killed,
                 }
 
     async def _arc_not_ready_retry_due(self, argv: list, expected: int, log) -> bool:

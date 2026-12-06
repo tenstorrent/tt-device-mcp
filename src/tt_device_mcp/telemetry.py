@@ -26,7 +26,9 @@ from typing import TYPE_CHECKING, Optional
 
 from tt_device_mcp import metrics
 from tt_device_mcp.health import (
+    AER_BURST_REASON,
     AER_KIND_LABELS,
+    AER_RISE_REASON,
     ALL_ONES,
     PCI_WRITER,
     SAMPLE_INTERVAL_SEC,
@@ -1885,8 +1887,8 @@ class CheckAerWatch:
         chip_state.note_evidence(chips, "aer_burst", time.time() - (now - first))
         rose = ", ".join(f"{b} +{n}" for b, n in hits.items())
         if not any(n >= AER_STOP_COUNT for n in hits.values()):
-            return f"AER rise on the root port of chip(s) {', '.join(chips)} ({rose}) during the broker's check"
-        return f"AER burst on chip(s) {', '.join(chips)} ({rose} in {AER_STOP_WINDOW_SEC:g}s)"
+            return f"{AER_RISE_REASON} {', '.join(chips)} ({rose}) during the broker's check"
+        return f"{AER_BURST_REASON} {', '.join(chips)} ({rose} in {AER_STOP_WINDOW_SEC:g}s)"
 
     def _vanished(self, nodes: set) -> list:
         """Chip nodes gone since the last read that the broker did not take out itself."""
