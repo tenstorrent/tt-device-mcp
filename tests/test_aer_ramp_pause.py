@@ -7,9 +7,9 @@ A corrected-only rise on a chip's own endpoint below I92's stop count, or a burs
 rows on its root port, while the broker's own check runs, does not stop the run: the watch latches a
 pause, and the check's abort closure SIGSTOPs the traffic child until the path is quiet, resumes it,
 and on a repeat or a budget overrun kills the group and fails the check, so the hold stays. Every
-counted root-port rise keeps I92's stop. No device is
-touched and no process is spawned: the watch is driven by folded reads, the check body by a stubbed
-fabric runner that invokes the abort closure it was handed.
+counted root-port rise keeps I92's stop. No device is touched and no process is spawned: the watch
+is driven by folded reads, the check body by a stubbed fabric runner that invokes the abort closure
+it was handed.
 """
 
 import asyncio
@@ -272,7 +272,7 @@ def check_env(monkeypatch, health_deps):
 
     monkeypatch.setattr(mon.os, "killpg", killpg)
 
-    def build(abort_calls, plan, proc_returncode=None, where="a chip endpoint (chip 13 0000:02:00.0 +2 in 2s)"):
+    def build(abort_calls, plan, proc_returncode=None):
         """A fabric.check stub that calls abort() per the plan: (kind, seconds) tuples where
         kind is 'hit' (the latch holds a burst) or 'quiet' (latch empty); each plan second is
         two abort polls on the fake clock, as run_probe would poll them. ``proc_returncode``
@@ -288,7 +288,7 @@ def check_env(monkeypatch, health_deps):
                     hit_at[0] += 1.0  # a fresh burst latches a fresh "at": the watch clears
                     # the latch when the rise leaves its window, so a re-latch always moves it.
                     latch["value"] = {
-                        "why": f"corrected-AER rise on {where}",
+                        "why": "corrected-AER rise on a chip endpoint (chip 13 0000:02:00.0 +2 in 2s)",
                         "at": 100.0 + hit_at[0],
                     }
                 else:
@@ -359,7 +359,7 @@ async def test_a_pause_resumes_after_quiet(check_env):
 def _assert_aborted(ok, detail, signals, events, m):
     """An aborted ramp is a FAIL with its own cause, and its group is killed, not left stopped."""
     assert ok is False, "an aborted run is a failure, never a pass or a no-verdict"
-    assert "FAILED" in detail and "aborted on corrected-AER burst" in detail, detail
+    assert "FAILED" in detail and "aborted by the traffic ramp guard" in detail, detail
     assert m.last_fabric_ok is False, "no pass is recorded"
     assert (4242, signal.SIGKILL) in signals, signals
     last_stop = max(i for i, s in enumerate(signals) if s[1] == signal.SIGSTOP)
@@ -385,18 +385,6 @@ async def test_a_pause_past_the_budget_aborts(check_env):
     m, build, monkeypatch, signals = check_env
     abort_calls, ramp_events = [], []
     check = build(abort_calls, [("hit", AER_RAMP_PAUSE_MAX_SEC + 3)])
-    _wire(monkeypatch, m, check, ramp_events)
-    ok, detail = await m.verify_fabric_health(60)
-    _assert_aborted(ok, detail, signals, ramp_events, m)
-
-
-@pytest.mark.asyncio
-async def test_a_root_port_pause_past_the_budget_aborts(check_env):
-    m, build, monkeypatch, signals = check_env
-    abort_calls, ramp_events = [], []
-    check = build(
-        abort_calls, [("hit", AER_RAMP_PAUSE_MAX_SEC + 3)], where="a chip's root port (0000:00:01.1 +4 in 2s)"
-    )
     _wire(monkeypatch, m, check, ramp_events)
     ok, detail = await m.verify_fabric_health(60)
     _assert_aborted(ok, detail, signals, ramp_events, m)

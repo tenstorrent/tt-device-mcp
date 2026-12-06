@@ -1750,8 +1750,9 @@ class CheckAerWatch:
         self.pending_stop: Optional[dict] = None
         # Spec 03 I118: the fabric check's ramp-guard latch, set on a chip endpoint's corrected-AER rise
         # at the AER_RAMP_PAUSE_COUNT threshold (below the I92 stop) or a root port's link-noise rise at
-        # AER_RAMP_PAUSE_ROOT_NOISE_COUNT while the check runs. The check's abort closure polls it: the first hit SIGSTOPs the traffic
-        # child, a burst past the budget or while already paused aborts the run. {"why": str, "at": clock}
+        # AER_RAMP_PAUSE_ROOT_NOISE_COUNT while the check runs. The check's abort closure polls it: the
+        # first hit SIGSTOPs the traffic child, a burst past the budget or while already paused aborts
+        # the run. {"why": str, "at": clock}
         self.ramp_pause: Optional[dict] = None
         # The confirm reads, one each per trigger chip (I96); replaced in tests.
         from tt_device_mcp.health import config_vendor_id, link_active

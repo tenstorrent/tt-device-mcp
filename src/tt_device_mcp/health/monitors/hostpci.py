@@ -408,10 +408,10 @@ def _judge_link(dev: Path, port: Optional[Path], rec: dict, banked: dict, links:
     port_target = _port_target_link_speed(port) if port is not None else None
     if port_target is not None:
         rec["link_speed_port_target"] = port_target
+    width_cap = _cap(_link_width(rec.get("link_width_max")), _link_width(port_width))
     speed_target = _link_speed(port_target)
     if speed_target is not None and speed_target < MIN_HONOURED_PORT_TARGET_GTS:
         speed_target = None  # below the floor: recorded above, but no deliberate cap
-    width_cap = _cap(_link_width(rec.get("link_width_max")), _link_width(port_width))
     speed_cap = _cap(_link_speed(rec.get("link_speed_max")), _link_speed(port_speed), speed_target)
     judge_speed = _read(dev / "device") in SPEED_JUDGED_DEVICE_IDS
     if width_cap is not None:

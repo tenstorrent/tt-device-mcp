@@ -10,6 +10,7 @@ reset step. Everything here runs on a fake sysfs tree and an injected clock; no 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -144,6 +145,31 @@ def test_link_signals_counts_routine_link_noise_apart_from_the_counted_aer(tmp_p
     sig = pci.link_signals()
     assert sig["aer_noise"] == {"0000:00:01.1": 10}, "an unreadable endpoint file has no entry"
     assert sig["aer"]["0000:00:01.1"] == 7, "the counted signal keeps only the Advisory Non-Fatal row"
+
+
+def test_link_signals_reads_each_correctable_file_once_per_poll(tmp_path, monkeypatch):
+    """The counted AER kinds and the link-noise count come from one read of ``aer_dev_correctable`` per function."""
+    root = tmp_path / "pci" / "0000:00:01.1"
+    ep = root / "0000:02:00.0"
+    ep.mkdir(parents=True)
+    for d in (root, ep):
+        (d / "aer_dev_correctable").write_text("RxErr 1\nNonFatalErr 2\nTOTAL_ERR_COR 3\n")
+    c = pci.SYSFS_CLASS_DIR / "tenstorrent!0"
+    c.mkdir()
+    (c / "device").symlink_to(ep)
+    reads: list = []
+    real = Path.read_text
+
+    def counting(self, *a, **k):
+        if self.name == "aer_dev_correctable":
+            reads.append(self.parent.name)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    sig = pci.link_signals()
+    assert sorted(reads) == ["0000:00:01.1", "0000:02:00.0"], reads
+    assert sig["aer_noise"] == {"0000:00:01.1": 1, "0000:02:00.0": 1}
+    assert sig["aer"] == {"0000:00:01.1": 2, "0000:02:00.0": 2}
 
 
 @pytest.mark.parametrize(

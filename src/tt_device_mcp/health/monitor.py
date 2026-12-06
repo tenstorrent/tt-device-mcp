@@ -1345,11 +1345,11 @@ class HealthMonitor:
         wedged = {"why": ""}
         # Spec 03 I118: the traffic ramp guard. The watch thread (telemetry.CheckAerWatch)
         # latches ramp_pause on a chip endpoint's corrected-AER rise or a root port's link-noise
-        # rise, below the I92 stop threshold, while this check runs. The abort closure below polls that
-        # latch: the first hit SIGSTOPs the
-        # traffic child (the pause), AER_RAMP_PAUSE_QUIET_SEC after the last rise resumes it, a new
-        # burst while paused or a pause past AER_RAMP_PAUSE_MAX_SEC kills the traffic group and
-        # FAILS the check (never a pass, the hold stays and bounded recovery owns the device).
+        # rise, below the I92 stop threshold, while this check runs. The abort closure below polls
+        # that latch: the first hit SIGSTOPs the traffic child (the pause), AER_RAMP_PAUSE_QUIET_SEC
+        # after the last rise resumes it, a new burst while paused or a pause past
+        # AER_RAMP_PAUSE_MAX_SEC kills the traffic group and FAILS the check (never a pass, the hold
+        # stays and bounded recovery owns the device).
         ramp = {"paused": False, "at": 0.0, "why": "", "paused_at": 0.0, "last_hit": 0.0, "abort": ""}
         # telemetry.py imports this package, so it is loaded where it is used.
         from tt_device_mcp import telemetry
@@ -1632,7 +1632,7 @@ class HealthMonitor:
         self.last_fabric_ok = False
         self.last_fabric_skipped = False
         health_event("fabric_check_aborted", cause="aer_ramp_abort", reason=why[:400])
-        detail = f"fabric check FAILED ({dt:.0f}s): aborted on corrected-AER burst: {why[:400]}"
+        detail = f"fabric check FAILED ({dt:.0f}s): aborted by the traffic ramp guard: {why[:400]}"
         log = self._logger()
         if log:
             log.error(f"FABRIC-CHECK {detail}")

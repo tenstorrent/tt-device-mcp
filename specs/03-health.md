@@ -96,19 +96,21 @@ cooldown (spec 04 I65) holds longer.
   and of its upstream port (the node `..` resolves to). The endpoint's cap alone is wrong: on a
   Galaxy most chips are x8 endpoints behind x1 root ports and train x1 by design. The expected
   speed is also no higher than the speed the upstream port is set to train to: its Link Control 2
-  Target Link Speed (`hostpci._port_target_link_speed`), which a host that caps a port to a slower
-  generation lowers while `max_link_speed` keeps reading the port's capability. Only a target at or
-  above 16 GT/s (`MIN_HONOURED_PORT_TARGET_GTS`, the Gen4 cap) counts as a cap: a lower one is what
-  the kernel's failed-link-retrain quirk leaves at 2.5 GT/s, so it is recorded in the evidence
-  (`link_speed_port_target`) but leaves the other caps, and a link trained there still fails. That field is read
-  from the port's own config space, never the chip's (I101: the port answers it itself, so the quiet
-  window does not gate it); a reserved value, a capability without Link Control 2, a port that reads
-  all-ones or an unreadable file is no evidence and leaves the other caps. It is part of a mark's
-  link, so a changed cap replaces the mark. A link below its capped speed still fails: Gen3 under a
-  Gen4 cap is degraded, and a Gen4 link under an uncapped port is too. A link narrower
-  or slower than expected is UNHEALTHY, and so is one below the best that same link showed on an
-  earlier passing check, banked per BDF in `pcie_link_baseline.json` (a high-water mark, like
-  the chip baseline). A mark belongs to the link it was taken on (upstream port, both caps and the port's target speed):
+  Target Link Speed (`hostpci._port_target_link_speed`), which a host that caps a port to a
+  slower generation lowers while `max_link_speed` keeps reading the port's capability. Only a
+  target at or above 16 GT/s (`MIN_HONOURED_PORT_TARGET_GTS`, the Gen4 cap) counts as a cap: a
+  lower one is what the kernel's failed-link-retrain quirk leaves at 2.5 GT/s, so it is recorded
+  in the evidence (`link_speed_port_target`) but leaves the other caps, and a link trained there
+  still fails. That field is read from the port's own config space, never the chip's (I101: the
+  port answers it itself, so the quiet window does not gate it); a reserved value, a capability
+  without Link Control 2, a port that reads all-ones or an unreadable file is no evidence and
+  leaves the other caps. It is part of a mark's link, so a changed cap replaces the mark. A link
+  below its capped speed still fails: Gen3 under a Gen4 cap is degraded, and a Gen4 link under an
+  uncapped port is too. With the 16 GT/s floor, a deliberate Gen3 (8 GT/s) cap would be judged a
+  degraded link and held; no box uses one today. A link narrower or slower than expected is
+  UNHEALTHY, and so is one below the best that same link showed on an earlier passing check,
+  banked per BDF in `pcie_link_baseline.json` (a high-water mark, like the chip baseline). A mark
+  belongs to the link it was taken on (upstream port, both caps and the port's target speed):
   when those differ it is replaced, not judged, so re-enumerated chips never inherit another
   link's mark. A failing check banks nothing; an unreadable bank is an empty one (the caps still
   judge) and is rewritten by the next pass. Speed is judged only for device ids in
@@ -117,8 +119,9 @@ cooldown (spec 04 I65) holds longer.
   links read their capped speed on every recorded pass, idle or not; any other device is judged
   on width only and its speed kept as evidence. A link that reads down is reported down, not
   degraded. A degraded link takes the usual host-pci path: held, never released while it fails,
-  and the bounded recovery of 04 (ladder, then power cycle) retrains it. The extra reads are
-  two sysfs files and one 256-byte config read per upstream port, and one small file: about 2 ms per pass on 32 chips.
+  and the bounded recovery of 04 (ladder, then power cycle) retrains it. The extra reads are two
+  sysfs files and one 256-byte config read per upstream port, and one small file: about 2 ms per
+  pass on 32 chips.
 
   The BAR rule is `flags != 0 && start == 0`. `flags` non-zero is what says the BAR exists — an
   unimplemented BAR reads all zeros across start, end and flags, and a 64-bit BAR leaves its

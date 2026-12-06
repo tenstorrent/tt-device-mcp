@@ -318,13 +318,21 @@ AER_KIND_LABELS = {
 }
 
 
-def _uncorrectable_aer(dev: Path) -> Optional[int]:
-    """The total of :func:`_aer_kinds`, or None when no counter could be read."""
-    kinds = _aer_kinds(dev)
-    return None if kinds is None else sum(kinds.values())
+def _correctable_rows(dev: Path) -> Optional[dict]:
+    """One read of a PCI function's ``aer_dev_correctable``, as ``{row name: count}``; None when it cannot be read."""
+    try:
+        text = (dev / "aer_dev_correctable").read_text()
+    except OSError:
+        return None
+    rows: dict = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            rows[parts[0]] = rows.get(parts[0], 0) + int(parts[1])
+    return rows
 
 
-def _aer_kinds(dev: Path) -> Optional[dict]:
+def _aer_kinds(dev: Path, correctable: Optional[dict]) -> Optional[dict]:
     """Uncorrectable (non-fatal + fatal) AER errors the kernel has counted on one PCI function: its own
     ``aer_dev_nonfatal``/``aer_dev_fatal`` and, on a root port, the ``aer_rootport_total_err_*`` messages it received
     from below, plus the one correctable row that is not link noise (``NonFatalErr`` in ``aer_dev_correctable``: an
@@ -335,17 +343,13 @@ def _aer_kinds(dev: Path) -> Optional[dict]:
     firmware-first, so this row is the earliest kernel signal of it.
 
     Counted per class, ``{"advisory_nonfatal": n, "nonfatal": n, "fatal": n}`` (the keys of AER_KIND_LABELS), so a
-    reason names the class that rose: an Advisory Non-Fatal record is a correctable one, not an uncorrectable one."""
+    reason names the class that rose: an Advisory Non-Fatal record is a correctable one, not an uncorrectable one.
+    ``correctable`` is the function's :func:`_correctable_rows`."""
     kinds = dict.fromkeys(AER_KIND_LABELS, 0)
     seen = False
-    try:
-        for line in (dev / "aer_dev_correctable").read_text().splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "NonFatalErr" and parts[1].isdigit():
-                kinds["advisory_nonfatal"] += int(parts[1])
-                seen = True
-    except OSError:
-        pass
+    if correctable and "NonFatalErr" in correctable:
+        kinds["advisory_nonfatal"] += correctable["NonFatalErr"]
+        seen = True
     for kind in ("nonfatal", "fatal"):
         p = dev / f"aer_dev_{kind}"
         if p.exists():
@@ -364,20 +368,14 @@ def _aer_kinds(dev: Path) -> Optional[dict]:
 _LINK_NOISE_ROWS = frozenset({"RxErr", "BadTLP", "BadDLLP", "Rollover", "Timeout"})
 
 
-def _aer_link_noise(dev: Path) -> Optional[int]:
-    """The routine corrected link-noise records one PCI function counted: the ``aer_dev_correctable`` rows named in
-    ``_LINK_NOISE_ROWS``, never ``NonFatalErr`` (counted by :func:`_aer_kinds`) or the kernel's total. None when the
-    file cannot be read. Kept apart from ``aer``: these rows are routine on a
-    healthy link, so only the fabric check's ramp pause reads them (spec 03 I118), never the stop triggers."""
-    total = 0
-    try:
-        for line in (dev / "aer_dev_correctable").read_text().splitlines():
-            row = line.split()
-            if len(row) == 2 and row[1].isdigit() and row[0] in _LINK_NOISE_ROWS:
-                total += int(row[1])
-    except OSError:
+def _aer_link_noise(correctable: Optional[dict]) -> Optional[int]:
+    """The routine corrected link-noise records one PCI function counted: the rows of its :func:`_correctable_rows`
+    named in ``_LINK_NOISE_ROWS``, never ``NonFatalErr`` (counted by :func:`_aer_kinds`) or the kernel's total. None
+    when the file could not be read. Kept apart from ``aer``: these rows are routine on a healthy link, so only the
+    fabric check's ramp pause reads them (spec 03 I118), never the stop triggers."""
+    if correctable is None:
         return None
-    return total
+    return sum(n for row, n in correctable.items() if row in _LINK_NOISE_ROWS)
 
 
 def link_signals() -> dict:
@@ -414,11 +412,12 @@ def link_signals() -> dict:
         while _BDF.match(dev.name):
             path.append(dev.name)
             if dev.name not in aer:
-                kinds = _aer_kinds(dev)
+                rows = _correctable_rows(dev)
+                kinds = _aer_kinds(dev, rows)
                 aer[dev.name] = None if kinds is None else sum(kinds.values())
                 if kinds is not None:
                     kind[dev.name] = kinds
-                n = _aer_link_noise(dev)
+                n = _aer_link_noise(rows)
                 if n is not None:
                     noise[dev.name] = n
             dev = dev.parent
