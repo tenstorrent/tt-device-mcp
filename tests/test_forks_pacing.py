@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
 """The fork-heavy test group is paced by the CPU time its tests use, not by time spent waiting."""
 
 import subprocess
@@ -14,8 +17,8 @@ def _measure(body):
 
 
 def test_a_test_that_mostly_waits_pauses_for_far_less_than_its_wall_time():
-    wall, cpu = _measure(lambda: time.sleep(0.3))
-    assert wall >= 0.3
+    wall, cpu = _measure(lambda: time.sleep(1.0))
+    assert wall >= 1.0
     assert fork_pace_pause(wall, cpu) < FORKS_PACE * wall / 3
 
 

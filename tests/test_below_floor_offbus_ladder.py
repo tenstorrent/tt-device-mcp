@@ -396,6 +396,7 @@ def _real_bridge_rung(monkeypatch, tmp_path):
     monkeypatch.setattr(recovery_pkg, "BRIDGE_RESET_SETTLE_SEC", 0)
     # The fake PCI tree has no link to retrain and gains no endpoint while the rung polls for one.
     monkeypatch.setattr(recovery_pkg, "SBR_RETRAIN_SETTLE_SEC", 0)
+    monkeypatch.setattr(bridge, "SBR_RETRAIN_SETTLE_SEC", 0)
     monkeypatch.setattr(recovery_pkg, "SBR_ENUM_POLL_SEC", 0)
     monkeypatch.setattr(srv, "_set_device_op_detail", lambda d: None)
     return spy

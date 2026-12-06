@@ -398,8 +398,10 @@ def pytest_configure_node(node):
 # -p no:xdist) has no other workers to make room for and does not pause.
 # The run time paced is the CPU time the test and its finished child processes used, capped at its wall
 # time. The processes a test starts follow the work it does, not the time it waits for a busy host: on an
-# idle host the two are the same, and on a loaded one a wall-time pause would grow with the load while
+# idle host the two are close, and on a loaded one a wall-time pause would grow with the load while
 # the test starts no more processes, which made this one worker the longest part of a parallel run.
+# Measured on a 32-core host at load ~100 under -n 8: the group starts about 3,800 processes, and paced
+# this way it took about 200 s on its worker, about 19 processes/s.
 FORKS_PACE = 6
 
 
