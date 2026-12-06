@@ -100,6 +100,7 @@ def _run_wrapper(tmp_path, validator_output: str, rc: int, **extra_env):
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),
         "TTDEV_DISPATCH_BIN": str(tmp_path / "absent"),
+        "TTDEV_MESH_DISPATCH_BIN": str(tmp_path / "absent"),
         "TTDEV_PCI_DEVICES_DIR": str(tmp_path / "no-pci"),
         **extra_env,
     }
@@ -154,9 +155,11 @@ def test_a_light_wrapper_run_still_reaches_the_dispatch_probe(tmp_path):
     """Spec 03 I115: light mode drops only the all-link traffic pass; the dispatch probe still
     runs — a wrapper that exits 0 before the probe would weaken the post-job check."""
     fake_dispatch = tmp_path / "dispatch"
-    fake_dispatch.write_text("#!/bin/sh\necho dispatch-probe-ran >&2\nexit 0\n")
+    fake_dispatch.write_text(
+        "#!/bin/sh\necho dispatch-probe-ran >&2\necho '[       OK ] MeshWorkloadTestSuite.MeshWorkloadCBUpdate (1 ms)'\nexit 0\n"
+    )
     fake_dispatch.chmod(0o755)
-    r = _run_wrapper(tmp_path, "ran\n", 0, TT_DEVICE_MCP_FABRIC_LIGHT="1", TTDEV_DISPATCH_BIN=str(fake_dispatch))
+    r = _run_wrapper(tmp_path, "ran\n", 0, TT_DEVICE_MCP_FABRIC_LIGHT="1", TTDEV_MESH_DISPATCH_BIN=str(fake_dispatch))
     assert r.returncode == 0, r.stderr
     assert "dispatch OK: every chip ran a program" in r.stderr
 
@@ -295,6 +298,7 @@ def _run_wrapper_topology(tmp_path, rerun_output: str, rerun_rc: int, **extra_en
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),
         "TTDEV_FABRIC_DESCRIPTOR": str(desc),
         "TTDEV_DISPATCH_BIN": str(tmp_path / "absent"),
+        "TTDEV_MESH_DISPATCH_BIN": str(tmp_path / "absent"),
         "TTDEV_PCI_DEVICES_DIR": str(tmp_path / "no-pci"),
         **extra_env,
     }

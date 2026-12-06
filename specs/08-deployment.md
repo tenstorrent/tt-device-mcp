@@ -106,7 +106,7 @@ job log, so every "installed" claim below is verified, not assumed.
   them to read: health gating is on by default and the rungs are measured at boot (spec 04 I17).
 - **I14 — The fabric validator is pinned and flips atomically.** Every host builds
   `fabric-validator.pin`'s exact tt-metal SHA into a SHA-keyed prefix; `current` is flipped via
-  `ln -sfn` + `mv -Tf` only once all three pinned binaries exist, so a health check can never
+  `ln -sfn` + `mv -Tf` only once every pinned binary exists, so a health check can never
   observe a half-built prefix. The build runs only out of band (systemd oneshot,
   retried hourly by its timer) — never inside the health gate or the updater — and it never
   competes with a box that serves: idle scheduling class on CPU and disk (`CPUSchedulingPolicy=idle`,
@@ -360,8 +360,9 @@ job log, so every "installed" claim below is verified, not assumed.
   escalation waits on it.
 
 - **I25 — A fresh install builds the pinned validator before the broker's first start.**
-  `install-tt-device-broker.sh` checks that `validator/current` holds all three pinned binaries
-  (and the cabling descriptor, when one is configured) after apply-host-config. If not, it runs
+  `install-tt-device-broker.sh` checks that `validator/current` holds every pinned binary
+  (and the cabling descriptor, when one is configured) after apply-host-config. If there is no
+  `current` yet and it is not complete, it runs
   `systemctl start tt-device-fabric-validator.service` in the foreground (it joins the run
   apply-host-config kicked with `--no-block`) and only then enables and restarts the broker. A failed
   build, or one that leaves `current` incomplete, exits 1 naming the unit's journal, and the broker
@@ -458,7 +459,8 @@ job log, so every "installed" claim below is verified, not assumed.
   keyed on the SHA plus the first 12 hex digits of the patches' sha256 (`<sha>-<hash>`; the bare SHA
   when there are none), so a changed patch builds a new prefix beside the live one and flips to it
   as a new pin does (I27, I14); `install-fabric-validator.sh <pin> --key` prints that name, and
-  apply-host-config uses it to see the pin is not built and start the build out of band. Reason: a
+  apply-host-config uses it to see the pin is not built (a binary the pin names is missing from both
+  slots: a pin that adds a binary keeps its key) and start the build out of band. Reason: a
   patch is part of what the validator is; keyed on the SHA alone, a patched build would never reach
   a host that already had the stock one, and a patch that silently failed to apply would ship the
   stock validator under the patched name.
@@ -505,8 +507,9 @@ after a clean OS shutdown, spec 04 I88; also under `/lib/systemd/system-shutdown
 **The validator pin file** (`deploy/fabric-validator.pin`, staged to
 `$TTDEV_ROOT/fabric-validator.pin`): sourced shell defining `TTDEV_VALIDATOR_REPO`, a full
 40-char `TTDEV_VALIDATOR_SHA` (`git fetch --depth 1` cannot resolve an abbreviation),
-`TTDEV_VALIDATOR_TOOLCHAIN`, and three target/artifact pairs — the cluster validator
-(`run_cluster_validation`), the dispatch probe (`distributed_program_dispatch`, run tray by tray, 03 I117), and
+`TTDEV_VALIDATOR_TOOLCHAIN`, and four target/artifact pairs — the cluster validator
+(`run_cluster_validation`), the tray dispatch probe (`distributed_program_dispatch`, 03 I117), the
+whole-mesh dispatch probe (`distributed_unit_tests`, one test of it, 03 I117), and
 the pre-job dispatch probe (`metal_example_add_2_integers_in_compute`) — plus the Galaxy cabling
 descriptor path. Bumping the SHA and pushing is the whole upgrade interface: hosts rebuild into a
 new prefix on reconcile and flip atomically; a bad pin is a one-line revert.
@@ -647,13 +650,13 @@ self-update, no lock — the operator owns the box.
 `<user> ALL=(root) NOPASSWD: /usr/bin/ipmitool`; behavior in spec 04 I115.
 
 **Validator build/pin flow (`install-fabric-validator.sh`).** flock-serialized (concurrent
-tt-metal builds corrupt a tree; the timer refires long before a build ends). If all three pinned
-binaries exist in a slot for the SHA (I27): flip `current` to it if it is not already live, prune the
+tt-metal builds corrupt a tree; the timer refires long before a build ends). If every pinned
+binary exists in a slot for the SHA (I27): flip `current` to it if it is not already live, prune the
 other slot once the live one is an hour old, and exit (idempotent — the timer polls freely; checking
-all three is what keeps a pre-dispatch-probe host from reporting "already built" forever).
+every binary is what keeps a pre-dispatch-probe host from reporting "already built" forever).
 Otherwise, in the slot `current` does not point at: shallow-fetch the exact SHA, verify the pinned toolchain and its compilers
 exist by name, configure from scratch (build dir *and* CPM cache — an interrupted download
-poisons the cache reproducibly), require ninja, build only the three named targets, verify each
+poisons the cache reproducibly), require ninja, build only the pin's named targets, verify each
 binary, flip `current` atomically (I14). The pin's patches are applied right after the checkout
 (I30). Consumption (`fabric-check.sh`, the 0/77/UNHEALTHY
 verdict split, the dispatch stage) is spec 03/04 behavior; deployment's contract is that the
@@ -788,7 +791,7 @@ script exists, the claim stands on the script (listed below).
 | I3 (/health fail-closed, polled) | `tests/test_deploy_broker_health_failclosed.py::test_broker_health_failure_aborts_with_journal_hint`, `tests/test_deploy_broker_health_failclosed.py::test_broker_health_is_polled_in_a_loop` |
 | I4 (sudoers visudo fail-closed, removed first) | `tests/test_deploy_sudoers_failclosed.py::test_invalid_shipped_sudoers_aborts`, `tests/test_deploy_sudoers_failclosed.py::test_invalid_shipped_sudoers_is_removed_before_aborting` |
 | I5/I6 (timers enabled AND verified active) | `tests/test_deploy_timer_enable_failclosed.py::test_reconcile_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_fabric_validator_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_is_active_check_follows_the_enable` |
-| I25 (validator built before the broker's first start) | `tests/test_deploy_validator_before_broker.py::test_validator_build_runs_before_the_broker_starts`, `tests/test_deploy_validator_before_broker.py::test_validator_build_is_blocking_and_failclosed`, `tests/test_deploy_validator_before_broker.py::test_incomplete_build_fails_the_install`, `tests/test_deploy_validator_before_broker.py::test_built_check_covers_all_three_pinned_binaries` |
+| I25 (validator built before the broker's first start) | `tests/test_deploy_validator_before_broker.py::test_validator_build_runs_before_the_broker_starts`, `tests/test_deploy_validator_before_broker.py::test_validator_build_is_blocking_and_failclosed`, `tests/test_deploy_validator_before_broker.py::test_incomplete_build_fails_the_install`, `tests/test_deploy_validator_before_broker.py::test_built_check_covers_every_pinned_binary` |
 | I26 (live venv never removed: versioned venv built and verified beside it, one-rename flip before apply-host-config, prune after /health) | `tests/test_deploy_install_live_swap.py::test_installer_venv_step_never_removes_the_live_venv`, `tests/test_deploy_install_live_swap.py::test_fresh_install_builds_verifies_and_links_a_versioned_venv`, `tests/test_deploy_install_live_swap.py::test_upgrade_keeps_the_live_venv_until_prune`, `tests/test_deploy_install_live_swap.py::test_reinstall_of_the_same_commit_never_builds_over_the_live_venv`, `tests/test_deploy_install_live_swap.py::test_a_venv_that_fails_verification_is_discarded_and_the_live_one_kept`, `tests/test_deploy_install_live_swap.py::test_migration_from_a_real_dir_venv_has_only_the_two_rename_gap`, `tests/test_deploy_install_live_swap.py::test_installer_flips_before_host_config_and_prunes_after_health` |
 | I27 (validator repair builds in the slot `current` does not point at; stale slot pruned after an hour) | `tests/test_deploy_install_live_swap.py::test_validator_fresh_build_publishes_current`, `tests/test_deploy_install_live_swap.py::test_validator_upgrade_keeps_the_old_pin_live_until_the_flip`, `tests/test_deploy_install_live_swap.py::test_validator_same_pin_repair_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_second_repair_returns_to_the_first_slot`, `tests/test_deploy_install_live_swap.py::test_validator_already_built_pin_does_not_refresh_the_link`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_trailing_slash_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_refuses_when_current_resolves_inside_the_build_slot`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | I28 (expected chip count from board type / DMI product / galaxy reset mode, never from the chips that answer; operator and unit win; cannot tell = unset + warning) | `tests/test_deploy_expected_chips.py::test_a_galaxy_board_type_maps_to_32`, `tests/test_deploy_expected_chips.py::test_the_count_never_follows_how_many_chips_answered`, `tests/test_deploy_expected_chips.py::test_a_card_board_cannot_tell`, `tests/test_deploy_expected_chips.py::test_no_source_that_can_tell_never_guesses`, `tests/test_deploy_expected_chips.py::test_the_operator_value_wins_over_every_derived_source`, `tests/test_deploy_expected_chips.py::test_the_existing_unit_value_wins_over_derivation`, `tests/test_deploy_expected_chips.py::test_cannot_tell_leaves_it_unset_and_says_so_loudly`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_writes_32_with_no_operator_input`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_with_a_tray_already_missing_still_gets_32`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_with_no_chip_answering_gets_32_from_dmi`, `tests/test_deploy_expected_chips.py::test_fewer_chips_than_the_declared_count_fails_the_check`, `tests/test_apply_host_config_render.py::test_expected_chips_unset_renders_no_line` |

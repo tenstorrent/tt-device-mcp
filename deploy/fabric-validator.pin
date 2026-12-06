@@ -35,15 +35,21 @@ TTDEV_VALIDATOR_TOOLCHAIN=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
 TTDEV_VALIDATOR_TARGET=run_cluster_validation
 TTDEV_VALIDATOR_BIN_REL=build/tools/scaleout/run_cluster_validation
 
-# The dispatch probe, built from the same pinned commit for the same reason: the fabric check's
-# second stage has to be identical everywhere too. This is tt-metal's own distributed example, kept
-# because it opens the entire mesh in one process — a per-chip probe costs ~14s per chip and is too
-# slow to distinguish a wedge from itself. Needs BUILD_PROGRAMMING_EXAMPLES at configure time.
+# The dispatch probes, built from the same pinned commit for the same reason: the fabric check's
+# second stage has to be identical everywhere too. The fabric check picks one by the machine's shape.
+# A galaxy's per-tray runs use tt-metal's distributed example, which opens a fixed 2x4 mesh: one
+# tray's 8 chips. Needs BUILD_PROGRAMMING_EXAMPLES at configure time.
 TTDEV_DISPATCH_TARGET=distributed_program_dispatch
 TTDEV_DISPATCH_BIN_REL=build/programming_examples/distributed/distributed_program_dispatch
+# Every other machine runs one test of tt-metal's mesh workload suite on the whole mesh,
+# MeshWorkloadTestSuite.MeshWorkloadCBUpdate. Its fixture opens the machine's system mesh at whatever
+# shape it has (1x1, 2x2, 2x4 ...), where the fixed 2x4 example aborts on any machine that is not 8
+# chips. Needs TT_METAL_BUILD_TESTS at configure time.
+TTDEV_MESH_DISPATCH_TARGET=distributed_unit_tests
+TTDEV_MESH_DISPATCH_BIN_REL=build/test/tt_metal/distributed/distributed_unit_tests
 
-# The pre-job gate's dispatch probe — a separate, cheaper binary. The whole-mesh probe above is
-# too slow for a tenant's critical path (~14s), so the gate proves dispatch with the minimal
+# The pre-job gate's dispatch probe — a separate, cheaper binary. The probes above are too slow
+# for a tenant's critical path (7-14s a run), so the gate proves dispatch with the minimal
 # single-kernel program instead. Built from the same pin so the gate is identical everywhere; a
 # host missing it cannot claim a green dispatch gate.
 TTDEV_PREJOB_DISPATCH_TARGET=metal_example_add_2_integers_in_compute

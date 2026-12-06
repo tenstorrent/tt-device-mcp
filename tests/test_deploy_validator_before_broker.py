@@ -43,12 +43,13 @@ def test_incomplete_build_fails_the_install():
     assert stmts, "a build that leaves current incomplete must fail the install"
 
 
-def test_built_check_covers_all_three_pinned_binaries():
+def test_built_check_covers_every_pinned_binary():
+    """validator_built names every *_BIN_REL in the pin, so a pin that adds a binary cannot be skipped."""
+    pin = _INSTALLER.parent / "fabric-validator.pin"
+    rels = [ln.split("=", 1)[1] for ln in pin.read_text().splitlines() if ln.startswith("TTDEV_") and "_BIN_REL=" in ln]
+    assert len(rels) == 4, rels
     text = _INSTALLER.read_text()
-    for binary in (
-        "build/tools/scaleout/run_cluster_validation",
-        "build/programming_examples/distributed/distributed_program_dispatch",
-        "build/programming_examples/metal_example_add_2_integers_in_compute",
-    ):
-        assert binary in text
-    assert "if ! validator_built; then" in text, "an already-built host (upgrade) must not wait"
+    check = text[text.index("validator_built() {") :].split("\n}\n", 1)[0]
+    for rel in rels:
+        assert f'"$cur/{rel}"' in check, rel
+    assert 'if [ ! -e "$R/validator/current" ]; then' in text, "an upgrade must not wait"
