@@ -86,6 +86,7 @@ class _Reads:
                     self.cond.wait(QUIET_SEC / 4)
                 drained = quiet()
             log.append(("detach", idx))
+            self.stall = 0  # a removed chip's later reads (the hold's own snapshot) no longer stall
             return drained
 
         return isolate

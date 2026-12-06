@@ -99,6 +99,12 @@ def _sysfs_rescan() -> None:
 # is what turns a ~13 min recovery into a ~seconds one.
 BRIDGE_RESET_MAX_TRIES = 3
 BRIDGE_RESET_SETTLE_SEC = 4
+# Polling for the batch bridge reset's endpoints to re-enumerate after its rescan:
+# up to SBR_ENUM_POLL_TRIES polls, SBR_ENUM_POLL_SEC apart.
+SBR_ENUM_POLL_TRIES = 20
+SBR_ENUM_POLL_SEC = 0.5
+# Settle after the bare rescan of dead chips, before re-reading the bus.
+BARE_RESCAN_SETTLE_SEC = 3
 # The bridge rung's reason for a removed chip whose every recorded-bridge SBR fired and left it off
 # the bus (spec 04 I69): no SBR brings it back, the same no-window fact as no_bridge.
 NO_WINDOW_REMOVED_REASON = "removed_not_reenumerated"
@@ -711,8 +717,8 @@ class Recovery(ABC):
                     await pci_rescan("bridge reset batch rescan", _sysfs_rescan)
                 except (OSError, asyncio.TimeoutError) as e:
                     log(f"PCI rescan after the bridge reset could not run ({e})")
-                for _ in range(20):
-                    await asyncio.sleep(0.5)
+                for _ in range(SBR_ENUM_POLL_TRIES):
+                    await asyncio.sleep(SBR_ENUM_POLL_SEC)
                     if all((pci.SYSFS_CLASS_DIR / f"tenstorrent!{i}").exists() for i in removed):
                         break
         for idx in targets:
@@ -876,7 +882,7 @@ class Recovery(ABC):
             # downtime; both times it restored 8/8. Try it before anything that costs a tenant.
             try:
                 await pci_rescan("bare rescan of dead chips", _sysfs_rescan)
-                await asyncio.sleep(3)
+                await asyncio.sleep(BARE_RESCAN_SETTLE_SEC)
             except (OSError, asyncio.TimeoutError) as e:
                 log(f"PCI rescan could not run ({e}); falling through to the heavier rungs")
             else:

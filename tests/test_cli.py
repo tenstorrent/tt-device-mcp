@@ -45,6 +45,7 @@ def test_help_subcommand_matches_full_help():
     assert run_cli("help").stdout == run_cli("--help").stdout
 
 
+@pytest.mark.post_land
 def test_cli_daemon_status_not_running(temp_log_dir):
     """Test daemon status command when server is not running."""
     result = run_cli("daemon", "status", log_dir=temp_log_dir)
@@ -81,6 +82,7 @@ def test_cli_daemon_subcommands():
         assert cmd in result.stdout, f"Daemon subcommand '{cmd}' not found"
 
 
+@pytest.mark.post_land
 def test_cli_run_requires_daemon(temp_log_dir, monkeypatch):
     """Test that run command requires daemon to be running."""
     # Isolate from any real host broker socket (auto-discovered otherwise) so the

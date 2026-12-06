@@ -370,6 +370,9 @@ def pytest_configure(config):
         "device: needs real Tenstorrent hardware; skipped without /dev/tenstorrent (spec 09 I8)",
     )
     config.addinivalue_line("markers", "xdist_group(name): under -n, tests of one group run on one worker")
+    config.addinivalue_line(
+        "markers", "post_land: slower CLI or transport coverage that runs with the full suite after landing"
+    )
     # Under -n, the short fork-heavy deploy-script tests (marked xdist_group("forks")) share one
     # worker, so they no longer start their shell processes on every worker at once. Set here, not in
     # addopts: a run without xdist (-p no:xdist) would refuse --dist. An explicit --dist is kept.
