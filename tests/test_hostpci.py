@@ -659,6 +659,15 @@ def test_a_link_below_the_gen4_cap_fails(tmp_path, monkeypatch):
     assert ok is False and "8 GT/s (expected 16 GT/s)" in detail, detail
 
 
+def test_a_target_below_the_gen4_floor_is_no_cap(tmp_path, monkeypatch):
+    """A port left at 2.5 GT/s (a failed-retrain leftover) does not excuse a link trained there: still expected 32 GT/s."""
+    _ports(tmp_path, monkeypatch, {"0000:01:00.0": _link(speed="2.5 GT/s PCIe", port_config=_port_config(1))})
+    ok, detail, evidence = hostpci.host_pci_verdict()
+    assert ok is False and "2.5 GT/s (expected 32 GT/s)" in detail, detail
+    rec = evidence["devices"]["0000:01:00.0"]
+    assert rec["link_speed_port_target"] == "2.5 GT/s PCIe" and rec["link_speed_expected"] == 32.0
+
+
 def test_the_capability_walk_passes_one_that_is_not_pci_express_and_a_short_read_is_no_evidence(tmp_path):
     port = tmp_path / "port"
     port.mkdir()
