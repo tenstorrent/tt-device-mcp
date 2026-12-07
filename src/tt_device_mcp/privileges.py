@@ -99,7 +99,9 @@ def latch() -> dict:
     return dict(_LATCHED)
 
 
-RESETS_OFF_REFUSAL = "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1): no reset, power cycle or reboot runs on this host"
+RESETS_OFF_REFUSAL = (
+    "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1): no reset, power cycle or reboot runs on this host"
+)
 
 
 def resets_off() -> bool:

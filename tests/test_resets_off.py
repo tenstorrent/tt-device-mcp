@@ -388,7 +388,8 @@ def test_the_router_names_no_reset_bridge_mesh_or_power_cycle_stage_for_any_faul
     monkeypatch, tmp_path, clear_job_state, privileged
 ):
     """Spec 04 I120: with the switch set the router names no reset, bridge, mesh, power-cycle or below-floor stage (its
-    rescan and bridge rungs included) for any fault class; the unset router reaches each of them over the same inputs."""
+    rescan and bridge rungs included) for any fault class; the unset router reaches each of them over the same inputs.
+    """
     _rig(monkeypatch, tmp_path, opt_in=True)
     deps = srv.galaxy_recovery.deps
     cases = list(_every_fault_class())
@@ -401,14 +402,18 @@ def test_the_router_names_no_reset_bridge_mesh_or_power_cycle_stage_for_any_faul
         assert stage not in RESET_STAGES, (stage, kw)
 
 
-def test_the_router_still_releases_and_holds_fabric_unverified_when_off(monkeypatch, tmp_path, clear_job_state, privileged):
+def test_the_router_still_releases_and_holds_fabric_unverified_when_off(
+    monkeypatch, tmp_path, clear_job_state, privileged
+):
     """A healthy full check still releases, and an unverified fabric stays held."""
     _rig(monkeypatch, tmp_path, opt_in=True)
     deps = srv.galaxy_recovery.deps
     monkeypatch.setenv(SWITCH, "1")
     healthy = dict(healthy=True, was_failing=True, fabric_ok=True, fabric_ran=True)
     assert _rung(monkeypatch, deps, **healthy) == galaxy.RELEASE
-    assert _rung(monkeypatch, deps, **dict(healthy, fabric_ok=None, fabric_ran=False, holding_fabric_unverified=True)) in (
+    assert _rung(
+        monkeypatch, deps, **dict(healthy, fabric_ok=None, fabric_ran=False, holding_fabric_unverified=True)
+    ) in (
         galaxy.HOLD_FABRIC_UNVERIFIED,
         galaxy.WAIT,
     )
@@ -484,4 +489,4 @@ async def test_an_unhealthy_mesh_after_a_clean_job_is_held_not_released_when_off
     monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: None)
     _resets(monkeypatch, off)
     await srv._device_health_gate(None, phase="post-job", run_fabric=False)
-    assert (srv.fsm.state is not ServerState.HEALTHY), "the unhealthy mesh is held in both cases"
+    assert srv.fsm.state is not ServerState.HEALTHY, "the unhealthy mesh is held in both cases"

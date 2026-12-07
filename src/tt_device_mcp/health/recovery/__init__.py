@@ -1146,7 +1146,9 @@ class Recovery(ABC):
         if privileges.resets_off():
             # Spec 04 I120: no reset lead-in either (no reset_begin, off-bus intent, AER mask, CPLD dump,
             # reader quiesce, smi_reset metric) — nothing here is going to reset.
-            log(f"reset NOT fired: {privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes")
+            log(
+                f"reset NOT fired: {privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes"
+            )
             return False
         off_bus = pcie_guard.chips_off_bus(expected)
         allowed, why = pcie_guard.host_reset_gate(off_bus)
