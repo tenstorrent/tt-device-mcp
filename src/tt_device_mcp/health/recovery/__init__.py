@@ -1134,6 +1134,14 @@ class Recovery(ABC):
             self.mechanism.last_reset_failed = not healthy
             return healthy
 
+        if privileges.resets_off():
+            # Spec 04 I120: no reset lead-in either (no reset_begin, off-bus intent, AER mask, CPLD dump,
+            # reader quiesce, smi_reset metric) — nothing here is going to reset.
+            log(
+                f"reset NOT fired: {privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes"
+            )
+            return False
+
         # Unknown only when tt-smi could not be read on a multi-chip host, so `-r` is a guess that
         # no-ops on a Galaxy. Fire it anyway — a no-op still lets the cascade climb to a rung that
         # recovers — but never let a reset that cannot recover the mesh land silently.
@@ -1147,13 +1155,6 @@ class Recovery(ABC):
         # The per-host gate (spec 04 I24): under the host-hang latch an automatic reset never fires
         # over chips already off the bus, and the Tenstorrent root ports are masked for the reset window.
         # Checked before reset_begin and the cooldown clock: a refused reset did not happen.
-        if privileges.resets_off():
-            # Spec 04 I120: no reset lead-in either (no reset_begin, off-bus intent, AER mask, CPLD dump,
-            # reader quiesce, smi_reset metric) — nothing here is going to reset.
-            log(
-                f"reset NOT fired: {privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes"
-            )
-            return False
         off_bus = pcie_guard.chips_off_bus(expected)
         allowed, why = pcie_guard.host_reset_gate(off_bus)
         if not allowed:

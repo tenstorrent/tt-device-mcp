@@ -2481,7 +2481,7 @@ class GalaxyRecovery(Recovery):
         the settle and the full check (:func:`_late_chips_needs_sec` less the rescan) would not (spec 04 I106). A step
         not taken adds no time."""
         mech = self.mechanism
-        if privileges.resets_off() or not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
+        if not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
             return
         hold_since = self.deps.device_hold_episode_since() or ""
 
@@ -2567,7 +2567,7 @@ class GalaxyRecovery(Recovery):
         ``deadline`` (a hold age) so the settle and the full check still fit; with less than PRESENT_REINIT_MIN_SEC to
         give it, it does not run and stops nothing."""
         mech = self.mechanism
-        if privileges.resets_off() or not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
+        if not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
             return
 
         def skip(reason: str, **fields) -> None:
