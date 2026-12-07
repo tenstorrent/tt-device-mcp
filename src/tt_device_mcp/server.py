@@ -4870,9 +4870,7 @@ def _hold_escalation_note(off_bus: int = 0) -> str:
     promises an escalation the host switched off sends the operator to wait for nothing."""
     if privileges.resets_off():
         # Spec 04 I120: the host config turned every reset and power cycle off; only a passing full check lifts.
-        return (
-            f"{privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check, fabric included, passes."
-        )
+        return f"{privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check, fabric included, passes."
     if mesh_reset_off():
         # Spec 04 I76: the host config turned the bound's forced ladder off; only a passing full check lifts.
         return (
@@ -8545,7 +8543,9 @@ async def device_health_gate(
                 if fsm.state is ServerState.HEALTHY:
                     _mark_device_dirty(f"gate/{phase}: {dirty_reason or 'unhealthy'}", why="probe_unhealthy")
                 _log(f"{privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes")
-                _note_tenant_gate_verdict(f"device unverified: gate/{phase}: {dirty_reason or 'unhealthy'}; recovery is off")
+                _note_tenant_gate_verdict(
+                    f"device unverified: gate/{phase}: {dirty_reason or 'unhealthy'}; recovery is off"
+                )
             return
 
         # spec 04 I34: a host reboot / power cycle still pending — no rung of this ladder (bridge,
