@@ -402,7 +402,7 @@ def test_the_router_names_no_reset_bridge_mesh_or_power_cycle_stage_for_any_faul
 
 
 def test_the_router_still_releases_and_holds_fabric_unverified_when_off(monkeypatch, tmp_path, clear_job_state, privileged):
-    """Goal 11 is unchanged: a healthy full check releases, and an unverified fabric stays held."""
+    """A healthy full check still releases, and an unverified fabric stays held."""
     _rig(monkeypatch, tmp_path, opt_in=True)
     deps = srv.galaxy_recovery.deps
     monkeypatch.setenv(SWITCH, "1")
