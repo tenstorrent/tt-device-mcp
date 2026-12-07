@@ -7503,9 +7503,9 @@ async def test_a_job_that_dies_on_its_own_still_flags_the_device(monkeypatch, cl
 
 # --- a single-chip wedge must NOT reboot the box (it self-heals) --------------
 #
-# A single/few-chip drop is an active-eth-core freeze that clears itself in 15-89 min (verified
-# chips 17/30/20/13/4). Rebooting it kills every in-flight tenant/agent for a fault that heals on
-# its own; the holder-kill already covers the dead-BAR MCE path. Only a mass drop earns the reboot.
+# A single/few-chip drop is a fault the galaxy reset cures (a frozen eth core: the idle relift's reset). Rebooting
+# it kills every in-flight tenant/agent for a fault a reset heals; the holder-kill already covers the dead-BAR MCE
+# path. Only a mass drop earns the reboot.
 
 
 def _reach_reboot_rung(monkeypatch, tmp_path, n_present):
@@ -8926,7 +8926,7 @@ def _gate_with_verdict(monkeypatch, tmp_path, verdict):
 @pytest.mark.asyncio
 async def test_a_frozen_eth_verdict_is_held_not_reset(monkeypatch, tmp_path):
     """The load-bearing half of Item 2: a frozen active-eth core (enum + ARC + snapshot all pass,
-    only the eth firmware heartbeat is stuck) is a single-chip wedge that self-heals. The gate must
+    only the eth firmware heartbeat is stuck) is a single-chip wedge. The gate must
     HOLD it — a galaxy reset here is the measured drop that takes all 32 chips to 0xFFFFFFFF. Fails
     on base, where a bare healthy=False routes to _reset_and_verify_device."""
     frozen = (False, {"eth_heartbeat": {"ok": False, "detail": "a frozen active-eth core: 27-25"}})
@@ -9664,12 +9664,12 @@ async def test_idle_relift_resets_a_measured_fabric_failure_without_the_grace(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("eth,fabric", [(False, False), (None, None), (None, True)])
+@pytest.mark.parametrize("eth,fabric", [(None, None), (None, True)])
 async def test_idle_relift_keeps_the_grace_without_a_measured_fabric_failure(
     monkeypatch, tmp_path, clear_job_state, eth, fabric
 ):
-    """I56 is narrow: a positive frozen eth read, or no measured fabric failure (77 / healthy),
-    keeps the grace before the present-mesh reset."""
+    """I56 is narrow: an unknown eth read (`None`, "could not tell") with no measured fabric failure
+    (77 / healthy) keeps the grace before the present-mesh reset."""
     _setup_selfheal_hold(monkeypatch, tmp_path, n_present=32)
     counters = _arm_stuck_hold(monkeypatch, held_minutes_ago=0.05)
     srv.health_monitor.last_fabric_ok = fabric
@@ -9686,6 +9686,53 @@ async def test_idle_relift_keeps_the_grace_without_a_measured_fabric_failure(
     await srv._attempt_idle_relift()
 
     assert counters["resets"] == 0, "inside the grace, a hold with no measured fabric failure must not reset"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fabric", [None, True, False])
+async def test_idle_relift_resets_a_confirmed_frozen_eth_core_without_the_grace(
+    monkeypatch, tmp_path, clear_job_state, fabric
+):
+    """The relift's own heartbeat read confirms the core frozen: the fault is proven whatever the last fabric verdict
+    was, so it resets on this relift, seconds into the hold, not after the 120 s grace (spec 03 I56). 0 of 23 such
+    holds healed during the grace."""
+    _setup_selfheal_hold(monkeypatch, tmp_path, n_present=32)
+    counters = _arm_stuck_hold(monkeypatch, held_minutes_ago=0.05)
+    srv.health_monitor.last_fabric_ok = fabric
+
+    async def healthy(expected, log, run_fabric=True, **_):
+        return True, {"snapshot": {"ok": True}}
+
+    async def frozen(timeout_sec=60.0):
+        return False, "eth heartbeat frozen"
+
+    patch_recovery(monkeypatch, "_verify_device", healthy)
+    monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", frozen)
+
+    await srv._attempt_idle_relift()
+
+    assert counters["resets"] == 1, "a confirmed frozen eth core must reset on the first relift, not after the grace"
+
+
+@pytest.mark.asyncio
+async def test_idle_relift_paces_a_frozen_eth_reset_after_a_recent_reset(monkeypatch, tmp_path, clear_job_state):
+    """A frozen read skips the first grace only: a reset that ran seconds ago is not stacked on (the retry spacing)."""
+    _setup_selfheal_hold(monkeypatch, tmp_path, n_present=32)
+    counters = _arm_stuck_hold(monkeypatch, held_minutes_ago=3)
+    srv.recovery_mechanism.last_reset_monotonic = time.monotonic() - 10
+
+    async def healthy(expected, log, run_fabric=True, **_):
+        return True, {"snapshot": {"ok": True}}
+
+    async def frozen(timeout_sec=60.0):
+        return False, "eth heartbeat frozen"
+
+    patch_recovery(monkeypatch, "_verify_device", healthy)
+    monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", frozen)
+
+    await srv._attempt_idle_relift()
+
+    assert counters["resets"] == 0, "a reset 10 s ago must pace the next one, frozen read or not"
 
 
 @pytest.mark.asyncio

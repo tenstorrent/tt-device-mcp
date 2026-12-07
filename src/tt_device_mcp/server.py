@@ -4363,8 +4363,9 @@ def _clear_device_dirty_unverified(
 
 
 def _hold_device_unverified(why: str, *, needs_eth_advancing: bool = False) -> None:
-    """Hold the tenant door on an affirmative fault the broker will NOT reset — a detected
-    frozen eth core, which self-heals and drops off the bus if pushed.
+    """Hold the tenant door on an affirmative fault the gate will NOT reset — a detected
+    frozen eth core, where a gate-time reset has dropped the whole mesh off the bus; the idle
+    relift resets it after its own confirming read (03 I56).
 
     ``needs_eth_advancing`` picks which of the two self-heal ``why`` values this hold gets:
     ``eth_frozen`` needs a confirmed-advancing eth heartbeat to lift (enum+ARC cannot see a frozen
@@ -5903,11 +5904,13 @@ async def _attempt_idle_relift() -> None:
             else:
                 eok, edetail = await _eth_read_rearmed()
                 if fsm.record.why == "eth_frozen":
-                    # The hold's last fabric pass MEASURED a failure (a post-job gate's rc 1, not a 77
-                    # skip) and no eth read says the cores are frozen: the fault is proven, so the
-                    # present-mesh reset runs on this relift, not after the grace (I56). A positive
-                    # frozen read keeps the grace — that is the eth wedge it was sized for.
-                    measured = health_monitor.last_fabric_ok is False and eok is not False
+                    # The fault is proven when the hold's last fabric pass MEASURED a failure (a post-job
+                    # gate's rc 1, not a 77 skip), or when this relift's own heartbeat read confirms the
+                    # core frozen (`False`): the present-mesh reset runs on this relift, not after the
+                    # grace (I56). A frozen core has not healed by waiting (every one in the field ended
+                    # in this reset), and the reset itself waits for the episode's CPLD dump. Only an
+                    # unknown read (`None`) without a measured fabric failure keeps the grace.
+                    measured = health_monitor.last_fabric_ok is False or eok is False
                     # Held for a frozen eth core, which enum+ARC cannot see. Lift ONLY on a positively-
                     # advancing heartbeat. `None` is "could not tell" (reader unconfigured, or a read a
                     # frozen core can itself hang), `False` is still frozen — both hold. The gate never
@@ -5916,8 +5919,9 @@ async def _attempt_idle_relift() -> None:
                     if eok is not True:
                         # enum+ARC read healthy (every chip present) but the eth verdict is frozen or
                         # unreadable — a present-mesh wedge no read the broker owns can clear. Left here
-                        # the hold stands forever on an idle box (the 8h strand). Past the ceiling, with
-                        # no tenant, escalate to the gate's galaxy reset, which re-inits every eth core.
+                        # the hold stands forever on an idle box (the 8h strand). With no tenant, escalate
+                        # to the gate's galaxy reset, which re-inits every eth core: at once on a measured
+                        # fault, else past the grace.
                         if await _escalate("present", measured_fault=measured):
                             return
                         _log(
@@ -8412,18 +8416,19 @@ async def device_health_gate(
             # hold's flavour — what a later read-only relift must see before it may lift it — so
             # the gate reads that off its own evidence rather than the single WAIT.
             if eth_frozen:
-                # A frozen active-eth-core heartbeat is the wedge itself — hold it, never reset. A
-                # frozen verdict can only exist once enum + ARC + the tt-smi snapshot have all
-                # passed (the probe pass returns before the eth read otherwise), so this is provably
-                # a single-chip eth-firmware freeze — the fault that self-heals — and
-                # NOT a mass drop. The galaxy reset the unhealthy path would run instead is the
-                # measured drop that takes all 32 chips off the bus; the passive heartbeat read
-                # exists precisely so a frozen core is held, not pushed harder. This sits inert
-                # until the reader is wired (verify_eth_heartbeat returns None while unconfigured).
+                # A frozen active-eth-core heartbeat is the wedge itself — the GATE holds it and does not
+                # reset. A frozen verdict can only exist once enum + ARC + the tt-smi snapshot have all
+                # passed (the probe pass returns before the eth read otherwise), so every chip is on the
+                # bus and this is not a mass drop; the gate's own galaxy reset is the measured drop that
+                # takes chips off the bus, and the passive heartbeat read exists so the gate does not push
+                # it harder. The core does not heal by waiting, though: the idle relift's own read confirms
+                # it and runs the present-mesh reset after the CPLD dump, without the grace (spec 03 I56).
+                # This sits inert until the reader is wired (verify_eth_heartbeat returns None while
+                # unconfigured).
                 _log(
-                    "active-eth-core heartbeat frozen — a single-chip wedge; NOT resetting (a "
-                    "galaxy reset here is the measured all-chip drop). Holding the door: no tenant "
-                    "runs on the frozen mesh until a later gate verifies the core came back. " + _hold_escalation_note()
+                    "active-eth-core heartbeat frozen — every chip on the bus; the gate does not reset. "
+                    "Holding the door: no tenant runs on the frozen mesh until the full check passes. "
+                    + _hold_escalation_note()
                 )
                 # A runtime-reported fault otherwise stands until a reset — the checks that cleared
                 # it "healthy" are blind to the wedge, but the heartbeat read is not, and every

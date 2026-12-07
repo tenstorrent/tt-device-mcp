@@ -183,9 +183,10 @@ cooldown (spec 04 I65) holds longer.
   door held, with a durable event naming whether it was verified: `device_dirty_cleared` when the
   device leaves the hold, `device_dirty_dropped_held` when only the dirty bit drops and the hold
   stays, so no log line claims a clear the hold did not have.
-- **I16 — A frozen active-eth-core verdict is held, not reset below the 10-min bound (spec 04 I76)**, dirty or not: it is the
-  self-healing (~15–89 min) single-chip wedge, and the galaxy reset is the measured all-chip drop.
-  Falling through to the reset needs both kill switches off: the hold's
+- **I16 — The gate holds a frozen active-eth-core verdict and never resets it itself**, dirty or not: the freeze is a
+  single-chip wedge with every chip on the bus, and the gate's galaxy reset is the measured all-chip drop for a chip that is off
+  the bus. The idle relift resets a present-mesh freeze once its own read confirms it frozen (I56); it did not heal by waiting in
+  any of 23 holds on one box in 30 days. Falling through to the gate's reset needs both kill switches off: the hold's
   (`TT_DEVICE_MCP_ETH_FREEZE_HOLD=0`) AND the mass-drop floor's
   (`TT_DEVICE_MCP_RESET_MIN_DEAD_FRAC=0`, spec 04).
   A read that hangs past the caller's bound is frozen-core evidence (False), not a skip.
@@ -879,16 +880,21 @@ cooldown (spec 04 I65) holds longer.
   10-min hold bound (spec 04 I76), never that the hold has no automatic exit. An
   unkillable reaped leftover fencing every reset shows as `leftover_fence` with its fault class,
   deadline and escalation stage (spec 04 I70).
-- **I56 A measured fabric failure on a present mesh resets on the first idle relift, no grace.**
-  When a hold stands for a frozen/unverified eth (`eth_frozen`) on a fully present mesh, the last
-  fabric pass measured a failure (`last_fabric_ok is False`, not a 77 skip) and the relift's eth
-  read is not a positive frozen reading (`None` or advancing), the fault is already proven: the
-  present-mesh galaxy reset runs on that relift instead of after the present-mesh grace. This is
-  the job-failed class (a job dies, the post-job gate measures fabric rc 1 with every chip present),
-  budget 5 min: hold → first relift → glx_reset → full check, fabric included (04 I32), about 3 min
-  instead of about 5. Every other guard stays: the arm switch, retry pacing (one grace window
-  between resets), reset scope, and no tenant (I13). A positive frozen read, or no measured
-  failure, keeps the grace.
+- **I56 A proven fault on a present mesh resets on the first idle relift, no grace.**
+  When a hold stands for a frozen/unverified eth (`eth_frozen`) on a fully present mesh and the
+  fault is already proven, the present-mesh galaxy reset runs on that relift instead of after the
+  present-mesh grace. The fault is proven in two cases: (a) the last fabric pass measured a failure
+  (`last_fabric_ok is False`, not a 77 skip) and the relift's eth read is not a positive frozen
+  reading (`None` or advancing): the job-failed class (a job dies, the post-job gate measures fabric
+  rc 1 with every chip present); (b) the relift's own eth heartbeat read is a positive frozen reading
+  (`False`): a frozen core has not healed by waiting (all 23 holds in 30 days on one box ended in
+  this reset, 0 during the grace). In both, the reset waits only for the episode's CPLD dump (spec
+  04 I109), which `Recovery.reset` runs first, and the full check after it, fabric included (04
+  I32), decides: a pass releases the device, a failed check keeps the hold and the 10-min ladder
+  and power cycle of spec 04 I76. Budget 5 min: hold → first relift → CPLD dump → glx_reset → full
+  check, about 3 min instead of about 5. Every other guard stays: the arm switch, retry pacing (one
+  grace window between resets), reset scope, and no tenant (I13). An unknown read (`None`) with no
+  measured failure keeps the grace.
 - **I62 — A 77 from a validator crash gets one reset per hold episode.** When the last fabric pass
   could not run because the validator crashed on `map::at` (`what(): unordered_map::at` or
   `map::at`: it looked up a link or chip the mesh did not have), the fabric-unverified hold is
@@ -2463,7 +2469,7 @@ flowchart TB
   EV --> R1{{"_route decision"}}
   R1 -->|RELEASE| REL["clear dirty verified=True →<br>fsm episode closes → HEALTHY"]
   R1 -->|HOLD_FABRIC_UNVERIFIED| HFU["fabric ran, no verdict (77) —<br>hold fabric-unverified, no reset below the 10-min bound (04 I76)"]
-  R1 -->|"WAIT · eth frozen"| HEF["hold, lift needs advancing eth heartbeat<br>(self-heals ~15–89 min;<br>escalates at the 20-min ceiling, I23)"]
+  R1 -->|"WAIT · eth frozen"| HEF["hold, lift needs advancing eth heartbeat<br>(the idle relift resets a confirmed freeze<br>after the CPLD dump, I56)"]
   R1 -->|"WAIT · cooling"| CW["failed reset < 600s ago — sit out cooldown"]
   R1 -->|"action rung"| GONE["gone-chip detect (opt-in): 2-sample confirm →<br>queue for bridge reset; re-read off_bus + scope_active"]
   GONE --> R2{{"re-route"}}
@@ -2795,7 +2801,7 @@ refuses.
 | I55 (a failed post-reset check stays held and climbs the bounded ladder) | `tests/test_dispatch_failure_reset.py::test_a_failed_post_reset_check_stays_held_and_climbs` |
 | I55 (the verdict names the dispatch failure, never the downgraded mismatch) | `tests/test_dispatch_failure_reset.py::test_first_reason_names_the_dispatch_failure_over_a_downgraded_mismatch`, `tests/test_dispatch_failure_reset.py::test_a_dispatch_failure_hold_is_not_a_topology_mismatch` |
 | I55 (floor message honest, the whole-tray power cycle promised only while armed) | `tests/test_dispatch_failure_reset.py::test_floor_message_promises_escalation_only_when_armed` |
-| I56 (a measured fabric failure on a present mesh resets on the first relift; frozen read or no measured failure keeps the grace) | `tests/test_device_safety.py::test_idle_relift_resets_a_measured_fabric_failure_without_the_grace`, `tests/test_device_safety.py::test_idle_relift_keeps_the_grace_without_a_measured_fabric_failure`, `tests/test_post_reset_gate.py::test_the_measured_fabric_failure_reset_on_the_first_relift` (the real reset path: the verify after it runs the fabric pass, release only on a healthy verdict, 04 I32/I32a) |
+| I56 (a proven fault on a present mesh resets on the first relift: a measured fabric failure, or a frozen eth read; an unknown read with no measured failure keeps the grace) | `tests/test_device_safety.py::test_idle_relift_resets_a_measured_fabric_failure_without_the_grace`, `tests/test_device_safety.py::test_idle_relift_keeps_the_grace_without_a_measured_fabric_failure`, `tests/test_device_safety.py::test_idle_relift_resets_a_confirmed_frozen_eth_core_without_the_grace`, `tests/test_device_safety.py::test_idle_relift_paces_a_frozen_eth_reset_after_a_recent_reset`, `tests/test_post_reset_gate.py::test_the_measured_fabric_failure_reset_on_the_first_relift`, `tests/test_post_reset_gate.py::test_a_frozen_eth_reset_runs_the_full_check_and_a_failed_check_keeps_the_hold` (the real reset path: the verify after it runs the fabric pass, release only on a healthy verdict, a failed check keeps the hold and the 10-min ladder, 04 I32/I32a, I76) |
 | I62 | `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_escalates_on_the_first_relift`, `tests/test_startup_fabric_hugepages.py::test_a_tick_before_the_grace_does_not_push_the_reset_past_it`, `tests/test_startup_fabric_hugepages.py::test_a_not_due_tick_past_the_grace_keeps_the_interval`, `tests/test_startup_fabric_hugepages.py::test_the_crash_reset_runs_the_full_check_and_releases_only_on_a_pass`, `tests/test_startup_fabric_hugepages.py::test_the_crash_reset_keeps_the_hold_on_a_pass_with_links_missing`, `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_gets_no_second_reset_after_an_unverified_one`, `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_keeps_its_no_reset_exclusions`, `tests/test_startup_fabric_hugepages.py::test_the_replayed_crash_hold_with_links_down_escalates_present` |
 | I63 (a probe killed during a shutdown raises, journaled; no verdict) | `tests/test_check_interrupted_by_shutdown.py::test_a_probe_killed_during_shutdown_raises_and_is_journaled`, `tests/test_check_interrupted_by_shutdown.py::test_fabric_interrupted_by_shutdown_is_journaled_and_not_a_verdict`, `tests/test_check_interrupted_by_shutdown.py::test_tt_smi_killed_during_shutdown_raises_else_fails` |
 | I63 (no host rung, no further rung, no release over a shutdown-killed post-reset verify) | `tests/test_check_interrupted_by_shutdown.py::test_post_reset_verify_killed_by_shutdown_requests_no_host_rung_and_releases_nothing` |
