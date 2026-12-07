@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from tt_device_mcp import constants, metrics
+from tt_device_mcp import constants, metrics, privileges
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION
@@ -1147,6 +1147,11 @@ class Recovery(ABC):
         # The per-host gate (spec 04 I24): under the host-hang latch an automatic reset never fires
         # over chips already off the bus, and the Tenstorrent root ports are masked for the reset window.
         # Checked before reset_begin and the cooldown clock: a refused reset did not happen.
+        if privileges.resets_off():
+            # Spec 04 I120: no reset lead-in either (no reset_begin, off-bus intent, AER mask, CPLD dump,
+            # reader quiesce, smi_reset metric) — nothing here is going to reset.
+            log(f"reset NOT fired: {privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes")
+            return False
         off_bus = pcie_guard.chips_off_bus(expected)
         allowed, why = pcie_guard.host_reset_gate(off_bus)
         if not allowed:

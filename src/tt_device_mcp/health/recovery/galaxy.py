@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from tt_device_mcp import metrics, pre_reset_scan
+from tt_device_mcp import metrics, pre_reset_scan, privileges
 from tt_device_mcp.constants import PRE_RESET_ZOMBIE_WAIT_SEC
 from tt_device_mcp.device_holders import discount_broker_internal, holder_comm, is_tenant, username_for_uid
 from tt_device_mcp.health import pcie_quiet
@@ -481,6 +481,7 @@ def _route(
     dispatch_reset_due: bool = False,
     kill_reset_due: bool = False,
     arc_not_ready: int = 0,
+    resets_off: bool = False,
 ) -> str:
     """The single gentlest-first recovery rung justified by the current degradation — THE escalation
     policy, reached through :class:`GalaxyRecovery`'s ``next_stage``, which folds the host-rung
@@ -534,6 +535,8 @@ def _route(
       dead endpoint is what escalates a PCIe error to fatal, so the gate sits it out.
     * ``reset_scope_active`` -> ``DEFER``: a reset is cycling in its own PID-1 scope; the gate
       skips the surgical and floor rungs and adopts+verifies that reset, not a second one.
+    * ``resets_off`` (the host's ``TT_DEVICE_MCP_RESETS_OFF=1``, spec 04 I120) -> ``WAIT``: no reset, bridge, mesh,
+      power-cycle or reboot stage is named, so no pass runs a reset's lead-in; the hold stays for the full check.
     * ``sbr_candidates > 0`` (and a bridge reset did not JUST fail) -> ``STAGE_BRIDGE_RESET``: chips
       eligible for a per-chip bridge reset (all-ones-isolated, or a below-floor gone chip when
       opted in) get that surgical rung first.
@@ -590,6 +593,8 @@ def _route(
         return WAIT
     if reset_scope_active:
         return DEFER
+    if resets_off:
+        return WAIT
     if sbr_candidates > 0 and last_action != STAGE_BRIDGE_RESET:
         return STAGE_BRIDGE_RESET
     if (dispatch_reset_due or kill_reset_due) and off_bus == 0 and frozen_chips == 0:
@@ -1094,6 +1099,7 @@ class GalaxyRecovery(Recovery):
             dispatch_reset_due=ev.dispatch_reset_due,
             kill_reset_due=ev.kill_reset_due,
             arc_not_ready=ev.arc_not_ready,
+            resets_off=privileges.resets_off(),
         )
 
     def _hold_after_cycle_launch_failure(self, log, cause: str) -> None:
@@ -2397,6 +2403,9 @@ class GalaxyRecovery(Recovery):
         ``late_chips``: a mesh reset whose tt-smi gave up at its driver wait after the tray re-power gets the I102
         late-chip step (:meth:`_late_chips_mesh_reset`); ``late_chips_deadline`` is the I97 deadline (a hold age) the
         caller's full check must end by, or None."""
+        if privileges.resets_off():
+            log(f"back-to-back reset sweep NOT fired: {privileges.RESETS_OFF_REFUSAL}")
+            return False
         # Every step re-enumerates PCI: none runs under a stuck holder of a removed chip (I77).
         if reenumerate_withheld(self.mechanism, "back-to-back reset sweep", log):
             return False
@@ -2472,7 +2481,7 @@ class GalaxyRecovery(Recovery):
         the settle and the full check (:func:`_late_chips_needs_sec` less the rescan) would not (spec 04 I106). A step
         not taken adds no time."""
         mech = self.mechanism
-        if not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
+        if privileges.resets_off() or not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
             return
         hold_since = self.deps.device_hold_episode_since() or ""
 
@@ -2558,7 +2567,7 @@ class GalaxyRecovery(Recovery):
         ``deadline`` (a hold age) so the settle and the full check still fit; with less than PRESENT_REINIT_MIN_SEC to
         give it, it does not run and stops nothing."""
         mech = self.mechanism
-        if not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
+        if privileges.resets_off() or not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
             return
 
         def skip(reason: str, **fields) -> None:
@@ -3238,8 +3247,8 @@ class GalaxyRecovery(Recovery):
 
         A gate that allows resets hands back to the ladder. A below-floor drop holding a whole tray (:func:`offbus_power_cycle.note_whole_tray_down`) fires with
         no grace. It still waits for the ladder to have run once, and it runs no reset itself."""
-        if off_bus <= 0 or not hold_since:
-            return None
+        if off_bus <= 0 or not hold_since or privileges.resets_off():
+            return None  # under the switch no host rung exists (I120): the hold stays, and nothing pages for a missing command
         allowed, why = pcie_guard.host_reset_gate(off_bus)
         whole_age = offbus_power_cycle.whole_tray_down_age_sec(hold_since)
         if allowed and whole_age is None:
