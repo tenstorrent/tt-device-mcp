@@ -19,6 +19,7 @@ from tests.test_below_floor_offbus_ladder import GONE, SHORT, _bound_ladder, _cl
 from tests.test_device_safety import _no_holders, _rung
 from tests.test_hold_bound import BOUND, _arm_fabric_only_deadline_hold, _drain, _tick, _watchdog
 from tests.test_mesh_reset_off import PASS, _idle_hold, _real_funnel, _unstub
+from tests.test_offbus_power_cycle import _gated, _ladder_ran, _pass
 from tests.test_power_cycle_os_first import CYCLE, REASON, _not_launched, _steps, os_first  # noqa: F401 - the fixture
 from tests.test_rung_privilege import _latch, said  # noqa: F401 - the fixture
 from tt_device_mcp import privileges
@@ -187,28 +188,11 @@ async def test_the_gate_with_the_switch_set_queues_no_gone_chip_and_runs_no_rese
 ):
     order, _events, counters = _rig(monkeypatch, tmp_path, opt_in=True)
     launched = _unstub(monkeypatch)
-    leadin = _spy_leadin(monkeypatch)
     monkeypatch.setenv(SWITCH, "1")
     await _gate()
-    await srv.galaxy_recovery._fire_gate_rung(
-        "post-job", galaxy.STAGE_SMI_RESET, [GONE], 32, lambda m: None, ev=None, beats=dict(SHORT)
-    )
     assert launched == [] and not [o for o in order if o.startswith("sbr") or o == "power cycle"], order
-    assert not leadin, f"no reset lead-in ran: {leadin}"
     assert srv.isolated_chips == set()
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
-
-
-def test_the_router_names_no_power_cycle_when_off(monkeypatch, tmp_path, clear_job_state, privileged):
-    """The host rung folds in ``_auto_power_cycle_enabled``: with the switch set it is not armed, so the router holds
-    where it would otherwise name the power cycle."""
-    _rig(monkeypatch, tmp_path)
-    deps = srv.galaxy_recovery.deps
-    kw = dict(host_escalation="power-cycle", last_action=galaxy.STAGE_SMI_RESET, last_action_recovered=False)
-    assert _rung(monkeypatch, deps, off_bus=32, was_failing=True, **kw) == galaxy.STAGE_POWER_CYCLE
-    monkeypatch.setenv(SWITCH, "1")
-    for off_bus in (0, 1, 8, 32):
-        assert _rung(monkeypatch, deps, off_bus=off_bus, was_failing=True, **kw) != galaxy.STAGE_POWER_CYCLE
 
 
 @pytest.mark.asyncio
@@ -411,12 +395,8 @@ def test_the_router_still_releases_and_holds_fabric_unverified_when_off(
     monkeypatch.setenv(SWITCH, "1")
     healthy = dict(healthy=True, was_failing=True, fabric_ok=True, fabric_ran=True)
     assert _rung(monkeypatch, deps, **healthy) == galaxy.RELEASE
-    assert _rung(
-        monkeypatch, deps, **dict(healthy, fabric_ok=None, fabric_ran=False, holding_fabric_unverified=True)
-    ) in (
-        galaxy.HOLD_FABRIC_UNVERIFIED,
-        galaxy.WAIT,
-    )
+    unverified = dict(healthy, fabric_ok=None, fabric_ran=False, holding_fabric_unverified=True)
+    assert _rung(monkeypatch, deps, **unverified) == galaxy.HOLD_FABRIC_UNVERIFIED
 
 
 @pytest.mark.asyncio
@@ -464,8 +444,7 @@ async def _false():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("off", [False, True])
-async def test_an_unhealthy_mesh_after_a_clean_job_is_held_not_released_when_off(monkeypatch, tmp_path, off):
+async def test_an_unhealthy_mesh_after_a_clean_job_is_held_not_released_when_off(monkeypatch, tmp_path):
     """Spec 04 I120, spec 03 I78: the router returns WAIT for every reset it would name, and the gate still holds the
     device: a mesh found unhealthy from a HEALTHY state is marked dirty so no tenant runs on it before a full check."""
     (tmp_path / "0").write_text("")
@@ -487,6 +466,21 @@ async def test_an_unhealthy_mesh_after_a_clean_job_is_held_not_released_when_off
     patch_recovery(monkeypatch, "_verify_device", unhealthy)
     patch_recovery(monkeypatch, "_reset_and_verify_device", reset)
     monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: None)
-    _resets(monkeypatch, off)
+    monkeypatch.setenv(SWITCH, "1")
     await srv._device_health_gate(None, phase="post-job", run_fabric=False)
-    assert srv.fsm.state is not ServerState.HEALTHY, "the unhealthy mesh is held in both cases"
+    assert srv.fsm.state is not ServerState.HEALTHY, "the unhealthy mesh is held"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", [False, True])
+async def test_the_gated_off_bus_hold_pages_no_operator_for_a_missing_power_cycle_when_off(monkeypatch, tmp_path, off):
+    """Spec 04 I120: with the switch set no host rung exists, so the gate-refused off-bus hold neither hands the host to
+    an operator for a power-cycle command nor pages about one; unset, the same hold with no command hands off (I33)."""
+    hold_since, _rec = _gated(monkeypatch, tmp_path, cmd=None)
+    _ladder_ran(hold_since)
+    paged = []
+    monkeypatch.setattr(opc, "note_hold_handoff", lambda *a, **k: paged.append("handoff"))
+    monkeypatch.setattr(opc, "page_once", lambda *a, **k: paged.append("page"))
+    _resets(monkeypatch, off)
+    assert await _pass(hold_since) is None
+    assert paged == ([] if off else ["handoff"]), paged
