@@ -248,6 +248,7 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_GENERIC_HOLD_ESCALATE` | 1 | Kill switch: generic holds join the idle escalation | 03 |
 | `TT_DEVICE_MCP_FORCE_ESCALATE` | 1 | Kill switch: forced escalation below the 10-min hold bound; the bound (04 I76) ignores it | 03 |
 | `TT_DEVICE_MCP_MESH_RESET_OFF` | 0 | Opt-in, only the value `1`: no `tt-smi` Galaxy tray reset runs from any path (refused at the reset funnel), so no forced ladder at the 10-min hold bound either; the hold stays and is re-checked until a full health check passes (04 I76) | 03 |
+| `TT_DEVICE_MCP_RESETS_OFF` | 0 | Opt-in, only the value `1`: the broker runs no reset of any kind (no per-chip bridge reset, no `tt-smi` reset, no host power-cycle request, no reboot) and implies `TT_DEVICE_MCP_MESH_RESET_OFF`; the hold stays and is re-checked until a full health check passes (04 I120, I76) | 04 |
 | `TT_DEVICE_MCP_ETH_FREEZE_HOLD` | 1 | Frozen-eth verdict holds instead of resetting | 03 |
 | `TT_DEVICE_MCP_HOLD_REARM_SEC` | 1800 | Re-arm window for hold-escalation alerts | 03 |
 | `TT_DEVICE_MCP_RESET_MODE` | unset (derived from boards) | Declared platform: `galaxy`/`per-target`/`loudbox` | 04 |

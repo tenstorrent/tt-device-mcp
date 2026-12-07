@@ -99,6 +99,13 @@ def latch() -> dict:
     return dict(_LATCHED)
 
 
+def resets_off() -> bool:
+    """The host config's opt-in that keeps the broker from running any reset or power cycle (spec 04 I120).
+    OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves recovery as it is.
+    Read live, never latched: it is the operator's word, not a capability of this process."""
+    return os.environ.get("TT_DEVICE_MCP_RESETS_OFF", "0").strip() == "1"
+
+
 def is_root() -> bool:
     """Whether this process runs with full authority over the host's devices and services."""
     return _state()["root"]

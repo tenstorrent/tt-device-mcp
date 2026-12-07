@@ -860,7 +860,7 @@ cooldown (spec 04 I65) holds longer.
   while the auto power cycle is armed; otherwise it says the broker cannot power-cycle the drop.
   With `TT_DEVICE_MCP_FORCE_ESCALATE=0` they say that the ladder still runs at the
   10-min hold bound (spec 04 I76), never that the hold has no automatic exit; with the host's
-  `TT_DEVICE_MCP_MESH_RESET_OFF=1` they say the forced ladder at the bound is off by host
+  `TT_DEVICE_MCP_MESH_RESET_OFF=1` (or `TT_DEVICE_MCP_RESETS_OFF=1`, I120) they say the forced ladder at the bound is off by host
   config and the hold stays until a full health check passes (re-run at a bounded interval, with no reset). An
   unkillable reaped leftover fencing every reset shows as `leftover_fence` with its fault class,
   deadline and escalation stage (spec 04 I70).
@@ -1194,7 +1194,7 @@ cooldown (spec 04 I65) holds longer.
   same guards and once per episode. Its full post-reset check, fabric and descriptor included,
   alone releases and ends the latch; a failure climbs to the host rung at once (spec 04 I79), and
   the 10-min bound (spec 04 I76) asks for no second host rung. With the mesh reset off
-  (`TT_DEVICE_MCP_MESH_RESET_OFF=1`) the idle recheck of spec 04 I76 takes precedence over this gate,
+  (`TT_DEVICE_MCP_MESH_RESET_OFF=1` or `TT_DEVICE_MCP_RESETS_OFF=1`) the idle recheck of spec 04 I76 takes precedence over this gate,
   for the latched hold too: it is re-checked, fabric included, with no reset. A fabric-unverified hold
   with no latch (a 77) keeps its owners (I29, I40). Time to recover (class D, dirty latched hold, empty
   queue): the reset starts on the first idle tick (at most 10 s), the full check after it takes

@@ -109,8 +109,9 @@ async def pci_rescan(context: str = "", write: Optional[Callable[[], object]] = 
 
 def mesh_reset_off() -> bool:
     """The host config's opt-in that keeps the broker from ever running a tt-smi Galaxy tray reset (spec 04
-    I76). OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves resets on."""
-    return os.environ.get("TT_DEVICE_MCP_MESH_RESET_OFF", "0").strip() == "1"
+    I76). OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves resets on.
+    ``TT_DEVICE_MCP_RESETS_OFF=1`` (spec 04 I120) implies it: every behaviour I76 states for this switch applies."""
+    return privileges.resets_off() or os.environ.get("TT_DEVICE_MCP_MESH_RESET_OFF", "0").strip() == "1"
 
 
 def pci_wedged_refusal(context: str, log) -> str:
@@ -1475,6 +1476,13 @@ class RecoveryMechanism:
             log(f"reset refused: {fenced}")
             health_event("reset_fenced", argv=argv, owner=owner, reason=fenced)
             return None, f"reset refused: {fenced}"
+        # Spec 04 I120: a host with every reset off runs no reset at all, whatever its argv (a tray reset, a plain
+        # tt-smi reset, any other): refused as a fence is, nothing spawned, the hold stays.
+        if privileges.resets_off():
+            why = "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1)"
+            log(f"reset refused: {why}")
+            health_event("reset_fenced", argv=argv, owner=owner, reason=why)
+            return None, f"reset refused: {why}"
         # Spec 04 I76: a host that opted out of mesh resets never runs one, whoever asks (the gate, the
         # ladder, the last-chance sweep, the operator's reset tool): refused as a fence is, nothing spawned.
         if mesh_reset_off() and ipmi_guard.is_mesh_reset(argv):

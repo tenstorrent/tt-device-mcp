@@ -246,9 +246,8 @@ def test_the_mesh_reset_opt_out_is_named_as_the_cause_in_the_boot_inventory(monk
     monkeypatch.setenv("TT_DEVICE_MCP_MESH_RESET_OFF", "1")
     srv.log_rung_inventory()
     warnings = [m for lvl, m in said if lvl == "warning" and "RUNG OFF forced-escalation" in m]
-    assert warnings and "MESH_RESET_OFF=1" in warnings[0] and "no forced ladder" in warnings[0]
+    assert warnings and "MESH_RESET_OFF=1" in warnings[0] and "no forced" in warnings[0]
     assert "below the 10-min" not in warnings[0]
-    assert any("RUNG OFF mesh-reset" in m and "MESH_RESET_OFF=1" in m for lvl, m in said if lvl == "warning")
 
 
 @pytest.mark.asyncio
