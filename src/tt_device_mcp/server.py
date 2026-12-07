@@ -8473,7 +8473,7 @@ async def device_health_gate(
             return
 
         if stage == WAIT:
-            # The router names WAIT here for exactly two wedges, and which one it is decides the
+            # The router names WAIT here for two wedges (and, under the I120 switch, for every reset it would name), and which one decides the
             # hold's flavour — what a later read-only relift must see before it may lift it — so
             # the gate reads that off its own evidence rather than the single WAIT.
             if eth_frozen:
@@ -8532,6 +8532,13 @@ async def device_health_gate(
                 health_event("reset_suppressed_cooldown", phase=phase, seconds_left=int(left))
                 metrics.stage_fired("smi_reset", "blocked")
                 _note_tenant_gate_verdict(f"device unverified: gate/{phase}: reset cooldown active ({int(left)}s left)")
+            elif privileges.resets_off():
+                # Spec 04 I120: the router names no reset here, so an unhealthy mesh is held, never reset and never
+                # released: the door stays shut until a full health check with fabric passes (spec 03 I78).
+                if fsm.state is ServerState.HEALTHY:
+                    _mark_device_dirty(f"gate/{phase}: {dirty_reason or 'unhealthy'}", why="probe_unhealthy")
+                _log(f"{privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check with fabric passes")
+                _note_tenant_gate_verdict(f"device unverified: gate/{phase}: {dirty_reason or 'unhealthy'}; recovery is off")
             return
 
         # spec 04 I34: a host reboot / power cycle still pending — no rung of this ladder (bridge,

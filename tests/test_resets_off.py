@@ -14,9 +14,9 @@ import itertools
 
 import pytest
 
-from tests.conftest import fsm_dirty, patch_health_event
+from tests.conftest import fsm_dirty, fsm_healthy, patch_health_event, patch_recovery
 from tests.test_below_floor_offbus_ladder import GONE, SHORT, _bound_ladder, _clock, _gate, _real_bridge_rung, _rig
-from tests.test_device_safety import _rung
+from tests.test_device_safety import _no_holders, _rung
 from tests.test_hold_bound import BOUND, _arm_fabric_only_deadline_hold, _drain, _tick, _watchdog
 from tests.test_mesh_reset_off import PASS, _idle_hold, _real_funnel, _unstub
 from tests.test_power_cycle_os_first import CYCLE, REASON, _not_launched, _steps, os_first  # noqa: F401 - the fixture
@@ -456,3 +456,32 @@ async def test_the_reset_runs_no_lead_in_when_off(monkeypatch, tmp_path, clear_j
 
 async def _false():
     return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", [False, True])
+async def test_an_unhealthy_mesh_after_a_clean_job_is_held_not_released_when_off(monkeypatch, tmp_path, off):
+    """Spec 04 I120, spec 03 I78: the router returns WAIT for every reset it would name, and the gate still holds the
+    device: a mesh found unhealthy from a HEALTHY state is marked dirty so no tenant runs on it before a full check."""
+    (tmp_path / "0").write_text("")
+    monkeypatch.setattr(srv, "TT_DEV_DIR", str(tmp_path))
+    _no_holders(monkeypatch)
+    srv.device_op_lock = None
+    monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", "/proc/nonexistent/nope")
+    monkeypatch.setattr(srv, "capture_incident", lambda *a, **k: None)
+    fsm_healthy(srv)
+    srv.recovery_mechanism.last_reset_failed = False
+    srv.isolated_chips = set()
+
+    async def unhealthy(expected, log, run_fabric=True, **_):
+        return False, {"snapshot": {"ok": False, "detail": "chip 13 off the bus"}}
+
+    async def reset(indices, log):
+        return False
+
+    patch_recovery(monkeypatch, "_verify_device", unhealthy)
+    patch_recovery(monkeypatch, "_reset_and_verify_device", reset)
+    monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: None)
+    _resets(monkeypatch, off)
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False)
+    assert (srv.fsm.state is not ServerState.HEALTHY), "the unhealthy mesh is held in both cases"
