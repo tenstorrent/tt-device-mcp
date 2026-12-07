@@ -26,13 +26,17 @@ def bridge_reset_enabled() -> bool:
     A permission failure from setpci is indistinguishable at the call site from a bad bridge, and
     that reads as retryable — so the capability is decided here rather than discovered by running
     the write.
+
+    Never under ``TT_DEVICE_MCP_RESETS_OFF=1`` (spec 04 I120): the operator turned every reset off.
     """
-    return privileges.can_setpci()
+    return privileges.can_setpci() and not privileges.resets_off()
 
 
 def bridge_reset_unavailable_reason() -> str:
     """Which half of root+setpci is missing. One source for the boot inventory and the runtime
     log, because they are read by the same operator and must not name different causes."""
+    if privileges.resets_off():
+        return "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1)"
     if not privileges.is_root():
         return "not root — setpci cannot write the parent bridge's config space"
     return "setpci is not on PATH — nothing to issue the Secondary Bus Reset with"
@@ -44,7 +48,9 @@ def gone_chip_bridge_reset_enabled() -> bool:
     it off the parent walk is the only path, so a node-less endpoint yields no bridge and no reset
     fires — exactly the prior behavior. It fires a Secondary Bus Reset on a class of drop the
     broker did not reset before, so it stays opt-in until validated on a reserved box.
-    TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET=1 opts in."""
+    TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET=1 opts in; ``TT_DEVICE_MCP_RESETS_OFF=1`` (spec 04 I120) overrides it."""
+    if privileges.resets_off():
+        return False
     return os.environ.get("TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET", "0").strip() == "1"
 
 
@@ -194,7 +200,11 @@ def _bridge_refusal(bridge: Optional[str], bdf: str) -> Optional[str]:
 
 def secondary_bus_reset(idx: str, bridge: str) -> Optional[bool]:
     """Assert, hold and release Secondary Bus Reset on ``bridge``. ``True`` it fired; ``False`` a
-    setpci call failed (journaled); ``None`` setpci is not on PATH."""
+    setpci call failed (journaled); ``None`` setpci is not on PATH, or every reset is off by host config (spec 04
+    I120: nothing is written to any bridge)."""
+    if privileges.resets_off():
+        health_event("bridge_reset_failed", chip=idx, bridge=bridge, reason="resets_off_by_config")
+        return None
     try:
         cur = subprocess.run(["setpci", "-s", bridge, "BRIDGE_CONTROL"], capture_output=True, text=True, timeout=15)
     except FileNotFoundError:

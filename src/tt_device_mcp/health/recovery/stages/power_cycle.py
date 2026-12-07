@@ -715,7 +715,11 @@ def fire_os_first(argv: list, reason: PowerCycleReason, timeout: float = DEFAULT
     reason = PowerCycleReason.require(reason)
     argv = [str(a) for a in argv]
     why = os_first_unavailable()
-    if not privileges.is_root():
+    if privileges.resets_off():
+        # Spec 04 I120: nothing is requested, written or started (no request file, no fallback unit, no reboot); the
+        # steps below all wait on an empty `why`, so this falls straight through to the not-launched record.
+        why = "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1): no power cycle or reboot"
+    elif not privileges.is_root():
         why = "the OS-first power cycle needs root (it writes a root-owned request file and starts a system unit)"
     if not why and (not argv or any("\n" in a for a in argv)):
         why = "the power-cycle argv cannot be passed to the shutdown hook"
