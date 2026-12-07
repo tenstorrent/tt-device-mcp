@@ -36,7 +36,7 @@ def bridge_reset_unavailable_reason() -> str:
     """Which half of root+setpci is missing. One source for the boot inventory and the runtime
     log, because they are read by the same operator and must not name different causes."""
     if privileges.resets_off():
-        return "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1)"
+        return privileges.RESETS_OFF_REFUSAL
     if not privileges.is_root():
         return "not root — setpci cannot write the parent bridge's config space"
     return "setpci is not on PATH — nothing to issue the Secondary Bus Reset with"

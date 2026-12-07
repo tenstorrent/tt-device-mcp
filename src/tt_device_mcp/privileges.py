@@ -99,6 +99,9 @@ def latch() -> dict:
     return dict(_LATCHED)
 
 
+RESETS_OFF_REFUSAL = "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1): no reset, power cycle or reboot runs on this host"
+
+
 def resets_off() -> bool:
     """The host config's opt-in that keeps the broker from running any reset or power cycle (spec 04 I120).
     OFF by default and only the exact value 1 sets it, so garbage or an empty value leaves recovery as it is.

@@ -10,9 +10,11 @@ predicates read OFF so the router never picks a rung that cannot fire. The hold 
 just-passed full check with fabric lifts it (spec 03 I78 is unchanged). No test reaches a real reset: the process launch
 is recorded and never made, and every subprocess call is a stub."""
 
+import itertools
+
 import pytest
 
-from tests.conftest import fsm_dirty
+from tests.conftest import fsm_dirty, patch_health_event
 from tests.test_below_floor_offbus_ladder import GONE, SHORT, _bound_ladder, _clock, _gate, _real_bridge_rung, _rig
 from tests.test_device_safety import _rung
 from tests.test_hold_bound import BOUND, _arm_fabric_only_deadline_hold, _drain, _tick, _watchdog
@@ -23,7 +25,7 @@ from tt_device_mcp import privileges
 from tt_device_mcp import server as srv
 from tt_device_mcp.health import recovery as recovery_pkg
 from tt_device_mcp.health.recovery import base as recovery_base
-from tt_device_mcp.health.recovery import galaxy
+from tt_device_mcp.health.recovery import galaxy, pcie_guard
 from tt_device_mcp.health.recovery import offbus_power_cycle as opc
 from tt_device_mcp.health.recovery.stages import bridge_reset
 from tt_device_mcp.health.recovery.stages import power_cycle as pc
@@ -43,6 +45,35 @@ def _resets(monkeypatch, off):
         monkeypatch.setenv(SWITCH, "1")
     else:
         monkeypatch.delenv(SWITCH, raising=False)
+
+
+def _spy_leadin(monkeypatch):
+    """Record every step that leads a reset: the AER mask, the off-bus intent file, the reset_begin event, the CPLD dump
+    and the stop of the check readers. The spy only records; the real step still runs."""
+    seen = []
+    real_event = srv.health_event
+
+    def event(name, **k):
+        if name == "reset_begin":
+            seen.append(name)
+        return real_event(name, **k)
+
+    patch_health_event(monkeypatch, event)
+    for obj, attr, label in (
+        (pcie_guard, "mask_for_mesh_reset", "aer_mask"),
+        (pcie_guard, "begin_offbus_reset", "offbus_intent"),
+        (srv.recovery_mechanism, "cpld_dump_start", "cpld_dump"),
+        (srv.recovery_mechanism, "cpld_dump_before_recovery", "cpld_dump"),
+        (srv.galaxy_recovery.monitor, "stop_check_readers", "stop_check_readers"),
+    ):
+        real = getattr(obj, attr)
+
+        def spy(*a, _real=real, _label=label, **k):
+            seen.append(_label)
+            return _real(*a, **k)
+
+        monkeypatch.setattr(obj, attr, spy)
+    return seen
 
 
 @pytest.fixture
@@ -156,9 +187,14 @@ async def test_the_gate_with_the_switch_set_queues_no_gone_chip_and_runs_no_rese
 ):
     order, _events, counters = _rig(monkeypatch, tmp_path, opt_in=True)
     launched = _unstub(monkeypatch)
+    leadin = _spy_leadin(monkeypatch)
     monkeypatch.setenv(SWITCH, "1")
     await _gate()
+    await srv.galaxy_recovery._fire_gate_rung(
+        "post-job", galaxy.STAGE_SMI_RESET, [GONE], 32, lambda m: None, ev=None, beats=dict(SHORT)
+    )
     assert launched == [] and not [o for o in order if o.startswith("sbr") or o == "power cycle"], order
+    assert not leadin, f"no reset lead-in ran: {leadin}"
     assert srv.isolated_chips == set()
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
 
@@ -188,12 +224,14 @@ async def test_every_stage_the_router_can_name_launches_no_reset_when_off(
     launched = _unstub(monkeypatch)
     spy = _real_bridge_rung(monkeypatch, tmp_path)
     monkeypatch.setattr(recovery_pkg, "bridge_reset_enabled", bridge_reset.bridge_reset_enabled)
+    leadin = _spy_leadin(monkeypatch)
     _resets(monkeypatch, off)
     srv.isolated_chips.add(GONE)
     await srv.galaxy_recovery._fire_gate_rung("post-job", stage, [GONE], 32, lambda m: None, ev=None, beats=dict(SHORT))
     writes = [a for a in spy["setpci"] if a[-1].startswith("BRIDGE_CONTROL=")]
     if off:
         assert launched == [] and writes == [] and "power cycle" not in order, (launched, writes, order)
+        assert not leadin, leadin
     elif stage != galaxy.BELOW_FLOOR:
         assert launched or writes or "power cycle" in order, "unset: the same driver reaches a launch"
 
@@ -315,3 +353,106 @@ def test_a_forced_operator_reset_stops_no_job_and_launches_nothing_when_off(monk
     assert "TT_DEVICE_MCP_RESETS_OFF=1" in resp.text
     assert "refused" in resp.text
     assert launched == [] and stopped == [], "a forced reset stopped the job or ran a reset with recovery off"
+
+
+RESET_STAGES = {galaxy.STAGE_SMI_RESET, galaxy.STAGE_BRIDGE_RESET, galaxy.STAGE_POWER_CYCLE, galaxy.BELOW_FLOOR}
+
+
+def _every_fault_class():
+    """The router's inputs swept over every fault class (whole tray, partial off-bus, frozen chips, gone-chip SBR
+    candidates, ARC not ready, a due dispatch or kill reset), before any action and after each action that failed."""
+    for off_bus, frozen, sbr, arc, due, last, was_failing, host in itertools.product(
+        (0, 1, 8, 16, 32),
+        (0, 3),
+        (0, 1),
+        (0, 2),
+        ({}, {"dispatch_reset_due": True}, {"kill_reset_due": True}),
+        (None, galaxy.STAGE_SMI_RESET, galaxy.STAGE_BRIDGE_RESET, galaxy.STAGE_POWER_CYCLE),
+        (False, True),
+        ("power-cycle", "reboot", "unset"),
+    ):
+        yield dict(
+            off_bus=off_bus,
+            frozen_chips=frozen,
+            sbr_candidates=sbr,
+            arc_not_ready=arc,
+            last_action=last,
+            last_action_recovered=None if last is None else False,
+            was_failing=was_failing,
+            host_escalation=host,
+            **due,
+        )
+
+
+def test_the_router_names_no_reset_bridge_mesh_or_power_cycle_stage_for_any_fault_class_when_off(
+    monkeypatch, tmp_path, clear_job_state, privileged
+):
+    """Spec 04 I120: with the switch set the router names no reset, bridge, mesh, power-cycle or below-floor stage (its
+    rescan and bridge rungs included) for any fault class; the unset router reaches each of them over the same inputs."""
+    _rig(monkeypatch, tmp_path, opt_in=True)
+    deps = srv.galaxy_recovery.deps
+    cases = list(_every_fault_class())
+    monkeypatch.delenv(SWITCH, raising=False)
+    named = {_rung(monkeypatch, deps, **kw) for kw in cases}
+    assert RESET_STAGES <= named, f"unset, the sweep reaches every reset stage: {sorted(named)}"
+    monkeypatch.setenv(SWITCH, "1")
+    for kw in cases:
+        stage = _rung(monkeypatch, deps, **kw)
+        assert stage not in RESET_STAGES, (stage, kw)
+
+
+def test_the_router_still_releases_and_holds_fabric_unverified_when_off(monkeypatch, tmp_path, clear_job_state, privileged):
+    """Goal 11 is unchanged: a healthy full check releases, and an unverified fabric stays held."""
+    _rig(monkeypatch, tmp_path, opt_in=True)
+    deps = srv.galaxy_recovery.deps
+    monkeypatch.setenv(SWITCH, "1")
+    healthy = dict(healthy=True, was_failing=True, fabric_ok=True, fabric_ran=True)
+    assert _rung(monkeypatch, deps, **healthy) == galaxy.RELEASE
+    assert _rung(monkeypatch, deps, **dict(healthy, fabric_ok=None, fabric_ran=False, holding_fabric_unverified=True)) in (
+        galaxy.HOLD_FABRIC_UNVERIFIED,
+        galaxy.WAIT,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off", [False, True])
+async def test_the_reset_runs_no_lead_in_when_off(monkeypatch, tmp_path, clear_job_state, privileged, off):
+    """Spec 04 I120: the AER mask, the off-bus intent file, the reset_begin event, the CPLD dump and the reader stop that
+    lead a reset do not run either: the reset attempt returns not-recovered before any of them."""
+    _rig(monkeypatch, tmp_path, opt_in=True)
+    seen = []
+    patch_health_event(monkeypatch, lambda name, **k: seen.append(name))
+    g = srv.galaxy_recovery
+    monkeypatch.setattr(pcie_guard, "mask_for_mesh_reset", lambda log: seen.append("aer_mask") or None)
+    monkeypatch.setattr(pcie_guard, "begin_offbus_reset", lambda *a, **k: seen.append("offbus_intent"))
+    monkeypatch.setattr(pcie_guard, "chips_off_bus", lambda expected: 0)
+    monkeypatch.setattr(g.mechanism, "cpld_dump_start", lambda *a, **k: seen.append("cpld_dump") or None)
+
+    async def stop_readers(*a, **k):
+        seen.append("stop_check_readers")
+        return []
+
+    async def reset(argv, log, *a, **k):
+        seen.append("reset_with_quiesce")
+        return 0, ""
+
+    monkeypatch.setattr(g.monitor, "stop_check_readers", stop_readers)
+    monkeypatch.setattr(g.mechanism, "reset_with_quiesce", reset)
+    monkeypatch.setattr(g.monitor, "expected", lambda n: 4)
+    monkeypatch.setenv("TT_DEVICE_MCP_RESET_MODE", "galaxy")
+    monkeypatch.setattr(g.mechanism, "await_foreign_scope", lambda log: _false())
+    monkeypatch.setattr(g.mechanism, "scope_active", lambda: None)
+    _resets(monkeypatch, off)
+    logged = []
+    done = await g._reset_and_verify_device_once(["0", "1", "2", "3"], logged.append)
+    if off:
+        assert done is False and seen == [], seen
+        assert any("off by host config" in m and "the hold stays" in m for m in logged), logged
+        swept = await g._issue_all_resets_back_to_back([4], 4, logged.append, do_sbr=True)
+        assert swept is False and seen == [], seen
+    else:
+        assert "reset_begin" in seen and "aer_mask" in seen and "offbus_intent" in seen, "unset: the lead-in runs"
+
+
+async def _false():
+    return False

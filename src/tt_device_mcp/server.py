@@ -3980,9 +3980,6 @@ def _readopted_teardown_step(blocker: dict, scope: str) -> str:
     )
 
 
-RESETS_OFF_REFUSAL = "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1): no reset runs on this host"
-
-
 def _reset_busy_detail(blocker: dict) -> str:
     job = f"broker job {blocker['job_id']} ({blocker['owner']})"
     if blocker["job_status"] == JobStatus.RUNNING.value:
@@ -4790,9 +4787,8 @@ def log_rung_inventory() -> None:
             "forced-escalation",
             _force_escalate_enabled() and not mesh_reset_off(),
             (
-                "TT_DEVICE_MCP_RESETS_OFF=1 — recovery is off by host config: no reset, power cycle or reboot runs "
-                "from any path, so no forced ladder either; the hold stays until a full health check passes "
-                "(spec 04 I120)"
+                f"{privileges.RESETS_OFF_REFUSAL}, so no forced ladder either; the hold stays until a full "
+                "health check passes (spec 04 I120)"
                 if privileges.resets_off()
                 else (
                     "TT_DEVICE_MCP_MESH_RESET_OFF=1 — no tt-smi Galaxy tray reset runs from any path, so no forced "
@@ -4811,8 +4807,7 @@ def log_rung_inventory() -> None:
             "auto-power-cycle",
             _auto_power_cycle_enabled(),
             (
-                "TT_DEVICE_MCP_RESETS_OFF=1 — recovery is off by host config: no power cycle or reboot is requested "
-                "(spec 04 I120)"
+                f"{privileges.RESETS_OFF_REFUSAL} (spec 04 I120)"
                 if privileges.resets_off()
                 else _opted_out("TT_DEVICE_MCP_AUTO_POWER_CYCLE") or f"{_no_bmc_reason()} — the cold rung cannot fire"
             ),
@@ -4874,8 +4869,7 @@ def _hold_escalation_note(off_bus: int = 0) -> str:
     if privileges.resets_off():
         # Spec 04 I120: the host config turned every reset and power cycle off; only a passing full check lifts.
         return (
-            "Recovery is OFF by host config (TT_DEVICE_MCP_RESETS_OFF=1): no reset, power cycle or reboot runs; "
-            "the hold stays until a full health check, fabric included, passes."
+            f"{privileges.RESETS_OFF_REFUSAL}; the hold stays until a full health check, fabric included, passes."
         )
     if mesh_reset_off():
         # Spec 04 I76: the host config turned the bound's forced ladder off; only a passing full check lifts.
@@ -16963,8 +16957,8 @@ def create_mcp_server() -> MCPServer:
         # operator reset kills no tenant run for a reset the funnel would refuse anyway.
         if privileges.resets_off():
             if logger:
-                logger.warning(f"reset_stream: {RESETS_OFF_REFUSAL}")
-            yield f"refused: {RESETS_OFF_REFUSAL}\n"
+                logger.warning(f"reset_stream: {privileges.RESETS_OFF_REFUSAL}")
+            yield f"refused: {privileges.RESETS_OFF_REFUSAL}\n"
             yield "::status::refused\n"
             return
         # A reaped job's leftover still holding the device (01 I16): no reset runs over it, forced or
@@ -18585,10 +18579,10 @@ def create_mcp_server() -> MCPServer:
             + ("" if scan.complete else " (scan incomplete — limited visibility)")
         )
         if privileges.resets_off():
-            step(f"refused: {RESETS_OFF_REFUSAL}", "warning")
+            step(f"refused: {privileges.RESETS_OFF_REFUSAL}", "warning")
             return {
                 "status": "refused",
-                "reason": RESETS_OFF_REFUSAL,
+                "reason": privileges.RESETS_OFF_REFUSAL,
                 "foreign_holders": [],
                 "steps": steps,
                 "hint": "Resets are switched off on this host (TT_DEVICE_MCP_RESETS_OFF=1).",

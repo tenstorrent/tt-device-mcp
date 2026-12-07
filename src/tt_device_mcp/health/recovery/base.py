@@ -1479,7 +1479,7 @@ class RecoveryMechanism:
         # Spec 04 I120: a host with every reset off runs no reset at all, whatever its argv (a tray reset, a plain
         # tt-smi reset, any other): refused as a fence is, nothing spawned, the hold stays.
         if privileges.resets_off():
-            why = "recovery is off by host config (TT_DEVICE_MCP_RESETS_OFF=1)"
+            why = privileges.RESETS_OFF_REFUSAL
             log(f"reset refused: {why}")
             health_event("reset_fenced", argv=argv, owner=owner, reason=why)
             return None, f"reset refused: {why}"
