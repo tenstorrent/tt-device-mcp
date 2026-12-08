@@ -303,6 +303,31 @@ def rescan_tt_root_ports() -> list:
     return done
 
 
+def rescan_bridge_buses(bridges: list) -> list:
+    """Rescan only the bus below each of ``bridges`` (the recorded parents of chips the broker removed), through the
+    kernel's ``<bridge>/pci_bus/<bus>/rescan``. The write a removed chip needs to be listed again, aimed at its own
+    port and no other. Blocking: callers run it through the one in-flight PCI writer. Returns the bridges rescanned;
+    raises :class:`NoTtRootPort` (an OSError) when none could be."""
+    done: list = []
+    for bridge in bridges:
+        try:
+            buses = sorted((_pci_dir() / bridge / "pci_bus").iterdir())
+        except OSError as exc:
+            health_event("pci_rescan_port_skipped", port=bridge, reason=str(exc))
+            continue
+        for bus in buses:
+            try:
+                (bus / "rescan").write_text("1")
+            except OSError as exc:
+                health_event("pci_rescan_port_skipped", port=bridge, bus=bus.name, reason=str(exc))
+                continue
+            if bridge not in done:
+                done.append(bridge)
+    if not done:
+        raise NoTtRootPort(f"no removed chip's bridge could be rescanned (asked: {bridges or 'none'})")
+    return done
+
+
 def tray_bus_groups(endpoints: Optional[dict] = None) -> Optional[dict]:
     """tt-smi's ``{tray: bus group}`` table for this host's architecture, or None when it cannot be known (tt-smi
     missing, an unreadable or mixed architecture, or no Tenstorrent function now or ever seen). With every chip off the

@@ -454,7 +454,7 @@ async def clear_device_readers(
                 kept.append(why)
                 continue
             uid = device_holders._proc_uid(pid)
-            h = DeviceHolder(pid=pid, uid=-1 if uid is None else uid, scoped=device_holders.in_broker_scope(pid))
+            h = device_holders.make_holder(pid, -1 if uid is None else uid)
             if h.scoped or pid in protected or any(device_holders.descends_from(pid, p) for p in protected):
                 result.tenants.append(_describe(h))
             elif unkillable(pid):
@@ -463,7 +463,8 @@ async def clear_device_readers(
                 result.gaps_passed.append(why)
         result.gaps = kept
 
-    others = [h for h in scan.holders if not _is_self(h.pid)]
+    # An infrastructure holder (spec 04 I6) is neither a tenant nor a reader: it blocks nothing and is never signalled.
+    others = [h for h in scan.holders if not _is_self(h.pid) and not h.infra]
     # Logging only, before any signal: off the loop, all within one fixed bound (a /proc read of a
     # holder stuck in the kernel can block); one left unread at the bound changes nothing here.
     pids = list(dict.fromkeys(h.pid for h in others))
