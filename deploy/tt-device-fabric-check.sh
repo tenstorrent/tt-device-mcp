@@ -329,6 +329,11 @@ trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 # The operation timeout is what turns a hang into a verdict. Without it a wedged core sits in
 # metal's own 180s-per-device wait, outlasts the cap, and all we learn is that we timed out; with
 # it metal throws by name and the probe exits non-zero having actually measured something.
+#
+# --foreground keeps the probe in THIS script's process group. Plain GNU timeout puts itself and the
+# probe in a new group, out of reach of the broker's AER guard (03 I118), which SIGSTOPs and, on a
+# second rise, kills the check's group: a dispatch under it ran unguarded. The cap is still enforced
+# on the probe itself; its own helper processes are not signalled by it.
 dispatch_end=$((SECONDS + DTMO))
 dispatch() {
     local left=$((dispatch_end - SECONDS))
@@ -340,7 +345,7 @@ dispatch() {
     (
         [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
         TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
-            exec timeout --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
+            exec timeout --foreground --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
     )
     drc=$?
 }
@@ -348,9 +353,10 @@ dispatch() {
 # Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
 # one run after another, so at most 8 chips come up together and every chip still runs a program. The
 # links were measured above with the whole mesh open. Within a tray the 8 chips come up together: the
-# pinned build's probe opens a fixed 2x4 mesh and has no per-chip start delay, and opening chips one at
-# a time costs ~14s each (above). Anything but 2+ bridges of exactly the probe's 8 chips dispatches to
-# the whole mesh.
+# pinned build's probe opens a fixed 2x4 mesh in one process (opening chips one at a time costs ~14s
+# each, above) and, patched (fabric-validator-dispatch-ramp.patch), enqueues the chips' programs one
+# per TTDEV_FABRIC_RAMP_GAP_MS step (default 100 ms) so the AER guard can act before every chip has started.
+# Anything but 2+ bridges of exactly the probe's 8 chips dispatches to the whole mesh.
 PROBE_CHIPS=8
 groups=()
 [ -n "$no_tray" ] || mapfile -t groups < <(for root in "${!tray[@]}"; do echo "$root ${tray[$root]}"; done | sort)
@@ -388,8 +394,8 @@ case "$drc" in
     # Killed at the cap. We did NOT measure a wedge — we failed to measure at all, and this is the
     # exact verdict that reset this host in a loop when the probe itself was the slow thing. A real
     # dispatch hang comes back through the operation timeout as a non-zero exit above, so nothing
-    # is lost by refusing to guess here. GNU timeout exits 137 here (it kills its own process group);
-    # uutils timeout (Ubuntu 26.04 and later) kills only the probe and exits 124.
+    # is lost by refusing to guess here. With --foreground, GNU and uutils timeout (Ubuntu 26.04 and
+    # later) both exit 124 here; 137 is kept for a timeout that reports the kill instead.
     124|137) save_to_last "$DOUT"
          log "dispatch probe last output: $(grep -vE '^\s*$' "$DOUT" | sed -n '$p' | cut -c1-160)"
          cannot_check "dispatch probe hit its ${DTMO}s cap without a verdict${where} (typical is 14s)" ;;

@@ -1,0 +1,103 @@
+Ramp the fabric check's dispatch probe (tt-device-mcp, deploy/fabric-validator.pin).
+
+The stock distributed_program_dispatch example enqueues one workload for every chip of its 2x4 mesh
+in a single call. This enqueues one program per step, TTDEV_FABRIC_RAMP_CHIPS chips (default 1) at a
+time, TTDEV_FABRIC_RAMP_GAP_MS ms (default 100) apart, the same knobs as the link-test ramp
+(fabric-validator-ramp.patch), so not every chip has started before the broker's AER guard can pause or stop the check.
+Every chip still gets the same program and the same Finish; 0 ms enqueues back to back. Cost: about
+the gap times (chips - 1), e.g. +0.7 s per 8-chip tray. The mesh open before the first program is
+unchanged: umd powers up and the firmware launches chip by chip already.
+
+install-fabric-validator.sh applies this with `git apply` after checking out the pinned SHA and
+fails the build if it does not apply.
+
+--- a/tt_metal/programming_examples/distributed/1_distributed_program_dispatch/distributed_program_dispatch.cpp
++++ b/tt_metal/programming_examples/distributed/1_distributed_program_dispatch/distributed_program_dispatch.cpp
+@@ -2,6 +2,12 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <thread>
++#include <vector>
++
+ #include <tt-metalium/distributed.hpp>
+ #include <tt-metalium/mesh_workload.hpp>
+ #include <tt-metalium/mesh_coord.hpp>
+@@ -15,30 +21,53 @@
+     auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(2, 4)));
+     auto& cq = mesh_device->mesh_command_queue();
+ 
+-    // In a typical single-device fashion, instantiate a program with
+-    // an example compute kernel targeting a 2x2 core range.
+-    auto example_program = CreateProgram();
+-    auto target_tensix_cores = CoreRange{
+-        CoreCoord{0, 0} /* start_coord */, CoreCoord{1, 1} /* end_coord */
++    // Ramp (tt-device-mcp): one program per step, TTDEV_FABRIC_RAMP_CHIPS chips each, TTDEV_FABRIC_RAMP_GAP_MS
++    // apart, so the chips of a tray start their programs one after another instead of all at once and the
++    // broker's AER guard can act before every chip has started. A gap of 0 enqueues back to back.
++    auto ramp_env = [](const char* name, long fallback) {
++        const char* v = std::getenv(name);
++        char* end = nullptr;
++        long n = (v && *v) ? std::strtol(v, &end, 10) : fallback;
++        return (n < 0 || (end && *end)) ? fallback : n;
+     };
++    const auto ramp_chips = std::max(1L, ramp_env("TTDEV_FABRIC_RAMP_CHIPS", 1));
++    const auto ramp_gap = std::chrono::milliseconds(ramp_env("TTDEV_FABRIC_RAMP_GAP_MS", 100));
+ 
+-    auto compute_kernel_id = CreateKernel(
+-        example_program,
+-        "tt_metal/programming_examples/distributed/1_distributed_program_dispatch/kernels/void_kernel.cpp",
+-        target_tensix_cores,
+-        ComputeConfig{.compile_args = {}});
+-
+-    // Configure the runtime arguments for the kernel.
+-    auto runtime_args = std::vector<uint32_t>{};
+-    SetRuntimeArgs(example_program, compute_kernel_id, target_tensix_cores, runtime_args);
+-
+-    // Instantiate a MeshWorkload and attach the example program. We'll broadcast
+-    // this program by enqueueing it across all devices in our 2x4 mesh.
+-    auto mesh_workload = MeshWorkload();
+-    auto target_devices = MeshCoordinateRange(mesh_device->shape());
++    // Every chip still gets the same program: a 2x2 core range running an example compute kernel.
++    auto make_program = [] {
++        auto example_program = CreateProgram();
++        auto target_tensix_cores = CoreRange{
++            CoreCoord{0, 0} /* start_coord */, CoreCoord{1, 1} /* end_coord */
++        };
++
++        auto compute_kernel_id = CreateKernel(
++            example_program,
++            "tt_metal/programming_examples/distributed/1_distributed_program_dispatch/kernels/void_kernel.cpp",
++            target_tensix_cores,
++            ComputeConfig{.compile_args = {}});
++
++        // Configure the runtime arguments for the kernel.
++        auto runtime_args = std::vector<uint32_t>{};
++        SetRuntimeArgs(example_program, compute_kernel_id, target_tensix_cores, runtime_args);
++        return example_program;
++    };
+ 
+-    mesh_workload.add_program(target_devices, std::move(example_program));
+-    EnqueueMeshWorkload(cq, mesh_workload, false /* blocking */);
++    std::vector<MeshCoordinate> coords;
++    for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
++        coords.push_back(coord);
++    }
++    std::vector<MeshWorkload> mesh_workloads;
++    mesh_workloads.reserve(coords.size());
++    for (size_t i = 0; i < coords.size(); i += ramp_chips) {
++        if (i > 0) {
++            std::this_thread::sleep_for(ramp_gap);
++        }
++        auto& mesh_workload = mesh_workloads.emplace_back();
++        for (size_t j = i; j < std::min(coords.size(), i + static_cast<size_t>(ramp_chips)); ++j) {
++            mesh_workload.add_program(MeshCoordinateRange(coords[j]), make_program());
++        }
++        EnqueueMeshWorkload(cq, mesh_workload, false /* blocking */);
++    }
+ 
+     // Synchronize the mesh command queue to ensure the workload has completed.
+     Finish(cq);
