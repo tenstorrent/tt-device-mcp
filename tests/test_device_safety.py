@@ -6559,8 +6559,6 @@ def _clock_note(monkeypatch, tmp_path, after_gate, fabric_detail=None, at_end=No
     """Run the post-job clock note once with ``after_gate`` as the post-gate sysfs read and, when ``fabric_detail`` is
     given, a fabric pass that returned during the gate. Returns the events and the job log's text."""
     m = srv.health_monitor
-    monkeypatch.setattr(m, "_fabric_verdict", {})
-    monkeypatch.setattr(m, "_fabric_outcome", (0.0, ""))
     monkeypatch.setattr(m, "last_fabric_ok", None)
     gate_started = srv.time.monotonic() if gate_since is None else gate_since
     if fabric_detail is not None:

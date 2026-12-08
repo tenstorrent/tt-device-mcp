@@ -1079,8 +1079,6 @@ async def test_the_runner_hands_the_job_end_clock_and_the_gates_fabric_pass_to_t
     """03 B-post-job clock check: the runner's own read at the job's end, before the gate, decides who the busy clock
     after the gate is blamed on. Idle then, and the gate's fabric pass killed by dead-chip isolation: the pass."""
     m = srv.health_monitor
-    monkeypatch.setattr(m, "_fabric_verdict", {})
-    monkeypatch.setattr(m, "_fabric_outcome", (0.0, ""))
     monkeypatch.setattr(m, "last_fabric_ok", None)
     clocks = {"now": dict(at_end) or {"0": 800}}
     monkeypatch.setattr(srv, "chip_snapshot", lambda: {i: {"tt_aiclk": v} for i, v in clocks["now"].items()})

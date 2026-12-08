@@ -428,7 +428,6 @@ def test_a_shortfall_reads_short(monkeypatch):
     """The fabric verdict every lift event carries (spec 03 I78). More ports missing than extra is
     ``links_short`` (I71), whatever the pass said."""
     m = srv.health_monitor
-    monkeypatch.setattr(m, "_fabric_verdict", {})
     monkeypatch.setattr(m, "last_fabric_ok", False)
     marker = fabric.topology_marker("d", 1, 0, (["tray 1 QSFP_DD 2"], []))
     m._note_fabric_verdict(False, f"fabric links healthy on discovered links (50s); {marker}")
@@ -445,7 +444,6 @@ def _verdict_events(monkeypatch, r) -> list:
     """The rig's fabric pass, but it records its verdict as the monitor's own pass does, and every event
     is kept with its fields."""
     m = srv.health_monitor
-    monkeypatch.setattr(m, "_fabric_verdict", {})
     monkeypatch.setattr(m, "last_fabric_ok", None)
 
     async def fabric_pass(*a, **k):
