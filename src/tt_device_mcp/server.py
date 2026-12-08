@@ -6618,7 +6618,7 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
         if h.pid == os.getpid():
             continue  # the broker never signals itself (spec 03 I84)
         if h.infra:
-            infra_left.append({"pid": h.pid, "exe": holder_exe(h.pid)})
+            infra_left.append(h.pid)
             continue  # nor an infrastructure holder (spec 04 I6)
         try:
             if not is_tenant(h):
@@ -6635,9 +6635,6 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
             # it read as "all holders cleared"; name the survivor so the residual host risk is on
             # the record instead.
             survivors.append({"pid": h.pid, "user": h.username, "error": str(e)})
-    if infra_left:
-        # Left alive on purpose, and it may still map the lost chip: on the record, once per kill (spec 04 I6).
-        (journal or health_event)("infra_holder_not_signalled", reason=reason, infra_left=infra_left, host_at_risk=True)
     # The broker's own device work. A fabric check mid-traffic-pass is the likeliest holder of
     # all — it maps every chip — and it is the one that killed a host, twice.
     for proc, who in (
@@ -6689,6 +6686,11 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
             continue
         except (PermissionError, OSError) as e:
             survivors.append({"pid": pid, "user": s.get("user") or "[broker]job", "error": str(e)})
+    if infra_left:
+        # Left alive on purpose, and it may still map the lost chip: on the record, once per kill (spec 04 I6). Written
+        # last, with the exe reads, so no disk write or /proc read comes ahead of a kill.
+        left = [{"pid": pid, "exe": holder_exe(pid)} for pid in infra_left]
+        (journal or health_event)("infra_holder_not_signalled", reason=reason, infra_left=left, host_at_risk=True)
     return killed, survivors
 
 

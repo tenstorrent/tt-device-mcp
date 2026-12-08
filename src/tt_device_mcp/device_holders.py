@@ -137,8 +137,8 @@ def _runs_infra_exe(pid: int, names: set) -> bool:
 
 
 # The kubelet's pod cgroup segment: kubepods[-<qos>]-pod<uid>.slice under systemd (the uid's dashes are underscores),
-# pod<uid> under cgroupfs. Any other "-pod" slice is no pod.
-_POD_UNIT_RE = re.compile(r"kubepods(-[a-z]+)?-pod[0-9a-f][0-9a-f_-]*\.slice|pod[0-9a-f][0-9a-f_-]+")
+# pod<uid> under cgroupfs; a custom kubelet cgroup root only prefixes the first. Any other "-pod" slice is no pod.
+_POD_UNIT_RE = re.compile(r"(?:[a-z0-9_]+-)*kubepods(-[a-z]+)?-pod[0-9a-f][0-9a-f_-]*\.slice|pod[0-9a-f][0-9a-f_-]+")
 
 
 def _pod_unit(pid: int) -> str | None:

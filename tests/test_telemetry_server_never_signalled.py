@@ -11,6 +11,7 @@ against the tree before the fix, where the dead-chip kill signals the server."""
 
 import os
 import signal
+import types
 
 import pytest
 
@@ -162,11 +163,23 @@ def _rescan(tmp_path, monkeypatch, pid, *, cgroup, exe, uid=0):
 def test_the_dead_chip_kill_journals_the_infrastructure_it_leaves(dead_chip, monkeypatch):
     """The server may still map the lost chip: it is not signalled, and the record says so, once per kill."""
     rows = []
+    early = []
+    monkeypatch.setattr(srv, "health_event", lambda kind, **f: early.append(kind))
     stopped = srv._stop_device_users("chip 16 left the bus")
-    killed, survivors = srv._signal_device_holders(
-        "chip 16 left the bus", tuple(stopped), lambda kind, **f: rows.append((kind, f))
-    )
-    assert [kind for kind, _ in rows] == ["infra_holder_not_signalled"]
+    assert early == [], "the stop before the remove writes no journal row"
+
+    groups = []
+    monkeypatch.setattr(srv.health_monitor, "fabric_check_proc", types.SimpleNamespace(pid=7001), raising=False)
+    monkeypatch.setattr(srv.health_monitor, "note_fabric_check_killed", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(srv.os, "killpg", lambda pid, sig: groups.append(pid))
+    monkeypatch.setattr(srv, "job_processes", lambda pid: {}, raising=False)
+
+    def journal(kind, **f):
+        rows.append((kind, f, len(groups)))
+
+    killed, survivors = srv._signal_device_holders("chip 16 left the bus", tuple(stopped), journal)
+    assert [kind for kind, _, _ in rows] == ["infra_holder_not_signalled"]
+    assert groups == [7001] and rows[0][2] == 1, "the row is written after the fabric check's kill, never ahead of it"
     fields = rows[0][1]
     assert fields["host_at_risk"] is True and fields["reason"] == "chip 16 left the bus"
     assert sorted(fields["infra_left"], key=lambda r: r["pid"]) == [
@@ -174,7 +187,7 @@ def test_the_dead_chip_kill_journals_the_infrastructure_it_leaves(dead_chip, mon
         {"pid": POD_HELPER, "exe": "sidecar"},
     ]
     assert survivors == [] and {pid for pid, _ in dead_chip} == {OTHER_POD_ROOT, TENANT}
-    # no writer given (the operator's kill path): the synchronous journal takes the row
+    # no writer given (the broker's own kill path): the synchronous journal takes the row
     sync = []
     monkeypatch.setattr(srv, "health_event", lambda kind, **f: sync.append(kind))
     srv._signal_device_holders("chip 16 left the bus", ())
@@ -246,6 +259,7 @@ def test_a_scan_walks_proc_once_for_every_pod_holder(node, tmp_path, monkeypatch
             True,
         ),
         ("0::/kubepods/burstable/pod6e0b1f3a-1/abcdef\n", True),
+        ("0::/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-pod6e01.slice/cri-containerd-a.scope\n", True),
         ("0::/system.slice/web-pod7.slice/app.scope\n", False),
         ("0::/user.slice/user-2008.slice/user@2008.service/app-pod1.slice/x.scope\n", False),
         ("0::/system.slice/podman-4.service\n", False),
@@ -255,6 +269,7 @@ def test_a_scan_walks_proc_once_for_every_pod_holder(node, tmp_path, monkeypatch
         "systemd-guaranteed",
         "systemd-besteffort",
         "cgroupfs",
+        "custom-cgroup-root",
         "other-pod-slice",
         "user-pod-slice",
         "podman",
