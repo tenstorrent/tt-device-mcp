@@ -265,6 +265,24 @@ def _non_tt_function_below(port: str) -> Optional[str]:
     return None
 
 
+def _rescan_below(port: str) -> bool:
+    """Write ``1`` to every ``<port>/pci_bus/<bus>/rescan``; True when at least one write went through. A port or bus that
+    cannot be written is journaled (``pci_rescan_port_skipped``) and skipped."""
+    try:
+        buses = sorted((_pci_dir() / port / "pci_bus").iterdir())
+    except OSError as exc:
+        health_event("pci_rescan_port_skipped", port=port, reason=str(exc))
+        return False
+    ok = False
+    for bus in buses:
+        try:
+            (bus / "rescan").write_text("1")
+            ok = True
+        except OSError as exc:
+            health_event("pci_rescan_port_skipped", port=port, bus=bus.name, reason=str(exc))
+    return ok
+
+
 def rescan_tt_root_ports() -> list:
     """The PCI rescan every tt-device-mcp path makes: only the bus below each Tenstorrent root port
     (:func:`tt_root_ports`), through the kernel's ``<port>/pci_bus/<bus>/rescan``, never the global
@@ -284,19 +302,8 @@ def rescan_tt_root_ports() -> list:
             if other:
                 health_event("pci_rescan_port_skipped", port=port, function=other, reason="non_tt_function_below")
                 continue
-        try:
-            buses = sorted((_pci_dir() / port / "pci_bus").iterdir())
-        except OSError as exc:
-            health_event("pci_rescan_port_skipped", port=port, reason=str(exc))
-            continue
-        for bus in buses:
-            try:
-                (bus / "rescan").write_text("1")
-            except OSError as exc:
-                health_event("pci_rescan_port_skipped", port=port, bus=bus.name, reason=str(exc))
-                continue
-            if port not in done:
-                done.append(port)
+        if _rescan_below(port):
+            done.append(port)
     if not done:
         health_event("pci_rescan_no_tt_root_port", ports=ports)
         raise NoTtRootPort(f"no Tenstorrent root port to rescan (known: {ports or 'none'})")
@@ -308,21 +315,7 @@ def rescan_bridge_buses(bridges: list) -> list:
     kernel's ``<bridge>/pci_bus/<bus>/rescan``. The write a removed chip needs to be listed again, aimed at its own
     port and no other. Blocking: callers run it through the one in-flight PCI writer. Returns the bridges rescanned;
     raises :class:`NoTtRootPort` (an OSError) when none could be."""
-    done: list = []
-    for bridge in bridges:
-        try:
-            buses = sorted((_pci_dir() / bridge / "pci_bus").iterdir())
-        except OSError as exc:
-            health_event("pci_rescan_port_skipped", port=bridge, reason=str(exc))
-            continue
-        for bus in buses:
-            try:
-                (bus / "rescan").write_text("1")
-            except OSError as exc:
-                health_event("pci_rescan_port_skipped", port=bridge, bus=bus.name, reason=str(exc))
-                continue
-            if bridge not in done:
-                done.append(bridge)
+    done = [bridge for bridge in bridges if _rescan_below(bridge)]
     if not done:
         raise NoTtRootPort(f"no removed chip's bridge could be rescanned (asked: {bridges or 'none'})")
     return done

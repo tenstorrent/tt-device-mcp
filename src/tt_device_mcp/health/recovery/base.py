@@ -129,7 +129,7 @@ RESET_COOLDOWN_SEC = 600
 DRIVER_WAIT_RESCAN_EVERY_SEC = 5
 DRIVER_WAIT_RESCAN_TRIES = 20
 # Spec 04 I69: the settle after the rescan of removed chips' bridges that runs before a mesh reset.
-PRE_RESET_RESCAN_SETTLE_SEC = 3
+BRIDGE_RESCAN_SETTLE_SEC = 3
 # Spec 04 I97: once this many rescans in the driver wait have not brought an isolated chip back, its
 # bridge gets one Secondary Bus Reset (the rescans then go on): a re-powered chip whose link did not
 # retrain on its own trains after an SBR, and the wait still has most of its 100 s left.
@@ -1642,7 +1642,7 @@ class RecoveryMechanism:
             return ""
         try:
             await pci_rescan("pre-reset rescan of removed chips", lambda: pcie_guard.rescan_bridge_buses(bridges))
-            await asyncio.sleep(PRE_RESET_RESCAN_SETTLE_SEC)
+            await asyncio.sleep(BRIDGE_RESCAN_SETTLE_SEC)
         except (OSError, asyncio.TimeoutError) as e:
             e = e if str(e) else f"no answer in {PCI_SYSFS_WRITE_TIMEOUT_SEC} s"
             health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=False, error=str(e))

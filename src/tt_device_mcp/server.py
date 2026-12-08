@@ -110,6 +110,7 @@ from tt_device_mcp.device_holders import (
     discount_broker_internal,
     enumerate_device_holders,
     evaluate_reset_gate,
+    holder_exe,
     holder_state,
     in_broker_scope,
     is_broker_internal,
@@ -6604,9 +6605,11 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     """SIGKILL every process holding the device, the broker's own readers, the job and ``stopped``
     (:func:`_stop_device_users`'s groups and pids, spec 03 I96). Blocking (/proc reads), no event loop: the watch thread
     calls it directly, :func:`_kill_device_holders` from a worker thread. ``journal`` replaces the synchronous append of
-    a killed check's owed pass (the watch passes the detached writer). Returns ``(killed, survivors)``. Never raises."""
+    a killed check's owed pass and of the infrastructure record (the watch passes the detached writer). Returns
+    ``(killed, survivors)``. Never raises."""
     killed = []
     survivors = []
+    infra_left = []
     try:
         scan = enumerate_device_holders()
     except Exception:  # noqa: BLE001 - never let the scan block the rescue
@@ -6615,6 +6618,7 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
         if h.pid == os.getpid():
             continue  # the broker never signals itself (spec 03 I84)
         if h.infra:
+            infra_left.append({"pid": h.pid, "exe": holder_exe(h.pid)})
             continue  # nor an infrastructure holder (spec 04 I6)
         try:
             if not is_tenant(h):
@@ -6631,6 +6635,9 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
             # it read as "all holders cleared"; name the survivor so the residual host risk is on
             # the record instead.
             survivors.append({"pid": h.pid, "user": h.username, "error": str(e)})
+    if infra_left:
+        # Left alive on purpose, and it may still map the lost chip: on the record, once per kill (spec 04 I6).
+        (journal or health_event)("infra_holder_not_signalled", reason=reason, infra_left=infra_left, host_at_risk=True)
     # The broker's own device work. A fabric check mid-traffic-pass is the likeliest holder of
     # all — it maps every chip — and it is the one that killed a host, twice.
     for proc, who in (
