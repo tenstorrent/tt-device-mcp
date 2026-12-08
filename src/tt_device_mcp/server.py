@@ -12666,7 +12666,7 @@ def _escalate_held_job_past_bound(job: "Job", held_sec: float, bound: float, rea
                 f"watchdog runs the ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold "
                 f"bound (spec 04 I76)"
             )
-        if mesh_reset_off() and _hold_age_now() >= _hold_bound_sec():
+        if privileges.resets_off() or (mesh_reset_off() and _hold_age_now() >= _hold_bound_sec()):
             switch = "TT_DEVICE_MCP_RESETS_OFF=1" if privileges.resets_off() else "TT_DEVICE_MCP_MESH_RESET_OFF=1"
             return (
                 f"the forced ladder at the hold bound is OFF by host config ({switch}); the device stays held "

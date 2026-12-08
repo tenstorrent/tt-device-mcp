@@ -239,7 +239,7 @@ async def test_the_isolated_chip_rung_rescans_but_writes_no_bridge_when_off(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age_sec", [BOUND / 2, BOUND + 5, 3 * BOUND])
+@pytest.mark.parametrize("age_sec", [BOUND / 2, BOUND + 5])
 async def test_no_forced_run_spawns_at_or_below_the_bound_when_off(monkeypatch, clear_job_state, age_sec):
     """Unlike the mesh switch alone (a run below the bound still follows FORCE_ESCALATE), nothing spawns: every rung it
     would run is a reset. /health says why, and no hold lifts."""
@@ -259,10 +259,10 @@ async def test_no_forced_run_spawns_at_or_below_the_bound_when_off(monkeypatch, 
     if age_sec >= BOUND:
         health = srv._hold_bound_health()
         assert health["next_step"] == "off_by_config" and health["forced_ladder_off"] is True
-        said = srv._escalate_held_job_past_bound(
-            type("J", (), {"id": "7", "owner": "tenant"})(), 2 * BOUND, 2 * BOUND, "device held"
-        )
-        assert SWITCH in said and "stays held" in said
+    said = srv._escalate_held_job_past_bound(
+        type("J", (), {"id": "7", "owner": "tenant"})(), 2 * BOUND, 2 * BOUND, "device held"
+    )
+    assert SWITCH in said and "stays held" in said, said
 
 
 @pytest.mark.asyncio
