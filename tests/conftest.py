@@ -895,6 +895,10 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(srv.sampler, "_storm_capped", False, raising=False)
     monkeypatch.setattr(srv, "_last_dispatch_recheck_at", None, raising=False)
     monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", None)
+    # The last fabric verdict on the singleton: an AER kill a test noted would make the next test's 77 hold
+    # owe an immediate re-check (spec 04 I119).
+    monkeypatch.setattr(srv.health_monitor, "_fabric_verdict", {})
+    monkeypatch.setattr(srv.health_monitor, "_fabric_outcome", (0.0, ""))
     # A link drop an eth test measured on the singleton would turn the next test's 77 hold into a fault.
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "", raising=False)
     monkeypatch.setattr(srv, "_fabric_ok_retire_monotonic", 0.0)
