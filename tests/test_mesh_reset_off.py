@@ -15,9 +15,9 @@ from datetime import datetime
 import pytest
 from starlette.testclient import TestClient
 
+from tests.conftest import fsm_dirty
 from tests.test_below_floor_offbus_ladder import GONE, SHORT, _bound_ladder, _clock, _rig
 from tests.test_full_ladder_before_cycle import COOLDOWN_SEC, _age, _cooldown_deferred
-from tests.conftest import fsm_dirty
 from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import HolderScan
 from tt_device_mcp.health.recovery import galaxy
@@ -111,9 +111,7 @@ async def test_the_gate_rung_runs_no_mesh_reset_when_off(monkeypatch, tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("off", [False, True])
-async def test_the_hold_deadline_escalation_runs_no_mesh_reset_when_off(
-    monkeypatch, tmp_path, clear_job_state, off
-):
+async def test_the_hold_deadline_escalation_runs_no_mesh_reset_when_off(monkeypatch, tmp_path, clear_job_state, off):
     _order, _events, _counters, launched = _real_funnel(monkeypatch, tmp_path)
     _switch(monkeypatch, off)
     since = srv.device_hold_episode_since

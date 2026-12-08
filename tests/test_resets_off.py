@@ -259,10 +259,10 @@ async def test_no_forced_run_spawns_at_or_below_the_bound_when_off(monkeypatch, 
     if age_sec >= BOUND:
         health = srv._hold_bound_health()
         assert health["next_step"] == "off_by_config" and health["forced_ladder_off"] is True
-    said = srv._escalate_held_job_past_bound(
+    note_said = srv._escalate_held_job_past_bound(
         type("J", (), {"id": "7", "owner": "tenant"})(), 2 * BOUND, 2 * BOUND, "device held"
     )
-    assert SWITCH in said and "stays held" in said, said
+    assert SWITCH in note_said and "stays held" in note_said, note_said
 
 
 @pytest.mark.asyncio

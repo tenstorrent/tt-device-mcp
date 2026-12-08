@@ -1508,7 +1508,10 @@ async def test_only_the_exact_opt_in_value_turns_the_bound_ladder_off(monkeypatc
     else:
         monkeypatch.setenv("TT_DEVICE_MCP_MESH_RESET_OFF", value)
     escalations, _alerts, events = _arm_fabric_only_deadline_hold(
-        monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=BOUND / 60 + 0.1
+        monkeypatch,
+        why="eth_frozen",
+        detail="gate/post-job: eth/fabric fault on a present mesh",
+        age_min=BOUND / 60 + 0.1,
     )
     _watchdog(monkeypatch)
     srv._check_hold_deadline()
