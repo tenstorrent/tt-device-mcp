@@ -104,59 +104,99 @@ def _infra_names() -> set:
     return names
 
 
-def _runs_infra_exe(pid: int, names: set) -> bool:
-    """The basename of ``pid``'s exe link is in ``names``; only when that is unreadable (another uid's process without
-    privilege), its comm, which the kernel cuts to 15 characters."""
+def _exe_basename(pid: int) -> str | None:
+    """The basename of ``pid``'s exe link without the kernel's `` (deleted)`` suffix; None when unreadable (another uid's
+    process without privilege)."""
     try:
-        return os.path.basename(os.readlink(f"{SCOPE_PROC_DIR}/{pid}/exe")).removesuffix(" (deleted)") in names
+        return os.path.basename(os.readlink(f"{SCOPE_PROC_DIR}/{pid}/exe")).removesuffix(" (deleted)")
     except OSError:
-        pass
+        return None
+
+
+def _comm(pid: int) -> str | None:
     try:
         with open(f"{SCOPE_PROC_DIR}/{pid}/comm") as f:
-            comm = f.read().strip()
+            return f.read().strip()
     except OSError:
-        return False
-    return comm in {n[:_COMM_LEN] for n in names}
+        return None
+
+
+def holder_exe(pid: int) -> str:
+    """The executable name of ``pid`` for a record: its exe basename, else its comm, else ``?``."""
+    return _exe_basename(pid) or _comm(pid) or "?"
+
+
+def _runs_infra_exe(pid: int, names: set) -> bool:
+    """The basename of ``pid``'s exe link is in ``names``; only when that is unreadable, its comm, which the kernel cuts
+    to 15 characters."""
+    base = _exe_basename(pid)
+    if base is not None:
+        return base in names
+    comm = _comm(pid)
+    return comm is not None and comm in {n[:_COMM_LEN] for n in names}
+
+
+# The kubelet's pod cgroup segment: kubepods[-<qos>]-pod<uid>.slice under systemd (the uid's dashes are underscores),
+# pod<uid> under cgroupfs; a custom kubelet cgroup root only prefixes the first. Any other "-pod" slice is no pod.
+_POD_UNIT_RE = re.compile(r"(?:[a-z0-9_]+-)*kubepods(-[a-z]+)?-pod[0-9a-f][0-9a-f_-]*\.slice|pod[0-9a-f][0-9a-f_-]+")
 
 
 def _pod_unit(pid: int) -> str | None:
-    """The kubelet pod cgroup segment (kubepods-...-pod<uid>.slice, or pod<uid> under cgroupfs) ``pid`` sits in."""
+    """The kubelet pod cgroup segment ``pid`` sits in."""
     for part in _cgroup_parts(pid):
-        if ("-pod" in part and part.endswith(".slice")) or re.fullmatch(r"pod[0-9a-f][0-9a-f_-]+", part):
+        if _POD_UNIT_RE.fullmatch(part):
             return part
     return None
 
 
-def _shares_infra_pod(pid: int, names: set) -> bool:
-    """True when another process of ``pid``'s pod runs an infrastructure executable: the pod is infrastructure as a whole,
-    so a helper of the telemetry server that also opens the device is never signalled either."""
-    pod = _pod_unit(pid)
-    if pod is None:
-        return False
-    try:
-        others = [int(n) for n in os.listdir(SCOPE_PROC_DIR) if n.isdigit()]
-    except OSError:
-        return False
-    for other in others:
-        if other != pid and _pod_unit(other) == pod and _runs_infra_exe(other, names):
-            return True
-    return False
+class InfraScan:
+    """What one holder scan needs to tell infrastructure: the configured names and, built by one /proc walk on first
+    use, which pods run an infrastructure executable (``{pod unit: bool}``). A pod holder's pod is infrastructure as a
+    whole, so a helper of the telemetry server that also opens the device is never signalled either. Dropped with the
+    scan: a pod's processes change from one scan to the next."""
+
+    def __init__(self) -> None:
+        self.names = _infra_names()
+        self._pods: dict[str, bool] | None = None
+
+    def _walk(self) -> dict[str, bool]:
+        pods: dict[str, bool] = {}
+        try:
+            pids = [int(n) for n in os.listdir(SCOPE_PROC_DIR) if n.isdigit()]
+        except OSError:
+            return pods
+        for pid in pids:
+            pod = _pod_unit(pid)
+            if pod is not None and not pods.get(pod):
+                pods[pod] = _runs_infra_exe(pid, self.names)
+        return pods
+
+    def shares_infra_pod(self, pid: int) -> bool:
+        pod = _pod_unit(pid)
+        if pod is None:
+            return False
+        if self._pods is None:
+            self._pods = self._walk()
+        return self._pods.get(pod, False)
 
 
-def is_infra_holder(pid: int) -> bool:
+def is_infra_holder(pid: int, scan: InfraScan | None = None) -> bool:
     """True when ``pid`` runs one of INFRA_HOLDER_EXES or a name in INFRA_HOLDERS_ENV, or shares a pod with a process that
     does. The name alone decides nothing: ``make_holder`` also reads the uid and the scope."""
-    names = _infra_names()
-    return _runs_infra_exe(pid, names) or _shares_infra_pod(pid, names)
+    scan = scan or InfraScan()
+    return _runs_infra_exe(pid, scan.names) or scan.shares_infra_pod(pid)
 
 
-def make_holder(pid: int, uid: int) -> DeviceHolder:
+def make_holder(pid: int, uid: int, infra_scan: InfraScan | None = None) -> DeviceHolder:
     """The one place a holder is classified: every scan and every direct holder row comes through here. It is
     infrastructure (``infra``) when it is an infrastructure process (``is_infra_holder``) under a uid below
     MIN_TENANT_UID that TENANT_UIDS_ENV does not name, outside a broker job or exec scope: it is then no tenant, container
-    or not, and no kill, stop or reclaim path signals it (they all read ``infra``, none re-derives it)."""
+    or not, and no kill, stop or reclaim path signals it (they all read ``infra``, none re-derives it). A scan passes
+    one ``infra_scan`` for all its holders, so the pod match walks /proc once."""
     scoped = in_broker_scope(pid)
-    infra = not scoped and uid < MIN_TENANT_UID and uid not in configured_tenant_uids() and is_infra_holder(pid)
+    infra = (
+        not scoped and uid < MIN_TENANT_UID and uid not in configured_tenant_uids() and is_infra_holder(pid, infra_scan)
+    )
     return DeviceHolder(pid=pid, uid=uid, scoped=scoped, contained=not infra and in_container(pid), infra=infra)
 
 
@@ -360,6 +400,7 @@ def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
     the wrong tenant in an audit.
     """
     scan = HolderScan(source="driver")
+    infra = InfraScan()
     if not complete:
         scan.mark_incomplete("a per-device driver pids file was unreadable")
     for pid in sorted(pids):
@@ -386,7 +427,7 @@ def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
                 pid,
             )
             continue
-        scan.holders.append(make_holder(pid, uid))
+        scan.holders.append(make_holder(pid, uid, infra))
     return scan
 
 
@@ -440,6 +481,7 @@ def _scan_by_walking_proc() -> HolderScan:
     incomplete rather than failing.
     """
     scan = HolderScan(source="proc")
+    infra = InfraScan()
 
     try:
         pids = _iter_pids()
@@ -467,7 +509,7 @@ def _scan_by_walking_proc() -> HolderScan:
             if uid is None:
                 scan.mark_incomplete(f"holder pid {pid} exited before its owner was read", pid)
                 continue
-            scan.holders.append(make_holder(pid, uid))
+            scan.holders.append(make_holder(pid, uid, infra))
 
     if blocked:
         scan.mark_incomplete(f"{blocked} processes' fd tables unreadable")

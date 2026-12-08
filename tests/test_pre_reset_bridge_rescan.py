@@ -49,7 +49,7 @@ def _rig(monkeypatch, rig, rescan_file, rc=0, text=""):
         return None
 
     monkeypatch.setattr(rig["m"], "run_scoped", run_scoped)
-    monkeypatch.setattr(recovery_base, "PRE_RESET_RESCAN_SETTLE_SEC", 0)
+    monkeypatch.setattr(recovery_base, "BRIDGE_RESCAN_SETTLE_SEC", 0)
     monkeypatch.setattr(recovery_base.pci, "removed_chip_ids", lambda: [REMOVED])
 
     async def to_thread(fn, *a, **k):
@@ -159,3 +159,57 @@ def test_rescan_bridge_buses_writes_only_the_named_bridges_and_raises_when_none_
     assert rescan.read_text() == "1" and not (other / "rescan").exists()
     with pytest.raises(OSError):
         pcie_guard.rescan_bridge_buses(["0000:aa:01.1"])
+
+
+def test_the_two_settle_constants_have_two_names():
+    """The bridge rescan's settle and the holder scan's own rescan settle are different knobs: one name each."""
+    from tt_device_mcp import constants
+
+    assert not hasattr(recovery_base, "PRE_RESET_RESCAN_SETTLE_SEC")
+    assert recovery_base.BRIDGE_RESCAN_SETTLE_SEC == 3 and constants.PRE_RESET_RESCAN_SETTLE_SEC == 1.0
+
+
+def test_one_rescan_helper_serves_the_root_port_and_the_bridge_rescan(monkeypatch, tmp_path):
+    """A port that cannot be written is skipped and journaled the same way on both paths; one good bus is enough."""
+    rows = []
+    monkeypatch.setattr(pcie_guard, "health_event", lambda kind, **f: rows.append((kind, f)))
+    rescan = _sysfs(monkeypatch, tmp_path)
+    broken = tmp_path / "pcisys" / "0000:c0:01.1" / "pci_bus" / "0000:c1" / "rescan"
+    broken.mkdir(parents=True)  # a directory: the write fails with an OSError
+    assert pcie_guard._rescan_below(REC["bridge"]) is True and rescan.read_text() == "1"
+    assert pcie_guard._rescan_below("0000:c0:01.1") is False
+    assert pcie_guard._rescan_below("0000:aa:01.1") is False
+    assert [(k, f["port"]) for k, f in rows] == [
+        ("pci_rescan_port_skipped", "0000:c0:01.1"),
+        ("pci_rescan_port_skipped", "0000:aa:01.1"),
+    ]
+    assert pcie_guard.rescan_bridge_buses([REC["bridge"], "0000:c0:01.1"]) == [REC["bridge"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wedges", [False, True], ids=["reset-goes-on", "reset-refused"])
+async def test_the_log_says_the_reset_goes_on_only_when_nothing_refuses_it(
+    ladder, monkeypatch, tmp_path, wedges  # noqa: F811
+):
+    """A rescan that timed out says ``the reset goes on`` only when the PCI writer is not latched wedged."""
+    rig = ladder
+    rescan = _sysfs(monkeypatch, tmp_path)
+    pci.REMOVED_CHIPS[REMOVED] = dict(REC)
+    _rig(monkeypatch, rig, rescan)
+
+    latched: list = []
+
+    def hang(bridges):
+        latched.append(bridges)
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(pcie_guard, "rescan_bridge_buses", hang)
+    # the writer latches only once the rescan timed out (the gate ahead of the rescan lets the reset through)
+    monkeypatch.setattr(
+        recovery_base, "pci_wedged_refusal", lambda ctx, log: "PCI-wedged (test)" if wedges and latched else ""
+    )
+    lines: list = []
+    await rig["m"].reset_with_quiesce(MESH, lines.append)
+    said = [line for line in lines if "before the mesh reset could not run" in line]
+    assert len(said) == 1
+    assert ("is refused" in said[0]) is wedges and ("goes on" in said[0]) is not wedges
