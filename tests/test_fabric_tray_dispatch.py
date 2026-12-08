@@ -71,6 +71,8 @@ def _run(tmp_path, bus, fail_on="", probe_rc=1, probe_sleep=0, **env_extra):
     probe.chmod(0o755)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TTDEV_FABRIC_STAGE_GAP_SEC": "0",
+        "TTDEV_FABRIC_TRAY_GAP_SEC": "0",
         "TTDEV_FABRIC_BIN": str(fake),
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),

@@ -137,6 +137,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     BLOCKED,
     CONFIG_UNREADABLE,
     DEFER,
+    DEVICE_CLOSE_CLOCK,
     FABRIC_DEBT,
     FABRIC_KILLED_BY_ISOLATION,
     HOLD_ESCALATION_REARM_SEC,
@@ -193,6 +194,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     enodata_presence,
     eth,
     fabric,
+    fabric_start_settle_sec,
     gone_chip_bridge_reset_enabled,
     health_dir,
     health_event,
@@ -732,6 +734,8 @@ class Stats:
             metrics.job_completed("hung")
         elif status == JobStatus.PREEMPTED:
             metrics.job_completed("preempted")
+        elif status == JobStatus.HANDED_BACK:
+            metrics.job_completed("handed_back")
 
         if wait_sec is not None:
             self.wait_times.append(wait_sec)
@@ -855,6 +859,9 @@ class JobStatus(Enum):
     HUNG = "hung"
     KILLED = "killed"
     PREEMPTED = "preempted"  # a preemptable job stopped because another job was waiting
+    # A preemptable job that, under contention, ended itself with EX_TEMPFAIL inside the minute (spec 01 I20).
+    # Its health handling is exactly a failed job's; only the label differs.
+    HANDED_BACK = "handed_back"
     EXPIRED = "expired"  # a persisted queued job whose client went down with the host; never ran (spec 01 I6)
 
 
@@ -1264,6 +1271,8 @@ _recovery_deps = RecoveryDeps(
     freeze_device_readers=lambda reason: _freeze_device_readers(reason),
     broker_check_readers=lambda: _broker_device_readers(),
     stop_check_readers_on_aer=lambda reason, kill=True: _stop_check_readers_on_aer(reason, kill),
+    # Spec 03 I118: the AER watch's ramp-guard latch, live from the watch thread.
+    fabric_ramp_latch=lambda: getattr(fsm.aer_watch, "ramp_pause", None) or {},
     kill_stopped_check_readers=lambda stopped: _kill_stopped_check_readers(stopped),
     stop_device_users=lambda reason: _stop_device_users(reason),
     signal_device_holders=lambda reason, stopped=(): _signal_device_holders(
@@ -1284,6 +1293,7 @@ _recovery_deps = RecoveryDeps(
     mark_device_dirty=lambda reason, **kw: _mark_device_dirty(reason, **kw),
     hold_device_fabric_unverified=lambda why: _hold_device_fabric_unverified(why),
     note_fabric_77_reset_passes=lambda n: _note_fabric_77_reset_passes(n),
+    post_reset_settle=lambda expected, recovery, log: _post_reset_settle(expected, recovery, log),
     fabric_link_short_hold=lambda: _fabric_link_short_hold(),
     fabric_77_no_reset_cause=lambda: _fabric_77_no_reset_cause(),
     refresh_idle_hold_ledger=lambda: _refresh_idle_hold_ledger(),
@@ -1294,6 +1304,7 @@ _recovery_deps = RecoveryDeps(
     episode_job=lambda: dict(fsm.record.job),
     eth_rearm=lambda: _rearm_eth_before_check(),
     quiesce_readers=lambda what, log: _pollers_quiesced_for(what, log),
+    fabric_start_settle=lambda log: _fabric_start_settle(log),
 )
 
 # The root constructs the health subsystem, once, while still in its BOOT state — never per gate
@@ -2883,6 +2894,7 @@ def _reset_for_testing():
     global _dispatch_reset_spent, _kill_reset_owed, _kill_reset_owed_at, _pre_reset_blocker
     global _kill_reset_plain, _pre_pass_reset_sec
     global _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_77_recheck_monotonic
+    global _fabric_aer_kills
     global device_op_stage_started_at, device_held_since, device_hold_escalated_monotonic, tenant_job_degraded_since
     global device_hold_deadline_bucket
     global device_hold_escalate_bucket, device_hold_offbus_escalated, device_hold_offbus_tenant_wait
@@ -2925,6 +2937,7 @@ def _reset_for_testing():
     _fabric_77_recheck_since = None
     _fabric_77_rechecks = 0
     _fabric_77_recheck_monotonic = 0.0
+    _fabric_aer_kills = 0
     # Hold escalation: the deadline/alert buckets, the latches one escalation sets and what triggered it.
     device_op_stage_started_at = ""
     device_held_since = ""
@@ -4102,9 +4115,13 @@ def _post_reset_settle_left(expected: int, recovery) -> float:
     10-min bound (04 I76), so the bound's ladder and the power cycle after it keep their time."""
     if not isinstance(recovery, GalaxyRecovery) or expected < 2 * UBB_CHIP_COUNT or not _post_reset_debt():
         return 0.0
-    left = FABRIC_DEBT.settle_left(POST_RESET_SETTLE_SEC)
+    return _settle_within_hold_bound(FABRIC_DEBT.settle_left(POST_RESET_SETTLE_SEC))
+
+
+def _settle_within_hold_bound(left: float) -> float:
+    """``left`` settle seconds, cut to what the open hold has left of its 10-min bound (04 I76)."""
     if left > 0.0 and fsm.state is not ServerState.HEALTHY and device_hold_episode_since:
-        left = min(left, max(0.0, _hold_bound_sec() - _hold_age_now()))
+        return min(left, max(0.0, _hold_bound_sec() - _hold_age_now()))
     return left
 
 
@@ -4143,17 +4160,51 @@ async def _post_reset_settle(expected: int, recovery, log) -> float:
         f"a multi-tray mesh settles {POST_RESET_SETTLE_SEC:.0f}s after a reset)"
     )
     health_event("post_reset_settle", reset=FABRIC_DEBT.owed, wait_sec=round(left, 1), reset_age_sec=round(age, 1))
+
+    def ended(waited: float, gone: int) -> None:
+        log(f"post-reset settle: ended after {waited:.0f}s, {gone} of {expected} chip(s) left the bus")
+        health_event("post_reset_settle_ended", reset=FABRIC_DEBT.owed, waited_sec=round(waited, 1), off_bus=gone)
+
+    return await _settle_sleep(left, lambda: _settle_chips_off_bus(expected), ended)
+
+
+async def _settle_sleep(left: float, chips_gone, on_gone) -> float:
+    """Sleep ``left`` seconds in slices; a slice that finds chips gone (``chips_gone()``) calls ``on_gone(waited, gone)``
+    and ends the wait. Returns the seconds waited."""
     waited = 0.0
     while waited < left:
         step = min(POST_RESET_SETTLE_SLICE_SEC, left - waited)
         await asyncio.sleep(step)
         waited += step
-        gone = _settle_chips_off_bus(expected) if waited < left else 0
+        gone = chips_gone() if waited < left else 0
         if gone:
-            log(f"post-reset settle: ended after {waited:.0f}s, {gone} of {expected} chip(s) left the bus")
-            health_event("post_reset_settle_ended", reset=FABRIC_DEBT.owed, waited_sec=round(waited, 1), off_bus=gone)
+            on_gone(waited, gone)
             break
     return waited
+
+
+async def _fabric_start_settle(log) -> float:
+    """Spec 03 I120: the broker's first fabric pass waits until the start-up device reads closed the chips
+    FABRIC_START_SETTLE_SEC ago (the time since the last close counts; a start already idle that long waits for nothing).
+    Never past the open hold's 10-min bound (04 I76). The device stays held and its readers stopped throughout; a chip
+    that leaves the bus ends the wait within one slice, so the gate routes the drop at once. Returns the seconds waited.
+    """
+    gap = fabric_start_settle_sec()
+    left = _settle_within_hold_bound(DEVICE_CLOSE_CLOCK.startup_wait_left(gap))
+    if left <= 0.0:
+        return 0.0
+    present = len(_present_chip_indices())
+    since = time.monotonic() - DEVICE_CLOSE_CLOCK.last_close
+    log(
+        f"fabric start settle: waiting {left:.0f}s before the first fabric pass (the chips were last closed {since:.0f}s ago)"
+    )
+    health_event("fabric_start_settle", wait_sec=round(left, 1), since_close_sec=round(since, 1))
+
+    def ended(waited: float, gone: int) -> None:
+        log(f"fabric start settle: ended after {waited:.0f}s, {gone} chip(s) left the bus")
+        health_event("fabric_start_settle_ended", waited_sec=round(waited, 1), off_bus=gone)
+
+    return await _settle_sleep(left, lambda: _settle_chips_off_bus(present), ended)
 
 
 # Spec 04 I32: the post-job gate's one heartbeat read waits at most this long for sysfs.
@@ -4354,8 +4405,9 @@ def _clear_device_dirty_unverified(
 
 
 def _hold_device_unverified(why: str, *, needs_eth_advancing: bool = False) -> None:
-    """Hold the tenant door on an affirmative fault the broker will NOT reset — a detected
-    frozen eth core, which self-heals and drops off the bus if pushed.
+    """Hold the tenant door on an affirmative fault the gate will NOT reset — a detected
+    frozen eth core, where a gate-time reset has dropped the whole mesh off the bus; the idle
+    relift resets it after its own confirming read (03 I56).
 
     ``needs_eth_advancing`` picks which of the two self-heal ``why`` values this hold gets:
     ``eth_frozen`` needs a confirmed-advancing eth heartbeat to lift (enum+ARC cannot see a frozen
@@ -5536,7 +5588,7 @@ def _fabric_77_bound_reached() -> bool:
             # The episode's one reset already came back UNKNOWN, or this boot is the host cycle a 77
             # climb fired: more retries measure nothing new; the climb is owed now (spec 04 I79).
             return True
-    if _fabric_77_streak >= FABRIC_77_MAX_RETRIES:
+    if _fabric_77_streak >= FABRIC_77_MAX_RETRIES or _fabric_aer_kills_spent():
         return True
     if opened is None:
         return False
@@ -5552,6 +5604,11 @@ _fabric_77_recheck_since: Optional[str] = None
 _fabric_77_rechecks: int = 0
 _fabric_77_recheck_monotonic: float = 0.0
 FABRIC_77_BACKOFF_SEC = [120, 300, 600, 1200]
+# Spec 04 I119: a check the AER stop killed with no chip lost measured no fault, so its re-check is due at the next relift
+# tick, not on the backoff. At most FABRIC_AER_KILL_RETRIES such immediate re-checks run per hold episode; the kill after
+# them takes the 77 bound's climb (I40) rather than idling toward the hold ceiling.
+FABRIC_AER_KILL_RETRIES = 2
+_fabric_aer_kills: int = 0
 # A 77 whose cause is the 1G hugepage pool not being filled yet (the wrapper's "hugepage pool not
 # ready", or UMD's own "Failed to pin pages for hugepage") re-checks every 30 s instead: boot fills the
 # pool seconds to a minute after the broker starts, and nothing about the device is in doubt meanwhile.
@@ -5566,10 +5623,27 @@ def _last_77_was_hugepages() -> bool:
     )
 
 
+def _fabric_aer_kill_open() -> bool:
+    """Whether the open 77-only hold's last fabric pass was killed by the AER stop with no chip lost (spec 04 I119)."""
+    return health_monitor.fabric_killed_by_aer() and not isolated_chips
+
+
+def _fabric_aer_kills_spent() -> bool:
+    """Whether this episode's immediate AER-kill re-checks are used up (spec 04 I119)."""
+    return _fabric_77_recheck_since == fsm.record.since and _fabric_aer_kills >= FABRIC_AER_KILL_RETRIES
+
+
+def _fabric_aer_kill_retry_open() -> bool:
+    """Whether an immediate re-check is owed: the last pass was an AER kill and this episode's retries remain (I119)."""
+    return _fabric_aer_kill_open() and not _fabric_aer_kills_spent()
+
+
 def _fabric_77_recheck_due() -> bool:
     """Whether the open 77-only hold is due its next fabric re-check (I48): the first step after the
     hold opened, then each further step after the last re-check that 77'd again. A hugepage 77 re-checks
     every FABRIC_77_HUGEPAGES_RECHECK_SEC."""
+    if _fabric_aer_kill_retry_open():
+        return True  # I119: an AER-killed check measured nothing; re-check now, a bounded number of times
     steps = [FABRIC_77_HUGEPAGES_RECHECK_SEC] if _last_77_was_hugepages() else FABRIC_77_BACKOFF_SEC
     if _fabric_77_climb_owed():
         steps = steps[:1]  # the climb is owed: its first step only, never the longer backoff (04 I79)
@@ -5607,10 +5681,13 @@ def _fabric_77_climb_retry_due() -> bool:
 def _note_fabric_77_recheck() -> None:
     """Record an idle re-check that 77'd again on the open hold, so the next one backs off (I48)."""
     global _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_77_recheck_monotonic
+    global _fabric_aer_kills
     if _fabric_77_recheck_since != fsm.record.since:
-        _fabric_77_recheck_since, _fabric_77_rechecks = fsm.record.since, 0
+        _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_aer_kills = fsm.record.since, 0, 0
     _fabric_77_rechecks += 1
     _fabric_77_recheck_monotonic = time.monotonic()
+    if _fabric_aer_kill_open():
+        _fabric_aer_kills += 1
 
 
 def _note_fabric_77_reset_passes(passes: int) -> None:
@@ -5694,7 +5771,7 @@ async def _attempt_idle_relift() -> None:
         return
     global last_relift_monotonic, _startup_fabric_owed_since
     interval = SELFHEAL_RELIFT_INTERVAL_SEC
-    if fabric and _fabric_77_only_hold() and _last_77_was_hugepages():
+    if fabric and _fabric_77_only_hold() and (_last_77_was_hugepages() or _fabric_aer_kill_retry_open()):
         interval = min(interval, FABRIC_77_HUGEPAGES_RECHECK_SEC)
     if last_relift_monotonic and (time.monotonic() - last_relift_monotonic) < interval:
         return
@@ -5869,11 +5946,13 @@ async def _attempt_idle_relift() -> None:
             else:
                 eok, edetail = await _eth_read_rearmed()
                 if fsm.record.why == "eth_frozen":
-                    # The hold's last fabric pass MEASURED a failure (a post-job gate's rc 1, not a 77
-                    # skip) and no eth read says the cores are frozen: the fault is proven, so the
-                    # present-mesh reset runs on this relift, not after the grace (I56). A positive
-                    # frozen read keeps the grace — that is the eth wedge it was sized for.
-                    measured = health_monitor.last_fabric_ok is False and eok is not False
+                    # The fault is proven when the hold's last fabric pass MEASURED a failure (a post-job
+                    # gate's rc 1, not a 77 skip), or when this relift's own heartbeat read confirms the
+                    # core frozen (`False`): the present-mesh reset runs on this relift, not after the
+                    # grace (I56). A frozen core has not healed by waiting (every one in the field ended
+                    # in this reset), and the reset itself waits for the episode's CPLD dump. Only an
+                    # unknown read (`None`) without a measured fabric failure keeps the grace.
+                    measured = health_monitor.last_fabric_ok is False or eok is False
                     # Held for a frozen eth core, which enum+ARC cannot see. Lift ONLY on a positively-
                     # advancing heartbeat. `None` is "could not tell" (reader unconfigured, or a read a
                     # frozen core can itself hang), `False` is still frozen — both hold. The gate never
@@ -5882,8 +5961,9 @@ async def _attempt_idle_relift() -> None:
                     if eok is not True:
                         # enum+ARC read healthy (every chip present) but the eth verdict is frozen or
                         # unreadable — a present-mesh wedge no read the broker owns can clear. Left here
-                        # the hold stands forever on an idle box (the 8h strand). Past the ceiling, with
-                        # no tenant, escalate to the gate's galaxy reset, which re-inits every eth core.
+                        # the hold stands forever on an idle box (the 8h strand). With no tenant, escalate
+                        # to the gate's galaxy reset, which re-inits every eth core: at once on a measured
+                        # fault, else past the grace.
                         if await _escalate("present", measured_fault=measured):
                             return
                         _log(
@@ -6589,7 +6669,7 @@ def _stop_device_users(reason: str) -> list:
     except Exception:  # noqa: BLE001 - the groups above are stopped; the kill rescans
         holders = []
     for h in holders:
-        if h.pid in (os.getpid(), 0, 1):
+        if h.pid in (os.getpid(), 0, 1) or h.infra:  # an infrastructure holder is never stopped (spec 04 I6)
             continue
         try:
             os.kill(h.pid, signal.SIGSTOP)
@@ -6614,6 +6694,8 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     for h in scan.holders:
         if h.pid == os.getpid():
             continue  # the broker never signals itself (spec 03 I84)
+        if h.infra:
+            continue  # nor an infrastructure holder (spec 04 I6)
         try:
             if not is_tenant(h):
                 # Infrastructure we kill here can sit mid-exit for seconds, named by the driver with
@@ -6742,8 +6824,8 @@ async def _kill_device_holders(reason: str) -> list:
 
 def _inflight_reader(h) -> bool:
     """Spec 03 I83: a holder the in-flight cut may signal. Never the broker's own processes (its
-    internal pids, its children) nor the reset's scope: the reset still owns the chips."""
-    if is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
+    internal pids, its children, infrastructure holders) nor the reset's scope: the reset still owns the chips."""
+    if h.infra or is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
         return False
     return h.pid != os.getpid() and not descends_from(h.pid, os.getpid())
 
@@ -8378,18 +8460,19 @@ async def device_health_gate(
             # hold's flavour — what a later read-only relift must see before it may lift it — so
             # the gate reads that off its own evidence rather than the single WAIT.
             if eth_frozen:
-                # A frozen active-eth-core heartbeat is the wedge itself — hold it, never reset. A
-                # frozen verdict can only exist once enum + ARC + the tt-smi snapshot have all
-                # passed (the probe pass returns before the eth read otherwise), so this is provably
-                # a single-chip eth-firmware freeze — the fault that self-heals — and
-                # NOT a mass drop. The galaxy reset the unhealthy path would run instead is the
-                # measured drop that takes all 32 chips off the bus; the passive heartbeat read
-                # exists precisely so a frozen core is held, not pushed harder. This sits inert
-                # until the reader is wired (verify_eth_heartbeat returns None while unconfigured).
+                # A frozen active-eth-core heartbeat is the wedge itself — the GATE holds it and does not
+                # reset. A frozen verdict can only exist once enum + ARC + the tt-smi snapshot have all
+                # passed (the probe pass returns before the eth read otherwise), so every chip is on the
+                # bus and this is not a mass drop; the gate's own galaxy reset is the measured drop that
+                # takes chips off the bus, and the passive heartbeat read exists so the gate does not push
+                # it harder. The core does not heal by waiting, though: the idle relift's own read confirms
+                # it and runs the present-mesh reset after the CPLD dump, without the grace (spec 03 I56).
+                # This sits inert until the reader is wired (verify_eth_heartbeat returns None while
+                # unconfigured).
                 _log(
-                    "active-eth-core heartbeat frozen — a single-chip wedge; NOT resetting (a "
-                    "galaxy reset here is the measured all-chip drop). Holding the door: no tenant "
-                    "runs on the frozen mesh until a later gate verifies the core came back. " + _hold_escalation_note()
+                    "active-eth-core heartbeat frozen — every chip on the bus; the gate does not reset. "
+                    "Holding the door: no tenant runs on the frozen mesh until the full check passes. "
+                    + _hold_escalation_note()
                 )
                 # A runtime-reported fault otherwise stands until a reset — the checks that cleared
                 # it "healthy" are blind to the wedge, but the heartbeat read is not, and every
@@ -11241,6 +11324,8 @@ def _bounded_hung_silence(value) -> Optional[int]:
 # anchored on the waiter's own queue time, so this only bounds how late a gap between waiters is
 # seen; the kill itself is timed to the minute's end.
 PREEMPT_POLL_SEC = 1.0
+# The exit code (sysexits.h EX_TEMPFAIL) a preemptable job returns when it hands the device back to a waiting job.
+EX_TEMPFAIL = 75
 
 
 # Spec 01 I20: a pending update is contention too. While the auto-updater holds dispatch (a live,
@@ -12805,7 +12890,11 @@ def _clean_software_exit_code(job: "Job") -> Optional[int]:
     timed-out, hung, killed or preempted job has that status instead). A job with no exit code of its own did not end
     by itself (a runner error ended it), so it never qualifies; the runner also excludes a job it ended on its own
     error after the spawn. Spec 03 I36."""
-    if job.status != JobStatus.FAILED or not isinstance(job.exit_code, int) or job.exit_code == 0:
+    if (
+        job.status not in (JobStatus.FAILED, JobStatus.HANDED_BACK)
+        or not isinstance(job.exit_code, int)
+        or job.exit_code == 0
+    ):
         return None
     if _is_wedge_risk_exit(job.status, job.exit_code):
         return None
@@ -13456,6 +13545,7 @@ async def cleanup_finished_jobs():
                 JobStatus.TIMEOUT,
                 JobStatus.KILLED,
                 JobStatus.PREEMPTED,
+                JobStatus.HANDED_BACK,
             ):
                 if job.finished_at:
                     finished = datetime.fromisoformat(job.finished_at)
@@ -14977,6 +15067,8 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                         job.status = JobStatus.COMPLETED if job.exit_code == 0 else JobStatus.FAILED
                         # Spec 01 I20: it saw the waiter and ended itself inside the minute.
                         job.preempt_yielded = job.preemptable and _preempt_contended(limit_end)
+                        if job.preempt_yielded and job.exit_code == EX_TEMPFAIL:
+                            job.status = JobStatus.HANDED_BACK
                 # Spec 01 I70: a job recovery killed turns KILLED with its cause in the same step, the
                 # log line first; a reader never sees it FAILED, or with its stderr as the cause.
                 if job_id in reset_killed_job_ids:
@@ -15239,14 +15331,19 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 # grace ran out: it exits with a plain code, so the clean-exit shortcut (03 I36) would hand the same
                 # wedged mesh to the next job, and every job fails the same way.
                 init_fault = None
-                if not killed_by_reset and not known and not topo and job.status == JobStatus.FAILED:
+                if (
+                    not killed_by_reset
+                    and not known
+                    and not topo
+                    and job.status in (JobStatus.FAILED, JobStatus.HANDED_BACK)
+                ):
                     init_fault = _scan_output_for_runtime_init_fault(job_log_file)
                     if init_fault is None and job.doomed_monotonic is not None:
                         init_fault = "runtime reported the device unrecoverable"
                 # Spec 03 I116: a job that ended without exit 0 on its own (a plain nonzero exit, or a signal death
                 # that left no other trace) owes the same one reset before the full traffic pass.
                 nonzero_end = (
-                    job.status in (JobStatus.FAILED, JobStatus.KILLED)
+                    job.status in (JobStatus.FAILED, JobStatus.HANDED_BACK, JobStatus.KILLED)
                     and isinstance(job.exit_code, int)
                     and job.exit_code != 0
                 )
@@ -16618,6 +16715,10 @@ async def run_startup_tasks() -> None:
     except Exception as e:  # noqa: BLE001 - a self-test must never block startup
         if logger:
             logger.error(f"RUNG SELFTEST eth-heartbeat failed: {e}")
+    # Spec 03 I120: the self-test just closed the chips, and the startup gate's snapshot and heartbeat read close them
+    # again: the first fabric pass waits FABRIC_START_SETTLE_SEC after the last of those.
+    DEVICE_CLOSE_CLOCK.note_close()
+    DEVICE_CLOSE_CLOCK.arm()
     log_rung_inventory()
     # A broker start is never trusted, whatever the last broker saw: the startup gate's own fabric
     # pass (after hugepages) settles this before anything is released (04 I32).

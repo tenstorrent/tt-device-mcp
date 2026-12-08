@@ -111,9 +111,10 @@ def _is_galaxy(board_types: Optional[list], glx_board_types: tuple) -> Optional[
 def _reboot_min_dead_chips(expected: int) -> int:
     """Fewest dead chips that justifies the destructive power-cycle rung (the only host rung).
 
-    Below this the wedge is a single/few-chip active-eth-core freeze that clears itself while the holder-kill covers the dead-BAR-read MCE path — so a power cycle there kills
-    every in-flight tenant/agent for a fault that heals on its own. At or above it the mesh is
-    mostly gone, which self-heal does not recover. Floored at 2 so one dead chip never power-cycles the host;
+    Below this the wedge is a single/few-chip fault the galaxy reset cures (a frozen active eth core is one: the idle
+    relift's reset clears it) while the holder-kill covers the dead-BAR-read MCE path — so a power cycle there kills
+    every in-flight tenant/agent for a fault a reset heals. At or above it the mesh is
+    mostly gone, which a reset alone does not recover. Floored at 2 so one dead chip never power-cycles the host;
     the fraction is per-host tunable and a malformed value falls back rather than crashing start."""
     try:
         frac = float(os.environ.get("TT_DEVICE_MCP_REBOOT_MIN_DEAD_FRAC", "0.5"))
@@ -130,10 +131,10 @@ def _galaxy_reset_min_dead_chips(expected: int) -> Optional[int]:
     reset-any-unhealthy behavior.
 
     The galaxy reset is the measured all-chip drop: run against a single/few-chip off-bus wedge it takes the mesh with
-    it — one chip off the bus, one -glx_reset, and the other 31 go to 0xFFFFFFFF until a power cycle. That wedge is an
-    active-eth-core freeze that self-heals on its own; only a mass drop, which self-heal does not clear, is worth the
-    reset. So a below-floor drop HOLDS (self-heal works, no tenant runs on the held mesh) and only a mass drop resets.
-    This floor gates the reset itself.
+    it — one chip off the bus, one -glx_reset, and the other 31 go to 0xFFFFFFFF until a power cycle. Only a mass
+    drop is worth the reset. So a below-floor off-bus drop HOLDS (no tenant runs on the held mesh) and only a mass drop
+    resets. A chip that is PRESENT with a frozen eth core is a different fault: it is not subject to this floor and
+    takes the idle relift's present-mesh reset (spec 03 I56). This floor gates the reset itself.
 
     Default-safe: unset -> the mass-drop floor (frac 0.5), because a single galaxy reset on a single-chip wedge is the
     measured way the whole mesh is lost, and the idle relift now lifts a below-floor hold on its own so holding costs no
@@ -171,8 +172,9 @@ def _galaxy_reset_min_dead_chips(expected: int) -> Optional[int]:
 def _eth_freeze_holds() -> bool:
     """Whether a frozen active-eth-core heartbeat routes the gate to HOLD rather than a reset.
     ON by default: enum + ARC + snapshot have all passed by the time a frozen verdict exists, so
-    it is a single-chip eth-firmware freeze that self-heals, and the galaxy reset the
-    unhealthy path would run instead is the measured drop that takes all 32 chips to 0xFFFFFFFF. The
+    it is a single-chip eth-firmware freeze, and the galaxy reset the unhealthy path would run
+    instead is the measured drop that takes all 32 chips to 0xFFFFFFFF; the idle relift resets a
+    confirmed freeze later (03 I56). The
     kill switch (TT_DEVICE_MCP_ETH_FREEZE_HOLD=0) restores that reset for an operator who needs it."""
     return os.environ.get("TT_DEVICE_MCP_ETH_FREEZE_HOLD", "1").strip() != "0"
 
@@ -381,16 +383,17 @@ def _stuck_hold_reset_due(
     recoverably. This is NOT the gate's default for this class: the gate HOLDS a present-mesh eth/fault hold (it is
     below the reset floor) rather than reset it, because a galaxy reset on a present-but-eth-unverifiable mesh can
     itself drop every chip off the bus. The escalation accepts that bounded risk as the cure for an otherwise-unbounded
-    idle strand — at the grace, not the hard ceiling, because an eth wedge does not self-heal by waiting longer. One
+    idle strand — at the grace, not the hard ceiling, because an eth wedge does not self-heal by waiting longer (a
+    frozen eth core CONFIRMED by the relift's own read skips the grace too, ``measured_fault``). One
     reset per hold: a failed one climbs to the power cycle (spec 04 I87). An off-bus drop (``off_bus > 0``) is EXCLUDED:
     it self-heals and a galaxy reset there is the measured all-chip drop that inverts the mesh (1 off-bus -> 31), so it
     keeps holding to the ceiling. Age is read off the idle-latched episode clock; a missing or unparseable stamp fails
     closed (not due). The caller applies the arm switch, retry-spacing, no-tenant and reset-scope guards on top.
 
-    ``measured_fault`` (spec 03 I56): the hold's last fabric pass MEASURED a failure on this present mesh (not a 77
-    skip), so the fault is already proven and the grace has nothing left to wait out — the reset is due at once. A
-    post-job hold on a measured fabric FAIL is exactly the class the galaxy reset cures, and waiting the grace first
-    only stretches its time-to-recover."""
+    ``measured_fault`` (spec 03 I56): the fault is already proven on this present mesh — the hold's last fabric pass
+    MEASURED a failure (not a 77 skip), or the relift's own heartbeat read confirmed an eth core frozen — so the grace
+    has nothing left to wait out and the reset is due at once. Both are classes the galaxy reset cures, and waiting the
+    grace first only stretches the time-to-recover."""
     if off_bus != 0:
         return False
     if not hold_since:
@@ -1655,7 +1658,13 @@ class GalaxyRecovery(Recovery):
                     self.mechanism.mark_mesh_reset_failed()
                     metrics.stage_fired("smi_reset", "blocked")
                     return OUTCOME_WAITING
-            recovered = await self._reset_and_verify_device(indices, log)
+            # Spec 04 I32: a job boundary's reset is fired inside the gate, after the gate's own settle was decided,
+            # so its verify settles from the reset's end before the full check (the other phases keep their time).
+            self.settle_next_verify = gate_phase in ("post-job", "post-step")
+            try:
+                recovered = await self._reset_and_verify_device(indices, log)
+            finally:
+                self.settle_next_verify = False
             await self._note_mesh_reset_failed(recovered, hold_since, ids_before, expected)
             if not recovered:
                 return OUTCOME_WAITING
@@ -2324,7 +2333,8 @@ class GalaxyRecovery(Recovery):
         one chip; the hold clock known; this hold phase's sweep not spent; not a fabric link-short hold
         (I79/I83: those go to the power cycle at once); every expected chip on the bus, none isolated or
         removed (classes A, B and C keep their own paths); no BMC guard finding (I91); and the first
-        mesh reset ran in this episode. The wait holds the device (the hold stands, no job runs); the
+        mesh reset ran in this episode and its check did not end as an AER-killed pass that lost no chip
+        (I119). The wait holds the device (the hold stands, no job runs); the
         sweep's own guards (tenant, a reset cycling in its scope, the I87 phase) are read after it."""
         argv = self.reset_argv(list(range(expected)))
         if expected <= 1 or "-glx_reset" not in argv or not ipmi_guard.is_mesh_reset(argv):
@@ -2342,6 +2352,10 @@ class GalaxyRecovery(Recovery):
         now = time.monotonic()
         # The first reset belongs to this episode: launched under its stamp, or ended inside it.
         if run["episode"] != hold_since and run["ended"] < now - age:
+            return False
+        if run.get("aer_killed"):
+            # Spec 04 I119: that reset's check was cut short by an AER burst with no chip lost. It measured no
+            # settling mesh, so there is no failed attempt to space from; the sweep and its full check run now.
             return False
         wait = mesh_repeat.gap_wait(
             since_first_end_sec=now - run["ended"], hold_age_sec=age, bound_sec=_stuck_hold_ceiling_sec()
@@ -3146,8 +3160,8 @@ class GalaxyRecovery(Recovery):
             return False
         if measured_fault and not force:
             log(
-                "present-mesh hold stands on a measured fabric failure with no tenant — escalating "
-                "to the galaxy reset the next gate would run, no grace"
+                "present-mesh hold stands on a measured fault (fabric failure or frozen eth core) "
+                "with no tenant — escalating to the galaxy reset the next gate would run, no grace"
             )
         else:
             log(

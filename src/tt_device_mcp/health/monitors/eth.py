@@ -365,7 +365,7 @@ READ_TIMED_OUT = "eth-heartbeat read timed out without reaching a verdict"
 
 def classify_exit(rc: Optional[int]) -> tuple[Optional[bool], str]:
     """The probe's own exit-code contract: ``True`` healthy, ``False`` unhealthy (a reset can
-    act on this — well, HOLD can; a frozen core is never reset), ``None`` skipped (nothing was
+    act on this — well, HOLD can; the gate never resets a frozen core; the idle relift does), ``None`` skipped (nothing was
     measured).
 
     ``rc is None`` means ``run_probe``'s own timeout fired — the read never got to exit on its

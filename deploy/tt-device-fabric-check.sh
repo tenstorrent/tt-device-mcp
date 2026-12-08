@@ -48,6 +48,16 @@
 #                             describes THIS machine. Unset (the default) = traffic-only, which is
 #                             what makes the check work on every machine config.
 #   TTDEV_FABRIC_ITERS        traffic iterations (default 1)
+#   TTDEV_FABRIC_STAGE_GAP_SEC  idle seconds after the validator closes the chips before the dispatch stage (or its
+#                             descriptor-less rerun) reopens them (default 4). Counted from that close.
+#   TTDEV_FABRIC_TRAY_GAP_SEC idle seconds after one tray's dispatch closes its chips before the next tray's opens
+#                             (default 2). The gaps before and between the dispatches come out of the dispatch cap
+#                             (TTDEV_DISPATCH_TIMEOUT), never past it: 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh.
+#                             The descriptor-less rerun's gap (a topology mismatch only) is a further 4 s before it.
+#
+# Each stage prints `fabric-check: step <UTC time> <what>` (validator, each tray's dispatch, each gap), and the
+# tt-metal binaries run line-buffered (stdbuf, where installed) into $OUT/validator.out and $OUT/dispatch.out, so a
+# check killed mid-run shows where it was and leaves what the tool had printed.
 set -u
 
 EXIT_CANNOT_CHECK=77
@@ -67,6 +77,8 @@ log() {
     [ -n "$LAST" ] && echo "fabric-check: $*" >>"$LAST"
     return 0
 }
+# A timestamped stage line: what a killed check shows as the last thing it did.
+step() { log "step $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
 cannot_check() { log "$* -> CANNOT CHECK (exit $EXIT_CANNOT_CHECK; broker will not reset on this)"; exit "$EXIT_CANNOT_CHECK"; }
 
 VROOT="${TTDEV_VALIDATOR_ROOT:-/opt/tt-device-broker/validator}"
@@ -152,8 +164,10 @@ PCI_DEVICES="${TTDEV_PCI_DEVICES_DIR:-/sys/bus/pci/devices}"
 hp_need=0
 declare -A tray=()
 no_tray=""
+all_bdfs=""
 for fn in "$PCI_DEVICES"/*; do
     [ "$(cat "$fn/vendor" 2>/dev/null)" = "0x1e52" ] || continue
+    all_bdfs="${all_bdfs:+$all_bdfs,}${fn##*/}"
     if [ ! -e "$fn/iommu_group" ] || [ "$(cat "$fn/iommu_group/type" 2>/dev/null)" = "identity" ]; then
         hp_need=$((hp_need + 1))
     fi
@@ -166,7 +180,32 @@ if [ "$hp_need" -gt 0 ] && [[ "$hp_have" =~ ^[0-9]+$ ]] && [ "$hp_have" -lt "$hp
 fi
 
 cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
-RUNLOG="$(mktemp)" || cannot_check "cannot create a temp file for the validator output"
+# Whole seconds: the gaps below are counted in $SECONDS. dispatch_end is the dispatch stage's shared cap (unset until it
+# starts, so the rerun's gap, which comes before it, is not cut by it); last_close is when the chips were last closed
+# by a tt-metal run here.
+STAGE_GAP="${TTDEV_FABRIC_STAGE_GAP_SEC:-4}"
+[[ "$STAGE_GAP" =~ ^[0-9]+$ ]] || STAGE_GAP=4
+TRAY_GAP="${TTDEV_FABRIC_TRAY_GAP_SEC:-2}"
+[[ "$TRAY_GAP" =~ ^[0-9]+$ ]] || TRAY_GAP=2
+dispatch_end=""
+last_close=$SECONDS
+# Line-buffered output, so lines are not lost when the run is killed.
+LINEBUF=()
+command -v stdbuf >/dev/null 2>&1 && LINEBUF=(stdbuf -oL -eL)
+# Waits what is left of $1 seconds since the chips were last closed, never past the dispatch cap.
+settle() {
+    local want=$(($1 - (SECONDS - last_close)))
+    [ -z "$dispatch_end" ] || [ "$want" -le $((dispatch_end - SECONDS)) ] || want=$((dispatch_end - SECONDS))
+    [ "$want" -gt 0 ] || return 0
+    step "settling ${want}s before $2"
+    sleep "$want"
+}
+# A tt-metal run's output goes to a fixed file under $OUT (a temp file when $OUT is not writable), so a check killed
+# mid-run leaves the line-buffered output where an operator can read it; the next run overwrites it.
+run_file() {
+    if [ -n "$LAST" ] && : >"$OUT/$1" 2>/dev/null; then echo "$OUT/$1"; else mktemp; fi
+}
+RUNLOG="$(run_file validator.out)" || cannot_check "cannot create a file for the validator output"
 trap 'rm -f "$RUNLOG"' EXIT
 run_validator() {
     # Light mode (TT_DEVICE_MCP_FABRIC_LIGHT=1): the broker's post-job check opens the fabric
@@ -174,15 +213,18 @@ run_validator() {
     # pass is what has been power-cycling these hosts (spec 03 I115). With no descriptor the
     # light run is meaningless (nothing left to check), so it falls back to the traffic pass.
     light_ran=""
+    step "run_cluster_validation started"
     if [ -n "$LIGHT" ] && [ "$#" -gt 0 ]; then
         light_ran=1
         log "running run_cluster_validation (light: no traffic pass)"
-        "$BIN" "$@" --output-path "$OUT" --hard-fail >"$RUNLOG" 2>&1
+        ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail >"$RUNLOG" 2>&1
     else
         log "running run_cluster_validation --num-iterations $ITERS"
-        "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1
+        ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1
     fi
     rc=$?
+    last_close=$SECONDS
+    step "run_cluster_validation ended (exit $rc)"
     cat "$RUNLOG" >&2
     save_to_last "$RUNLOG"
 }
@@ -205,6 +247,7 @@ if [ "$rc" -ne 0 ] && [ -n "$DESC" ] && grep -q "Connection mismatch detected" "
     TOPO="TOPOLOGY MISMATCH vs $DESC: $n_missing missing, $n_extra extra port connections (tray ids come from PCI bus numbers)"
     log "$TOPO"
     log "rerunning once without the descriptor: traffic over every discovered link"
+    settle "$STAGE_GAP" "the descriptor-less rerun"
     run_validator
 fi
 topo_ok() { [ -z "$TOPO" ] || log "$TOPO"; }
@@ -320,7 +363,7 @@ DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/dist
 }
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
 [[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds: the shared cap below counts them
-DOUT="$(mktemp)" || cannot_check "cannot create a temp file for the dispatch probe"
+DOUT="$(run_file dispatch.out)" || cannot_check "cannot create a file for the dispatch probe"
 trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 
 # One run of the probe. $1: the TT_VISIBLE_DEVICES list of one tray; none = the whole mesh.
@@ -329,9 +372,116 @@ trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 # The operation timeout is what turns a hang into a verdict. Without it a wedged core sits in
 # metal's own 180s-per-device wait, outlasts the cap, and all we learn is that we timed out; with
 # it metal throws by name and the probe exits non-zero having actually measured something.
+#
+# --foreground keeps the probe in THIS script's process group. Plain GNU timeout puts itself and the
+# probe in a new group, out of reach of the broker's AER guard (03 I118), which SIGSTOPs and, on a
+# second rise, kills the check's group: a dispatch under it ran unguarded. The cap is still enforced
+# on the probe itself; its own helper processes are not signalled by it.
+#
+# AER watch. The broker's guard reacts in seconds and cannot tell this stage from the link test, so the
+# ramp below would be over before it acted. The script therefore watches itself: it reads the AER
+# counters of every chip and of its root port (sysfs, no device access) once before the first tray
+# and again once per ramp gap while a probe runs and once after it. It stops on a rise in any
+# uncorrectable counter on a chip or its root port (the broker's guard stops on these too, 03 I92, I118);
+# on a counted corrected record (Advisory Non-Fatal) on a root port; and on AER_STOP_COUNT of them on
+# a chip. Two cases are deliberately stricter than the guard: one uncorrectable record on a chip stops
+# here at once, and the counts accumulate over the whole stage, not over the guard's short window.
+# Routine corrected link noise (RxErr, BadTLP, ...) and fewer corrected records on a chip are the broker's
+# to pause on and resume from (03 I118), so a box with steady background
+# noise still passes. A stop kills the probe, fails the check (exit 1, unhealthy: the broker holds and
+# recovers) and names the chip and its root port. Dispatch is never skipped and a stop is never read as a pass.
+RAMP_GAP_MS="${TTDEV_FABRIC_RAMP_GAP_MS:-100}"
+[[ "$RAMP_GAP_MS" =~ ^[0-9]+$ ]] || RAMP_GAP_MS=100
+[ "$RAMP_GAP_MS" -ge 20 ] || RAMP_GAP_MS=20  # a poll loop with no pause is a busy loop
+RAMP_POLL="$((RAMP_GAP_MS / 1000)).$(printf %03d $((RAMP_GAP_MS % 1000)))"
+aer_dirs=()
+declare -A aer_owner=() aer_base=() aer_now=() port_of=()
+declare -A aer_root=()
+aer_hit=""
+aer_killed=""
+# Mirrors telemetry.AER_STOP_COUNT; tests/test_fabric_dispatch_ramp.py pins the two equal. On a root
+# port one counted record is enough (telemetry.AER_CHECK_ROOT_STOP_COUNT).
+AER_STOP_COUNT=4
+
+# What each directory given counts, as the broker reads it (health/monitors/pci.py): "dir unc adv" per
+# line. unc is every uncorrectable record: aer_dev_nonfatal and aer_dev_fatal (a TOTAL_ERR_* line if
+# present, else the sum of the lines) plus a root port's aer_rootport_total_err_*. adv is the one
+# counted corrected row, NonFatalErr (Advisory Non-Fatal), in aer_dev_correctable.
+aer_read() {
+    local d f files=()
+    for d in "$@"; do
+        for f in aer_dev_correctable aer_dev_nonfatal aer_dev_fatal aer_rootport_total_err_nonfatal aer_rootport_total_err_fatal; do
+            [ -r "$d/$f" ] && files+=("$d/$f")
+        done
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    awk '{ f = FILENAME; d = f; sub(/\/[^\/]*$/, "", d); b = f; sub(/.*\//, "", b); dirs[d] = 1
+           if (b == "aer_dev_correctable") { if ($1 == "NonFatalErr") adv[d] += $2 }
+           else if (b ~ /^aer_dev_(non)?fatal$/) { files[f] = d; s[f] += $2; if ($1 ~ /^TOTAL_ERR_/) { t[f] = $2; tot[f] = 1 } }
+           else unc[d] += $1 }
+         END { for (f in files) unc[files[f]] += tot[f] ? t[f] : s[f]; for (d in dirs) print d, unc[d] + 0, adv[d] + 0 }' "${files[@]}" 2>/dev/null
+}
+
+# The directories to watch for the chips of list $1: each chip and its root port, if it has one.
+# The root port is the first PCI function above the chip in the chip's own domain (as the broker's
+# pcie_guard reads it: behind a switch it is not the chip's direct parent, and under Intel VMD the
+# VMD controller, in another domain, comes first on the path). aer_owner[dir] is the chip a rise
+# there is reported for. Taken once, before the first tray, so every counter is compared with the
+# value it had when the dispatch stage began, whichever tray is dispatching.
+aer_watch_start() {
+    local bdf real part parts prefix domain port_dir chips
+    aer_dirs=(); aer_owner=(); aer_base=(); port_of=(); aer_root=(); aer_hit=""
+    IFS=, read -ra chips <<<"$1"
+    for bdf in "${chips[@]}"; do
+        aer_dirs+=("$PCI_DEVICES/$bdf"); aer_owner["$PCI_DEVICES/$bdf"]="$bdf"
+        real="$(readlink -f "$PCI_DEVICES/$bdf")"
+        domain="${bdf%:*:*}"
+        prefix=""; port_dir=""
+        IFS=/ read -ra parts <<<"$real"
+        for part in "${parts[@]}"; do
+            prefix="$prefix/$part"
+            [ "$part" = "$bdf" ] && break
+            if [[ "$part" =~ ^[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] && [ "${part%:*:*}" = "$domain" ]; then
+                port_dir="$prefix"; port_of["$bdf"]="$part"
+                break
+            fi
+        done
+        if [ -n "$port_dir" ] && [ -z "${aer_owner[$port_dir]:-}" ]; then aer_dirs+=("$port_dir"); aer_owner["$port_dir"]="$bdf"; aer_root["$port_dir"]=1; fi
+    done
+    aer_snapshot base
+}
+aer_snapshot() {
+    local -n into="aer_$1"
+    local d n
+    into=()
+    while read -r d n; do into["$d"]="$n"; done < <(aer_read "${aer_dirs[@]}")
+}
+# Sets aer_hit to the first directory whose rise since the start is a stop, and returns 0 if there is one.
+aer_rise() {
+    local d bu ba nu na
+    aer_snapshot now
+    for d in "${aer_dirs[@]}"; do
+        read -r bu ba <<<"${aer_base[$d]:-0 0}"
+        read -r nu na <<<"${aer_now[$d]:-0 0}"
+        if [ "$nu" -gt "$bu" ] || { [ "$((na - ba))" -ge 1 ] && [ -n "${aer_root[$d]:-}" ]; } || [ "$((na - ba))" -ge "$AER_STOP_COUNT" ]; then
+            aer_hit="chip ${aer_owner[$d]} (root port ${port_of[${aer_owner[$d]}]:-unknown}): AER errors on ${d##*/} rose (uncorrectable $bu to $nu, advisory non-fatal $ba to $na)"
+            return 0
+        fi
+    done
+    return 1
+}
+kill_tree() {
+    local c
+    kill -STOP "$1" 2>/dev/null  # so it starts nothing while its children are killed
+    for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+    kill -KILL "$1" 2>/dev/null
+    return 0
+}
+
+aer_watch_start "$all_bdfs"
 dispatch_end=$((SECONDS + DTMO))
 dispatch() {
-    local left=$((dispatch_end - SECONDS))
+    local left=$((dispatch_end - SECONDS)) pid killed=""
     if [ "$left" -le 0 ]; then
         : >"$DOUT"
         drc=137
@@ -340,17 +490,29 @@ dispatch() {
     (
         [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
         TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
-            exec timeout --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
-    )
+            exec timeout --foreground --signal=KILL "$left" ${LINEBUF[@]+"${LINEBUF[@]}"} "$DBIN" >"$DOUT" 2>&1
+    ) &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$RAMP_POLL"
+        if aer_rise; then kill_tree "$pid"; killed=1; break; fi
+    done
+    wait "$pid"
     drc=$?
+    # one last look: a rise in the final gap, or after the probe's last program, is still a rise
+    [ -n "$aer_hit" ] || aer_rise
+    if [ -n "$aer_hit" ]; then drc=1; aer_killed="$killed"; fi
+    last_close=$SECONDS
 }
 
 # Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
 # one run after another, so at most 8 chips come up together and every chip still runs a program. The
 # links were measured above with the whole mesh open. Within a tray the 8 chips come up together: the
-# pinned build's probe opens a fixed 2x4 mesh and has no per-chip start delay, and opening chips one at
-# a time costs ~14s each (above). Anything but 2+ bridges of exactly the probe's 8 chips dispatches to
-# the whole mesh.
+# pinned build's probe opens a fixed 2x4 mesh in one process (opening chips one at a time costs ~14s
+# each, above) and, patched (fabric-validator-dispatch-ramp.patch), enqueues the chips' programs one
+# per TTDEV_FABRIC_RAMP_GAP_MS step (default 100 ms), and the AER watch above looks at the counters once per
+# step, so a rise stops the dispatch before every chip has started.
+# Anything but 2+ bridges of exactly the probe's 8 chips dispatches to the whole mesh.
 PROBE_CHIPS=8
 groups=()
 [ -n "$no_tray" ] || mapfile -t groups < <(for root in "${!tray[@]}"; do echo "$root ${tray[$root]}"; done | sort)
@@ -368,19 +530,36 @@ if [ "${#groups[@]}" -lt 2 ] || [ -n "$uneven" ]; then
 fi
 
 where=""
+gap=$STAGE_GAP
 if [ "${#groups[@]}" -eq 0 ]; then
     log "fabric healthy; dispatching a program to every chip via the mesh (typ 14s, cap ${DTMO}s)"
+    settle "$STAGE_GAP" "the dispatch stage"
+    step "dispatch started (whole mesh)"
     dispatch
+    step "dispatch ended (whole mesh, exit $drc)"
 else
     log "fabric healthy; dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
     for g in "${groups[@]}"; do
         where=" on tray ${g%% *}"
+        settle "$gap" "the dispatch${where}"
+        gap=$TRAY_GAP
         log "dispatch${where}: ${g#* }"
+        step "dispatch started${where}"
         dispatch "${g#* }"
+        step "dispatch ended${where} (exit $drc)"
         [ "$drc" -eq 0 ] || break
         log "dispatch OK${where}"
     done
     [ "$drc" -eq 0 ] && where=" (${#groups[@]} trays one at a time)"
+fi
+
+[ -n "$aer_hit" ] || aer_rise  # also covers a stage that ran out of time before its probe
+if [ -n "$aer_hit" ]; then
+    save_to_last "$DOUT"
+    log "dispatch STOPPED${where} on new PCIe AER errors: $aer_hit"
+    if [ -n "$aer_killed" ]; then log "the probe was killed and no later tray is dispatched -> UNHEALTHY, the broker keeps the hold and recovers"
+    else log "the errors came as the probe ended -> UNHEALTHY, the broker keeps the hold and recovers"; fi
+    exit 1
 fi
 
 case "$drc" in
@@ -388,8 +567,8 @@ case "$drc" in
     # Killed at the cap. We did NOT measure a wedge — we failed to measure at all, and this is the
     # exact verdict that reset this host in a loop when the probe itself was the slow thing. A real
     # dispatch hang comes back through the operation timeout as a non-zero exit above, so nothing
-    # is lost by refusing to guess here. GNU timeout exits 137 here (it kills its own process group);
-    # uutils timeout (Ubuntu 26.04 and later) kills only the probe and exits 124.
+    # is lost by refusing to guess here. With --foreground, GNU and uutils timeout (Ubuntu 26.04 and
+    # later) both exit 124 here; 137 is kept for a timeout that reports the kill instead.
     124|137) save_to_last "$DOUT"
          log "dispatch probe last output: $(grep -vE '^\s*$' "$DOUT" | sed -n '$p' | cut -c1-160)"
          cannot_check "dispatch probe hit its ${DTMO}s cap without a verdict${where} (typical is 14s)" ;;

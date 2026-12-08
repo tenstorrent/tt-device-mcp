@@ -19,7 +19,6 @@ import errno
 import os
 import signal
 import threading
-import time
 
 import pytest
 
@@ -163,15 +162,30 @@ async def test_an_incomplete_holder_scan_counts_as_a_reader(monkeypatch):
 async def test_a_remove_that_blocks_refuses_the_cut_in_time(monkeypatch):
     """A PCI remove stuck in the kernel: the cut gives up at its bound, kills nobody, says the thread may
     still be blocked, and tells the reset to skip its rescan (it would queue behind the remove)."""
-    release = threading.Event()
-    w = _World(monkeypatch, detach_ok=lambda idx: release.wait(10) and True, beats={"31": ALL_ONES})
+    release, returned = threading.Event(), threading.Event()
+
+    def stuck_remove(idx):
+        release.wait(10)
+        returned.set()
+        return True
+
+    w = _World(monkeypatch, detach_ok=stuck_remove, beats={"31": ALL_ONES})
     monkeypatch.setattr(telemetry, "INFLIGHT_DETACH_TIMEOUT_SEC", 0.2)
-    t0 = time.monotonic()
+    bounds = []
+    write = telemetry.PCI_WRITER.write
+
+    async def bounded_write(context, fn, *args, timeout=None, grace=0.0, **kw):
+        bounds.append((timeout, grace))
+        return await write(context, fn, *args, timeout=timeout, grace=grace, **kw)
+
+    monkeypatch.setattr(telemetry.PCI_WRITER, "write", bounded_write)
     try:
         assert await _cut(["31"]) is False
-        assert time.monotonic() - t0 < 2
+        assert not returned.is_set(), "the cut gave up while the remove was still blocked"
     finally:
         release.set()  # free the worker thread
+    ((timeout, grace),) = bounds
+    assert timeout <= 0.2 and timeout + grace < 2, "the remove is waited for its bound and a short grace, no more"
     assert "kill" not in w.steps() and "pollers" not in w.steps()
     kind, f = w.events[-1]
     assert kind == "reset_inflight_cut_refused" and f["remove_blocked"] is True and f["host_at_risk"] is True

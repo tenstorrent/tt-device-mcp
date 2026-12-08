@@ -107,7 +107,7 @@ _READOPT_STATES = (ServerState.BOOT, ServerState.RECOVERING)
 FAULTS = (
     "heartbeat",  # the sysfs ARC-heartbeat probe found a chip frozen or gone
     "off_bus",  # chip(s) left the PCIe bus, below the reset floor — self-heals
-    "eth_frozen",  # an active-eth-core heartbeat is frozen — self-heals, never reset
+    "eth_frozen",  # an active-eth-core heartbeat is frozen — the gate holds it; the idle relift resets it (03 I56)
     "fabric_unverified",  # enum+ARC passed but the fabric traffic pass exited 77 (could not check)
     "arc_dead",  # enum+ARC snapshot itself failed (silent/unresponsive ARC)
     "job_killed",  # a job ended in a way that can leave the mesh wedged

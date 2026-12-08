@@ -44,6 +44,8 @@ from tt_device_mcp.health.evidence import (
     read_health_events,
 )
 from tt_device_mcp.health.monitor import (
+    AER_BURST_REASON,
+    AER_RISE_REASON,
     FABRIC_KILLED_BY_ISOLATION,
     HealthMonitor,
     _normalized_board,
@@ -110,7 +112,12 @@ from tt_device_mcp.health.monitors.pci import (
     sysfs_chip_ids,
 )
 from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
-from tt_device_mcp.health.post_reset import FABRIC_DEBT, POST_RESET_SETTLE_SEC
+from tt_device_mcp.health.post_reset import (
+    DEVICE_CLOSE_CLOCK,
+    FABRIC_DEBT,
+    POST_RESET_SETTLE_SEC,
+    fabric_start_settle_sec,
+)
 from tt_device_mcp.health.recovery import (
     BELOW_FLOOR,
     BLOCKED,
@@ -211,6 +218,8 @@ __all__ = [
     "_ubb_bus_id_tables",
     # construction pieces ServerFsm.boot assembles into the process singletons
     "HealthMonitor",
+    "AER_BURST_REASON",  # spec 04 I119: the reasons the AER stop gives, read back off a killed pass
+    "AER_RISE_REASON",
     "FABRIC_KILLED_BY_ISOLATION",  # spec 03 I82: the gate holds a pass the isolation killed dirty
     "journal_interrupted_fabric_check",
     "note_broker_stopping",
@@ -322,7 +331,9 @@ __all__ = [
     "power_cycle_reason",
     "PowerCycleReason",
     # the post-reset fabric debt (spec 04 I32): no reset releases until a fabric pass settles it
+    "DEVICE_CLOSE_CLOCK",
     "FABRIC_DEBT",
     # and the settle a multi-tray mesh gets after a reset before that pass runs
     "POST_RESET_SETTLE_SEC",
+    "fabric_start_settle_sec",
 ]

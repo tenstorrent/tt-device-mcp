@@ -28,7 +28,7 @@ import pytest
 
 import tt_device_mcp.server as srv
 from tests.conftest import fsm_healthy, patch_recovery
-from tt_device_mcp import exit_witness
+from tt_device_mcp import exit_witness, metrics
 from tt_device_mcp.cli import overview_lines
 from tt_device_mcp.device_holders import HolderScan
 from tt_device_mcp.exit_witness import (
@@ -79,18 +79,18 @@ def _fast_preempt(monkeypatch, grace=60, kill_grace=1):
 
 def _recording_signals(monkeypatch, job):
     """Record every real signal (not the 0 probe) the broker sends to a process or group while ``job`` runs, with when
-    (time.monotonic) it was sent, and pass it on."""
+    (srv.time.monotonic: the real clock, or the test's when it replaced srv.time) it was sent, and pass it on."""
     sent = []
     real_killpg, real_kill = os.killpg, os.kill
 
     def killpg(pgid, sig):
         if sig and job.exit_code is None:
-            sent.append((time.monotonic(), signal.Signals(sig)))
+            sent.append((srv.time.monotonic(), signal.Signals(sig)))
         return real_killpg(pgid, sig)
 
     def kill(pid, sig):
         if sig and job.exit_code is None:
-            sent.append((time.monotonic(), signal.Signals(sig)))
+            sent.append((srv.time.monotonic(), signal.Signals(sig)))
         return real_kill(pid, sig)
 
     monkeypatch.setattr(srv.os, "killpg", killpg)
@@ -231,12 +231,15 @@ async def test_contention_inside_the_limit_does_not_preempt(monkeypatch, clear_j
 @pytest.mark.asyncio
 async def test_no_signal_before_the_minute_then_the_whole_tree_is_killed(monkeypatch, tmp_path, clear_job_state):
     """Review finding 1: nothing is sent to the job until contention has lasted the full minute. Then SIGTERM, SIGKILL
-    at most PREEMPT_KILL_GRACE_SEC later, and every process of the job, a background child included, is gone."""
+    exactly PREEMPT_KILL_GRACE_SEC later (the job ignores SIGTERM), and every process of the job, a background child included, is gone. The
+    broker's clock is the test's, so the minute and the kill grace are read exactly, whatever the host's load."""
     _free_device_lock(monkeypatch)
     _no_workspace_activation(monkeypatch)
     gate = _recording_post_job_gate(monkeypatch)
     dirty = _recording_dirty(monkeypatch)
     _fast_preempt(monkeypatch, grace=2, kill_grace=1)
+    clock = _ManualClock()
+    monkeypatch.setattr(srv, "time", clock)
     child = tmp_path / "child.pid"
 
     job = srv.Job(
@@ -254,22 +257,32 @@ async def test_no_signal_before_the_minute_then_the_whole_tree_is_killed(monkeyp
     runner = asyncio.create_task(srv.job_runner())
     try:
         await _until_running(job)
-        await asyncio.sleep(1.5)  # past the limit, nobody waiting
+        await _until(lambda: job.preempt_limit_monotonic is not None, "limit never armed")
+        clock.now = job.preempt_limit_monotonic + 0.5  # past the limit, nobody waiting
+        await asyncio.sleep(0.3)
         assert sent == [], f"signalled with nobody waiting: {sent}"
-        t0 = time.monotonic()
-        _waiting_job()
+        waiter = _waiting_job()
+        waiter.queued_monotonic = arrival = clock.now
+        await _until(lambda: job.contention_since_monotonic == arrival, "contention never began")
+        clock.now = arrival + srv.PREEMPT_GRACE_SEC - 0.1
+        await asyncio.sleep(0.3)
+        assert sent == [], f"signalled before its full minute: {sent}"
+        clock.now = arrival + srv.PREEMPT_GRACE_SEC
+        await _until(lambda: sent, "no SIGTERM once the minute was spent")
+        clock.now = arrival + srv.PREEMPT_GRACE_SEC + srv.PREEMPT_KILL_GRACE_SEC - 0.1
+        await asyncio.sleep(0.3)
+        assert [sig for _, sig in sent] == [signal.SIGTERM], f"SIGKILL inside the kill grace: {sent}"
+        clock.now = arrival + srv.PREEMPT_GRACE_SEC + srv.PREEMPT_KILL_GRACE_SEC
         await _until_finished(job, limit_sec=10)
     finally:
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
 
     assert job.status is srv.JobStatus.PREEMPTED, job.status.value
-    assert sent, "never killed"
-    first_at, first_sig = sent[0]
-    assert first_at - t0 >= 2 - 0.15, f"signal {first_sig.name} {first_at - t0:.2f}s into the 2 s minute"
-    assert first_sig is signal.SIGTERM, sent
-    kills = [at for at, sig in sent if sig is signal.SIGKILL]
-    assert kills and kills[0] - first_at <= 1 + 0.5, f"SIGKILL not within the kill bound: {sent}"
+    assert sent == [
+        (arrival + srv.PREEMPT_GRACE_SEC, signal.SIGTERM),
+        (arrival + srv.PREEMPT_GRACE_SEC + srv.PREEMPT_KILL_GRACE_SEC, signal.SIGKILL),
+    ], sent
     assert job.exit_code in (-9, 137), job.exit_code
     assert _gone(int(child.read_text())), "the job's background child survived the preemption"
     assert "PREEMPTED" in job.error
@@ -278,9 +291,10 @@ async def test_no_signal_before_the_minute_then_the_whole_tree_is_killed(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rc", [0, 3])
+@pytest.mark.parametrize("rc", [0, 1, 3, 75])
 async def test_a_job_that_ends_itself_inside_the_minute_is_a_normal_end(monkeypatch, tmp_path, clear_job_state, rc):
-    """The point of the minute: a job that sees the waiter and shuts down ends as any job does, never signalled."""
+    """The point of the minute: a job that sees the waiter and shuts down ends as any job does, never signalled. Exit 75
+    (EX_TEMPFAIL) there is the job handing the device back: it reads `handed_back`, and its gate is a failed job's."""
     fsm_healthy(srv)
     _free_device_lock(monkeypatch)
     _no_workspace_activation(monkeypatch)
@@ -315,12 +329,59 @@ async def test_a_job_that_ends_itself_inside_the_minute_is_a_normal_end(monkeypa
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
 
-    assert job.status is (srv.JobStatus.COMPLETED if rc == 0 else srv.JobStatus.FAILED), job.status.value
+    expected = {0: srv.JobStatus.COMPLETED, 75: srv.JobStatus.HANDED_BACK}.get(rc, srv.JobStatus.FAILED)
+    assert job.status is expected, job.status.value
     assert job.exit_code == rc and "shutting-down" in job.output
     assert job.preempt_yielded is True
     assert sent == [], f"a job that ended itself inside the minute was signalled: {sent}"
     assert gate == ([] if rc == 0 else [{"job_failed": True}]), gate
     assert dirty == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preemptable", [True, False])
+async def test_exit_75_with_no_job_waiting_is_failed(monkeypatch, clear_job_state, preemptable):
+    """Exit 75 is a hand-back only under contention: with nobody waiting it is an ordinary nonzero exit."""
+    fsm_healthy(srv)
+    _free_device_lock(monkeypatch)
+    _no_workspace_activation(monkeypatch)
+    gate = _recording_post_job_gate(monkeypatch)
+    # The preemptable one runs past its limit first, so only the missing waiter keeps it from being a hand-back.
+    command, limit = ("sleep 1.5; exit 75", 1) if preemptable else ("exit 75", 30)
+    job = srv.Job(
+        id="945",
+        owner="server",
+        workspace="/tmp",
+        command=command,
+        queued_at="t",
+        timeout_sec=limit,
+        preemptable=preemptable,
+    )
+    srv.jobs["945"] = job
+    await srv.get_job_queue().put("945")
+    await _run_until_finished(job, limit_sec=10)
+
+    assert job.status is srv.JobStatus.FAILED, job.status.value
+    assert job.exit_code == 75 and job.preempt_yielded is False
+    assert gate == [{"job_failed": True}], gate
+
+
+def test_a_handed_back_job_is_counted_and_logged_under_its_own_label(tmp_path):
+    """The label reaches the job log trailer and the jobs_total outcome; the failed counter does not count it."""
+    metrics.reset_for_tests()
+    stats = srv.Stats()
+    stats.record_job_completion(srv.JobStatus.HANDED_BACK, wait_sec=None)
+    assert stats.jobs_failed == 0
+    assert 'tt_device_broker_jobs_total{outcome="handed_back"} 1.0' in metrics.render().decode()
+
+    job = srv.Job(id="946", owner="server", workspace="/tmp", command="true", queued_at="t", preemptable=True)
+    job.status, job.exit_code = srv.JobStatus.HANDED_BACK, 75
+    log = tmp_path / "946.log"
+    log.write_text("")
+    srv.write_job_log_footer(str(log), job)
+    assert "STATUS:      handed_back" in log.read_text()
+    # Same health input as a failed job's clean software exit (spec 03 I36).
+    assert srv._clean_software_exit_code(job) == 75
 
 
 @pytest.mark.asyncio

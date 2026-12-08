@@ -12,12 +12,16 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from tests import test_reset_full_check_goal8 as _goal8
 from tests.conftest import fsm_dirty
 from tests.test_device_safety import _clean_post_job_gate
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import post_reset
+from tt_device_mcp.health import recovery as recovery_pkg
 from tt_device_mcp.health.post_reset import FABRIC_DEBT, POST_RESET_SETTLE_SEC, FabricDebt
+
+rig = _goal8.rig  # the goal-8 rig fixture, shared
 
 _REAL_SLEEP = asyncio.sleep
 
@@ -74,6 +78,20 @@ def test_settle_left(reset_at, now, served, want):
     assert d.settle_left(POST_RESET_SETTLE_SEC, now=now) == pytest.approx(want)
     d.note_fabric(True)
     assert d.settle_left(POST_RESET_SETTLE_SEC, now=now) == 0.0, "nothing owed waits for nothing"
+
+
+def test_a_reset_end_restarts_the_settle_of_a_known_reset_only(monkeypatch):
+    d = FabricDebt()
+    monkeypatch.setattr(post_reset.time, "monotonic", lambda: 1000.0)
+    d.note_reset("tt-smi -glx_reset", lambda *a, **k: None, at=940.0)
+    d.note_settle_served()
+    d.note_reset_ended()
+    assert d.reset_monotonic == 1000.0 and d.settle_left(POST_RESET_SETTLE_SEC) == POST_RESET_SETTLE_SEC
+    b = FabricDebt()
+    b.note_reset("broker start", lambda *a, **k: None, at=0.0)
+    b.note_reset_ended()
+    assert b.reset_monotonic == 0.0 and b.settle_left(POST_RESET_SETTLE_SEC) == 0.0
+    FabricDebt().note_reset_ended()  # nothing owed: nothing to stamp
 
 
 def test_a_broker_start_owes_the_pass_and_never_the_settle():
@@ -279,3 +297,58 @@ async def test_the_sliced_settle_still_waits_the_whole_remainder(monkeypatch, tm
     assert POST_RESET_SETTLE_SEC - 4 <= total <= POST_RESET_SETTLE_SEC - 1
     assert all(w["sec"] <= 5.0 and w["fabric_ran"] == 0 for w in calls["waits"])
     assert calls["fabric"] == 1 and srv.fsm.state is ServerState.HEALTHY
+
+
+# ---- the reset the gate fires after a failed job settles before its own verify (spec 04 I32) ----
+
+
+def _record_settle(rig, monkeypatch):
+    """Put each settle wait in ``rig.order`` as ``settle:<sec>``, between the reset and the fabric pass."""
+
+    async def sleep(sec, *a, **k):
+        if sec >= 1:
+            rig.order.append(f"settle:{sec:g}")
+            return None
+        return await _REAL_SLEEP(sec, *a, **k)
+
+    monkeypatch.setattr(srv.asyncio, "sleep", sleep)
+
+
+async def _gate_reset(rig, monkeypatch, phase="post-job"):
+    from tests.test_reset_full_check_goal8 import _real_recovery
+
+    _real_recovery(monkeypatch)
+    monkeypatch.setattr(srv, "POST_RESET_SETTLE_SLICE_SEC", 10 * POST_RESET_SETTLE_SEC)
+    _record_settle(rig, monkeypatch)
+    fsm_dirty(srv, "gate/post-job: job ended without exit 0", why="job_killed")
+    srv.fsm.on_next_close(rig.released)
+    await srv.galaxy_recovery._fire_gate_rung(
+        phase, recovery_pkg.STAGE_SMI_RESET, [str(i) for i in range(32)], 32, lambda m: None, ev=None, beats=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_gate_reset_settles_after_it_ends_then_runs_the_full_check(rig, monkeypatch):
+    """The failed-job pre-pass reset is fired inside the gate, after the gate's own settle was decided, and its verify
+    is the ladder's: it used to run the full check ~30s after the reset. It waits the settle from the reset's END."""
+    await _gate_reset(rig, monkeypatch)
+    after = rig.after_last_reset()
+    settle = [e for e in after if e.startswith("settle:")]
+    assert len(settle) == 1, rig.order
+    assert float(settle[0].split(":")[1]) == pytest.approx(POST_RESET_SETTLE_SEC, abs=2.0), "counted from the reset end"
+    assert after.index(settle[0]) < after.index("fabric") < after.index("release"), rig.order
+    assert srv.fsm.state is ServerState.HEALTHY and FABRIC_DEBT.owed == ""
+
+
+@pytest.mark.asyncio
+async def test_a_chip_off_the_bus_after_the_gate_reset_skips_the_settle(rig, monkeypatch, tmp_path):
+    (tmp_path / "9").unlink()
+    await _gate_reset(rig, monkeypatch)
+    assert not [e for e in rig.order if e.startswith("settle:")], rig.order
+    assert not FABRIC_DEBT.settle_served
+
+
+@pytest.mark.asyncio
+async def test_a_startup_gate_reset_adds_no_settle(rig, monkeypatch):
+    await _gate_reset(rig, monkeypatch, phase="startup")
+    assert not [e for e in rig.order if e.startswith("settle:")], rig.order
