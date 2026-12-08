@@ -1571,6 +1571,14 @@ def _request(argv, age=0):
 
 
 def test_hook_fires_the_requested_cycle_after_flushing_on_reboot(hook):
+    # The hook starts sync in the background and never waits for it, so the sync stub's line could land
+    # anywhere in the trace. The two stubs meet at a FIFO instead: mdadm records only once sync has.
+    fifo = hook["trace"].parent / "synced"
+    os.mkfifo(fifo)
+    (hook["stubs"] / "sync").write_text(
+        f'#!/bin/sh\necho "sync $*" >> "{hook["trace"]}"\nexec timeout 10 sh -c \': > "$0"\' "{fifo}"\n'
+    )
+    (hook["stubs"] / "mdadm").write_text(f'#!/bin/sh\n: < "{fifo}"\necho "mdadm $*" >> "{hook["trace"]}"\n')
     rc, trace = hook["run"]("reboot", _request([hook["cycle"], "chassis power", "cycle"]))
     assert rc == 0
     assert "sync" in trace and any(t.startswith("mdadm --wait-clean") for t in trace)

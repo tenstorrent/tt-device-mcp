@@ -410,6 +410,44 @@ async def test_the_measured_fabric_failure_reset_on_the_first_relift(mesh, monke
     _assert_settled(released)
 
 
+@pytest.mark.asyncio
+async def test_a_frozen_eth_reset_runs_the_full_check_and_a_failed_check_keeps_the_hold(
+    mesh, monkeypatch, tmp_path, verdict
+):
+    """Spec 03 I56 (frozen read), I78: the reset a confirmed frozen eth core takes on the first relift is followed by
+    the full check, fabric included; the hold lifts only on its pass, and a skipped (77) or missing fabric verdict keeps
+    it (the 10-min ladder and the power cycle then own it, spec 04 I76; the measured-fail and missing-links verdicts
+    on this shared reset path are covered by the crash-reset tests)."""
+    evidence, released = verdict
+    monkeypatch.setattr(recovery_pkg, "POST_RESET_FABRIC_RETRY_SLEEP_SEC", 0)
+    _setup_selfheal_hold(monkeypatch, tmp_path, n_present=32)
+    _arm_stuck_hold(monkeypatch, held_minutes_ago=0.05)
+    g = srv.galaxy_recovery
+    monkeypatch.delattr(g, "_reset_and_verify_device")  # the real one, not _arm_stuck_hold's counter
+    monkeypatch.setattr(srv, "_clear_device_dirty", _REAL_CLEAR_DIRTY)
+    srv.health_monitor.last_fabric_ok = None
+    calls, resets = [], []
+
+    async def glx_reset(argv, log):
+        resets.append(len(calls))
+        FABRIC_DEBT.note_reset(" ".join(argv))
+        return 0, ""
+
+    async def eth_frozen(timeout_sec=60.0):
+        return False, "eth heartbeat frozen"
+
+    monkeypatch.setattr(g.mechanism, "reset_with_quiesce", glx_reset)
+    monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_frozen)
+    _verify_returning(monkeypatch, evidence, calls)
+
+    await srv._attempt_idle_relift()
+
+    assert len(resets) == 1, "a confirmed frozen eth core resets on the first relift, before the grace"
+    after = calls[resets[0] :]
+    assert after and all(after), "every verify after the reset runs the fabric pass"
+    _assert_settled(released)
+
+
 class _FastAsyncio:
     """``asyncio`` for recovery.base with its 2 s scope poll made instant."""
 

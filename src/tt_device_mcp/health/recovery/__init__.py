@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable, Optional
 from tt_device_mcp import constants, metrics
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
-from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION
+from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION, fabric_killed_by_aer
 from tt_device_mcp.health.monitors import fabric, pci
 from tt_device_mcp.health.monitors.heartbeat import (
     arc_live_chips,
@@ -99,6 +99,12 @@ def _sysfs_rescan() -> None:
 # is what turns a ~13 min recovery into a ~seconds one.
 BRIDGE_RESET_MAX_TRIES = 3
 BRIDGE_RESET_SETTLE_SEC = 4
+# Polling for the batch bridge reset's endpoints to re-enumerate after its rescan:
+# up to SBR_ENUM_POLL_TRIES polls, SBR_ENUM_POLL_SEC apart.
+SBR_ENUM_POLL_TRIES = 20
+SBR_ENUM_POLL_SEC = 0.5
+# Settle after the bare rescan of dead chips, before re-reading the bus.
+BARE_RESCAN_SETTLE_SEC = 3
 # The bridge rung's reason for a removed chip whose every recorded-bridge SBR fired and left it off
 # the bus (spec 04 I69): no SBR brings it back, the same no-window fact as no_bridge.
 NO_WINDOW_REMOVED_REASON = "removed_not_reenumerated"
@@ -325,6 +331,10 @@ class RecoveryDeps:
     # leaves them stopped for the dead-chip valve (I94). None: no watch.
     broker_check_readers: Optional[Callable[[], list]] = None
     stop_check_readers_on_aer: Optional[Callable[..., list]] = None
+    # Spec 03 I118: the fabric check's ramp-guard latch, read live by the check's abort closure.
+    # The watch thread sets it on a chip endpoint's corrected-only AER rise below the stop count,
+    # or a root port's link-noise rise, while the broker's own fabric check runs; None: no ramp guard.
+    fabric_ramp_latch: Optional[Callable[[], dict]] = None
     # Spec 03 I92: SIGKILL, of the readers an earlier stop left stopped (its ``[{"pid", "user"}]``),
     # only those still running; never a reader started after it (server._kill_stopped_check_readers).
     kill_stopped_check_readers: Optional[Callable[[list], list]] = None
@@ -707,8 +717,8 @@ class Recovery(ABC):
                     await pci_rescan("bridge reset batch rescan", _sysfs_rescan)
                 except (OSError, asyncio.TimeoutError) as e:
                     log(f"PCI rescan after the bridge reset could not run ({e})")
-                for _ in range(20):
-                    await asyncio.sleep(0.5)
+                for _ in range(SBR_ENUM_POLL_TRIES):
+                    await asyncio.sleep(SBR_ENUM_POLL_SEC)
                     if all((pci.SYSFS_CLASS_DIR / f"tenstorrent!{i}").exists() for i in removed):
                         break
         for idx in targets:
@@ -872,7 +882,7 @@ class Recovery(ABC):
             # downtime; both times it restored 8/8. Try it before anything that costs a tenant.
             try:
                 await pci_rescan("bare rescan of dead chips", _sysfs_rescan)
-                await asyncio.sleep(3)
+                await asyncio.sleep(BARE_RESCAN_SETTLE_SEC)
             except (OSError, asyncio.TimeoutError) as e:
                 log(f"PCI rescan could not run ({e}); falling through to the heavier rungs")
             else:
@@ -961,7 +971,11 @@ class Recovery(ABC):
         that on the mechanism: a chip off the bus later dropped after this reset's own check, a new drop
         and not a regression of it (spec 04 I31). A pass whose fabric reached no verdict because a chip
         was lost under it (dead-chip isolation killed the check, spec 03 I82, or isolated a chip during
-        it) is a failed verify, never a 77 the eth-training wait could settle (spec 04 I84): returns False."""
+        it) is a failed verify, never a 77 the eth-training wait could settle (spec 04 I84): returns False. A pass
+        the AER stop killed with no chip lost is that same failed verify; it is also noted on the mechanism
+        (``verify_aer_killed``), so the sweep need not space itself from a reset that measured no settling mesh (I119).
+        """
+        self.mechanism.verify_aer_killed = False
         if not healthy:
             return healthy
         self.mechanism.verified_present_reset_at = self.mechanism.last_reset_monotonic
@@ -969,6 +983,11 @@ class Recovery(ABC):
             return healthy
         detail = str(evidence["fabric"].get("detail") or "")
         lost = sorted(set(map(str, self.deps.isolated_chips())) - isolated_before, key=int)
+        if fabric_killed_by_aer(detail) and not lost:
+            self.mechanism.verify_aer_killed = True
+            log("post-reset fabric check killed by an AER burst, no chip lost, no verdict — the verify failed")
+            health_event("post_reset_verify_aer_killed", reason=detail[:200])
+            return False
         if detail.startswith(FABRIC_KILLED_BY_ISOLATION):
             why = "dead-chip isolation killed the fabric check"
         elif lost:
@@ -1058,6 +1077,7 @@ class Recovery(ABC):
         the device verified healthy, None when the reset ran, enum+ARC verify and only the fabric stayed unverifiable (a
         persistent 77: held fabric-unverified, the caller must not climb on it), False otherwise."""
         started = time.monotonic()
+        self.mechanism.verify_aer_killed = False
         try:
             return await self._reset_and_verify_device_once(indices, log)
         finally:
@@ -1070,6 +1090,8 @@ class Recovery(ABC):
                     "started": started,
                     # The reset command's end, not its check's: the sweep's gap counts from here.
                     "ended": max(started, self.mechanism.last_reset_ended_monotonic),
+                    # Its check was killed by an AER burst that lost no chip: the sweep need not space (I119).
+                    "aer_killed": self.mechanism.verify_aer_killed,
                 }
 
     async def _arc_not_ready_retry_due(self, argv: list, expected: int, log) -> bool:

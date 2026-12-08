@@ -94,6 +94,9 @@ def _rig(
     monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda off_bus: (True, ""))
     monkeypatch.setattr(pcie_guard, "mask_for_mesh_reset", lambda log: None)
     monkeypatch.setattr(galaxy, "MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC", 0)  # no real settle in these tests
+    monkeypatch.setattr(galaxy, "TRAY_DOWN_RESCAN_SETTLE_SEC", 0)
+    monkeypatch.setattr(srv, "GONE_CHIP_CONFIRM_SETTLE_SEC", 0)
+    monkeypatch.setattr(recovery_pkg, "BARE_RESCAN_SETTLE_SEC", 0)
     order, events = [], []
     patch_health_event(monkeypatch, lambda name, *a, **k: events.append(name))
 
@@ -391,6 +394,10 @@ def _real_bridge_rung(monkeypatch, tmp_path):
     monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", rescan)
     monkeypatch.setattr(recovery_pkg, "bridge_reset_enabled", lambda: True)
     monkeypatch.setattr(recovery_pkg, "BRIDGE_RESET_SETTLE_SEC", 0)
+    # The fake PCI tree has no link to retrain and gains no endpoint while the rung polls for one.
+    monkeypatch.setattr(recovery_pkg, "SBR_RETRAIN_SETTLE_SEC", 0)
+    monkeypatch.setattr(bridge, "SBR_RETRAIN_SETTLE_SEC", 0)
+    monkeypatch.setattr(recovery_pkg, "SBR_ENUM_POLL_SEC", 0)
     monkeypatch.setattr(srv, "_set_device_op_detail", lambda d: None)
     return spy
 

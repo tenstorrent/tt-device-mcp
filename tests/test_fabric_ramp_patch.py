@@ -53,7 +53,8 @@ def _apply_check(tree: Path) -> subprocess.CompletedProcess:
 
 def test_ramp_patch_is_the_one_the_pin_names():
     pin = (_DEPLOY / "fabric-validator.pin").read_text()
-    assert re.search(r'^TTDEV_VALIDATOR_PATCHES="([^"]*)"', pin, re.M).group(1).split() == [_PATCH.name]
+    names = re.search(r'^TTDEV_VALIDATOR_PATCHES="([^"]*)"', pin, re.M).group(1).split()
+    assert names == [_PATCH.name, "fabric-validator-dispatch-ramp.patch"]
 
 
 def test_ramp_patch_applies_to_the_source_lines_it_needs(tmp_path):

@@ -11,6 +11,7 @@
 #   TTDEV_VENV=/path/to/broker/venv    # venv we pip-install into
 #   TTDEV_MIN_APPLY_INTERVAL_SEC=1800  # optional: min seconds between applies (default 1800; 0 = off)
 #   TTDEV_UPDATE_IDLE_CMD='<command>'  # optional: exit 0 = the preemptable job's holder is idle (see Idle-only)
+#   TTDEV_UPDATE_WINDOW_FILE=/path     # optional: while this file exists, an update may end a warm worker (see Idle-only)
 #
 # A new sha also waits for its branch to go quiet (600 s) or for the oldest unapplied sha to
 # have waited 3600 s, whichever comes first (spec 08 I21, burst coalescing). Code defaults.
@@ -39,7 +40,9 @@
 # bash with a 15 s limit, exit 0 = no work in flight and nothing holds the box; any other exit, a
 # timeout, or no command set = busy. A busy lap logs `decision=deferred reason=busy` and which test
 # said so, and does nothing else, so a live job never feels the updater; the next lap looks again,
-# and no time bound forces an apply on a busy box. Only on an idle box does the lap hold dispatch
+# and no time bound forces an apply on a busy box. A running job is handed over only inside a window
+# its owner gives (TTDEV_UPDATE_WINDOW_FILE), and the idle command still gates it (spec 08 I24). Only
+# on an idle box does the lap hold dispatch
 # (spec 08 I18: the broker starts no queued job while the hold names a live pid, so a job queued
 # behind the restart waits, persisted, for the new broker), and it counts again, and asks the
 # idle command again, under that hold: a job that appeared in between releases the hold at once
@@ -573,7 +576,7 @@ hold_write() {
     local t; au_now t
     { echo "$$ $t" > "$HOLD.$$" && mv -f "$HOLD.$$" "$HOLD"; } 2>/dev/null || true
 }
-[ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" 2>/dev/null || true' EXIT
+[ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" "$HOLD.idle.$$" 2>/dev/null || true' EXIT
 
 # Idle gate (spec 08 I24), always on. A running job is re-adopted across a restart
 # (tests/test_readopt.py), but the restart still costs it: the socket drops for seconds under a
@@ -651,10 +654,18 @@ read_preempt() {
 # other exit, a timeout, or no command set, says busy: the safe default.
 IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
 IDLE_CMD_TIMEOUT=15
-idle_cmd_says_idle() {  # sets $idle_why when it does not
-    local rc=0
+# The first line of the command's stdout, printable characters only and at most 200, is kept in
+# $idle_verdict and logged with the lap's decision, so the log says why the holder said busy or idle.
+idle_verdict=""
+idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
+    local rc=0 out="${HOLD}.idle.$$"
+    idle_verdict=""
     [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
-    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >/dev/null 2>&1 </dev/null || rc=$?
+    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >"$out" 2>/dev/null </dev/null || rc=$?
+    { IFS= read -r idle_verdict || :; } 2>/dev/null < "$out"
+    rm -f "$out" 2>/dev/null || true
+    idle_verdict="$(printf '%s' "$idle_verdict" | tr -cd '[:print:]')"
+    idle_verdict="${idle_verdict:0:200}"
     case "$rc" in
         0) return 0 ;;
         124|137) idle_why="the idle command timed out after ${IDLE_CMD_TIMEOUT}s" ;;
@@ -662,15 +673,18 @@ idle_cmd_says_idle() {  # sets $idle_why when it does not
     esac
     return 1
 }
+# The serving owner's window: open while TTDEV_UPDATE_WINDOW_FILE exists (spec 08 I24).
+WINDOW_FILE="${TTDEV_UPDATE_WINDOW_FILE:-}"
+window_open() { [ -n "$WINDOW_FILE" ] && [ -e "$WINDOW_FILE" ]; }
 # A busy box defers: no drain, preempt or restart, and a hold taken is released (spec 08 I20, I24).
 defer_busy() {  # <where> <which test said busy>
     rm -f "$HOLD" 2>/dev/null || true
     echo "autoupdate: $1: busy ($2; children=$kids holders=$holders scopes=${scopes:-0} queued=$queued); nothing drained or restarted, any hold released, the next lap retries" >&2
-    au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued) $1: $2; no drain, preempt or restart, any hold released, the next lap retries"
+    au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued) $1: $2; no drain, preempt or restart, any hold released, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 }
 # The busy test, on the counts count_busy just made. Idle: returns with handover=0. A running job the
-# broker may preempt, with the idle command passing: handover=1 (the broker's own preempt hands it
+# broker may preempt, with the update window open and the idle command passing: handover=1 (the broker's own preempt hands it
 # over, below). Anything else defers, without a drain or a preempt.
 busy_gate() {  # <where>
     local running=$(( kids + holders + ${scopes:-0} ))
@@ -682,13 +696,14 @@ busy_gate() {  # <where>
     fi
     read_preempt
     [ "$preempt_state" != none ] || defer_busy "$1" "a non-preemptable job is running"
+    window_open || defer_busy "$1" "a job is running and no update window is open"
     idle_cmd_says_idle || defer_busy "$1" "$idle_why"
     handover=1
 }
 # The wait for a preemptable job to end under the hold: the broker preempts it for the hold (the job
 # gets PREEMPT_GRACE_SEC to end itself, then SIGTERM, PREEMPT_KILL_GRACE_SEC later SIGKILL). Until the
-# preempt starts, the idle command is asked again every poll: a job that became busy, or a queued job,
-# releases the hold and defers with no preempt. Counted in polls, about POLL_SEC apart.
+# preempt starts, the window and the idle command are asked again every poll: a window that closed, a
+# job that became busy, or a queued job, releases the hold and defers with no preempt. Counted in polls, about POLL_SEC apart.
 # The job is gone when no job scope or device holder is left, not when no broker child is: the broker
 # then runs its post-job gate (probe children, a device op under the device-op lock) and, after a
 # SIGKILL, a kill reset. Before the gate takes the device-op lock the broker, with no child and no
@@ -734,6 +749,7 @@ await_handover() {
                 started=1; polls=0
             else
                 [ "$queued" -eq 0 ] || defer_busy "while waiting for the handover" "a job was queued"
+                window_open || defer_busy "while waiting for the handover" "the update window closed"
                 idle_cmd_says_idle || defer_busy "while waiting for the handover" "$idle_why"
                 [ "$polls" -lt "$START_POLLS" ] || defer_busy "while waiting for the handover" "the broker did not start the preempt in time"
             fi
@@ -885,7 +901,7 @@ rm -f "$RECOVERY_PENDING" 2>/dev/null || true
 systemctl show tt-device-broker -p NRestarts --value > "$LAST_APPLY_NRESTARTS" 2>/dev/null || true
 if [ "$restart_rc" -eq 0 ]; then
     echo "autoupdate: broker restarted at ${remote_sha:0:9} (via $src_desc)" >&2
-    au_log applied "broker restarted${recovery_why:+ (into a recovery: $recovery_why)}; restart needed: ${why_restart:-unknown}"
+    au_log applied "broker restarted${recovery_why:+ (into a recovery: $recovery_why)}; restart needed: ${why_restart:-unknown}${idle_verdict:+; idle_verdict=$idle_verdict}"
 else
     echo "autoupdate: broker restart at ${remote_sha:0:9} failed (rc=$restart_rc, via $src_desc); reconcile starts it" >&2
     au_log failed "broker restart failed (exit $restart_rc)"

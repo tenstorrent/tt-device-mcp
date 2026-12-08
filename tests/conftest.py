@@ -7,6 +7,7 @@ import asyncio
 import errno
 import fnmatch
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -370,6 +371,9 @@ def pytest_configure(config):
         "device: needs real Tenstorrent hardware; skipped without /dev/tenstorrent (spec 09 I8)",
     )
     config.addinivalue_line("markers", "xdist_group(name): under -n, tests of one group run on one worker")
+    config.addinivalue_line(
+        "markers", "post_land: slower CLI or transport coverage that runs with the full suite after landing"
+    )
     # Under -n, the short fork-heavy deploy-script tests (marked xdist_group("forks")) share one
     # worker, so they no longer start their shell processes on every worker at once. Set here, not in
     # addopts: a run without xdist (-p no:xdist) would refuse --dist. An explicit --dist is kept.
@@ -392,7 +396,22 @@ def pytest_configure_node(node):
 # about 400 / (1 + FORKS_PACE) processes/s, which leaves room for the other workers' share of the
 # under-100/s budget while they keep running the rest of the suite. A serial run (no xdist, or
 # -p no:xdist) has no other workers to make room for and does not pause.
+# The run time paced is the CPU time the test and its finished child processes used, capped at its wall
+# time. The processes a test starts follow the work it does, not the time it waits for a busy host: on an
+# idle host the two are close, and on a loaded one a wall-time pause would grow with the load while
+# the test starts no more processes, which made this one worker the longest part of a parallel run.
+# Measured on a 32-core host at load ~100 under -n 8: the group starts about 3,800 processes, and paced
+# this way it took about 200 s on its worker, about 19 processes/s.
 FORKS_PACE = 6
+
+
+def cpu_seconds():
+    kids = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time() + kids.ru_utime + kids.ru_stime
+
+
+def fork_pace_pause(wall, cpu):
+    return FORKS_PACE * max(0.0, min(wall, cpu))
 
 
 @pytest.fixture(autouse=True)
@@ -404,9 +423,9 @@ def pace_fork_heavy_tests(request):
     if not paced or mark is None or "forks" not in (*mark.args, mark.kwargs.get("name")):
         yield
         return
-    start = time.monotonic()
+    start, cpu_start = time.monotonic(), cpu_seconds()
     yield
-    time.sleep(FORKS_PACE * (time.monotonic() - start))
+    time.sleep(fork_pace_pause(time.monotonic() - start, cpu_seconds() - cpu_start))
 
 
 # The real /dev/tenstorrent, hardcoded here rather than read from srv.TT_DEV_DIR, because the
@@ -717,6 +736,10 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_FLOCK", str(tmp_dirs.mktemp("flock") / "device-op.flock"))
     monkeypatch.setenv("TT_DEVICE_MCP_DISPATCH_HOLD", str(tmp_dirs.mktemp("hold") / "dispatch-hold"))
     monkeypatch.setenv("TT_DEVICE_MCP_JOB_SPOOL_DIR", str(tmp_dirs.mktemp("spool") / "spool"))
+    # A job's exit file defaults to the host broker's shared /run/tt-device-broker/jobexit, named by job id alone: tests
+    # on other xdist workers that run a job of the same id would write and read one file, and the host's own broker reads
+    # that dir too.
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_dirs.mktemp("jobexit")))
     # The gate's history lives in module globals — whether a reset just failed, when the
     # fabric was last proved. A test that leaves those set silently changes what the NEXT
     # test's gate decides to do, which is a debugging session nobody wants.

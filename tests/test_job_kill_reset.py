@@ -1300,13 +1300,33 @@ async def test_a_rest_run_bg_timeout_owes_the_reset(runner_env):
     assert srv._kill_reset_debt().startswith(f"job {job.id}"), "REST run-bg is the same runner: same debt"
 
 
+def _record_waits(monkeypatch):
+    """Every positive wait asked for, on the loop or in a worker thread: a wall-clock bound fails on a loaded host."""
+    waits = []
+    sleep, thread_sleep = asyncio.sleep, time.sleep
+
+    async def recorded_sleep(delay, *a, **k):
+        if delay > 0:
+            waits.append(delay)
+        return await sleep(delay, *a, **k)
+
+    def recorded_thread_sleep(delay):
+        if delay > 0:
+            waits.append(delay)
+        thread_sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", recorded_sleep)
+    monkeypatch.setattr(time, "sleep", recorded_thread_sleep)
+    return waits
+
+
 @pytest.mark.asyncio
 async def test_a_reaped_leftover_defers_the_debt_with_no_reset_and_no_wait(killed, monkeypatch):
     leftover = "device held by 1 leftover process(es) of reaped job(s): pid 4242 (job 7)"
     monkeypatch.setattr(srv, "_reaped_leftover_reason", lambda scan=None: leftover)
-    started = srv.time.monotonic()
+    waits = _record_waits(monkeypatch)
     await _gate()
-    assert srv.time.monotonic() - started < 2.0, "the skip adds no wait"
+    assert waits == [], "the skip adds no wait"
     assert killed["resets"] == [] and killed["fabric"] == [] and killed["eth_reads"] == 0
     assert srv._kill_reset_debt() == "job 7 timeout", "the debt is kept for the gate after the leftover"
     assert srv.fsm.record.dirty, "still dirty: no tenant runs before the verify"
@@ -1324,9 +1344,9 @@ async def test_a_debt_inside_a_failed_resets_cooldown_is_skipped_with_no_wait(ki
     monkeypatch.setattr(srv.recovery_mechanism, "last_reset_failed", True)
     monkeypatch.setattr(srv.recovery_mechanism, "last_reset_monotonic", srv._kill_reset_owed_at - 1.0)
     assert srv.recovery_mechanism.cooling() and srv._kill_reset_debt()
-    started = srv.time.monotonic()
+    waits = _record_waits(monkeypatch)
     await _gate()
-    assert srv.time.monotonic() - started < 2.0, "the skip adds no wait"
+    assert waits == [], "the skip adds no wait"
     assert "kill_reset_skipped" in killed["events"] and "kill_mesh_reset" not in killed["events"]
     assert killed["resets"] == [], "no reset inside the cooldown"
     assert killed["fabric"] and killed["fabric"][0] == 0, "the dirty exit's full check ran instead"

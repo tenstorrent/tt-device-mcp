@@ -128,6 +128,8 @@ RESET_COOLDOWN_SEC = 600
 # still missing, at most this many rescans in all: 20 x 5 s spans tt-smi's 100 s driver wait.
 DRIVER_WAIT_RESCAN_EVERY_SEC = 5
 DRIVER_WAIT_RESCAN_TRIES = 20
+# Spec 04 I69: the settle after the rescan of removed chips' bridges that runs before a mesh reset.
+PRE_RESET_RESCAN_SETTLE_SEC = 3
 # Spec 04 I97: once this many rescans in the driver wait have not brought an isolated chip back, its
 # bridge gets one Secondary Bus Reset (the rescans then go on): a re-powered chip whose link did not
 # retrain on its own trains after an SBR, and the wait still has most of its 100 s left.
@@ -677,8 +679,12 @@ class RecoveryMechanism:
         # The episode whose unforced escalation already climbed past its spent mesh reset (I87).
         self.spent_climb_since: Optional[str] = None
         # The last Galaxy mesh reset this process launched: {"episode", "started", "ended"} (monotonic
-        # seconds). The last-chance sweep spaces the episode's second from it (spec 04 I93); None until one ran.
+        # seconds), plus ``aer_killed``: its post-reset check was killed by an AER burst that lost no chip, so the
+        # sweep does not space from it (spec 04 I119). The last-chance sweep spaces the episode's second from it
+        # (spec 04 I93); None until one ran.
         self.last_mesh_reset_run: Optional[dict] = None
+        # Whether the last post-reset verify ended as a fabric check the AER stop killed with no chip lost (I119).
+        self.verify_aer_killed: bool = False
         # The ``last_reset_monotonic`` of the last reset whose own post-reset check read every expected
         # chip present (enum+ARC passed); None until one did. A chip off the bus after that check dropped
         # later (under the fabric check): a new drop, not a regression of that reset (spec 04 I31).
@@ -1503,6 +1509,17 @@ class RecoveryMechanism:
         self.reset_in_flight = True
         self.reset_since_release = True
         self.post_reset_failed = set()
+        if mesh:
+            try:
+                refused = await self._rescan_removed_chip_bridges(log)
+            except BaseException:  # a cancel in the rescan: no reset started, so the sampler must not stay blind
+                self.reset_in_flight = False
+                raise
+            if refused:
+                self.reset_in_flight = False
+                log(f"reset refused: {refused}")
+                await self.restore_pollers(quiesced, log, ok=False, after="reset refused: PCI-wedged")
+                return None, f"reset refused: {refused}"
         stream, driver_wait = self._driver_wait_rescan_hook(argv, on_output, log)
         cancelled_mid = False
         late_cancel = False
@@ -1601,6 +1618,53 @@ class RecoveryMechanism:
 
             if late_cancel:
                 raise asyncio.CancelledError()
+
+    async def _rescan_removed_chip_bridges(self, log) -> str:
+        """Spec 04 I69: before a mesh reset, rescan the bus below the recorded bridge of every chip the broker removed.
+
+        A removed chip has no node, so tt-smi's wait for every chip cannot see it until a rescan lists it again, and the
+        rescans that follow the reset are withheld when the BMC re-power did not show. Listing it first lets the reset
+        count and re-init it with the others. The write is aimed at the recorded bridge only (one that no longer proves
+        out -- gone, renumbered, bus occupied -- is skipped), waits behind the I77 fence and runs through the in-flight
+        PCI writer, so a blocked remove or a wedged writer refuses it. Whatever happens the reset still runs and the
+        rescans after it stand; the full check, fabric included, still decides the release. Returns the refusal text only
+        when the rescan wedged the PCI writer (spec 04 I76: no reset runs then), else "". Raises only CancelledError."""
+        # Lazy imports: the recovery package and its stages import this module.
+        from tt_device_mcp.health.recovery import pcie_guard
+        from tt_device_mcp.health.recovery.stages.bridge_reset import recorded_bridge
+
+        removed = pci.removed_chip_ids()
+        if not removed:
+            return ""
+        bridges = sorted({b for b in (recorded_bridge(i) for i in removed) if b})
+        if not bridges:
+            log(f"no PCI rescan before the mesh reset: removed chip(s) {removed} have no usable recorded bridge")
+            health_event("pci_rescan_before_reset_skipped", chips=removed, reason="no_usable_bridge")
+            return ""
+        if reenumerate_withheld(self, "pre-reset rescan of removed chips", log):
+            health_event("pci_rescan_before_reset_skipped", chips=removed, reason="reenumerate_fence")
+            return ""
+        try:
+            await pci_rescan("pre-reset rescan of removed chips", lambda: pcie_guard.rescan_bridge_buses(bridges))
+            await asyncio.sleep(PRE_RESET_RESCAN_SETTLE_SEC)
+        except (OSError, asyncio.TimeoutError) as e:
+            e = e if str(e) else f"no answer in {PCI_SYSFS_WRITE_TIMEOUT_SEC} s"
+            health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=False, error=str(e))
+            wedged = pci_wedged_refusal("reset after the pre-reset rescan", log)
+            log(
+                f"PCI rescan of bridge(s) {bridges} before the mesh reset could not run ({e}); the reset {'is refused' if wedged else 'goes on'}"
+            )
+            return wedged
+        still = pci.removed_chip_ids()
+        isolated = self._isolated_chips() if self._isolated_chips is not None else None
+        if isolated:
+            await asyncio.to_thread(drop_returned_isolated, isolated, "pre-reset rescan", log)
+        back = [i for i in removed if i not in still]
+        log(
+            f"PCI rescan of bridge(s) {bridges} before the mesh reset: chip(s) {back or 'none'} back, {still or 'none'} still off"
+        )
+        health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=True, back=back, still_off=still)
+        return ""
 
     def _withhold_failed_mesh_rescan(self, rc: Optional[int], text: str, log) -> bool:
         """Spec 04 I69 on the mesh path: True when the rescan after this mesh reset must not run.

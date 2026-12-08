@@ -293,6 +293,7 @@ async def test_a_wrapped_failure_is_retried_only_if_every_part_says_never_delive
     assert result.is_error and "not re-sent" in result.content[0].text
 
 
+@pytest.mark.post_land
 @pytest.mark.asyncio
 async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(tmp_path, monkeypatch, clear_job_state):
     """The shim's SSE read timeout bounds the gap between reads, not the call: a reset on a mesh can run for minutes
