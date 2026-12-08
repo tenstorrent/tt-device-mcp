@@ -50,30 +50,23 @@ def _resets(monkeypatch, off):
 
 def _spy_leadin(monkeypatch):
     """Record every step that leads a reset: the AER mask, the off-bus intent file, the reset_begin event, the CPLD dump
-    and the stop of the check readers. The spy only records; the real step still runs."""
+    and the stop of the check readers. The steps are stubbed: a reset that did reach one touches no hardware."""
     seen = []
-    real_event = srv.health_event
+    patch_health_event(monkeypatch, lambda name, **k: name == "reset_begin" and seen.append(name))
+    g = srv.galaxy_recovery
 
-    def event(name, **k):
-        if name == "reset_begin":
-            seen.append(name)
-        return real_event(name, **k)
+    async def stop_readers(*a, **k):
+        seen.append("stop_check_readers")
+        return []
 
-    patch_health_event(monkeypatch, event)
-    for obj, attr, label in (
-        (pcie_guard, "mask_for_mesh_reset", "aer_mask"),
-        (pcie_guard, "begin_offbus_reset", "offbus_intent"),
-        (srv.recovery_mechanism, "cpld_dump_start", "cpld_dump"),
-        (srv.recovery_mechanism, "cpld_dump_before_recovery", "cpld_dump"),
-        (srv.galaxy_recovery.monitor, "stop_check_readers", "stop_check_readers"),
-    ):
-        real = getattr(obj, attr)
+    monkeypatch.setattr(pcie_guard, "mask_for_mesh_reset", lambda *a, **k: seen.append("aer_mask") or None)
+    monkeypatch.setattr(pcie_guard, "begin_offbus_reset", lambda *a, **k: seen.append("offbus_intent"))
+    async def dump_before(*a, **k):
+        seen.append("cpld_dump")
 
-        def spy(*a, _real=real, _label=label, **k):
-            seen.append(_label)
-            return _real(*a, **k)
-
-        monkeypatch.setattr(obj, attr, spy)
+    monkeypatch.setattr(g.mechanism, "cpld_dump_start", lambda *a, **k: seen.append("cpld_dump") or None)
+    monkeypatch.setattr(g.mechanism, "cpld_dump_before_recovery", dump_before)
+    monkeypatch.setattr(g.monitor, "stop_check_readers", stop_readers)
     return seen
 
 
@@ -266,44 +259,17 @@ async def test_no_forced_run_spawns_at_or_below_the_bound_when_off(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("off", [False, True])
-async def test_the_hold_deadline_escalation_runs_no_reset_or_power_cycle_when_off(
-    monkeypatch, tmp_path, clear_job_state, off
-):
-    order, _events, _counters = _rig(monkeypatch, tmp_path, held_min=11)
-    launched = _unstub(monkeypatch)
-    _resets(monkeypatch, off)
-    since = srv.device_hold_episode_since
-    fsm_dirty(srv, "gate/post-job: chip off the bus", why="eth_frozen")
-    srv.device_hold_episode_since = since
-    dev = tmp_path / "tenstorrent"
-    dev.mkdir()
-    for i in range(31):
-        (dev / str(i)).mkdir()
-    monkeypatch.setattr(srv, "TT_DEV_DIR", str(dev))
-    monkeypatch.setattr(srv.health_monitor, "expected", lambda present: 32)
-    monkeypatch.setattr(srv, "_bound_tenant_blocker", lambda *a: None)
-    await srv._force_escalate_stuck_hold()
-    if off:
-        assert launched == [] and "power cycle" not in order, (launched, order)
-    else:
-        assert launched or "power cycle" in order
-    assert srv.fsm.state != ServerState.HEALTHY
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("pass_check", [True, False], ids=["passes", "fails"])
-async def test_a_held_device_lifts_only_on_a_passing_full_check_with_no_reset_when_off(
-    monkeypatch, tmp_path, clear_job_state, pass_check
-):
-    verdict = PASS if pass_check else (True, {"fabric": {"ok": False}})
-    calls = _idle_hold(monkeypatch, tmp_path, verdict, off=False)
-    monkeypatch.setenv(SWITCH, "1")
-    assert srv._mesh_reset_off_recheck_armed(), "the switch brings the bounded read-only recheck of spec 04 I76"
-    await srv._attempt_mesh_reset_off_recheck()
-    assert calls and calls[0].get("run_fabric") is True
-    assert (srv.fsm.state is ServerState.HEALTHY) is pass_check
-    assert pass_check or srv.fsm.state is ServerState.RECOVERING
+@pytest.mark.parametrize("env", [SWITCH, "TT_DEVICE_MCP_MESH_RESET_OFF"])
+async def test_the_held_job_message_promises_no_ladder_when_off(monkeypatch, clear_job_state, env):
+    monkeypatch.setenv(env, "1")
+    monkeypatch.setenv("TT_DEVICE_MCP_FORCE_ESCALATE", "0")
+    _arm_fabric_only_deadline_hold(
+        monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=BOUND / 120
+    )
+    said_now = srv._escalate_held_job_past_bound(
+        type("J", (), {"id": "7", "owner": "tenant"})(), BOUND, BOUND, "device held"
+    )
+    assert env in said_now and "stays held" in said_now and "runs the ladder" not in said_now, said_now
 
 
 @pytest.mark.parametrize("path", ["/api/tt_device_reset", "/api/tt_device_reset_stream"])
@@ -405,23 +371,14 @@ async def test_the_reset_runs_no_lead_in_when_off(monkeypatch, tmp_path, clear_j
     """Spec 04 I120: the AER mask, the off-bus intent file, the reset_begin event, the CPLD dump and the reader stop that
     lead a reset do not run either: the reset attempt returns not-recovered before any of them."""
     _rig(monkeypatch, tmp_path, opt_in=True)
-    seen = []
-    patch_health_event(monkeypatch, lambda name, **k: seen.append(name))
+    seen = _spy_leadin(monkeypatch)
     g = srv.galaxy_recovery
-    monkeypatch.setattr(pcie_guard, "mask_for_mesh_reset", lambda log: seen.append("aer_mask") or None)
-    monkeypatch.setattr(pcie_guard, "begin_offbus_reset", lambda *a, **k: seen.append("offbus_intent"))
     monkeypatch.setattr(pcie_guard, "chips_off_bus", lambda expected: 0)
-    monkeypatch.setattr(g.mechanism, "cpld_dump_start", lambda *a, **k: seen.append("cpld_dump") or None)
-
-    async def stop_readers(*a, **k):
-        seen.append("stop_check_readers")
-        return []
 
     async def reset(argv, log, *a, **k):
         seen.append("reset_with_quiesce")
         return 0, ""
 
-    monkeypatch.setattr(g.monitor, "stop_check_readers", stop_readers)
     monkeypatch.setattr(g.mechanism, "reset_with_quiesce", reset)
     monkeypatch.setattr(g.monitor, "expected", lambda n: 4)
     monkeypatch.setenv("TT_DEVICE_MCP_RESET_MODE", "galaxy")

@@ -12660,17 +12660,19 @@ def _escalate_held_job_past_bound(job: "Job", held_sec: float, bound: float, rea
             return "recovery already escalated this episode; the hold watchdog keeps escalating"
         if _forced_escalation_task is not None and not _forced_escalation_task.done():
             return "a forced recovery escalation is already running"
+        if privileges.resets_off() or (
+            mesh_reset_off() and (_hold_age_now() >= _hold_bound_sec() or not _force_escalate_enabled())
+        ):
+            switch = "TT_DEVICE_MCP_RESETS_OFF=1" if privileges.resets_off() else "TT_DEVICE_MCP_MESH_RESET_OFF=1"
+            return (
+                f"the forced ladder at the hold bound is OFF by host config ({switch}); the device stays held "
+                "until a full health check passes"
+            )
         if not _force_escalate_enabled() and _hold_age_now() < _hold_bound_sec():
             return (
                 f"forced escalation below the hold bound is OFF (TT_DEVICE_MCP_FORCE_ESCALATE=0); the "
                 f"watchdog runs the ladder at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold "
                 f"bound (spec 04 I76)"
-            )
-        if privileges.resets_off() or (mesh_reset_off() and _hold_age_now() >= _hold_bound_sec()):
-            switch = "TT_DEVICE_MCP_RESETS_OFF=1" if privileges.resets_off() else "TT_DEVICE_MCP_MESH_RESET_OFF=1"
-            return (
-                f"the forced ladder at the hold bound is OFF by host config ({switch}); the device stays held "
-                "until a full health check passes"
             )
         device_hold_escalation_kind = "tenant_hold_bound"
         device_hold_escalation_trigger = f"the {int(bound)}s tenant-hold bound (job {job.id})"
