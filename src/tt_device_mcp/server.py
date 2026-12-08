@@ -6589,7 +6589,7 @@ def _stop_device_users(reason: str) -> list:
     except Exception:  # noqa: BLE001 - the groups above are stopped; the kill rescans
         holders = []
     for h in holders:
-        if h.pid in (os.getpid(), 0, 1):
+        if h.pid in (os.getpid(), 0, 1) or h.infra:  # an infrastructure holder is never stopped (spec 04 I6)
             continue
         try:
             os.kill(h.pid, signal.SIGSTOP)
@@ -6614,6 +6614,8 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     for h in scan.holders:
         if h.pid == os.getpid():
             continue  # the broker never signals itself (spec 03 I84)
+        if h.infra:
+            continue  # nor an infrastructure holder (spec 04 I6)
         try:
             if not is_tenant(h):
                 # Infrastructure we kill here can sit mid-exit for seconds, named by the driver with
@@ -6742,8 +6744,8 @@ async def _kill_device_holders(reason: str) -> list:
 
 def _inflight_reader(h) -> bool:
     """Spec 03 I83: a holder the in-flight cut may signal. Never the broker's own processes (its
-    internal pids, its children) nor the reset's scope: the reset still owns the chips."""
-    if is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
+    internal pids, its children, infrastructure holders) nor the reset's scope: the reset still owns the chips."""
+    if h.infra or is_broker_internal(h.pid) or in_broker_scope(h.pid, (RESET_SCOPE_PREFIX,)):
         return False
     return h.pid != os.getpid() and not descends_from(h.pid, os.getpid())
 
