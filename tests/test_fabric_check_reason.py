@@ -96,6 +96,8 @@ def _run_wrapper(tmp_path, validator_output: str, rc: int, **extra_env):
     fake.chmod(0o755)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TTDEV_FABRIC_STAGE_GAP_SEC": "0",
+        "TTDEV_FABRIC_TRAY_GAP_SEC": "0",
         "TTDEV_FABRIC_BIN": str(fake),
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),
@@ -290,6 +292,8 @@ def _run_wrapper_topology(tmp_path, rerun_output: str, rerun_rc: int, **extra_en
     fake.chmod(0o755)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TTDEV_FABRIC_STAGE_GAP_SEC": "0",
+        "TTDEV_FABRIC_TRAY_GAP_SEC": "0",
         "TTDEV_FABRIC_BIN": str(fake),
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),

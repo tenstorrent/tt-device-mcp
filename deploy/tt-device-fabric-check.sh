@@ -48,6 +48,16 @@
 #                             describes THIS machine. Unset (the default) = traffic-only, which is
 #                             what makes the check work on every machine config.
 #   TTDEV_FABRIC_ITERS        traffic iterations (default 1)
+#   TTDEV_FABRIC_STAGE_GAP_SEC  idle seconds after the validator closes the chips before the dispatch stage (or its
+#                             descriptor-less rerun) reopens them (default 4). Counted from that close.
+#   TTDEV_FABRIC_TRAY_GAP_SEC idle seconds after one tray's dispatch closes its chips before the next tray's opens
+#                             (default 2). The gaps before and between the dispatches come out of the dispatch cap
+#                             (TTDEV_DISPATCH_TIMEOUT), never past it: 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh.
+#                             The descriptor-less rerun's gap (a topology mismatch only) is a further 4 s before it.
+#
+# Each stage prints `fabric-check: step <UTC time> <what>` (validator, each tray's dispatch, each gap), and the
+# tt-metal binaries run line-buffered (stdbuf, where installed) into $OUT/validator.out and $OUT/dispatch.out, so a
+# check killed mid-run shows where it was and leaves what the tool had printed.
 set -u
 
 EXIT_CANNOT_CHECK=77
@@ -67,6 +77,8 @@ log() {
     [ -n "$LAST" ] && echo "fabric-check: $*" >>"$LAST"
     return 0
 }
+# A timestamped stage line: what a killed check shows as the last thing it did.
+step() { log "step $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
 cannot_check() { log "$* -> CANNOT CHECK (exit $EXIT_CANNOT_CHECK; broker will not reset on this)"; exit "$EXIT_CANNOT_CHECK"; }
 
 VROOT="${TTDEV_VALIDATOR_ROOT:-/opt/tt-device-broker/validator}"
@@ -168,7 +180,32 @@ if [ "$hp_need" -gt 0 ] && [[ "$hp_have" =~ ^[0-9]+$ ]] && [ "$hp_have" -lt "$hp
 fi
 
 cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
-RUNLOG="$(mktemp)" || cannot_check "cannot create a temp file for the validator output"
+# Whole seconds: the gaps below are counted in $SECONDS. dispatch_end is the dispatch stage's shared cap (unset until it
+# starts, so the rerun's gap, which comes before it, is not cut by it); last_close is when the chips were last closed
+# by a tt-metal run here.
+STAGE_GAP="${TTDEV_FABRIC_STAGE_GAP_SEC:-4}"
+[[ "$STAGE_GAP" =~ ^[0-9]+$ ]] || STAGE_GAP=4
+TRAY_GAP="${TTDEV_FABRIC_TRAY_GAP_SEC:-2}"
+[[ "$TRAY_GAP" =~ ^[0-9]+$ ]] || TRAY_GAP=2
+dispatch_end=""
+last_close=$SECONDS
+# Line-buffered output, so lines are not lost when the run is killed.
+LINEBUF=()
+command -v stdbuf >/dev/null 2>&1 && LINEBUF=(stdbuf -oL -eL)
+# Waits what is left of $1 seconds since the chips were last closed, never past the dispatch cap.
+settle() {
+    local want=$(($1 - (SECONDS - last_close)))
+    [ -z "$dispatch_end" ] || [ "$want" -le $((dispatch_end - SECONDS)) ] || want=$((dispatch_end - SECONDS))
+    [ "$want" -gt 0 ] || return 0
+    step "settling ${want}s before $2"
+    sleep "$want"
+}
+# A tt-metal run's output goes to a fixed file under $OUT (a temp file when $OUT is not writable), so a check killed
+# mid-run leaves the line-buffered output where an operator can read it; the next run overwrites it.
+run_file() {
+    if [ -n "$LAST" ] && : >"$OUT/$1" 2>/dev/null; then echo "$OUT/$1"; else mktemp; fi
+}
+RUNLOG="$(run_file validator.out)" || cannot_check "cannot create a file for the validator output"
 trap 'rm -f "$RUNLOG"' EXIT
 run_validator() {
     # Light mode (TT_DEVICE_MCP_FABRIC_LIGHT=1): the broker's post-job check opens the fabric
@@ -176,15 +213,18 @@ run_validator() {
     # pass is what has been power-cycling these hosts (spec 03 I115). With no descriptor the
     # light run is meaningless (nothing left to check), so it falls back to the traffic pass.
     light_ran=""
+    step "run_cluster_validation started"
     if [ -n "$LIGHT" ] && [ "$#" -gt 0 ]; then
         light_ran=1
         log "running run_cluster_validation (light: no traffic pass)"
-        "$BIN" "$@" --output-path "$OUT" --hard-fail >"$RUNLOG" 2>&1
+        ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail >"$RUNLOG" 2>&1
     else
         log "running run_cluster_validation --num-iterations $ITERS"
-        "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1
+        ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1
     fi
     rc=$?
+    last_close=$SECONDS
+    step "run_cluster_validation ended (exit $rc)"
     cat "$RUNLOG" >&2
     save_to_last "$RUNLOG"
 }
@@ -207,6 +247,7 @@ if [ "$rc" -ne 0 ] && [ -n "$DESC" ] && grep -q "Connection mismatch detected" "
     TOPO="TOPOLOGY MISMATCH vs $DESC: $n_missing missing, $n_extra extra port connections (tray ids come from PCI bus numbers)"
     log "$TOPO"
     log "rerunning once without the descriptor: traffic over every discovered link"
+    settle "$STAGE_GAP" "the descriptor-less rerun"
     run_validator
 fi
 topo_ok() { [ -z "$TOPO" ] || log "$TOPO"; }
@@ -322,7 +363,7 @@ DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/dist
 }
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
 [[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds: the shared cap below counts them
-DOUT="$(mktemp)" || cannot_check "cannot create a temp file for the dispatch probe"
+DOUT="$(run_file dispatch.out)" || cannot_check "cannot create a file for the dispatch probe"
 trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 
 # One run of the probe. $1: the TT_VISIBLE_DEVICES list of one tray; none = the whole mesh.
@@ -449,7 +490,7 @@ dispatch() {
     (
         [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
         TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
-            exec timeout --foreground --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
+            exec timeout --foreground --signal=KILL "$left" ${LINEBUF[@]+"${LINEBUF[@]}"} "$DBIN" >"$DOUT" 2>&1
     ) &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
@@ -461,6 +502,7 @@ dispatch() {
     # one last look: a rise in the final gap, or after the probe's last program, is still a rise
     [ -n "$aer_hit" ] || aer_rise
     if [ -n "$aer_hit" ]; then drc=1; aer_killed="$killed"; fi
+    last_close=$SECONDS
 }
 
 # Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
@@ -488,15 +530,23 @@ if [ "${#groups[@]}" -lt 2 ] || [ -n "$uneven" ]; then
 fi
 
 where=""
+gap=$STAGE_GAP
 if [ "${#groups[@]}" -eq 0 ]; then
     log "fabric healthy; dispatching a program to every chip via the mesh (typ 14s, cap ${DTMO}s)"
+    settle "$STAGE_GAP" "the dispatch stage"
+    step "dispatch started (whole mesh)"
     dispatch
+    step "dispatch ended (whole mesh, exit $drc)"
 else
     log "fabric healthy; dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
     for g in "${groups[@]}"; do
         where=" on tray ${g%% *}"
+        settle "$gap" "the dispatch${where}"
+        gap=$TRAY_GAP
         log "dispatch${where}: ${g#* }"
+        step "dispatch started${where}"
         dispatch "${g#* }"
+        step "dispatch ended${where} (exit $drc)"
         [ "$drc" -eq 0 ] || break
         log "dispatch OK${where}"
     done

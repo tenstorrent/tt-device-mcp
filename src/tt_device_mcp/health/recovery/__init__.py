@@ -424,6 +424,9 @@ class RecoveryDeps:
     # bounded) for the block and restores them on every exit (server._pollers_quiesced_for). The
     # fabric check runs inside it. None (the conftest deps fixture) runs the check without it.
     quiesce_readers: Optional[Callable[[str, Callable[[str], None]], Any]] = None
+    # Waits out the idle gap the broker's first fabric pass owes since the start-up device reads closed the chips
+    # (server._fabric_start_settle: the log; returns the seconds waited). None (the conftest deps fixture) waits for nothing.
+    fabric_start_settle: Optional[Callable[[Callable[[str], None]], Awaitable[float]]] = None
 
 
 class Recovery(ABC):

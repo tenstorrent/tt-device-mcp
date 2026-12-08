@@ -137,6 +137,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     BLOCKED,
     CONFIG_UNREADABLE,
     DEFER,
+    DEVICE_CLOSE_CLOCK,
     FABRIC_DEBT,
     FABRIC_KILLED_BY_ISOLATION,
     HOLD_ESCALATION_REARM_SEC,
@@ -193,6 +194,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     enodata_presence,
     eth,
     fabric,
+    fabric_start_settle_sec,
     gone_chip_bridge_reset_enabled,
     health_dir,
     health_event,
@@ -1302,6 +1304,7 @@ _recovery_deps = RecoveryDeps(
     episode_job=lambda: dict(fsm.record.job),
     eth_rearm=lambda: _rearm_eth_before_check(),
     quiesce_readers=lambda what, log: _pollers_quiesced_for(what, log),
+    fabric_start_settle=lambda log: _fabric_start_settle(log),
 )
 
 # The root constructs the health subsystem, once, while still in its BOOT state — never per gate
@@ -4112,9 +4115,13 @@ def _post_reset_settle_left(expected: int, recovery) -> float:
     10-min bound (04 I76), so the bound's ladder and the power cycle after it keep their time."""
     if not isinstance(recovery, GalaxyRecovery) or expected < 2 * UBB_CHIP_COUNT or not _post_reset_debt():
         return 0.0
-    left = FABRIC_DEBT.settle_left(POST_RESET_SETTLE_SEC)
+    return _settle_within_hold_bound(FABRIC_DEBT.settle_left(POST_RESET_SETTLE_SEC))
+
+
+def _settle_within_hold_bound(left: float) -> float:
+    """``left`` settle seconds, cut to what the open hold has left of its 10-min bound (04 I76)."""
     if left > 0.0 and fsm.state is not ServerState.HEALTHY and device_hold_episode_since:
-        left = min(left, max(0.0, _hold_bound_sec() - _hold_age_now()))
+        return min(left, max(0.0, _hold_bound_sec() - _hold_age_now()))
     return left
 
 
@@ -4153,17 +4160,51 @@ async def _post_reset_settle(expected: int, recovery, log) -> float:
         f"a multi-tray mesh settles {POST_RESET_SETTLE_SEC:.0f}s after a reset)"
     )
     health_event("post_reset_settle", reset=FABRIC_DEBT.owed, wait_sec=round(left, 1), reset_age_sec=round(age, 1))
+
+    def ended(waited: float, gone: int) -> None:
+        log(f"post-reset settle: ended after {waited:.0f}s, {gone} of {expected} chip(s) left the bus")
+        health_event("post_reset_settle_ended", reset=FABRIC_DEBT.owed, waited_sec=round(waited, 1), off_bus=gone)
+
+    return await _settle_sleep(left, lambda: _settle_chips_off_bus(expected), ended)
+
+
+async def _settle_sleep(left: float, chips_gone, on_gone) -> float:
+    """Sleep ``left`` seconds in slices; a slice that finds chips gone (``chips_gone()``) calls ``on_gone(waited, gone)``
+    and ends the wait. Returns the seconds waited."""
     waited = 0.0
     while waited < left:
         step = min(POST_RESET_SETTLE_SLICE_SEC, left - waited)
         await asyncio.sleep(step)
         waited += step
-        gone = _settle_chips_off_bus(expected) if waited < left else 0
+        gone = chips_gone() if waited < left else 0
         if gone:
-            log(f"post-reset settle: ended after {waited:.0f}s, {gone} of {expected} chip(s) left the bus")
-            health_event("post_reset_settle_ended", reset=FABRIC_DEBT.owed, waited_sec=round(waited, 1), off_bus=gone)
+            on_gone(waited, gone)
             break
     return waited
+
+
+async def _fabric_start_settle(log) -> float:
+    """Spec 03 I120: the broker's first fabric pass waits until the start-up device reads closed the chips
+    FABRIC_START_SETTLE_SEC ago (the time since the last close counts; a start already idle that long waits for nothing).
+    Never past the open hold's 10-min bound (04 I76). The device stays held and its readers stopped throughout; a chip
+    that leaves the bus ends the wait within one slice, so the gate routes the drop at once. Returns the seconds waited.
+    """
+    gap = fabric_start_settle_sec()
+    left = _settle_within_hold_bound(DEVICE_CLOSE_CLOCK.startup_wait_left(gap))
+    if left <= 0.0:
+        return 0.0
+    present = len(_present_chip_indices())
+    since = time.monotonic() - DEVICE_CLOSE_CLOCK.last_close
+    log(
+        f"fabric start settle: waiting {left:.0f}s before the first fabric pass (the chips were last closed {since:.0f}s ago)"
+    )
+    health_event("fabric_start_settle", wait_sec=round(left, 1), since_close_sec=round(since, 1))
+
+    def ended(waited: float, gone: int) -> None:
+        log(f"fabric start settle: ended after {waited:.0f}s, {gone} chip(s) left the bus")
+        health_event("fabric_start_settle_ended", waited_sec=round(waited, 1), off_bus=gone)
+
+    return await _settle_sleep(left, lambda: _settle_chips_off_bus(present), ended)
 
 
 # Spec 04 I32: the post-job gate's one heartbeat read waits at most this long for sysfs.
@@ -16674,6 +16715,10 @@ async def run_startup_tasks() -> None:
     except Exception as e:  # noqa: BLE001 - a self-test must never block startup
         if logger:
             logger.error(f"RUNG SELFTEST eth-heartbeat failed: {e}")
+    # Spec 03 I120: the self-test just closed the chips, and the startup gate's snapshot and heartbeat read close them
+    # again: the first fabric pass waits FABRIC_START_SETTLE_SEC after the last of those.
+    DEVICE_CLOSE_CLOCK.note_close()
+    DEVICE_CLOSE_CLOCK.arm()
     log_rung_inventory()
     # A broker start is never trusted, whatever the last broker saw: the startup gate's own fabric
     # pass (after hugepages) settles this before anything is released (04 I32).

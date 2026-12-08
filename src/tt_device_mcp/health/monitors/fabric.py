@@ -233,6 +233,17 @@ def names_dispatch_cap(text: str) -> bool:
     return DISPATCH_CAP in (text or "")
 
 
+# The wrapper's timestamped step lines (spec 03 I120): `fabric-check: step <UTC time> <what>`.
+_STEP_LINE = re.compile(r"^fabric-check: step (\S+) (.+)$", re.MULTILINE)
+
+
+def last_step(text: str) -> str:
+    """The last timestamped wrapper step in ``text`` (``<UTC time> <what>``), "" when it has none: where a killed
+    pass was (spec 03 I120)."""
+    found = _STEP_LINE.findall(text or "")
+    return f"{found[-1][1].strip()} at {found[-1][0]}" if found else ""
+
+
 def find_topology_marker(output: str) -> Optional[str]:
     m = _TOPOLOGY_MARKER.search(output or "")
     return m.group(0).strip() if m else None

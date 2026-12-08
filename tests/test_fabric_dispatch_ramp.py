@@ -43,6 +43,8 @@ def _start(tmp_path, probe_sleep, corrected=0):
     probe.chmod(0o755)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TTDEV_FABRIC_STAGE_GAP_SEC": "0",
+        "TTDEV_FABRIC_TRAY_GAP_SEC": "0",
         "TTDEV_FABRIC_BIN": str(validator),
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),
@@ -152,6 +154,8 @@ def _aer_run(
     probe.chmod(0o755)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "TTDEV_FABRIC_STAGE_GAP_SEC": "0",
+        "TTDEV_FABRIC_TRAY_GAP_SEC": "0",
         "TTDEV_FABRIC_BIN": str(validator),
         "TTDEV_FABRIC_RUNTIME_ROOT": str(root),
         "TTDEV_FABRIC_CACHE": str(tmp_path / "cache"),
