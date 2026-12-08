@@ -139,6 +139,12 @@ AUTOUPDATE="${TTDEV_AUTOUPDATE:-1}"
 # containing an apostrophe would close the literal and have the rest of the value parsed as
 # shell. It is only ever sourced by bash (nothing reads it as a systemd EnvironmentFile), so
 # bash's own escaping is what it must round-trip through.
+# The automatic-fabric-pass opt-in (spec 08 I32) survives this rewrite: read from the caller's environment,
+# else from the file about to be replaced, and written back below. apply-host-config.sh then renders it into
+# the unit before the restart this install ends in, so the new build's first startup check already honours it.
+AUTO_FABRIC="${TTDEV_AUTO_FABRIC:-}"
+[ -z "$AUTO_FABRIC" ] && [ -r /etc/default/tt-device-broker ] \
+    && AUTO_FABRIC="$(sed -n 's/^TTDEV_AUTO_FABRIC=//p' /etc/default/tt-device-broker | head -1)"
 cat > /etc/default/tt-device-broker <<CONF
 TTDEV_ROOT=$R
 TTDEV_VENV=$R/venv
@@ -148,6 +154,7 @@ TTDEV_FABRIC_DESCRIPTOR=$FABRIC_DESCRIPTOR
 TTDEV_AUTOUPDATE=$AUTOUPDATE
 TTDEV_BRANCH=$(printf %q "$TTDEV_BRANCH")
 CONF
+[ -n "$AUTO_FABRIC" ] && echo "TTDEV_AUTO_FABRIC=$(printf %q "$AUTO_FABRIC")" >> /etc/default/tt-device-broker
 # `cat >` keeps the mode of a file that exists and takes the caller's umask for a new one.
 chmod 0644 /etc/default/tt-device-broker
 install -m 0755 "$REPO/deploy/tt-device-client-setup.sh" "$R/client-setup.sh"

@@ -2193,6 +2193,34 @@ cooldown (spec 04 I65) holds longer.
   case (one pause, path settles: the rise leaves the `AER_STOP_WINDOW_SEC` watch window, then
   `AER_RAMP_PAUSE_QUIET_SEC` without one); the whole check never exceeds its own timeout budget.
 
+- **I119 — An opt-in setting runs every automatic check without the fabric pass.**
+  `TT_DEVICE_MCP_AUTO_FABRIC=0` (a site that wants the fabric pass only on request) makes every check
+  the broker starts on its own run the quick check only: PCI enumeration, ARC heartbeat and the
+  telemetry snapshot, with no link traffic and no fabric pass. That covers the startup check (and an
+  install or self-update restart), the post-job check including the verify after a failed job's reset,
+  the ladder and hold-lift verifies, the mesh-reset-off recheck, and the periodic and idle fabric
+  checks; `HealthMonitor._update`, the only caller of the fabric pass, skips it for all of them, and
+  also skips the eth heartbeat read. Unset, or any value but `0`, is the default and changes nothing:
+  I12, I78 and every full-check-before-release rule stay as written. With the setting on, the mesh
+  reset, every ladder rung, `glx_reset` and its re-init, the last-chance sweep, the power-cycle
+  request, the 10-minute escalation, the dead-chip guard and the infra-holder rule are unchanged; a
+  fabric debt is not owed (`FabricDebt.runs_here` is false), the router does not hold a present mesh
+  as fabric-unverified for lack of a verdict, and the post-reset settle and off-bus release deferral
+  that exist for the fabric pass are not taken. The 1G hugepage pool is still a prerequisite of the
+  startup check: it waits for the pool as on the default path (up to `STARTUP_HUGEPAGES_WAIT_SEC`)
+  before the quick check, because a device opened before the pool exists fails every early job. A pool
+  that stays short holds the device fabric-unverified with no reset for it, and the idle relift's quick
+  check releases it once the pool is met; the 10-minute hold bound and its escalation apply as always. A skipped pass records no `fabric` observation (it is not a 77) and logs
+  `HEALTH-GATE[<where>] fabric: SKIPPED (automatic fabric pass off by setting)`, never `OK`; broker
+  start also logs `STARTUP FABRIC TT_DEVICE_MCP_AUTO_FABRIC=0: the startup check runs without the
+  fabric pass`, and `/health` carries `auto_fabric`. An explicit fabric pass (an operator
+  verification job asking for `fabric`) still runs, but only on an idle box (spec 01 I72): the
+  runner waits out a running job, a re-adopted scope and a foreign device holder, and a request with
+  other jobs queued fails with `fabric pass not run` and changes nothing (`fabric_request_refused`
+  health event). A hold already latched `fabric_unverified` when the setting flips is left to the
+  10-minute ladder (I78). Reason: on a site where the automatic fabric pass itself has cost chips,
+  the broker's own start, install and post-job checks must not add traffic, while recovery stays on.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -2932,6 +2960,7 @@ refuses.
 | I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped` |
 | I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap`, `tests/test_fabric_dispatch_ramp.py` (all) |
 | I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_dispatch_ramp.py::test_the_dispatch_probe_stays_in_the_checks_process_group`, `tests/test_fabric_dispatch_ramp.py::test_a_paused_dispatch_resumes_and_passes`, `tests/test_fabric_dispatch_ramp.py::test_an_uncorrectable_record_during_the_dispatch_stops_it_and_fails_the_check`, `tests/test_fabric_dispatch_ramp.py::test_a_few_corrected_records_on_a_chip_do_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_routine_link_noise_on_a_root_port_does_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_corrected_records_on_a_chip_at_the_stop_count_stop_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_one_corrected_record_the_broker_counts_on_a_root_port_stops_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_the_root_port_behind_a_pcie_switch_is_the_one_watched_and_named`, `tests/test_fabric_dispatch_ramp.py::test_errors_on_a_tray_not_yet_dispatched_are_not_forgotten`, `tests/test_fabric_dispatch_ramp.py::test_counters_that_do_not_move_during_the_dispatch_pass`, `tests/test_fabric_dispatch_ramp.py::test_the_watch_polls_once_per_ramp_gap`, `tests/test_fabric_dispatch_ramp.py::test_an_abort_kills_the_dispatch_probe_and_the_check` |
+| I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
