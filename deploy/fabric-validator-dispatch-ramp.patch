@@ -3,7 +3,7 @@ Ramp the fabric check's dispatch probe (tt-device-mcp, deploy/fabric-validator.p
 The stock distributed_program_dispatch example enqueues one workload for every chip of its 2x4 mesh
 in a single call. This enqueues one program per step, TTDEV_FABRIC_RAMP_CHIPS chips (default 1) at a
 time, TTDEV_FABRIC_RAMP_GAP_MS ms (default 100) apart, the same knobs as the link-test ramp
-(fabric-validator-ramp.patch), so not every chip has started before the broker's AER guard can pause or stop the check.
+(fabric-validator-ramp.patch), so the check script's AER watch (one look per gap) can stop the dispatch before every chip has started.
 Every chip still gets the same program and the same Finish; 0 ms enqueues back to back. Cost: about
 the gap times (chips - 1), e.g. +0.7 s per 8-chip tray. The mesh open before the first program is
 unchanged: umd powers up and the firmware launches chip by chip already.
@@ -37,7 +37,7 @@ fails the build if it does not apply.
 -        CoreCoord{0, 0} /* start_coord */, CoreCoord{1, 1} /* end_coord */
 +    // Ramp (tt-device-mcp): one program per step, TTDEV_FABRIC_RAMP_CHIPS chips each, TTDEV_FABRIC_RAMP_GAP_MS
 +    // apart, so the chips of a tray start their programs one after another instead of all at once and the
-+    // broker's AER guard can act before every chip has started. A gap of 0 enqueues back to back.
++    // check script's AER watch can stop it before every chip has started. A gap of 0 enqueues back to back.
 +    auto ramp_env = [](const char* name, long fallback) {
 +        const char* v = std::getenv(name);
 +        char* end = nullptr;

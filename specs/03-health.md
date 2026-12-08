@@ -2124,10 +2124,15 @@ cooldown (spec 04 I65) holds longer.
   as a ramp: the pinned build's probe is patched (`deploy/fabric-validator-dispatch-ramp.patch`, I30)
   to enqueue one chip's program per step, `TTDEV_FABRIC_RAMP_CHIPS` (1) chips at a time,
   `TTDEV_FABRIC_RAMP_GAP_MS` (100) apart, the knobs of the link-test ramp; 0 ms enqueues back to
-  back. That costs about the gap times 7 per tray (+0.7 s a tray, +2.8 s on a Galaxy). The probe runs
-  under `timeout --foreground`, so it stays in the check's own process group, where I118's guard
-  stops and, on a repeat, kills it; plain GNU `timeout` moved it to a group of its own,
-  out of the guard's reach. It is the code's default, with no
+  back. That costs about the gap times 7 per tray (+0.7 s a tray, +2.8 s on a Galaxy). The script
+  also watches AER (I118): before the first tray it reads the AER counters of every chip and of
+  each chip's root port (the first PCI function above it in its own domain, as the broker's
+  `pcie_guard` reads it) from sysfs, and again once per gap while a probe runs and once after it
+  ends; a rise that I118's rule counts as a stop kills the probe, stops the remaining trays and
+  fails the check as unhealthy (exit 1), naming the chip and its root port. The probe
+  runs under `timeout --foreground`, so it also stays in the check's own process group, where the
+  broker's guard (I118) can stop it; plain GNU `timeout` moved it to a group of its own, out of the
+  guard's reach. It is the code's default, with no
   switch, drop-in or config. It applies only when the box has two or more bridges of exactly 8 chips
   each; any other shape (one bridge, uneven bridges, no chips seen) dispatches to the whole mesh as
   before. Nothing else changes: links are still counted with the whole mesh open, every chip still
@@ -2159,10 +2164,20 @@ cooldown (spec 04 I65) holds longer.
   readers at one record whatever its class, and so does any uncorrectable record on any port, a rise
   with no class data, and a corrected rise at or above `AER_STOP_COUNT` on an endpoint.
   The guard covers the whole check process group, the dispatch stage's probe included (I117: it
-  runs under `timeout --foreground`, so it is in that group, and its per-chip program enqueues are
-  ramped, so not every chip has started before the guard can act): AER noise during the dispatch pauses it, and a repeat
-  kills it and fails the check as `aer_ramp_abort`, naming the chip and root port. It is never a
-  pass on the chips reached and never a skipped dispatch.
+  runs under `timeout --foreground`, so it is in that group). The guard reacts in seconds and cannot
+  tell the dispatch from the link test, so the dispatch stage also watches itself (I117 above: one
+  look per ramp gap, `TTDEV_FABRIC_RAMP_GAP_MS`), against the baseline taken before the first tray.
+  Its stop rule leaves what the guard pauses on to the guard, so a pause the guard owns still resumes: a rise
+  in any uncorrectable counter (`aer_dev_nonfatal`, `aer_dev_fatal`, a root port's
+  `aer_rootport_total_err_*`) on a chip or its root port, a counted corrected record (the
+  Advisory Non-Fatal row, `NonFatalErr`) on a root port, or `AER_STOP_COUNT` (4) of them on a chip,
+  anywhere in the stage, stops the probe and the remaining trays and exits 1 naming the chip and
+  root port; the broker then holds and recovers. Routine link-noise rows and fewer corrected records
+  on a chip never stop it: the script leaves those to the guard's pause and resume, so a box with
+  steady corrected noise below these counts passes. The script mirrors `AER_STOP_COUNT` and a test
+  pins the two equal. Two cases are deliberately stricter than the guard: one uncorrectable record on a
+  chip stops the stage at once, and the counts accumulate over the whole stage, not over
+  `AER_STOP_WINDOW_SEC`. It is never a pass on the chips reached and never a skipped dispatch.
   The latch never outlives its check: it clears when the check stops or the burst's window empties.
   Every fabric check logs one `fabric_check_aer` health event — per-chip AER deltas (endpoint and
   root port, `pcie_aer.delta`), the check phase (an interrupted check records against its own
@@ -2910,7 +2925,7 @@ refuses.
 | I115 | `tests/test_device_safety.py::test_a_clean_post_job_gate_runs_the_fabric_check_light`, `tests/test_device_safety.py::test_a_post_job_gate_after_a_job_that_did_not_exit_0_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_dirty_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_clean_hold_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_device_fault_reported_during_the_job_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_an_unhealthy_last_fabric_verdict_keeps_the_traffic_pass`, `tests/test_preemptable.py::test_the_runner_marks_only_an_exit_0_job_for_the_light_fabric_check`, `tests/test_device_safety.py::test_the_startup_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_drops_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_signals_the_operator_override_env`, `tests/test_device_safety.py::test_a_light_fabric_run_fails_on_fewer_links_than_the_cabling_expects`, `tests/test_fabric_check_reason.py::test_a_light_wrapper_run_still_reaches_the_dispatch_probe`, `tests/test_fabric_check_reason.py::test_a_light_run_with_a_descriptor_sends_no_traffic_and_says_so`, `tests/test_fabric_check_reason.py::test_a_light_run_with_no_descriptor_keeps_traffic_and_does_not_claim_light`, `tests/test_fabric_check_reason.py::test_a_light_topology_mismatch_reruns_with_traffic_and_does_not_claim_light` |
 | I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped` |
 | I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap`, `tests/test_fabric_dispatch_ramp.py` (all) |
-| I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_dispatch_ramp.py::test_the_dispatch_probe_stays_in_the_checks_process_group`, `tests/test_fabric_dispatch_ramp.py::test_a_paused_dispatch_resumes_and_passes`, `tests/test_fabric_dispatch_ramp.py::test_an_abort_kills_the_dispatch_probe_and_the_check` |
+| I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_dispatch_ramp.py::test_the_dispatch_probe_stays_in_the_checks_process_group`, `tests/test_fabric_dispatch_ramp.py::test_a_paused_dispatch_resumes_and_passes`, `tests/test_fabric_dispatch_ramp.py::test_an_uncorrectable_record_during_the_dispatch_stops_it_and_fails_the_check`, `tests/test_fabric_dispatch_ramp.py::test_a_few_corrected_records_on_a_chip_do_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_routine_link_noise_on_a_root_port_does_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_corrected_records_on_a_chip_at_the_stop_count_stop_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_one_corrected_record_the_broker_counts_on_a_root_port_stops_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_the_root_port_behind_a_pcie_switch_is_the_one_watched_and_named`, `tests/test_fabric_dispatch_ramp.py::test_errors_on_a_tray_not_yet_dispatched_are_not_forgotten`, `tests/test_fabric_dispatch_ramp.py::test_counters_that_do_not_move_during_the_dispatch_pass`, `tests/test_fabric_dispatch_ramp.py::test_the_watch_polls_once_per_ramp_gap`, `tests/test_fabric_dispatch_ramp.py::test_an_abort_kills_the_dispatch_probe_and_the_check` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

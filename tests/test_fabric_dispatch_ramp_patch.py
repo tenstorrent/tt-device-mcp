@@ -114,7 +114,7 @@ def test_dispatch_ramp_knobs_are_the_link_ramps_with_the_same_defaults():
     added = _added(_PATCH.read_text())
     assert 'ramp_env("TTDEV_FABRIC_RAMP_CHIPS", 1)' in added
     assert 'ramp_env("TTDEV_FABRIC_RAMP_GAP_MS", 100)' in added
-    assert set(re.findall(r'getenv\((\w+)\)', added)) == {"name"}, "no other knob"
+    assert set(re.findall(r"getenv\((\w+)\)", added)) == {"name"}, "no other knob"
 
 
 def test_dispatch_ramp_keeps_every_chips_program_and_the_finish():

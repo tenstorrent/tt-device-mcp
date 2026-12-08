@@ -152,8 +152,10 @@ PCI_DEVICES="${TTDEV_PCI_DEVICES_DIR:-/sys/bus/pci/devices}"
 hp_need=0
 declare -A tray=()
 no_tray=""
+all_bdfs=""
 for fn in "$PCI_DEVICES"/*; do
     [ "$(cat "$fn/vendor" 2>/dev/null)" = "0x1e52" ] || continue
+    all_bdfs="${all_bdfs:+$all_bdfs,}${fn##*/}"
     if [ ! -e "$fn/iommu_group" ] || [ "$(cat "$fn/iommu_group/type" 2>/dev/null)" = "identity" ]; then
         hp_need=$((hp_need + 1))
     fi
@@ -334,9 +336,111 @@ trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 # probe in a new group, out of reach of the broker's AER guard (03 I118), which SIGSTOPs and, on a
 # second rise, kills the check's group: a dispatch under it ran unguarded. The cap is still enforced
 # on the probe itself; its own helper processes are not signalled by it.
+#
+# AER watch. The broker's guard reacts in seconds and cannot tell this stage from the link test, so the
+# ramp below would be over before it acted. The script therefore watches itself: it reads the AER
+# counters of every chip and of its root port (sysfs, no device access) once before the first tray
+# and again once per ramp gap while a probe runs and once after it. It stops on a rise in any
+# uncorrectable counter on a chip or its root port (the broker's guard stops on these too, 03 I92, I118);
+# on a counted corrected record (Advisory Non-Fatal) on a root port; and on AER_STOP_COUNT of them on
+# a chip. Two cases are deliberately stricter than the guard: one uncorrectable record on a chip stops
+# here at once, and the counts accumulate over the whole stage, not over the guard's short window.
+# Routine corrected link noise (RxErr, BadTLP, ...) and fewer corrected records on a chip are the broker's
+# to pause on and resume from (03 I118), so a box with steady background
+# noise still passes. A stop kills the probe, fails the check (exit 1, unhealthy: the broker holds and
+# recovers) and names the chip and its root port. Dispatch is never skipped and a stop is never read as a pass.
+RAMP_GAP_MS="${TTDEV_FABRIC_RAMP_GAP_MS:-100}"
+[[ "$RAMP_GAP_MS" =~ ^[0-9]+$ ]] || RAMP_GAP_MS=100
+[ "$RAMP_GAP_MS" -ge 20 ] || RAMP_GAP_MS=20  # a poll loop with no pause is a busy loop
+RAMP_POLL="$((RAMP_GAP_MS / 1000)).$(printf %03d $((RAMP_GAP_MS % 1000)))"
+aer_dirs=()
+declare -A aer_owner=() aer_base=() aer_now=() port_of=()
+declare -A aer_root=()
+aer_hit=""
+aer_killed=""
+# Mirrors telemetry.AER_STOP_COUNT; tests/test_fabric_dispatch_ramp.py pins the two equal. On a root
+# port one counted record is enough (telemetry.AER_CHECK_ROOT_STOP_COUNT).
+AER_STOP_COUNT=4
+
+# What each directory given counts, as the broker reads it (health/monitors/pci.py): "dir unc adv" per
+# line. unc is every uncorrectable record: aer_dev_nonfatal and aer_dev_fatal (a TOTAL_ERR_* line if
+# present, else the sum of the lines) plus a root port's aer_rootport_total_err_*. adv is the one
+# counted corrected row, NonFatalErr (Advisory Non-Fatal), in aer_dev_correctable.
+aer_read() {
+    local d f files=()
+    for d in "$@"; do
+        for f in aer_dev_correctable aer_dev_nonfatal aer_dev_fatal aer_rootport_total_err_nonfatal aer_rootport_total_err_fatal; do
+            [ -r "$d/$f" ] && files+=("$d/$f")
+        done
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    awk '{ f = FILENAME; d = f; sub(/\/[^\/]*$/, "", d); b = f; sub(/.*\//, "", b); dirs[d] = 1
+           if (b == "aer_dev_correctable") { if ($1 == "NonFatalErr") adv[d] += $2 }
+           else if (b ~ /^aer_dev_(non)?fatal$/) { files[f] = d; s[f] += $2; if ($1 ~ /^TOTAL_ERR_/) { t[f] = $2; tot[f] = 1 } }
+           else unc[d] += $1 }
+         END { for (f in files) unc[files[f]] += tot[f] ? t[f] : s[f]; for (d in dirs) print d, unc[d] + 0, adv[d] + 0 }' "${files[@]}" 2>/dev/null
+}
+
+# The directories to watch for the chips of list $1: each chip and its root port, if it has one.
+# The root port is the first PCI function above the chip in the chip's own domain (as the broker's
+# pcie_guard reads it: behind a switch it is not the chip's direct parent, and under Intel VMD the
+# VMD controller, in another domain, comes first on the path). aer_owner[dir] is the chip a rise
+# there is reported for. Taken once, before the first tray, so every counter is compared with the
+# value it had when the dispatch stage began, whichever tray is dispatching.
+aer_watch_start() {
+    local bdf real part parts prefix domain port_dir chips
+    aer_dirs=(); aer_owner=(); aer_base=(); port_of=(); aer_root=(); aer_hit=""
+    IFS=, read -ra chips <<<"$1"
+    for bdf in "${chips[@]}"; do
+        aer_dirs+=("$PCI_DEVICES/$bdf"); aer_owner["$PCI_DEVICES/$bdf"]="$bdf"
+        real="$(readlink -f "$PCI_DEVICES/$bdf")"
+        domain="${bdf%:*:*}"
+        prefix=""; port_dir=""
+        IFS=/ read -ra parts <<<"$real"
+        for part in "${parts[@]}"; do
+            prefix="$prefix/$part"
+            [ "$part" = "$bdf" ] && break
+            if [[ "$part" =~ ^[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] && [ "${part%:*:*}" = "$domain" ]; then
+                port_dir="$prefix"; port_of["$bdf"]="$part"
+                break
+            fi
+        done
+        if [ -n "$port_dir" ] && [ -z "${aer_owner[$port_dir]:-}" ]; then aer_dirs+=("$port_dir"); aer_owner["$port_dir"]="$bdf"; aer_root["$port_dir"]=1; fi
+    done
+    aer_snapshot base
+}
+aer_snapshot() {
+    local -n into="aer_$1"
+    local d n
+    into=()
+    while read -r d n; do into["$d"]="$n"; done < <(aer_read "${aer_dirs[@]}")
+}
+# Sets aer_hit to the first directory whose rise since the start is a stop, and returns 0 if there is one.
+aer_rise() {
+    local d bu ba nu na
+    aer_snapshot now
+    for d in "${aer_dirs[@]}"; do
+        read -r bu ba <<<"${aer_base[$d]:-0 0}"
+        read -r nu na <<<"${aer_now[$d]:-0 0}"
+        if [ "$nu" -gt "$bu" ] || { [ "$((na - ba))" -ge 1 ] && [ -n "${aer_root[$d]:-}" ]; } || [ "$((na - ba))" -ge "$AER_STOP_COUNT" ]; then
+            aer_hit="chip ${aer_owner[$d]} (root port ${port_of[${aer_owner[$d]}]:-unknown}): AER errors on ${d##*/} rose (uncorrectable $bu to $nu, advisory non-fatal $ba to $na)"
+            return 0
+        fi
+    done
+    return 1
+}
+kill_tree() {
+    local c
+    kill -STOP "$1" 2>/dev/null  # so it starts nothing while its children are killed
+    for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+    kill -KILL "$1" 2>/dev/null
+    return 0
+}
+
+aer_watch_start "$all_bdfs"
 dispatch_end=$((SECONDS + DTMO))
 dispatch() {
-    local left=$((dispatch_end - SECONDS))
+    local left=$((dispatch_end - SECONDS)) pid killed=""
     if [ "$left" -le 0 ]; then
         : >"$DOUT"
         drc=137
@@ -346,8 +450,17 @@ dispatch() {
         [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
         TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
             exec timeout --foreground --signal=KILL "$left" "$DBIN" >"$DOUT" 2>&1
-    )
+    ) &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$RAMP_POLL"
+        if aer_rise; then kill_tree "$pid"; killed=1; break; fi
+    done
+    wait "$pid"
     drc=$?
+    # one last look: a rise in the final gap, or after the probe's last program, is still a rise
+    [ -n "$aer_hit" ] || aer_rise
+    if [ -n "$aer_hit" ]; then drc=1; aer_killed="$killed"; fi
 }
 
 # Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
@@ -355,7 +468,8 @@ dispatch() {
 # links were measured above with the whole mesh open. Within a tray the 8 chips come up together: the
 # pinned build's probe opens a fixed 2x4 mesh in one process (opening chips one at a time costs ~14s
 # each, above) and, patched (fabric-validator-dispatch-ramp.patch), enqueues the chips' programs one
-# per TTDEV_FABRIC_RAMP_GAP_MS step (default 100 ms) so the AER guard can act before every chip has started.
+# per TTDEV_FABRIC_RAMP_GAP_MS step (default 100 ms), and the AER watch above looks at the counters once per
+# step, so a rise stops the dispatch before every chip has started.
 # Anything but 2+ bridges of exactly the probe's 8 chips dispatches to the whole mesh.
 PROBE_CHIPS=8
 groups=()
@@ -387,6 +501,15 @@ else
         log "dispatch OK${where}"
     done
     [ "$drc" -eq 0 ] && where=" (${#groups[@]} trays one at a time)"
+fi
+
+[ -n "$aer_hit" ] || aer_rise  # also covers a stage that ran out of time before its probe
+if [ -n "$aer_hit" ]; then
+    save_to_last "$DOUT"
+    log "dispatch STOPPED${where} on new PCIe AER errors: $aer_hit"
+    if [ -n "$aer_killed" ]; then log "the probe was killed and no later tray is dispatched -> UNHEALTHY, the broker keeps the hold and recovers"
+    else log "the errors came as the probe ended -> UNHEALTHY, the broker keeps the hold and recovers"; fi
+    exit 1
 fi
 
 case "$drc" in
