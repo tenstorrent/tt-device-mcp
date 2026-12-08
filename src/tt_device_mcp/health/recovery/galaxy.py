@@ -27,6 +27,7 @@ from tt_device_mcp.device_holders import discount_broker_internal, holder_comm, 
 from tt_device_mcp.health import pcie_quiet
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import _UNIDENTIFIED_BOARDS, _normalized_board
+from tt_device_mcp.health.monitors import fabric
 from tt_device_mcp.health.monitors.heartbeat import (
     ALL_ONES,
     arc_not_ready_chips,
@@ -484,6 +485,7 @@ def _route(
     dispatch_reset_due: bool = False,
     kill_reset_due: bool = False,
     arc_not_ready: int = 0,
+    fabric_auto: bool = True,
 ) -> str:
     """The single gentlest-first recovery rung justified by the current degradation — THE escalation
     policy, reached through :class:`GalaxyRecovery`'s ``next_stage``, which folds the host-rung
@@ -584,7 +586,12 @@ def _route(
             return _HOST_ESCALATION_STAGE.get(host_escalation, host_escalation)
         return WAIT
     if healthy and not fault_reported:
-        if fabric_ok is None and (dirty or holding_fabric_unverified or (fabric_forced and expected > 1)):
+        # Spec 03 I119: with the automatic pass off, a missing fabric verdict is no 77 and holds nothing.
+        if (
+            fabric_auto
+            and fabric_ok is None
+            and (dirty or holding_fabric_unverified or (fabric_forced and expected > 1))
+        ):
             return HOLD_FABRIC_UNVERIFIED
         return RELEASE
     if eth_frozen:
@@ -1097,6 +1104,7 @@ class GalaxyRecovery(Recovery):
             dispatch_reset_due=ev.dispatch_reset_due,
             kill_reset_due=ev.kill_reset_due,
             arc_not_ready=ev.arc_not_ready,
+            fabric_auto=fabric.auto_enabled(),
         )
 
     def _hold_after_cycle_launch_failure(self, log, cause: str) -> None:

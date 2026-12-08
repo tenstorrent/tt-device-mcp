@@ -599,6 +599,12 @@ class HealthMonitor:
         if log:
             log(f"snapshot: {'OK' if ok else 'UNHEALTHY'} — {detail}")
         _record("pci", ok, detail)
+        if not fabric.auto_enabled() and (run_fabric or force_fabric or run_eth):
+            # Spec 03 I119: the automatic pass is off by setting. No eth read and no traffic pass runs, and no
+            # `fabric` observation is recorded: a skip is no 77, so nothing reads it as a pass that could not run.
+            if log:
+                log(fabric.AUTO_FABRIC_SKIP_LINE)
+            run_fabric = force_fabric = run_eth = False
         fabric_asked = run_fabric or force_fabric
         if ok and (fabric_asked or run_eth):
             # A full pass re-arms a rung a failed self-test left off before it reads (spec 03 I28). A

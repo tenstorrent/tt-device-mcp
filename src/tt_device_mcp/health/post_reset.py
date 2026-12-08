@@ -143,8 +143,8 @@ class FabricDebt:
     @staticmethod
     def runs_here(expected: int) -> bool:
         """Whether a fabric pass can run on this host at all: a mesh (more than one chip) with a fabric
-        check configured."""
-        return expected > 1 and _fabric_check_configured()
+        check configured, and the automatic pass not switched off (spec 03 I119)."""
+        return expected > 1 and fabric.auto_enabled() and _fabric_check_configured()
 
 
 def _fabric_check_configured() -> bool:

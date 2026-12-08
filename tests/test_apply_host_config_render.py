@@ -184,6 +184,8 @@ def test_a_stale_reboot_setting_renders_no_line(tmp_path):
         # Default: no line, so server.py's built-in poller list (no clock-cap keeper) rules.
         "TT_DEVICE_MCP_POLLER_SERVICES",
         "TTDEV_ETH_CHECK_PYTHON",
+        # Default: no line, so the broker's own checks run the fabric pass exactly as before (spec 08 I32).
+        "TT_DEVICE_MCP_AUTO_FABRIC",
     ],
 )
 def test_an_unset_knob_renders_no_line(tmp_path, name):
@@ -240,3 +242,30 @@ def test_the_unit_lifts_the_memlock_limit_jobs_inherit(tmp_path):
     unit = _render(tmp_path, _GALAXY)
     service = unit.split("[Service]", 1)[1].split("[Install]", 1)[0]
     assert "LimitMEMLOCK=infinity" in service.splitlines()
+
+
+def test_auto_fabric_key_already_in_etc_default_reaches_the_unit_before_the_first_start(tmp_path):
+    # Spec 08 I32: an install or update whose /etc/default already carries TTDEV_AUTO_FABRIC=0 renders
+    # the unit with the setting on, ahead of ExecStart, so the first startup check of the new build already
+    # runs without the fabric pass (the restart the install ends in is that first start).
+    unit = _render(tmp_path, dict(_GALAXY, TTDEV_AUTO_FABRIC="0"))
+    line = "Environment=TT_DEVICE_MCP_AUTO_FABRIC=0"
+    assert line in unit.splitlines()
+    assert unit.index(line) < unit.index("ExecStart=")
+
+
+def test_auto_fabric_in_the_existing_unit_survives_a_re_render(tmp_path):
+    # An update re-renders the unit: a setting the unit already has stays, with no /etc/default key.
+    conf = tmp_path / "default"
+    conf.write_text("".join(f"{k}={v}\n" for k, v in _GALAXY.items()))
+    old_unit = tmp_path / "tt-device-broker.service"
+    old_unit.write_text("[Service]\nEnvironment=TT_DEVICE_MCP_AUTO_FABRIC=0\n")
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "TTDEV_ETC_DEFAULT": str(conf),
+        "TTDEV_UNIT_PATH": str(old_unit),
+        "TTDEV_DMI_PRODUCT_FILE": str(tmp_path / "absent.product_name"),
+    }
+    r = subprocess.run(["bash", str(_SCRIPT), "--print-unit", str(_REPO)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "Environment=TT_DEVICE_MCP_AUTO_FABRIC=0" in r.stdout.splitlines()

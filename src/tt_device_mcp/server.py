@@ -8058,7 +8058,7 @@ async def device_health_gate(
             and not recovery_mechanism.cooling()
         )
         # Spec 04 I32: a multi-tray mesh settles after the reset the full check is owed for, held.
-        if full:
+        if full and fabric.auto_enabled():  # spec 03 I119: with the automatic pass off, nothing waits for one
             await _post_reset_settle(expected, recovery, _log)
         # Spec 03 I91: per-chip AER and link counts just before and just after this pass, after a job
         # or a step only. Read-only telemetry: the verdict below never reads them.
@@ -8332,7 +8332,7 @@ async def device_health_gate(
         )
         stage = galaxy_recovery.next_stage(ev)
 
-        if stage == RELEASE and offbus_hold and fabric_ok is not True:
+        if stage == RELEASE and offbus_hold and fabric_ok is not True and fabric.auto_enabled():
             # Every chip is back and enum+ARC read healthy, but no fabric pass cleared the return
             # (the pre-job gate never runs one: 03 I12). Keep the door shut as a clean off-bus hold,
             # which the idle relift lifts on its full gate on the next idle window (03 I52).
@@ -9694,6 +9694,8 @@ def _health_payload(now: Optional[datetime] = None) -> dict:
         # Spec 03 I76: a startup hold behind a live re-adopted job, told apart from a fault; else null.
         # `status` keeps its two values: clients read any other as a broker that is down.
         "startup_verify": _startup_verify_view(),
+        # Spec 03 I119: false when the broker's own checks skip the fabric pass by setting.
+        "auto_fabric": fabric.auto_enabled(),
     }
     payload.update(_live_offbus_state())
     # Spec 03 I28: whether the passive eth read is armed, why not, and whether a retry armed it late.
@@ -12385,6 +12387,28 @@ async def _refuse_job_on_degraded_device(
                 logger.error(f"could not write refusal footer for job {job.id}: {e}")
 
 
+def _fabric_request_busy_reason(job: "Job") -> str:
+    """Why an operator's explicit fabric pass may not run now, or "" when it may. With the automatic pass off by
+    setting (spec 03 I119) the pass runs only on request and only with nothing else queued; the runner has already
+    waited out a running job, a re-adopted scope and a foreign device holder by the time this is asked."""
+    if fabric.auto_enabled() or job.verification != "fabric":
+        return ""
+    return "other jobs are queued" if get_job_queue().qsize() > 0 else ""
+
+
+async def _refuse_job_fabric_busy(job: "Job", job_log_file: Optional[Path], reason: str) -> None:
+    """Fail an explicit fabric pass at the door while the box is busy and the automatic pass is off by setting
+    (spec 03 I119). Changes nothing else: no hold, no reset, no debt."""
+    health_event("fabric_request_refused", job_id=job.id, owner=job.owner, reason=reason)
+    await _refuse_job_on_degraded_device(
+        job,
+        job_log_file,
+        reason,
+        label="fabric pass not run",
+        advice="the automatic fabric pass is off by setting, so it runs only on an idle box. Resubmit when the box is idle.",
+    )
+
+
 async def _refuse_job_privsep_identity(job: "Job", job_log_file: Optional[Path], reason: str) -> None:
     """Fail a tenant job AT THE DOOR when privsep is active but we can't run it as its real,
     non-root submitter. The only alternative is the direct-exec fallthrough, which runs the
@@ -14503,6 +14527,15 @@ async def _job_runner_loop():
             get_job_queue().task_done()
             continue
 
+        # Spec 03 I119: with the automatic fabric pass off by setting, an explicit fabric pass runs only on an
+        # idle box; a busy one refuses it here and changes nothing.
+        busy_reason = _fabric_request_busy_reason(job)
+        if busy_reason:
+            await _refuse_job_fabric_busy(job, job_log_file, busy_reason)
+            await cleanup_finished_jobs()
+            get_job_queue().task_done()
+            continue
+
         # Fail closed on an unhonorable privsep identity, BEFORE the job flips to RUNNING. When
         # privsep is active every job must run as its real, non-root submitter; if we can't
         # establish that identity the direct-exec fallthrough below would run it as the broker
@@ -16548,13 +16581,17 @@ async def _verify_fabric_on_start() -> None:
         _startup_verify_ready_at = time.monotonic()
         _startup_verify_ready_wall = time.time()
         _sync_fsm_readopted_jobs()  # spec 03 I76: fsm.json gets the check's deadline
-        # Read before the pass: a validator that lands while it runs must still be waited for.
-        missing = await asyncio.to_thread(fabric.validator_missing)
+        auto_fabric = fabric.auto_enabled()
+        if not auto_fabric and logger:
+            logger.info(f"STARTUP FABRIC {fabric.AUTO_FABRIC_ENV}=0: the startup check runs without the fabric pass")
+        # Read before the pass: a validator that lands while it runs must still be waited for. With the
+        # automatic pass off by setting there is no pass to wait for (spec 03 I119).
+        missing = await asyncio.to_thread(fabric.validator_missing) if auto_fabric else None
         if missing and logger:
             logger.warning(
                 f"STARTUP FABRIC fabric validator not built: {missing} (spec 03 I81: no reset, no link fault)"
             )
-        if not await _await_startup_hugepages():
+        if auto_fabric and not await _await_startup_hugepages():
             missing = missing or "hugepages not yet allocated"
         else:
             # On a quiet bus, as every reset already is: see _pollers_quiesced_for.

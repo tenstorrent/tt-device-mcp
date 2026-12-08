@@ -363,6 +363,19 @@ def _validator_paths() -> tuple[str, str, str]:
     return binpath, runtime_root, os.environ.get("TTDEV_FABRIC_DESCRIPTOR", "").strip()
 
 
+AUTO_FABRIC_ENV = "TT_DEVICE_MCP_AUTO_FABRIC"
+AUTO_FABRIC_SKIP_LINE = "fabric: SKIPPED (automatic fabric pass off by setting)"
+
+
+def auto_enabled() -> bool:
+    """Whether the checks the broker starts on its own run the fabric pass (spec 03 I119).
+
+    On unless ``TT_DEVICE_MCP_AUTO_FABRIC=0``: a site that wants the fabric pass only on request turns it off, and every
+    automatic check (startup, post-job, ladder and lift verifies, periodic and idle) then reads PCI, ARC heartbeat and the
+    telemetry snapshot only. An explicitly requested pass is no automatic check and never reads this."""
+    return os.environ.get(AUTO_FABRIC_ENV, "").strip() != "0"
+
+
 def validator_missing() -> Optional[str]:
     """What of the pinned validator is not on disk yet, or ``None`` once all of it is.
 
