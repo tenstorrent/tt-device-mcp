@@ -14,11 +14,11 @@ import itertools
 
 import pytest
 
-from tests.conftest import fsm_dirty, fsm_healthy, patch_health_event, patch_recovery
+from tests.conftest import fsm_healthy, patch_health_event, patch_recovery
 from tests.test_below_floor_offbus_ladder import GONE, SHORT, _bound_ladder, _clock, _gate, _real_bridge_rung, _rig
 from tests.test_device_safety import _no_holders, _rung
 from tests.test_hold_bound import BOUND, _arm_fabric_only_deadline_hold, _drain, _tick, _watchdog
-from tests.test_mesh_reset_off import PASS, _idle_hold, _real_funnel, _unstub
+from tests.test_mesh_reset_off import _real_funnel, _unstub
 from tests.test_offbus_power_cycle import _gated, _ladder_ran, _pass
 from tests.test_power_cycle_os_first import CYCLE, REASON, _not_launched, _steps, os_first  # noqa: F401 - the fixture
 from tests.test_rung_privilege import _latch, said  # noqa: F401 - the fixture
@@ -61,6 +61,7 @@ def _spy_leadin(monkeypatch):
 
     monkeypatch.setattr(pcie_guard, "mask_for_mesh_reset", lambda *a, **k: seen.append("aer_mask") or None)
     monkeypatch.setattr(pcie_guard, "begin_offbus_reset", lambda *a, **k: seen.append("offbus_intent"))
+
     async def dump_before(*a, **k):
         seen.append("cpld_dump")
 
