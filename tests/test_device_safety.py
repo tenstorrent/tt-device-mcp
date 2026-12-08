@@ -13500,6 +13500,20 @@ def test_an_owed_77_hold_skips_the_i40_retries_and_the_i48_backoff_and_a_first_t
     """Spec 04 I79 / spec 03 I40, I48: a 77 hold whose episode reset came back UNKNOWN reaches the I40 bound on its
     first re-check and re-checks on the first backoff step only."""
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30))
+    clock = {"now": srv.datetime.now(srv.timezone.utc), "monotonic": 1000.0}
+
+    class _Clock(srv.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    class _Time:
+        @staticmethod
+        def monotonic():
+            return clock["monotonic"]
+
+    monkeypatch.setattr(srv, "datetime", _Clock)
+    monkeypatch.setattr(srv, "time", _Time())
     monkeypatch.setattr(srv.fsm.record, "since", since)
     monkeypatch.setattr(srv, "device_hold_episode_since", "2026-10-17T00:00:00")
     monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: False)
@@ -13513,7 +13527,7 @@ def test_an_owed_77_hold_skips_the_i40_retries_and_the_i48_backoff_and_a_first_t
     assert srv._fabric_77_bound_reached() is False, "a first-time 77 keeps its I40 retries"
     monkeypatch.setattr(srv, "_fabric_77_recheck_since", srv.fsm.record.since)
     monkeypatch.setattr(srv, "_fabric_77_rechecks", 1)
-    monkeypatch.setattr(srv, "_fabric_77_recheck_monotonic", time.monotonic() - 130)
+    monkeypatch.setattr(srv, "_fabric_77_recheck_monotonic", clock["monotonic"] - 130)
     assert srv._fabric_77_recheck_due() is False, "a first-time 77 waits its 300 s second step"
 
     monkeypatch.setattr(srv.recovery_mechanism, "unverified_reset_since", srv.device_hold_episode_since)
