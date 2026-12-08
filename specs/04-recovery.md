@@ -1125,6 +1125,19 @@ each rung fires only when the gentler one failed or cannot apply.
   driver wait before it exits 1 instead of exiting early; a 0x0 retimer reset never reached the
   removed chip, and re-adding it un-reset is what I69 forbids. Recovered chips pass the full check,
   fabric included, before release (03 I4).
+  Before every mesh reset that starts while the broker has a removed chip, the ladder rescans the bus
+  below the recorded bridge of each such chip (`pcie_guard.rescan_bridge_buses`: that bridge's own
+  `pci_bus/<bus>/rescan`, no other port), then settles 3 s, so the reset counts and re-initialises the
+  chip with the others: a mesh reset alone cannot list a chip that has no node, and a rescan of the
+  chip's root port is what brings it back (journaled `pci_rescan_before_reset`). A bridge that no
+  longer proves out (gone, renumbered, bus occupied) is skipped (`pci_rescan_before_reset_skipped`),
+  as is a bridge behind the I77 fence; the write runs through the one in-flight PCI writer. A skipped
+  or failed rescan never blocks the reset, the rescans after it stand, and nothing is released: the
+  full check, fabric included, still decides the lift and a failure goes on to the power cycle. This is
+  the one deliberate exception to "reset before any re-enumeration": it lists a chip that may still be
+  un-reset, aimed at its own bridge, with the reset launched at once; a chip it brings back drops its
+  record and isolation like any returned chip, and the check after the reset decides whether it is
+  healthy. A rescan that times out wedges the PCI writer (I76), and no reset then runs.
   Time to recover, removed all-ones chip: 0.1 s SBR + 1 s settle + rescan + up to 10 s for the
   driver to re-bind when the first try lands; at most 3 tries
   with a 4 s settle between and the 3 s closing rescan, 44.3 s of waits, when it never returns. A
@@ -3791,6 +3804,7 @@ sees a silent fabric pass.
 | I69 one 1 s retrain settle follows the last SBR before the rescan; the never-returns worst case is 44.3 s of waits, 14 + 30.3 N s for N chips | `tests/test_removed_chip_rescan.py::test_the_link_retrains_after_the_last_sbr_before_the_rescan`, `::test_a_removed_chip_rung_stays_inside_its_stated_worst_case`, `::test_the_removed_chip_rung_worst_case_for_two_chips` |
 | I69 the tray-down prelude withholds its rescan while a removed chip is un-reset and goes straight to the ladder; with no record it rescans as before | `tests/test_tray_down_prelude.py::test_the_prelude_rescan_never_re_enumerates_a_removed_un_reset_chip` |
 | I69 a failed mesh reset (rc!=0 and no seen op_mode 0x3 re-power) withholds both rescans while a removed chip exists, journals `mesh_reset_failed` and climbs to the next rung; a seen re-power or rc 0 rescans as before; no removed chip keeps the bare rescan; the driver-wait rescan starts only past the re-power; a failed or unproven full check after the reset keeps the hold, only a passing one, fabric included, releases; the 10-min ladder still fires | `tests/test_mesh_reset_rescan_withhold.py::test_bmc_step_ok_reads_the_re_power_from_the_output`, `::test_a_failed_mesh_reset_withholds_the_rescan_of_an_unreset_removed_chip`, `::test_a_failed_mesh_reset_climbs_to_the_next_rung_and_keeps_the_hold`, `::test_a_mesh_reset_that_re_powered_the_trays_rescans_as_before`, `::test_a_chip_the_broker_never_removed_keeps_the_bare_rescan`, `::test_the_driver_wait_rescan_starts_only_after_the_bmc_re_power_went_out`, `::test_a_clean_mesh_reset_still_owes_the_full_check_before_release`, `::test_a_withheld_rescan_does_not_stop_the_ten_minute_ladder` |
+| I69 a mesh reset with a removed chip rescans the bus below that chip's recorded bridge, only that bridge, before the reset launches; an unproven bridge, a failed rescan or no removed chip never blocks the reset; a non-mesh reset rescans nothing | `tests/test_pre_reset_bridge_rescan.py::test_the_removed_chips_bridge_is_rescanned_before_the_mesh_reset_launches`, `::test_a_bridge_that_no_longer_proves_out_is_not_rescanned_and_the_reset_still_runs`, `::test_a_failed_bridge_rescan_never_blocks_the_reset`, `::test_a_rescan_that_wedges_the_pci_writer_refuses_the_reset`, `::test_a_reset_with_no_removed_chip_rescans_no_bridge`, `::test_a_non_mesh_reset_does_not_rescan_a_bridge`, `::test_rescan_bridge_buses_writes_only_the_named_bridges_and_raises_when_none_could_be` |
 | I69/03 I4 the bridge rung's gate path runs the full check, fabric included, before clearing dirty; a failed check holds | `tests/test_removed_chip_rescan.py::test_gate_bridge_stage_verifies_with_fabric_before_clearing_dirty`, `::test_gate_bridge_stage_failed_verify_holds` |
 | Stage metrics: structural inapplicability is not "blocked" | `tests/test_metrics.py::test_bridge_reset_missing_pci_address_is_not_applicable_not_blocked` |
 | I75 (the earliest armed deadline: cooldown end, missed retry, AC-power recheck, off-bus one-shot, ceiling window) | `tests/test_health_hold_report.py::test_class_a_inside_the_cooldown_reports_the_cycle_at_the_cooldown_end`, `tests/test_health_hold_report.py::test_missed_power_cycle_retry_is_named`, `tests/test_health_hold_report.py::test_ac_needed_reports_the_recheck`, `tests/test_health_hold_report.py::test_class_b1_isolated_chips_report_the_off_bus_one_shot`, `tests/test_health_hold_report.py::test_class_b1_after_its_one_shot_reports_the_ceiling`, `tests/test_health_hold_report.py::test_a_later_ceiling_window_is_reported_after_the_first`, `tests/test_health_hold_report.py::test_cooldown_candidate_and_next_rung` |
