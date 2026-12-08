@@ -390,6 +390,9 @@ class RecoveryDeps:
     # Counts a reset's post-reset 77 passes toward the open episode's I40 bound (server._note_fabric_77_reset_passes),
     # so the next relift falls back at once instead of re-running the passes the reset just spent.
     note_fabric_77_reset_passes: Optional[Callable[[int], None]] = None
+    # Waits out the spec 04 I32 settle of the reset that just ended before its verify's full check
+    # (server._post_reset_settle: expected chips, the recovery, the log; returns the seconds waited).
+    post_reset_settle: Optional[Callable[[int, Any, Callable[[str], None]], Awaitable[float]]] = None
     # The open hold's fabric link-short cause (server._fabric_link_short_hold; "" when none): a lost
     # link, a latched topology mismatch or missing descriptor ports. Spec 04 I79/I83 send those holds
     # to the power cycle after one ladder pass, so the sweep never waits to space its mesh reset (I93).
@@ -441,6 +444,9 @@ class Recovery(ABC):
         # after selection later resolves to the other.
         self.mechanism = mechanism
         self.deps = deps
+        # Set around the reset the post-job gate fires (spec 04 I32): its verify settles first. A flag, not an
+        # argument, because tests and callers wrap _reset_and_verify_device with (indices, log) callables.
+        self.settle_next_verify = False
         # Set fresh by every _recover_isolated_chips call; defined here so the gate can read it
         # even when no bridge rung has run on this instance yet.
         self.last_bridge_reset_reasons: dict = {}
@@ -1230,6 +1236,11 @@ class Recovery(ABC):
         # terminal DOWN no idle path re-checks, instead of the bounded 77 relift (spec 04 I32a). The
         # release is still the debt's: only a passing pass after this reset settles it.
         self.monitor.last_fabric_ok = None
+        if self.settle_next_verify and self.deps.post_reset_settle is not None:
+            # Spec 04 I32: the gate fires this reset after the gate's own settle was decided, so the verify's full
+            # check would start ~30s after the reset ended, the window where a multi-tray mesh has lost chips.
+            FABRIC_DEBT.note_reset_ended()
+            await self.deps.post_reset_settle(expected, self, log)
         healthy, evidence, retries = await self._verify_device_after_reset(expected, log)
         if healthy is None:
             # A persistent post-reset 77 is UNKNOWN, not a failed recovery: the chips came back, and the

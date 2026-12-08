@@ -1658,7 +1658,13 @@ class GalaxyRecovery(Recovery):
                     self.mechanism.mark_mesh_reset_failed()
                     metrics.stage_fired("smi_reset", "blocked")
                     return OUTCOME_WAITING
-            recovered = await self._reset_and_verify_device(indices, log)
+            # Spec 04 I32: a job boundary's reset is fired inside the gate, after the gate's own settle was decided,
+            # so its verify settles from the reset's end before the full check (the other phases keep their time).
+            self.settle_next_verify = gate_phase in ("post-job", "post-step")
+            try:
+                recovered = await self._reset_and_verify_device(indices, log)
+            finally:
+                self.settle_next_verify = False
             await self._note_mesh_reset_failed(recovered, hold_since, ids_before, expected)
             if not recovered:
                 return OUTCOME_WAITING
