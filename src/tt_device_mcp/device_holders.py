@@ -18,6 +18,7 @@ import asyncio
 import logging
 import os
 import pwd
+import re
 import signal
 import time
 from dataclasses import dataclass, field
@@ -53,6 +54,14 @@ SCOPE_PROC_DIR = "/proc"
 # Comma-separated uids or user names that count as tenants even below MIN_TENANT_UID: a service
 # account that runs device work outside the broker too.
 TENANT_UIDS_ENV = "TT_DEVICE_MCP_TENANT_UIDS"
+# Executables that are infrastructure even inside a container cgroup: a telemetry server run as a cluster DaemonSet holds
+# the device for as long as the node is up, in a container scope the broker did not start. Under a uid below
+# MIN_TENANT_UID it is no tenant, holds no gate, reset or job, and no stop, kill or reclaim path ever signals it, nor any
+# other process of its pod. Names in INFRA_HOLDERS_ENV add to these; none removes one.
+INFRA_HOLDER_EXES = frozenset({"tt_telemetry_server"})
+INFRA_HOLDERS_ENV = "TT_DEVICE_MCP_INFRA_HOLDERS"
+# /proc/<pid>/comm is cut to 15 characters, so the fallback compares names cut the same way.
+_COMM_LEN = 15
 
 
 @dataclass(frozen=True)
@@ -66,6 +75,8 @@ class DeviceHolder:
     scoped: bool = field(default=False, compare=False)
     # Sits in a container's cgroup (CONTAINER_SCOPE_PREFIXES); read like ``scoped``.
     contained: bool = field(default=False, compare=False)
+    # An infrastructure holder (``make_holder``): never signalled by any kill, stop or reclaim path.
+    infra: bool = field(default=False, compare=False)
 
     @property
     def username(self) -> str:
@@ -85,6 +96,108 @@ def in_container(pid: int) -> bool:
         p in CONTAINER_CGROUP_PARENTS or (p.endswith(".scope") and p.startswith(CONTAINER_SCOPE_PREFIXES))
         for p in _cgroup_parts(pid)
     )
+
+
+def _infra_names() -> set:
+    names = set(INFRA_HOLDER_EXES)
+    names.update(n for n in (part.strip() for part in os.environ.get(INFRA_HOLDERS_ENV, "").split(",")) if n)
+    return names
+
+
+def _exe_basename(pid: int) -> str | None:
+    """The basename of ``pid``'s exe link without the kernel's `` (deleted)`` suffix; None when unreadable (another uid's
+    process without privilege)."""
+    try:
+        return os.path.basename(os.readlink(f"{SCOPE_PROC_DIR}/{pid}/exe")).removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def _comm(pid: int) -> str | None:
+    try:
+        with open(f"{SCOPE_PROC_DIR}/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def holder_exe(pid: int) -> str:
+    """The executable name of ``pid`` for a record: its exe basename, else its comm, else ``?``."""
+    return _exe_basename(pid) or _comm(pid) or "?"
+
+
+def _runs_infra_exe(pid: int, names: set) -> bool:
+    """The basename of ``pid``'s exe link is in ``names``; only when that is unreadable, its comm, which the kernel cuts
+    to 15 characters."""
+    base = _exe_basename(pid)
+    if base is not None:
+        return base in names
+    comm = _comm(pid)
+    return comm is not None and comm in {n[:_COMM_LEN] for n in names}
+
+
+# The kubelet's pod cgroup segment: kubepods[-<qos>]-pod<uid>.slice under systemd (the uid's dashes are underscores),
+# pod<uid> under cgroupfs; a custom kubelet cgroup root only prefixes the first. Any other "-pod" slice is no pod.
+_POD_UNIT_RE = re.compile(r"(?:[a-z0-9_]+-)*kubepods(-[a-z]+)?-pod[0-9a-f][0-9a-f_-]*\.slice|pod[0-9a-f][0-9a-f_-]+")
+
+
+def _pod_unit(pid: int) -> str | None:
+    """The kubelet pod cgroup segment ``pid`` sits in."""
+    for part in _cgroup_parts(pid):
+        if _POD_UNIT_RE.fullmatch(part):
+            return part
+    return None
+
+
+class InfraScan:
+    """What one holder scan needs to tell infrastructure: the configured names and, built by one /proc walk on first
+    use, which pods run an infrastructure executable (``{pod unit: bool}``). A pod holder's pod is infrastructure as a
+    whole, so a helper of the telemetry server that also opens the device is never signalled either. Dropped with the
+    scan: a pod's processes change from one scan to the next."""
+
+    def __init__(self) -> None:
+        self.names = _infra_names()
+        self._pods: dict[str, bool] | None = None
+
+    def _walk(self) -> dict[str, bool]:
+        pods: dict[str, bool] = {}
+        try:
+            pids = [int(n) for n in os.listdir(SCOPE_PROC_DIR) if n.isdigit()]
+        except OSError:
+            return pods
+        for pid in pids:
+            pod = _pod_unit(pid)
+            if pod is not None and not pods.get(pod):
+                pods[pod] = _runs_infra_exe(pid, self.names)
+        return pods
+
+    def shares_infra_pod(self, pid: int) -> bool:
+        pod = _pod_unit(pid)
+        if pod is None:
+            return False
+        if self._pods is None:
+            self._pods = self._walk()
+        return self._pods.get(pod, False)
+
+
+def is_infra_holder(pid: int, scan: InfraScan | None = None) -> bool:
+    """True when ``pid`` runs one of INFRA_HOLDER_EXES or a name in INFRA_HOLDERS_ENV, or shares a pod with a process that
+    does. The name alone decides nothing: ``make_holder`` also reads the uid and the scope."""
+    scan = scan or InfraScan()
+    return _runs_infra_exe(pid, scan.names) or scan.shares_infra_pod(pid)
+
+
+def make_holder(pid: int, uid: int, infra_scan: InfraScan | None = None) -> DeviceHolder:
+    """The one place a holder is classified: every scan and every direct holder row comes through here. It is
+    infrastructure (``infra``) when it is an infrastructure process (``is_infra_holder``) under a uid below
+    MIN_TENANT_UID that TENANT_UIDS_ENV does not name, outside a broker job or exec scope: it is then no tenant, container
+    or not, and no kill, stop or reclaim path signals it (they all read ``infra``, none re-derives it). A scan passes
+    one ``infra_scan`` for all its holders, so the pod match walks /proc once."""
+    scoped = in_broker_scope(pid)
+    infra = (
+        not scoped and uid < MIN_TENANT_UID and uid not in configured_tenant_uids() and is_infra_holder(pid, infra_scan)
+    )
+    return DeviceHolder(pid=pid, uid=uid, scoped=scoped, contained=not infra and in_container(pid), infra=infra)
 
 
 def _cgroup_parts(pid: int) -> list[str]:
@@ -287,6 +400,7 @@ def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
     the wrong tenant in an audit.
     """
     scan = HolderScan(source="driver")
+    infra = InfraScan()
     if not complete:
         scan.mark_incomplete("a per-device driver pids file was unreadable")
     for pid in sorted(pids):
@@ -313,7 +427,7 @@ def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
                 pid,
             )
             continue
-        scan.holders.append(DeviceHolder(pid=pid, uid=uid, scoped=in_broker_scope(pid), contained=in_container(pid)))
+        scan.holders.append(make_holder(pid, uid, infra))
     return scan
 
 
@@ -367,6 +481,7 @@ def _scan_by_walking_proc() -> HolderScan:
     incomplete rather than failing.
     """
     scan = HolderScan(source="proc")
+    infra = InfraScan()
 
     try:
         pids = _iter_pids()
@@ -394,9 +509,7 @@ def _scan_by_walking_proc() -> HolderScan:
             if uid is None:
                 scan.mark_incomplete(f"holder pid {pid} exited before its owner was read", pid)
                 continue
-            scan.holders.append(
-                DeviceHolder(pid=pid, uid=uid, scoped=in_broker_scope(pid), contained=in_container(pid))
-            )
+            scan.holders.append(make_holder(pid, uid, infra))
 
     if blocked:
         scan.mark_incomplete(f"{blocked} processes' fd tables unreadable")
@@ -822,7 +935,11 @@ def reclaim_foreign_holders(
     # here, at call time, is what lets tests/conftest.py sandbox the default the same way it
     # already sandboxes `rescan`'s default (`enumerate_device_holders`) and `TT_DEV_DIR`.
     read_starttime = read_starttime or _read_proc_starttime
-    wanted = select or is_tenant
+    chosen = select or is_tenant
+
+    def wanted(h: DeviceHolder) -> bool:
+        return chosen(h) and not h.infra  # infrastructure is never signalled, whoever selects
+
     own_pid = getpid()
     try:
         own_pgid = getpgid(own_pid)
