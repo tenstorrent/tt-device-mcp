@@ -5093,6 +5093,11 @@ def _startup_fabric_owed() -> bool:
     return _startup_fabric_owed_since is not None and _startup_fabric_owed_since == fsm.record.since
 
 
+def _auto_fabric_on() -> bool:
+    """Whether the broker's own checks run the fabric pass (spec 03 I119), for scopes where ``fabric`` is a local."""
+    return fabric.auto_enabled()
+
+
 def _fabric_77_relift_enabled() -> bool:
     """Whether a 77-only fabric hold (see _fabric_77_only_hold) re-runs the fabric pass while idle.
     ON by default, unlike the broader TT_DEVICE_MCP_FABRIC_RELIFT opt-in: a pass that 77s again
@@ -5841,8 +5846,12 @@ async def _attempt_idle_relift() -> None:
                 if _startup_fabric_owed():
                     _startup_fabric_owed_since = None
                     _log("running the startup fabric pass a missing prerequisite deferred")
+            # Spec 03 I119: with the automatic pass off a hold that only lacks a verdict (no fault measured or reported) is
+            # lifted by the quick check; any other fabric-unverified hold still needs a passing pass.
+            quick_lifts = fabric and not _auto_fabric_on() and _fabric_77_only_hold() and not _known_fabric_fault_hold()
+            fabric_verdict = fabric and not quick_lifts
             healthy, evidence = await fsm.observe(expected, _log, run_fabric=fabric, recovery=galaxy_recovery)
-            if not healthy or (fabric and (evidence.get("fabric") or {}).get("ok") is not True):
+            if not healthy or (fabric_verdict and (evidence.get("fabric") or {}).get("ok") is not True):
                 # Spec 04 I76: a full check after the bound's ladder that ends with no pass hands the
                 # hold to the host rung on the next sampler tick, not at the end of the check bound.
                 _note_hold_bound_check_failed(_log)
@@ -5869,7 +5878,7 @@ async def _attempt_idle_relift() -> None:
                     _relift_at_present_grace()  # a tick before the grace must not delay the rung to the next one
                 _log("still degraded — holding; the reset ladder owns the recovery")
                 return
-            if fabric:
+            if fabric_verdict:
                 # _verify_device returns healthy=True even when the fabric pass SKIPS (77 -> ok None),
                 # so gate the lift on an explicit True. An unverifiable or failed fabric on retry is
                 # not proof, and reopening on it hands the next tenant a mesh no pass cleared.
@@ -5901,7 +5910,7 @@ async def _attempt_idle_relift() -> None:
                         "the door never reopens onto unverified fabric"
                     )
                     return
-            else:
+            elif not fabric:
                 eok, edetail = await _eth_read_rearmed()
                 if fsm.record.why == "eth_frozen":
                     # The fault is proven when the hold's last fabric pass MEASURED a failure (a post-job
@@ -8058,7 +8067,7 @@ async def device_health_gate(
             and not recovery_mechanism.cooling()
         )
         # Spec 04 I32: a multi-tray mesh settles after the reset the full check is owed for, held.
-        if full and fabric.auto_enabled():  # spec 03 I119: with the automatic pass off, nothing waits for one
+        if full:
             await _post_reset_settle(expected, recovery, _log)
         # Spec 03 I91: per-chip AER and link counts just before and just after this pass, after a job
         # or a step only. Read-only telemetry: the verdict below never reads them.
@@ -16429,7 +16438,8 @@ async def _await_startup_prerequisites(missing: str) -> None:
             f"STARTUP FABRIC could not check: {missing} — holding fabric-unverified; the pass re-runs "
             f"once it is there (watching up to {int(STARTUP_PREREQ_WAIT_SEC)}s)"
         )
-    not_built = await asyncio.to_thread(fabric.validator_not_built)
+    auto_fabric = fabric.auto_enabled()  # spec 03 I119: with the pass off, only the hugepage pool is awaited
+    not_built = await asyncio.to_thread(fabric.validator_not_built) if auto_fabric else None
     if not_built is not None:
         await _request_validator_build(not_built)
     while True:
@@ -16437,7 +16447,7 @@ async def _await_startup_prerequisites(missing: str) -> None:
             if logger:
                 logger.info("STARTUP FABRIC stops watching for its prerequisites: the hold was settled elsewhere")
             return
-        missing = await asyncio.to_thread(fabric.validator_missing)
+        missing = await asyncio.to_thread(fabric.validator_missing) if auto_fabric else None
         if missing is None:
             short = await asyncio.to_thread(_hugepages_shortfall)
             missing = None if short is None else f"hugepages not yet allocated: {short[0]}/{short[1]}"
@@ -16591,7 +16601,7 @@ async def _verify_fabric_on_start() -> None:
             logger.warning(
                 f"STARTUP FABRIC fabric validator not built: {missing} (spec 03 I81: no reset, no link fault)"
             )
-        if auto_fabric and not await _await_startup_hugepages():
+        if not await _await_startup_hugepages():
             missing = missing or "hugepages not yet allocated"
         else:
             # On a quiet bus, as every reset already is: see _pollers_quiesced_for.

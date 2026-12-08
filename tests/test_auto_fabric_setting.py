@@ -8,6 +8,7 @@ hold-lift verifies, the idle relift) runs the quick check only, the log says the
 explicit fabric pass an operator asks for runs only on an idle box. Unset, nothing changes.
 """
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -167,15 +168,95 @@ async def test_startup_default_is_unchanged_and_runs_the_fabric_pass(rig, monkey
 
 
 @pytest.mark.asyncio
-async def test_startup_off_does_not_wait_for_the_hugepage_pool(rig, monkeypatch, tmp_path, setting_off):  # noqa: F811
-    """No fabric pass runs, so the pool the pass pins pages from is no prerequisite of the quick check."""
+async def test_startup_off_waits_for_the_pool_then_runs_the_quick_check_and_releases(
+    rig,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    setting_off,
+):
+    """No gate runs before the 1G pool exists, and none runs a fabric pass."""
+    monkeypatch.setattr(srv, "HUGEPAGES_POLL_SEC", 0.01)
+    await _restart_broker(monkeypatch, tmp_path / "fsm.json")
+    srv.fsm.on_next_close(rig.released)
+    rig.order.append("reset")
+    monkeypatch.setattr(srv, "readopted_scopes", {})
+    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
+    polls = []
+
+    def short_then_met():
+        polls.append(len(rig.order))
+        return (0, 32) if len(polls) < 4 else None
+
+    monkeypatch.setattr(srv, "_hugepages_shortfall", short_then_met)
+    await _REAL_VERIFY_ON_START()
+
+    assert len(polls) >= 4, polls
+    assert rig.order[-1] == "release" and srv.fsm.state is ServerState.HEALTHY, rig.order
+    assert "fabric" not in rig.order and "eth" not in rig.order, rig.order
+    assert set(polls) == {polls[0]}, "a check ran while the pool was short"
+
+
+@pytest.mark.asyncio
+async def test_startup_off_with_a_pool_that_stays_short_keeps_the_hold_and_never_releases(
+    rig,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    setting_off,
+):
     monkeypatch.setattr(srv, "STARTUP_HUGEPAGES_WAIT_SEC", 0.03)
+    monkeypatch.setattr(srv, "HUGEPAGES_POLL_SEC", 0.01)
+    await _restart_broker(monkeypatch, tmp_path / "fsm.json")
+    srv.fsm.on_next_close(rig.released)
+    rig.order.append("reset")
+    monkeypatch.setattr(srv, "readopted_scopes", {})
+    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
+    monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: (0, 32))
+    try:
+        await _REAL_VERIFY_ON_START()
+        assert srv.fsm.state is ServerState.RECOVERING and srv.fsm.record.why == srv.FABRIC_RELIFT_WHY
+        assert "release" not in rig.order and "fabric" not in rig.order, rig.order
+        assert rig.order == ["reset"], "the hold took a reset for a pool that is only short"
+        # The pool lands: the prerequisite watcher owes the pass, and the idle relift's quick check releases.
+        monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: None)
+        for _ in range(100):
+            if srv._startup_fabric_owed() or srv.fsm.state is ServerState.HEALTHY:
+                break
+            await asyncio.sleep(0.02)
+        await srv._attempt_idle_relift()
+        assert srv.fsm.state is ServerState.HEALTHY and rig.order[-1] == "release", (rig.order, srv.fsm.record)
+        assert "fabric" not in rig.order and "reset" == rig.order[0] and rig.order.count("reset") == 1, rig.order
+    finally:
+        task = srv._startup_prereq_task
+        if task is not None:
+            task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_startup_off_relift_never_releases_a_hold_that_carries_a_measured_fabric_fault(
+    rig,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    setting_off,
+):
+    monkeypatch.setattr(srv, "STARTUP_HUGEPAGES_WAIT_SEC", 0.03)
+    monkeypatch.setattr(srv, "HUGEPAGES_POLL_SEC", 0.01)
+    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_RELIFT", "1")
     await _restart_broker(monkeypatch, tmp_path / "fsm.json")
     srv.fsm.on_next_close(rig.released)
     monkeypatch.setattr(srv, "readopted_scopes", {})
+    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
     monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: (0, 32))
-    await _REAL_VERIFY_ON_START()
-    assert "fabric" not in rig.order and srv.fsm.state is ServerState.HEALTHY
+    try:
+        await _REAL_VERIFY_ON_START()
+        assert srv.fsm.state is ServerState.RECOVERING
+        monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: None)
+        monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", False)
+        await srv._attempt_idle_relift()
+        assert srv.fsm.state is ServerState.RECOVERING and "release" not in rig.order, rig.order
+    finally:
+        task = srv._startup_prereq_task
+        if task is not None:
+            task.cancel()
 
 
 # --- an operator reset's verify ---------------------------------------------------------------
