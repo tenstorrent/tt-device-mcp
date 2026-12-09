@@ -65,6 +65,7 @@ from tt_device_mcp import (
     telemetry,
 )
 from tt_device_mcp.constants import (
+    CLASS_C_PREEMPT_EXIT_WAIT_SEC,
     DEFAULT_PORT,
     DEVICE_RESET_DETAIL_PREFIX,
     FABRIC_CHECK_CANNOT_CHECK_RC,
@@ -141,6 +142,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     DEVICE_CLOSE_CLOCK,
     FABRIC_DEBT,
     FABRIC_KILLED_BY_ISOLATION,
+    FAULT_CLASS_ALL_OFF,
     HOLD_ESCALATION_REARM_SEC,
     HOLD_FABRIC_UNVERIFIED,
     OUTCOME_RECOVERED,
@@ -1192,6 +1194,9 @@ device_hold_escalation_kind: str = ""  # machine-readable twin of the trigger te
 device_hold_escalation_stage: str = ""
 device_hold_escalation_stage_at: str = ""
 _forced_escalation_task: "Optional[asyncio.Task]" = None
+# Spec 04 I121: the job a confirmed all-chips blackout already ended, so it fires once per job, and its task.
+_class_c_preempted_job_ids: set = set()
+_class_c_preempt_task: "Optional[asyncio.Task]" = None
 # The host-action request (see RecoveryMechanism.host_action_requested) whose suppression of the
 # forced ladder was already logged: one line per request, not one per sampler tick.
 _host_action_suppressed_logged: "Optional[tuple[str, float]]" = None
@@ -1302,6 +1307,7 @@ _recovery_deps = RecoveryDeps(
     cut_inflight_readers=lambda reason: _cut_inflight_readers(reason),
     note_kill_refused=lambda reason, chips: _note_dead_kill_refused(reason, chips),
     mark_device_dirty=lambda reason, **kw: _mark_device_dirty(reason, **kw),
+    all_chips_blackout=lambda chips, expected: _on_all_chips_blackout(chips, expected),
     hold_device_fabric_unverified=lambda why: _hold_device_fabric_unverified(why),
     note_fabric_77_reset_passes=lambda n: _note_fabric_77_reset_passes(n),
     post_reset_settle=lambda expected, recovery, log: _post_reset_settle(expected, recovery, log),
@@ -3070,7 +3076,7 @@ def _reset_for_testing():
     global device_hold_offbus_idle_early, device_hold_offbus_prior_bucket, device_hold_tenant_deferred
     global device_hold_job_bound_escalated, device_hold_escalation_trigger, device_hold_escalation_kind
     global _isolation_kill_hold, _isolation_kill_escalated
-    global _forced_escalation_task, _host_action_suppressed_logged, exec_scope_seq
+    global _forced_escalation_task, _host_action_suppressed_logged, exec_scope_seq, _class_c_preempt_task
     global _idle_holder_task, _idle_holder_last_scan
     global _hold_bound_episode, _hold_bound_ladder_age, _hold_bound_ladder_recovered, _hold_bound_cycle_age
     global _hold_bound_check_failed_age, _hold_bound_unarmed_paged, _hold_bound_rung_pending
@@ -3130,6 +3136,8 @@ def _reset_for_testing():
     _note_escalation_stage("")
     _forced_escalation_task = None
     _host_action_suppressed_logged = None
+    _class_c_preempted_job_ids.clear()
+    _class_c_preempt_task = None
     reset_killed_job_ids.clear()
     preempt_forced_job_ids.clear()
     _client_gone_kills.clear()
@@ -11179,6 +11187,52 @@ def _host_action_reset_refusal(force: bool) -> Optional[str]:
             logger.warning(f"reset: forced while {why}")
         return None
     return why
+
+
+def _on_all_chips_blackout(chips: set, expected: int) -> None:
+    """Spec 04 I121: the sampler confirmed every expected chip off the bus. A broker job still RUNNING gets ended at once
+    and the class C power cycle requested, once per job; nothing on an all-off device can be saved. Detached from the
+    sampler like the forced escalation, since the kill waits up to PREEMPT_KILL_GRACE_SEC."""
+    global _class_c_preempt_task
+    if expected <= 0 or len(chips) < expected or not _auto_power_cycle_enabled():
+        return
+    if _class_c_preempt_task is not None and not _class_c_preempt_task.done():
+        return
+    _class_c_preempted_job_ids.intersection_update(jobs)  # job ids are recycled: forget the ones that are gone
+    job = next((j for j in jobs.values() if j.status == JobStatus.RUNNING and j.id not in reset_killed_job_ids), None)
+    if job is None or job.id in _class_c_preempted_job_ids or recovery_mechanism.host_action_pending() is not None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return  # no event loop (the sampler always has one; a sync unit test may not)
+    _class_c_preempted_job_ids.add(job.id)
+    _class_c_preempt_task = loop.create_task(_class_c_preempt_job(job, set(chips), expected))
+
+
+async def _class_c_preempt_job(job: "Job", chips: set, expected: int) -> None:
+    """End the running job through the preempt kill (SIGTERM, then SIGKILL PREEMPT_KILL_GRACE_SEC later) and ask for the
+    class C power cycle with no mesh reset first. Under the device op, so the runner's post-job gate cannot run its
+    mesh reset ahead of the request. The request keeps every guard of the direct cycle; one that holds it leaves the
+    device dirty for the ordinary path, and the hold lifts only on a passing full check (spec 03 I78)."""
+
+    def log(msg: str) -> None:
+        if logger:
+            logger.error(f"CLASS-C-PREEMPT {msg}")
+
+    async with _device_op("class-c-preempt"):
+        if job.status != JobStatus.RUNNING or job.id in reset_killed_job_ids:
+            return  # it ended, or a reset took it, while the device op was busy: the ordinary path owns the rest
+        health_event("class_c_job_preempted", job_id=job.id, chips=len(chips), expected=expected)
+        log(f"every one of {expected} chips is off the bus under running job {job.id}: ending it, then the power cycle")
+        _mark_job_device_fault_failed(job.id, "device recovery kill: every chip dropped off the PCIe bus")
+        await _preempt_kill(job.id, job.pid)
+        deadline = time.monotonic() + CLASS_C_PREEMPT_EXIT_WAIT_SEC
+        while job.status == JobStatus.RUNNING and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+        await galaxy_recovery._power_cycle_direct(
+            FAULT_CLASS_ALL_OFF, chips, expected, log, context="blackout under a running job"
+        )
 
 
 def _maybe_spawn_forced_escalation() -> bool:

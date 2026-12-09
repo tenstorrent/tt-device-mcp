@@ -1004,6 +1004,8 @@ class TelemetrySampler:
                 )
             self._deps.health_event("all_chips_blackout", chips=len(dead))
             self._deps.mark_device_dirty(f"all {len(dead)} chips stopped answering on the PCIe bus", why="heartbeat")
+            if self._deps.all_chips_blackout:
+                self._deps.all_chips_blackout({str(i) for i in dead}, self._monitor.expected(0))
             return
 
         # Two strikes: a dead chip stays dead, a blip does not.

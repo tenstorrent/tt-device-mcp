@@ -153,6 +153,7 @@ from tt_device_mcp.health.recovery.base import (
 # evidence, the hold ceiling it names, and the ledger's own word for a host rung the router chose.
 from tt_device_mcp.health.recovery.galaxy import (
     _HOST_ESCALATION_ACTION,
+    FAULT_CLASS_ALL_OFF,
     UBB_CHIP_COUNT,
     GalaxyRecovery,
     _eth_freeze_holds,
@@ -309,6 +310,7 @@ __all__ = [
     "_eth_freeze_holds",
     "_galaxy_reset_min_dead_chips",
     "_HOST_ESCALATION_ACTION",
+    "FAULT_CLASS_ALL_OFF",
     "_offbus_hold_ceiling_sec",
     "_present_mesh_reset_grace_sec",
     "_reboot_min_dead_chips",

@@ -83,6 +83,11 @@ HUNG_IO_CAP_SEC = 1800
 # gets a reset and the full check.
 PREEMPT_KILL_GRACE_SEC = 10
 
+# After a blackout of every chip ends a running job (spec 04 I121), how long the broker waits for the job to leave
+# RUNNING before it asks for the power cycle anyway. SIGKILL has landed by then, so this only covers the runner's own
+# bookkeeping; a tree stuck in the kernel is left to the leftover-holder rung.
+CLASS_C_PREEMPT_EXIT_WAIT_SEC = 30
+
 # Before any reset, a process other than a tenant that still maps the device gets SIGTERM and
 # this long to let go before SIGKILL (spec 04 I92): the same 10 s a preempted job's handlers get.
 # A reader that keeps its mapping through a reset reads chips that are off the bus.

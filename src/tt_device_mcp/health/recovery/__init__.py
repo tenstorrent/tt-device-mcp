@@ -384,6 +384,9 @@ class RecoveryDeps:
     # I84), so the 10-min bound sends them to the host rung instead of reading them as tenants.
     note_kill_refused: Optional[Callable[[str, list], list]] = None
     mark_device_dirty: Optional[Callable[..., None]] = None
+    # Called by the sampler with the chips and the expected count when it confirms a blackout of every chip
+    # (server._on_all_chips_blackout, spec 04 I121): a running job is ended and the class C power cycle requested.
+    all_chips_blackout: Optional[Callable[[set, int], None]] = None
     # Places a not-dirty fabric-unverified hold (server._hold_device_fabric_unverified): a reset whose
     # fabric stayed a 77 settles there, never as a failed reset.
     hold_device_fabric_unverified: Optional[Callable[[str], None]] = None
