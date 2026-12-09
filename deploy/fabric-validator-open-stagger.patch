@@ -7,10 +7,10 @@ or the 8 chips of a tray, takes the BUSY step's load in quick succession. Chips 
 in that window. This opens them one at a time,
 TTDEV_FABRIC_OPEN_GAP_MS ms apart, with the trays interleaved (the first chip of every tray, then the
 second chip of every tray, and so on; a tray is a PCI bus group, the high nibble of the bus number).
-The default gap is 75 ms for an open of more than 8 chips (the whole mesh) and 250 ms for an open of 8
+The default gap is 25 ms for an open of more than 8 chips (the whole mesh) and 100 ms for an open of 8
 or fewer (one tray's dispatch probe); 0 keeps the stock loop. Every chip still gets the
 same ARC message and the same wait for its clock, so only when each chip goes BUSY moves. Cost: the gap
-times (chips - 1), e.g. +2.3 s for the 32-chip open and +1.75 s for each 8-chip tray open.
+times (chips - 1), e.g. +0.775 s for the 32-chip open and +0.7 s for each 8-chip tray open.
 
 Each chip's step is logged on stderr in the check script's own style, once its clock is up:
 `fabric-check: step <ISO time, to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`.
@@ -87,7 +87,7 @@ fails the build if it does not apply.
 +}
 +
 +// The pause between one chip's move to BUSY and the next's: TTDEV_FABRIC_OPEN_GAP_MS (0 = none, the stock
-+// loop), else 75 ms for an open of more than one tray's 8 chips and 250 ms for one tray's.
++// loop), else 25 ms for an open of more than one tray's 8 chips and 100 ms for one tray's.
 +static uint32_t busy_gap_ms(std::size_t chips) {
 +    const char* v = std::getenv("TTDEV_FABRIC_OPEN_GAP_MS");
 +    if (v != nullptr && *v != '\0') {
@@ -97,7 +97,7 @@ fails the build if it does not apply.
 +            return static_cast<uint32_t>(n);
 +        }
 +    }
-+    return chips > 8 ? 75 : 250;
++    return chips > 8 ? 25 : 100;
 +}
 +
  void Cluster::set_power_state(DevicePowerState device_state) {

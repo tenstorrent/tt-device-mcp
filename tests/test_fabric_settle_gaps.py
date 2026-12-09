@@ -325,7 +325,7 @@ def test_a_non_numeric_gap_reads_as_the_default(tmp_path):
     bus, _ = _pci_tree(tmp_path, [])
     r, rows, _ = _wrapper(tmp_path, bus, TTDEV_FABRIC_STAGE_GAP_SEC="soon")
     assert r.returncode == 0, r.stderr
-    assert 3.9 <= _gaps(rows)[0] <= 6.0 and "settling 4s before the dispatch stage" in r.stderr
+    assert 0.9 <= _gaps(rows)[0] <= 3.0 and "settling 1s before the dispatch stage" in r.stderr
 
 
 def test_the_gaps_never_run_past_the_dispatch_cap(tmp_path):

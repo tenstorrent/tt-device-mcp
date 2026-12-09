@@ -2233,12 +2233,12 @@ cooldown (spec 04 I65) holds longer.
   leaves the bus (the gate then routes the drop as it does for I32's settle); after any wait the off-bus guard reads
   again, so a pass is never run over a chip that left meanwhile. It shares I32's sliced sleep and hold-bound cut: under
   an open hold it never runs past the 10-min bound (04 I76). It adds at most the gap, less the idle time since the last close. (2) The wrapper
-  (`deploy/tt-device-fabric-check.sh`) idles `TTDEV_FABRIC_STAGE_GAP_SEC` (4 s) after the validator closes before the
-  dispatch stage (or the descriptor-less rerun) opens the chips, and `TTDEV_FABRIC_TRAY_GAP_SEC` (2 s) after each
-  tray's dispatch before the next tray's, so at most 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh. Each gap is counted
+  (`deploy/tt-device-fabric-check.sh`) idles `TTDEV_FABRIC_STAGE_GAP_SEC` (1 s) after the validator closes before the
+  dispatch stage (or the descriptor-less rerun) opens the chips, and `TTDEV_FABRIC_TRAY_GAP_SEC` (1 s) after each
+  tray's dispatch before the next tray's, so at most 1 + 3 x 1 = 4 s on a four-tray, 32-chip mesh. Each gap is counted
   from the close to the microsecond, never in whole seconds, so it is never cut short. The gap before
   the dispatch stage and the gaps between trays come out of the dispatch stage's shared cap (`TTDEV_DISPATCH_TIMEOUT`),
-  never past it, and the cap itself is counted to the microsecond (each probe gets a fractional `timeout`); the descriptor-less rerun's gap (a topology mismatch only, 4 s) comes before that cap starts and is
+  never past it, and the cap itself is counted to the microsecond (each probe gets a fractional `timeout`); the descriptor-less rerun's gap (a topology mismatch only, 1 s) comes before that cap starts and is
   added to that path. The wrapper prints a UTC-timestamped `fabric-check: step <time> <what>` line at the
   validator's start and end, each dispatch's start and end and each gap, and runs the tt-metal binaries line-buffered
   (`stdbuf -oL -eL`, where installed) into `validator.out` and `dispatch.out` under the check's output directory (a temp
@@ -2253,17 +2253,17 @@ cooldown (spec 04 I65) holds longer.
   step's load in quick succession, and chips have dropped off the bus in that window. The pinned validator build is patched (`deploy/fabric-validator-open-stagger.patch`,
   08 I30) so the loop moves one chip at a time, `TTDEV_FABRIC_OPEN_GAP_MS` apart, with the trays interleaved (the first
   chip of every tray, then the second of every tray, and so on, a tray being a PCI bus group: the high nibble of the
-  bus number). The default gap is 75 ms when more than 8 chips open together (the link test's open of the whole mesh)
-  and 250 ms when 8 or fewer do (one tray's dispatch probe), so two chips of one tray are 4 gaps (300 ms) apart in the
-  first and 250 ms apart in the second; 0 keeps the stock loop (no pause, no step lines). A value that is not a whole number up
+  bus number). The default gap is 25 ms when more than 8 chips open together (the link test's open of the whole mesh)
+  and 100 ms when 8 or fewer do (one tray's dispatch probe), so two chips of one tray are 4 gaps (100 ms) apart in the
+  first and 100 ms apart in the second; 0 keeps the stock loop (no pause, no step lines). A value that is not a whole number up
   to 60000 is ignored. Every chip still gets the same ARC message and the same wait for its clock, and the patch
   decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
   (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the validator
   stage's output (and a failing stage's, in `fabric.log`) shows when each chip went BUSY; a passing dispatch stage keeps
   only its last tray's lines, in the dispatch output file. The added time is the gap times
-  (chips - 1) per open: 2.3 s for the 32-chip open and 1.75 s for each tray's, 9.3 s in all on a four-tray Galaxy
-  (4.7 s if the dispatch runs on the whole mesh instead of tray by tray); the descriptor-less rerun on a topology
-  mismatch opens the whole mesh once more, so that path adds another 2.3 s (11.6 s in all). The patch sits in the
+  (chips - 1) per open: 0.775 s for the 32-chip open and 0.7 s for each tray's, 3.575 s in all on a four-tray Galaxy
+  (1.55 s if the dispatch runs on the whole mesh instead of tray by tray); the descriptor-less rerun on a topology
+  mismatch opens the whole mesh once more, so that path adds another 0.775 s (4.35 s in all). The patch sits in the
   pinned build, so any binary of it that opens the chips, the optional pre-job dispatch probe included, pays the same
   per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
