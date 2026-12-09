@@ -320,6 +320,7 @@ Behavior).
 | `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Validator output dir (src) |
 | `TTDEV_FABRIC_ITERS` | 1 | Traffic iterations (src) |
 | `TTDEV_FABRIC_RAMP_CHIPS`, `TTDEV_FABRIC_RAMP_GAP_MS` | 1, 100 | Pinned validator (deploy/fabric-validator-ramp.patch): chips whose traffic starts together, and ms between those groups, with the trays interleaved (one chip of each tray per round, PCIe order within a tray, so one tray's chips start a round of trays apart); gap 0 starts every chip at once. Read from the broker's environment, which the fabric check inherits |
+| `TTDEV_FABRIC_OPEN_GAP_MS` | 75 (more than 8 chips open), 250 (8 or fewer) | Pinned validator (deploy/fabric-validator-open-stagger.patch, 03 I121): ms between one chip's move to the BUSY power state and the next's when the devices open, with the trays interleaved; 0 keeps the stock loop; a value that is not a whole number up to 60000 is ignored. Read from the broker's environment, which the fabric check inherits |
 | `TTDEV_FABRIC_LAST_RUN_MAX_BYTES` | 4194304 | Fabric-check wrapper: size past which `last-run.log` keeps only the head and tail of a validator run's output (per run); not a byte count >= 1024 reads as the default |
 | `TTDEV_HUGEPAGES_1G_NR`, `TTDEV_PCI_DEVICES_DIR` | `/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages`, `/sys/bus/pci/devices` | Fabric-check wrapper: where its hugepage-pool check reads (tests point them at stand-ins) |
 | `TTDEV_VALIDATOR_ROOT` | `/opt/tt-device-broker/validator` | Pinned-validator install root (src + installer) |

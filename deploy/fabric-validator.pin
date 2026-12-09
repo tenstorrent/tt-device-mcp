@@ -22,9 +22,11 @@ TTDEV_VALIDATOR_SHA=09a878e5419b4c2c8d1465381f04ff6b91300dfc
 
 # Patches applied, in order, to the pinned checkout before the build; names relative to this file.
 # They are part of the build's identity: changing one rebuilds into a new prefix, as a new SHA does.
-# fabric-validator-ramp.patch spreads the start of the traffic pass over the chips, and
-# fabric-validator-dispatch-ramp.patch the programs of the dispatch probe (see their headers).
-TTDEV_VALIDATOR_PATCHES="fabric-validator-ramp.patch fabric-validator-dispatch-ramp.patch"
+# fabric-validator-ramp.patch spreads the start of the traffic pass over the chips,
+# fabric-validator-dispatch-ramp.patch the programs of the dispatch probe, and
+# fabric-validator-open-stagger.patch each chip's move to the BUSY power state when the devices open
+# (see their headers).
+TTDEV_VALIDATOR_PATCHES="fabric-validator-ramp.patch fabric-validator-dispatch-ramp.patch fabric-validator-open-stagger.patch"
 
 # tt-metal rejects anything below GCC-12, and the distro default on these hosts is
 # GCC-11 — an unconfigured cmake picks it and the build dies at configure time. Use

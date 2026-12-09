@@ -2247,6 +2247,27 @@ cooldown (spec 04 I65) holds longer.
   verdict: the full check with fabric still runs before every lift (I78), and the mesh reset, the ladder and the power
   cycle are untouched.
 
+- **I121 — The fabric check's device open brings the chips to BUSY one at a time.** Stock UMD clocks every chip of
+  the cluster up in one loop at the end of its device start (`Cluster::set_power_state(BUSY)`), with no pause between
+  one chip's clock-up and the next, so a group of chips (the 32 of a Galaxy, or the 8 of a tray) takes the BUSY
+  step's load in quick succession, and chips have dropped off the bus in that window. The pinned validator build is patched (`deploy/fabric-validator-open-stagger.patch`,
+  08 I30) so the loop moves one chip at a time, `TTDEV_FABRIC_OPEN_GAP_MS` apart, with the trays interleaved (the first
+  chip of every tray, then the second of every tray, and so on, a tray being a PCI bus group: the high nibble of the
+  bus number). The default gap is 75 ms when more than 8 chips open together (the link test's open of the whole mesh)
+  and 250 ms when 8 or fewer do (one tray's dispatch probe), so two chips of one tray are 4 gaps (300 ms) apart in the
+  first and 250 ms apart in the second; 0 keeps the stock loop (no pause, no step lines). A value that is not a whole number up
+  to 60000 is ignored. Every chip still gets the same ARC message and the same wait for its clock, and the patch
+  decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
+  (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the validator
+  stage's output (and a failing stage's, in `fabric.log`) shows when each chip went BUSY; a passing dispatch stage keeps
+  only its last tray's lines, in the dispatch output file. The added time is the gap times
+  (chips - 1) per open: 2.3 s for the 32-chip open and 1.75 s for each tray's, 9.3 s in all on a four-tray Galaxy
+  (4.7 s if the dispatch runs on the whole mesh instead of tray by tray); the descriptor-less rerun on a topology
+  mismatch opens the whole mesh once more, so that path adds another 2.3 s (11.6 s in all). The patch sits in the
+  pinned build, so any binary of it that opens the chips, the optional pre-job dispatch probe included, pays the same
+  per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
+  recovery switch, and nothing in the broker sets it.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -2988,6 +3009,7 @@ refuses.
 | I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_dispatch_ramp.py::test_the_dispatch_probe_stays_in_the_checks_process_group`, `tests/test_fabric_dispatch_ramp.py::test_a_paused_dispatch_resumes_and_passes`, `tests/test_fabric_dispatch_ramp.py::test_an_uncorrectable_record_during_the_dispatch_stops_it_and_fails_the_check`, `tests/test_fabric_dispatch_ramp.py::test_a_few_corrected_records_on_a_chip_do_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_routine_link_noise_on_a_root_port_does_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_corrected_records_on_a_chip_at_the_stop_count_stop_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_one_corrected_record_the_broker_counts_on_a_root_port_stops_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_the_root_port_behind_a_pcie_switch_is_the_one_watched_and_named`, `tests/test_fabric_dispatch_ramp.py::test_errors_on_a_tray_not_yet_dispatched_are_not_forgotten`, `tests/test_fabric_dispatch_ramp.py::test_counters_that_do_not_move_during_the_dispatch_pass`, `tests/test_fabric_dispatch_ramp.py::test_the_watch_polls_once_per_ramp_gap`, `tests/test_fabric_dispatch_ramp.py::test_an_abort_kills_the_dispatch_probe_and_the_check` |
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I120 | `tests/test_fabric_settle_gaps.py` (all) |
+| I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
