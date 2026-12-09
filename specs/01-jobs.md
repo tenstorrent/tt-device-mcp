@@ -494,6 +494,28 @@ the queue and a running job outlive the broker process.
   release). With the setting unset the request runs as before. Reason: an explicit pass is the one
   fabric traffic such a site still wants, and it must not land beside a job or stream.
 
+- **I73 — A yield-at-once job gives the device back within seconds when a job that does not yield
+  queues.** A job submitted with `yield_at_once` (CLI `--yield-at-once`; `Job.yield_at_once`;
+  header `YIELD AT ONCE: yes`) is a preemptable job (I20) for work that may run on a device only
+  while nothing else wants it. Its `timeout_sec` is not a limit: contention starts when a job that
+  is not itself yield-at-once is queued, a pending broker update or an open hold's blocked
+  10-min bound (I20) included, and the grace is 0 s instead of `PREEMPT_GRACE_SEC`. The runner
+  sees it within one `PREEMPT_POLL_SEC` and runs the I20 kill: SIGTERM once, then SIGKILL after
+  `PREEMPT_KILL_GRACE_SEC` at the latest, so the device is free about 10 s after the waiter
+  arrives. Another yield-at-once job in the queue is no waiter for it: such jobs run in turn and
+  never end each other. When every waiter leaves before the kill begins, nothing happens. Only
+  a yield-at-once job is shortened: an ordinary job or a plain preemptable one keeps its limit
+  and its minute, so a long-lived serving job is never stopped sooner than before, and no job
+  that is not preemptable is ever stopped for a waiter. What follows a kill is I20's, unchanged:
+  a job that ends itself with 0, or whose clean end on SIGTERM the exit witness proves to be 0,
+  gets no post-job check or reset; any other end keeps its check path (I69, spec 03). Status
+  reads `PREEMPTABLE <x>min`, then `PREEMPTING 0s` once the kill has begun. A job re-adopted
+  after a broker restart is shortened the same way. An ordinary job queues ahead of the
+  queued yield-at-once jobs (never ahead of a verification job), so the job that ended one is
+  not made to wait behind the others. Reason: other projects may use a serving
+  box between its own jobs, but the box must go back to its own work at once, not after the
+  limit and a minute.
+
 ## Interfaces
 
 Other subsystems and tenants may rely on:
@@ -794,6 +816,7 @@ flowchart LR
 | I70 (a recovery-killed job is `KILLED` with recovery's cause, its log line written, before the sweep; a re-adopted one too, not "the broker restarted"; the recent list reads both kill lines as `broker-kill` and a footerless terminal job by its in-memory status; the per-test reset drops the causes; every clean-gate branch drops the marker; a recovery-killed exit 0 is no clean job) | `tests/test_job_kill_reset.py::test_a_recovery_kill_is_killed_with_its_cause_before_the_sweep`, `tests/test_job_kill_reset.py::test_a_recycled_id_after_a_fault_branch_recovery_kill_owes_its_reset`, `tests/test_job_kill_reset.py::test_a_recovery_killed_job_that_exited_0_is_no_clean_job`, `tests/test_reset.py::test_a_readopted_job_recovery_killed_ends_killed_with_its_cause`, `tests/test_recent_jobs.py::test_job_killed_by_a_device_reset_gets_broker_kill_status_and_cause`, `tests/test_recent_jobs.py::test_a_terminal_job_before_its_footer_shows_its_status_and_cause`, `tests/test_recent_jobs.py::test_job_killed_by_recovery_gets_broker_kill_status_and_cause`, `tests/test_test_isolation.py::test_the_per_test_reset_clears_every_hold_bound_and_escalation_global` |
 | I71 (status, logs and wait answer from the log after a restart or the retention purge; running-at-restart reads lost; a truncated or binary log reads; newest log per recycled id; SIGNAL in the footer; retention by count and size spares tracked and fresh logs) | `tests/test_job_log_store.py::test_status_and_logs_of_a_job_from_before_the_restart`, `tests/test_job_log_store.py::test_job_wait_returns_the_final_record_of_a_pre_restart_job`, `tests/test_job_log_store.py::test_a_job_purged_after_retention_still_answers`, `tests/test_job_log_store.py::test_a_job_running_when_the_broker_stopped_reads_lost`, `tests/test_job_log_store.py::test_the_journals_cause_beats_the_generic_lost`, `tests/test_job_log_store.py::test_a_queued_job_never_started_reads_abandoned_not_lost`, `tests/test_job_log_store.py::test_a_truncated_or_unflushed_log_still_reads`, `tests/test_job_log_store.py::test_an_in_memory_job_with_binary_output_reads_too`, `tests/test_job_log_store.py::test_a_recycled_id_answers_with_its_newest_log`, `tests/test_job_log_store.py::test_an_older_log_with_a_recycled_id_never_reads_live`, `tests/test_job_log_store.py::test_an_unknown_id_is_still_not_found`, `tests/test_job_log_store.py::test_the_footer_names_the_signal_and_is_parsed_back`, `tests/test_job_log_store.py::test_retention_keeps_the_newest_n`, `tests/test_job_log_store.py::test_retention_bounds_bytes_and_keeps_only_the_newest`, `tests/test_job_log_store.py::test_retention_never_prunes_a_tracked_or_fresh_log` |
 | I72 | `tests/test_auto_fabric_setting.py::test_idle_box_runs_the_explicit_fabric_pass`, `tests/test_auto_fabric_setting.py::test_a_queued_job_refuses_the_explicit_fabric_pass`, `tests/test_auto_fabric_setting.py::test_the_busy_check_ignores_every_job_with_the_setting_on_and_non_fabric_jobs`, `tests/test_auto_fabric_setting.py::test_a_refused_fabric_request_fails_the_job_and_changes_nothing_else` |
+| I73 | `tests/test_preemptable.py::test_a_yield_at_once_job_is_ended_when_a_job_queues_inside_its_limit_and_with_no_minute`, `tests/test_preemptable.py::test_a_yield_at_once_job_is_not_ended_by_another_yield_at_once_job`, `tests/test_preemptable.py::test_only_a_yield_at_once_job_is_shortened`, `tests/test_preemptable.py::test_the_label_of_a_yield_at_once_job_counts_down_from_no_minute`, `tests/test_preemptable.py::test_yield_at_once_implies_preemptable_in_the_queue`, `tests/test_preemptable.py::test_the_cli_flag_reads_yield_at_once`, `tests/test_preemptable.py::test_an_ordinary_job_queues_ahead_of_yield_at_once_jobs` |
 | I68 | `tests/test_job_preflight.py::test_a_root_owned_existing_dir_is_refused_with_its_owner_and_mode`, `tests/test_job_preflight.py::test_a_writable_dir_passes`, `tests/test_job_preflight.py::test_a_missing_dir_with_a_writable_parent_passes_and_is_not_created`, `tests/test_job_preflight.py::test_a_missing_dir_with_an_unwritable_parent_is_refused_naming_the_parent`, `tests/test_job_preflight.py::test_tt_metal_logs_path_overrides_the_workspace`, `tests/test_job_preflight.py::test_a_missing_workspace_is_left_to_the_job_not_called_an_output_dir_problem`, `tests/test_job_preflight.py::test_the_override_is_what_gets_checked`, `tests/test_job_preflight.py::test_the_runner_fails_the_job_at_the_door_and_spawns_nothing`, `tests/test_job_preflight.py::test_the_runner_checks_as_the_privsep_submitter_with_only_its_env`, `tests/test_job_preflight.py::test_a_preflight_that_errors_or_hangs_lets_the_job_through` |
 | B-Submission (burst cap) | `tests/test_device_safety.py::test_an_armed_burst_cap_refuses_one_owners_flood_but_not_another`, `tests/test_device_safety.py::test_the_default_off_burst_cap_admits_every_submit`, `tests/test_device_safety.py::test_job_burst_decision_prunes_the_window_and_gates_on_the_cap[2-60.0-recent2-110.0-False-50.0-expect_kept2]` |
 | B-Submission (owner derived from the peer uid and the surface) | `tests/test_device_safety.py::test_the_owner_comes_from_the_peer_uid_and_the_surface` |

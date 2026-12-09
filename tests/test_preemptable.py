@@ -2214,8 +2214,8 @@ def test_a_pending_update_never_makes_a_silent_job_reapable_before_its_limit(cle
     """The hung reaper spares a preemptable job while no JOB waits: a pending update preempts only
     past the limit, through the minute, never by a reap."""
     _update_hold()
-    assert srv._first_waiter_arrival() is not None
-    assert srv._first_waiter_arrival(update=False) is None
+    assert srv._waiter_arrivals()
+    assert not srv._waiter_arrivals(update=False)
 
 
 @pytest.mark.asyncio
@@ -2432,7 +2432,7 @@ def test_a_job_blocked_hold_bound_past_the_limit_starts_the_minute(clear_job_sta
     assert srv.preempt_label(job).startswith("PREEMPTING ")
     assert srv.preempt_cause(job) == "hold_bound"
     # Never a queued job: no silent job becomes reapable before its limit, and /health 'queued' counts nothing.
-    assert srv._first_waiter_arrival(update=False) is None
+    assert not srv._waiter_arrivals(update=False)
 
 
 @pytest.mark.parametrize("case", ["tenant", "no_blocker", "no_hold", "stale_episode"])
@@ -2687,3 +2687,190 @@ async def test_the_runner_marks_only_an_exit_0_job_for_the_light_fabric_check(
     await srv.get_job_queue().put("990")
     await _run_until_finished(job, limit_sec=10)
     assert seen == [exit0], seen
+
+
+# --- Spec 01 I73: a yield-at-once job gives the device back within seconds ---------------------------------------
+
+
+def _yield_job(job_id, command="sleep 60", **kw):
+    return srv.Job(
+        id=job_id,
+        owner="tenant",
+        workspace="/tmp",
+        command=command,
+        queued_at="t",
+        timeout_sec=kw.pop("timeout_sec", 1000),
+        preemptable=True,
+        yield_at_once=True,
+        **kw,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_yield_at_once_job_is_ended_when_a_job_queues_inside_its_limit_and_with_no_minute(
+    monkeypatch, clear_job_state
+):
+    """I73: far inside its 1000 s `-t`, with a 60 s grace configured, a queued ordinary job gets SIGTERM from the
+    runner within a few polls. The job exits on it and the device is free; the kill keeps I20's path (flagged, full
+    gate: a hard kill is a wedge risk)."""
+    _free_device_lock(monkeypatch)
+    _no_workspace_activation(monkeypatch)
+    gate = _recording_post_job_gate(monkeypatch)
+    dirty = _recording_dirty(monkeypatch)
+    _fast_preempt(monkeypatch, grace=60, kill_grace=1)
+    job = _yield_job("990")
+    srv.jobs["990"] = job
+    sent = _recording_signals(monkeypatch, job)
+    await srv.get_job_queue().put("990")
+    runner = asyncio.create_task(srv.job_runner())
+    try:
+        await _until_running(job)
+        await asyncio.sleep(0.3)
+        assert sent == [], f"signalled with nobody waiting: {sent}"
+        t0 = time.monotonic()
+        _waiting_job()
+        await _until_finished(job, limit_sec=10)
+        took = time.monotonic() - t0
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    assert job.status is srv.JobStatus.PREEMPTED, job.status.value
+    assert sent and sent[0][1] is signal.SIGTERM, sent
+    assert sent[0][0] - t0 < 3, f"SIGTERM came {sent[0][0] - t0:.1f} s after the waiter (grace 60 s)"
+    assert took < 8, took
+    assert "a job queued for the device" in job.error
+    assert dirty and gate == [{"job_failed": True}], (dirty, gate)
+
+
+@pytest.mark.asyncio
+async def test_a_yield_at_once_job_is_not_ended_by_another_yield_at_once_job(monkeypatch, clear_job_state):
+    """I73: a queued yield-at-once job is no waiter for a running one; they run in turn."""
+    _free_device_lock(monkeypatch)
+    _no_workspace_activation(monkeypatch)
+    _recording_post_job_gate(monkeypatch)
+    _recording_dirty(monkeypatch)
+    _fast_preempt(monkeypatch, grace=60, kill_grace=1)
+    job = _yield_job("991")
+    srv.jobs["991"] = job
+    sent = _recording_signals(monkeypatch, job)
+    await srv.get_job_queue().put("991")
+    runner = asyncio.create_task(srv.job_runner())
+    try:
+        await _until_running(job)
+        other = _yield_job("992")
+        other.queued_monotonic = time.monotonic()
+        srv.jobs["992"] = other
+        await asyncio.sleep(0.6)
+        assert sent == [], f"a yield-at-once job ended another: {sent}"
+        assert job.contention_since_monotonic is None
+        assert srv.preempt_label(job) == "PREEMPTABLE 16.7min"
+        srv.jobs["992"].status = srv.JobStatus.KILLED
+        w = _waiting_job("993")
+        await _until(lambda: sent, "an ordinary waiter did not end it")
+        w.status = srv.JobStatus.KILLED
+        await _until_finished(job, limit_sec=10)
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    assert sent[0][1] is signal.SIGTERM
+
+
+def test_only_a_yield_at_once_job_is_shortened(clear_job_state):
+    """I73: a plain preemptable job keeps its minute, a yield-at-once job has none; both read the same waiter, and an
+    ordinary job is never preemptable."""
+    plain = srv.Job(id="1", owner="o", workspace="/", command="c", queued_at="", preemptable=True)
+    yielder = _yield_job("2")
+    assert srv._preempt_grace_sec(plain) == srv.PREEMPT_GRACE_SEC
+    assert srv._preempt_grace_sec(yielder) == 0
+    w = _waiting_job("994")
+    w.queued_monotonic = 110.0
+    assert srv._preempt_kill_at(plain, 100.0, now=120.0) == 110.0 + srv.PREEMPT_GRACE_SEC
+    assert srv._preempt_kill_at(yielder, 100.0, now=120.0) == 110.0
+    # A waiter that yields itself is nothing to the yielder, but is contention for a plain preemptable job.
+    srv.jobs["994"].yield_at_once = True
+    assert srv._preempt_kill_at(yielder, 100.0, now=121.0) is None
+    assert srv._preempt_kill_at(plain, 100.0, now=121.0) is not None
+
+
+def test_the_label_of_a_yield_at_once_job_counts_down_from_no_minute(clear_job_state):
+    job = _yield_job("995", timeout_sec=300)
+    job.status = srv.JobStatus.RUNNING
+    assert srv.preempt_label(job) == "PREEMPTABLE 5min"
+    w = _waiting_job("996")
+    job.contention_since_monotonic = w.queued_monotonic
+    job.contention_waiters = frozenset({"996"})
+    assert srv.preempt_label(job) == "PREEMPTING 0s"
+
+
+def test_yield_at_once_implies_preemptable_in_the_queue(monkeypatch, clear_job_state, tmp_path):
+    """I73: a submission with yield_at_once alone yields a preemptable job, with the header written and read back."""
+    srv.device_op_lock = None
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    monkeypatch.setattr(srv, "get_activation_script", lambda *a, **k: ("", {}))
+    monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", "/proc/nonexistent/nope")
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_path))
+    monkeypatch.setattr(srv, "job_runner_task", None)
+    monkeypatch.setattr(srv, "job_runner", lambda: asyncio.Event().wait())
+    app = srv.build_asgi_app(srv.create_mcp_server())
+
+    from starlette.testclient import TestClient
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/tt_device_job_run_bg",
+            json={"workspace": "/tmp", "command": "sleep 100", "timeout_sec": 300, "yield_at_once": True},
+        ).json()
+        assert "job_id" in res, res
+        status = client.post("/api/tt_device_job_status", json={"job_id": res["job_id"]}).json()
+        plain = client.post(
+            "/api/tt_device_job_run_bg", json={"workspace": "/tmp", "command": "true", "timeout_sec": 300}
+        ).json()
+    job = srv.jobs[res["job_id"]]
+    assert job.yield_at_once is True and job.preemptable is True
+    assert status["yield_at_once"] is True and status["preemptable"] is True
+    assert "YIELD AT ONCE: yes" in open(job.log_file).read()
+    back = srv._job_from_log(res["job_id"])
+    assert back.yield_at_once is True and back.preemptable is True
+    assert srv.jobs[plain["job_id"]].yield_at_once is False
+    assert srv._job_from_log(plain["job_id"]).yield_at_once is False
+    assert "YIELD AT ONCE" not in open(srv.jobs[plain["job_id"]].log_file).read()
+
+
+@pytest.mark.parametrize("sub", ["run-bg", "run"])
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_cli_flag_reads_yield_at_once(monkeypatch, sub, flag):
+    import sys
+
+    import tt_device_mcp.cli as cli
+
+    sent = {}
+
+    def fake_call(port, tool, payload):
+        sent.update(payload)
+        return {"error": "stop here"}
+
+    monkeypatch.setattr(cli, "is_daemon_running", lambda *a, **k: True)
+    monkeypatch.setattr(cli, "mcp_tool_call", fake_call)
+    argv = ["tt-device-mcp", sub] + (["--yield-at-once"] if flag else []) + ["-t", "120", "true"]
+    monkeypatch.setattr(sys, "argv", argv)
+    try:
+        cli.main()
+    except SystemExit:
+        pass
+    assert sent.get("yield_at_once") is flag, sent
+    assert sent.get("timeout_sec") == 120
+
+
+def test_an_ordinary_job_queues_ahead_of_yield_at_once_jobs(clear_job_state):
+    """I73: so the job that ends a running yield-at-once job is not made to wait behind more of them. Order among
+    ordinary jobs, and the head of the queue, are unchanged."""
+    q = srv.JobQueue()
+    for jid, y in (("1", False), ("2", True), ("3", True)):
+        srv.jobs[jid] = _yield_job(jid) if y else srv.Job(id=jid, owner="o", workspace="/", command="c", queued_at="")
+    srv.jobs["4"] = srv.Job(id="4", owner="o", workspace="/", command="c", queued_at="")
+    srv.jobs["5"] = srv.Job(id="5", owner="o", workspace="/", command="c", queued_at="")
+    for jid in "123":
+        q.put_nowait(jid)
+    q.put_nowait("4")
+    q.put_nowait("5")
+    assert list(q._queue) == ["1", "4", "5", "2", "3"]
