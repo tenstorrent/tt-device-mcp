@@ -198,18 +198,18 @@ _GALAXY = [(t * 8 + i, 0, 0x10 * (t + 1) + i) for i in range(8) for t in range(4
 _TRAY = [(i, 0, 0x40 + i) for i in range(8)][::-1]
 
 
-def test_galaxy_open_interleaves_the_trays_at_75_ms(stub_binary):
+def test_galaxy_open_interleaves_the_trays_at_25_ms(stub_binary):
     events, _ = _run(stub_binary, _GALAXY)
     assert _busy_order(events) == [t * 8 + i for i in range(8) for t in range(4)]
-    assert _sleeps(events) == [75] * 31
+    assert _sleeps(events) == [25] * 31
     # A pause before every chip but the first, none after the last.
-    assert events[0].startswith("busy ") and events[1] == "sleep 75" and events[-1].startswith("busy ")
+    assert events[0].startswith("busy ") and events[1] == "sleep 25" and events[-1].startswith("busy ")
 
 
-def test_tray_open_goes_one_chip_at_a_time_at_250_ms(stub_binary):
+def test_tray_open_goes_one_chip_at_a_time_at_100_ms(stub_binary):
     events, _ = _run(stub_binary, _TRAY)
     assert _busy_order(events) == list(range(8)), "one tray: chip id order"
-    assert _sleeps(events) == [250] * 7
+    assert _sleeps(events) == [100] * 7
 
 
 def test_a_full_check_adds_under_10_seconds_by_default(stub_binary):
@@ -217,7 +217,7 @@ def test_a_full_check_adds_under_10_seconds_by_default(stub_binary):
     trays = [[c for c in _GALAXY if c[2] & 0xF0 == 0x10 * (t + 1)] for t in range(4)]
     assert all(len(t) == 8 for t in trays)
     probes = sum(sum(_sleeps(_run(stub_binary, t)[0])) for t in trays)
-    assert (mesh, probes) == (2325, 7000)
+    assert (mesh, probes) == (775, 2800)
     assert mesh + probes <= 10_000, "the budget of the stagger: ~10 s on a four-tray Galaxy"
 
 
@@ -237,8 +237,8 @@ def test_the_gap_can_be_set_and_zero_is_the_stock_loop(stub_binary, gap, expecte
 
 @pytest.mark.parametrize("gap", ["", "abc", "-5", "70000", "60001", "5ms", "1.5"])
 def test_an_unusable_gap_falls_back_to_the_default(stub_binary, gap):
-    assert _sleeps(_run(stub_binary, _GALAXY, gap=gap)[0]) == [75] * 31
-    assert _sleeps(_run(stub_binary, _TRAY, gap=gap)[0]) == [250] * 7
+    assert _sleeps(_run(stub_binary, _GALAXY, gap=gap)[0]) == [25] * 31
+    assert _sleeps(_run(stub_binary, _TRAY, gap=gap)[0]) == [100] * 7
 
 
 def test_every_chip_is_clocked_up_once_and_logged_with_its_time_and_tray(stub_binary):
@@ -253,7 +253,7 @@ def test_every_chip_is_clocked_up_once_and_logged_with_its_time_and_tray(stub_bi
     assert order == [0, 9, 10, 1, 2, 3, 4, 5]
     pat = re.compile(
         r"^fabric-check: step \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z chip (\d+) BUSY "
-        r"\(tray ([0-9a-f]+), (\d+) of 8, gap 250 ms\)$"
+        r"\(tray ([0-9a-f]+), (\d+) of 8, gap 100 ms\)$"
     )
     parsed = [pat.match(s) for s in steps]
     assert all(parsed), steps

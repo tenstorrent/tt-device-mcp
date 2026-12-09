@@ -49,11 +49,11 @@
 #                             what makes the check work on every machine config.
 #   TTDEV_FABRIC_ITERS        traffic iterations (default 1)
 #   TTDEV_FABRIC_STAGE_GAP_SEC  idle seconds after the validator closes the chips before the dispatch stage (or its
-#                             descriptor-less rerun) reopens them (default 4). Counted from that close.
+#                             descriptor-less rerun) reopens them (default 1). Counted from that close.
 #   TTDEV_FABRIC_TRAY_GAP_SEC idle seconds after one tray's dispatch closes its chips before the next tray's opens
-#                             (default 2). The gaps before and between the dispatches come out of the dispatch cap
-#                             (TTDEV_DISPATCH_TIMEOUT), never past it: 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh.
-#                             The descriptor-less rerun's gap (a topology mismatch only) is a further 4 s before it.
+#                             (default 1). The gaps before and between the dispatches come out of the dispatch cap
+#                             (TTDEV_DISPATCH_TIMEOUT), never past it: 1 + 3 x 1 = 4 s on a four-tray, 32-chip mesh.
+#                             The descriptor-less rerun's gap (a topology mismatch only) is a further 1 s before it.
 #
 # Each stage prints `fabric-check: step <UTC time> <what>` (validator, each tray's dispatch, each gap), and the
 # tt-metal binaries run line-buffered (stdbuf, where installed) into $OUT/validator.out and $OUT/dispatch.out, so a
@@ -184,10 +184,10 @@ cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
 # second and would read a second already idle right after a close. dispatch_end is the dispatch stage's shared cap, in
 # microseconds on the same clock (unset until it starts, so the rerun's gap, which comes before it, is not cut by it);
 # last_close is when the chips were last closed by a tt-metal run here.
-STAGE_GAP="${TTDEV_FABRIC_STAGE_GAP_SEC:-4}"
-[[ "$STAGE_GAP" =~ ^[0-9]+$ ]] || STAGE_GAP=4
-TRAY_GAP="${TTDEV_FABRIC_TRAY_GAP_SEC:-2}"
-[[ "$TRAY_GAP" =~ ^[0-9]+$ ]] || TRAY_GAP=2
+STAGE_GAP="${TTDEV_FABRIC_STAGE_GAP_SEC:-1}"
+[[ "$STAGE_GAP" =~ ^[0-9]+$ ]] || STAGE_GAP=1
+TRAY_GAP="${TTDEV_FABRIC_TRAY_GAP_SEC:-1}"
+[[ "$TRAY_GAP" =~ ^[0-9]+$ ]] || TRAY_GAP=1
 dispatch_end=""
 # Sets now to the wall clock in microseconds.
 now_us() { now=${EPOCHREALTIME/[.,]/}; }
