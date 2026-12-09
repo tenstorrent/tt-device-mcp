@@ -64,7 +64,7 @@ def _lap(
     (tmp_path / "logs").mkdir(exist_ok=True)  # made here, not by a mkdir fork in each test's first lap
     stub = "" if now is None else f'date() {{ echo {now}; }}\nau_now() {{ printf -v "$1" %s {now}; }}\n'
     prelude = f"""set -u
-ROOT={root}; STATE={root}/installed.sha; VENV={tmp_path}/venv; BR=main; src_desc=test
+ROOT={root}; STATE={root}/installed.sha; READY={root}/update-ready; VENV={tmp_path}/venv; BR=main; src_desc=test
 TT_DEVICE_MCP_HEALTH_DIR={root}; RECOVERY_PENDING={root}/recovery.defer
 remote_sha={sha}
 {_clock(text)}{stub}chmod() {{ :; }}

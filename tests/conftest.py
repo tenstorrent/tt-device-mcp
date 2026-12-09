@@ -735,6 +735,9 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     # broker holds during its resets. A test that took it there would stall that broker's device op.
     monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_FLOCK", str(tmp_dirs.mktemp("flock") / "device-op.flock"))
     monkeypatch.setenv("TT_DEVICE_MCP_DISPATCH_HOLD", str(tmp_dirs.mktemp("hold") / "dispatch-hold"))
+    # A natural job end with an update pending starts the host's real update lap (spec 01 I74): off for every
+    # test; test_update_job_end_hold turns it on against a fake lap and its own broker root.
+    monkeypatch.setenv("TTDEV_UPDATE_JOB_END_HOLD_SEC", "0")
     monkeypatch.setenv("TT_DEVICE_MCP_JOB_SPOOL_DIR", str(tmp_dirs.mktemp("spool") / "spool"))
     # A job's exit file defaults to the host broker's shared /run/tt-device-broker/jobexit, named by job id alone: tests
     # on other xdist workers that run a job of the same id would write and read one file, and the host's own broker reads

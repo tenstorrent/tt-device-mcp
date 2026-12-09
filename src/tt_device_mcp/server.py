@@ -2274,9 +2274,14 @@ def dispatch_hold() -> Path:
 
 
 def _dispatch_hold_holder() -> str:
-    """Who holds dispatch, or '' when nobody does. A dead, malformed or overdue hold is removed."""
+    """Who holds dispatch, or '' when nobody does: the auto-updater's file hold, or the broker's own
+    job-end update hold. A dead, malformed or overdue file hold is removed."""
     live = _dispatch_hold_live()
-    return "" if live is None else f"pid {live[0]}, held {int(time.time() - live[1])}s"
+    if live is not None:
+        return f"pid {live[0]}, held {int(time.time() - live[1])}s"
+    if _job_end_hold_since is not None:
+        return f"the broker's own update lap, held {int(time.monotonic() - _job_end_hold_since)}s"
+    return ""
 
 
 def _dispatch_hold_live() -> Optional[tuple]:
@@ -2345,6 +2350,152 @@ async def _wait_out_dispatch_hold(job: "Job", job_log_file: Optional[Path]) -> b
         except Exception:  # noqa: BLE001
             return True
     return True
+
+
+# Spec 01 I74: a worker that resubmits seconds after each job end leaves a timer-driven update lap
+# no idle moment, so at a natural job end with an update pending the broker starts the lap itself and
+# holds the next dispatch while it runs, for at most this long.
+UPDATE_JOB_END_HOLD_ENV = "TTDEV_UPDATE_JOB_END_HOLD_SEC"
+UPDATE_JOB_END_HOLD_DEFAULT_SEC = 90.0
+UPDATE_JOB_END_HOLD_NAME = "update-job-end-hold"
+# The lap the reconcile timer runs (reconcile.sh, then autoupdate.sh). `start` on the oneshot blocks
+# until the lap ends. A seam: tests replace `_run_update_lap`.
+UPDATE_LAP_ARGV = ("systemctl", "start", "tt-device-reconcile.service")
+_job_end_hold_since: Optional[float] = None  # monotonic start of the hold in force, else None
+_job_end_hold_task: Optional["asyncio.Future"] = None
+
+
+def _update_job_end_hold_sec() -> float:
+    """The hold's bound in seconds; 0 = off. Unset, garbage, non-finite or negative reads as the default."""
+    raw = os.environ.get(UPDATE_JOB_END_HOLD_ENV, "").strip()
+    if not raw:
+        return UPDATE_JOB_END_HOLD_DEFAULT_SEC
+    try:
+        sec = float(raw)
+    except ValueError:
+        return UPDATE_JOB_END_HOLD_DEFAULT_SEC
+    if not math.isfinite(sec) or sec < 0:
+        return UPDATE_JOB_END_HOLD_DEFAULT_SEC
+    return min(sec, DISPATCH_HOLD_MAX_SEC)
+
+
+def _read_broker_root_file(name: str) -> str:
+    try:
+        return Path(_broker_root(), name).read_text()
+    except OSError:
+        return ""
+
+
+def _installed_sha() -> str:
+    return _read_broker_root_file("installed.sha").strip()
+
+
+def _update_pending_sha() -> str:
+    """The sha the updater found past every gate and deferred only for a busy box (update-ready, spec 08
+    I33), or '' when none is or it is the installed one. A sha still in its quiet period or rate limit is
+    not ready: a lap would only defer it again."""
+    sha = _read_broker_root_file("update-ready").strip()
+    return "" if sha == _installed_sha() else sha
+
+
+def update_job_end_hold_mark() -> Path:
+    """The mark the updater reads (spec 08 I33); beside the dispatch hold."""
+    return dispatch_hold().with_name(UPDATE_JOB_END_HOLD_NAME)
+
+
+def _write_job_end_mark() -> None:
+    mark = update_job_end_hold_mark()
+    tmp = mark.with_name(f"{mark.name}.{os.getpid()}")
+    try:
+        tmp.write_text(f"{os.getpid()} {int(time.time())}\n")
+        os.replace(tmp, mark)
+    except OSError as e:
+        if logger:
+            logger.warning(f"UPDATE_JOB_END_HOLD cannot write {mark}: {e}")
+
+
+def _remove_job_end_mark() -> None:
+    with suppress(OSError):
+        update_job_end_hold_mark().unlink()
+
+
+async def _run_update_lap() -> int:
+    """Run the update lap to its end; its exit status."""
+    proc = await asyncio.create_subprocess_exec(
+        *UPDATE_LAP_ARGV,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        return await proc.wait()
+    except asyncio.CancelledError:
+        # Only this client stops: a lap already running under systemd carries on, and its own idle gate decides.
+        with suppress(ProcessLookupError):
+            proc.kill()
+        raise
+
+
+async def _job_end_update_hold(pending: str, bound: float) -> None:
+    """Run the update lap inside the hold and end the hold with its reason. Never raises."""
+    global _job_end_hold_since
+    reason, extra = "bound", {}
+    started = _job_end_hold_since or time.monotonic()
+    try:
+        try:
+            rc = await aio.wait_for(_run_update_lap(), bound)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            reason = "cancelled"
+            raise
+        except Exception as e:  # noqa: BLE001 - a lap that cannot start ends the hold, nothing more
+            reason, extra = "lap_failed", {"error": str(e)}
+        else:
+            if _installed_sha() == pending:
+                reason = "installed"
+            elif rc == 0:
+                reason = "lap_deferred"
+            else:
+                reason, extra = "lap_failed", {"rc": rc}
+    finally:
+        # The mark goes first: the updater reads it again under its own hold, and must never see a
+        # live mark once dispatch is free to take a job.
+        _remove_job_end_mark()
+        _job_end_hold_since = None
+        held = round(time.monotonic() - started, 1)
+        if logger:
+            logger.info(f"UPDATE_JOB_END_HOLD end: {reason} after {held}s (pending {pending[:12]}) {extra or ''}")
+        health_event("update_job_end_hold_end", reason=reason, held_sec=held, pending=pending, **extra)
+
+
+def _start_job_end_update_hold(job_id: str, natural_end: bool) -> None:
+    """At a job end: with an update pending and the job over on its own, hold dispatch and start the
+    lap (spec 01 I74). Call it once the post-job gate is done. Never raises."""
+    global _job_end_hold_since, _job_end_hold_task
+    try:
+        bound = _update_job_end_hold_sec()
+        if not natural_end or bound <= 0:
+            return
+        if _job_end_hold_task is not None and not _job_end_hold_task.done():
+            return
+        pending = _update_pending_sha()
+        if not pending:
+            return
+        _job_end_hold_since = time.monotonic()
+        _write_job_end_mark()
+        if logger:
+            logger.info(
+                f"UPDATE_JOB_END_HOLD start: job {job_id} ended and {pending[:12]} is pending; "
+                f"dispatch held up to {bound:g}s while the update lap runs"
+            )
+        health_event("update_job_end_hold_start", job_id=job_id, pending=pending, bound_sec=bound)
+        _job_end_hold_task = asyncio.ensure_future(_job_end_update_hold(pending, bound))
+    except Exception as e:  # noqa: BLE001 - the hold is a convenience, never a reason to stop the runner
+        _job_end_hold_since = None
+        _remove_job_end_mark()
+        if logger:
+            logger.warning(f"UPDATE_JOB_END_HOLD not started: {e}")
 
 
 def _flock_holder_pids(fd: int) -> list[int]:
@@ -2907,6 +3058,9 @@ def _reset_for_testing():
     global _hold_bound_episode, _hold_bound_ladder_age, _hold_bound_ladder_recovered, _hold_bound_cycle_age
     global _hold_bound_check_failed_age, _hold_bound_unarmed_paged, _hold_bound_rung_pending
     global _hold_bound_denied_why, _hold_bound_tenant_paged, _hold_bound_tenant_blocker
+    global _job_end_hold_since, _job_end_hold_task
+    _job_end_hold_since = None
+    _job_end_hold_task = None
     _pre_reset_blocker = None
     job_queue = None
     lock = None
@@ -15437,6 +15591,13 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                             ),
                         }
                     )
+                # Spec 01 I74: over on its own, not stopped by the broker or its recovery.
+                natural_end = (
+                    job.status in (JobStatus.COMPLETED, JobStatus.FAILED)
+                    and not killed_by_reset
+                    and job_id not in request_killed_job_ids
+                    and job_id not in preempt_forced_job_ids
+                )
                 request_killed_job_ids.discard(job_id)
                 preempt_forced_job_ids.discard(job_id)
                 # Last, so its detail is the one the hold shows: the next job waits until this process is gone and the
@@ -15546,6 +15707,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 # post-job fabric pass, the last traffic the silicon saw. The next job's
                 # cooldown measures from here.
                 last_job_end_monotonic = time.monotonic()
+                _start_job_end_update_hold(job_id, natural_end)
 
                 # Clean up old finished jobs from memory
                 await cleanup_finished_jobs()
@@ -16759,6 +16921,8 @@ async def run_startup_tasks() -> None:
     # Jobs still WAITING when the last broker died: re-adoption above covers what was
     # running, this covers what was not. Awaited, not fired off — the runner must not race
     # an empty queue and idle the device while restored work sits unqueued.
+    # A job-end update hold mark a dead broker left (the restart the update lap itself made) is no hold.
+    _remove_job_end_mark()
     try:
         await _restore_queued_jobs()
     except Exception as e:  # never let a restore bug block startup

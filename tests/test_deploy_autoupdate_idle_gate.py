@@ -80,8 +80,10 @@ def _gate(
     broker_state="active",
     idle_timeout=None,
     applied=False,
+    mark=None,
 ):
-    """`install`: also run the last look before the restart (spec 08 I24), with this shell text standing in for the
+    """`mark`: (pid, age_sec) writes the broker's job-end hold mark (spec 08 I33) beside the dispatch hold.
+    `install`: also run the last look before the restart (spec 08 I24), with this shell text standing in for the
     install between the gate and it; the restart then follows the STATE write. `applied` (with `install`): run on
     through the restart to the `applied` decision the lap logs."""
     text = _SCRIPT.read_text()
@@ -99,6 +101,8 @@ def _gate(
         gate = gate.replace("IDLE_CMD_TIMEOUT=15\n", f"IDLE_CMD_TIMEOUT={idle_timeout}\n")
     hold = tmp_path / "run" / "dispatch-hold"
     hold.parent.mkdir()
+    if mark is not None:
+        (hold.parent / "update-job-end-hold").write_text(f"{mark[0]} {int(time.time()) - mark[1]}\n")
     assert gate.count("HOLD=/run/tt-device-broker/dispatch-hold\n") == 1
     gate = gate.replace("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={hold}\n")
     # No real /proc holders. nullglob for this one expansion only: an empty stand-in /proc has nothing to scan, as an
@@ -120,7 +124,7 @@ def _gate(
     root = tmp_path / "root"
     root.mkdir()
     prelude = f"""set -u
-SOCK={tmp_path / "broker.sock"}; ROOT={root}; BR=main; remote_sha=abc123; INHIBIT={tmp_path / "device-op.lock"}; STATE={root / "installed.sha"}
+SOCK={tmp_path / "broker.sock"}; ROOT={root}; BR=main; remote_sha=abc123; INHIBIT={tmp_path / "device-op.lock"}; STATE={root / "installed.sha"}; READY={root / "update-ready"}
 LAST_APPLY={root / "last-apply"}; LAST_APPLY_NRESTARTS={root / "nrestarts"}; RECOVERY_PENDING={root / "rp"}; src_desc=test
 {_clock(text)}seen() {{ local h; if [ -e "$HOLD" ]; then read -r h < "$HOLD"; echo "$1 held $h" >> {trace}; else echo "$1 free" >> {trace}; fi; }}
 sleep() {{ seen "sleep $*"; }}
@@ -191,6 +195,76 @@ def test_a_queued_job_defers_the_lap_with_no_hold(tmp_path):
     _deferred(tmp_path, done, trace, hold)
     assert "queued=2" in done.stderr and "children=0" in done.stderr, done.stderr
     assert len(list((tmp_path / "logs" / "queued").glob("*.json"))) == 2, "the queued specs were touched"
+
+
+# --- spec 08 I33: queued specs the broker itself holds back for the lap -------------------------------------
+
+
+def _dead_pid():
+    pid = 4_000_000
+    while Path(f"/proc/{pid}").exists():
+        pid += 1
+    return pid
+
+
+def test_a_busy_deferral_says_the_update_is_ready_and_the_install_clears_it(tmp_path):
+    """The broker holds at a job end only for a sha past every gate (spec 08 I33): the busy deferral names it."""
+    done, trace, hold = _gate(tmp_path, kid=True)
+    assert done.returncode == 0 and "busy" in done.stderr, done.stderr
+    assert (tmp_path / "root" / "update-ready").read_text() == "abc123\n"
+    clear = tmp_path / "again"
+    clear.mkdir()
+    ready = clear / "root" / "update-ready"
+    done, trace, hold = _gate(clear, install=f"echo abc123 > {ready}", applied=True)
+    assert done.returncode == 0 and not ready.exists(), done.stderr  # the install that restarts the broker clears it
+
+
+def test_queued_specs_under_a_live_job_end_mark_do_not_defer_the_lap(tmp_path):
+    """The broker holds its queue for this lap (its mark is live: pid alive, young): the specs are no busy signal."""
+    done, trace, hold = _gate(tmp_path, queued=2, mark=(os.getpid(), 5))
+    assert done.returncode == 0, done.stderr
+    assert "applying" in done.stdout, (done.stdout, done.stderr)
+    assert trace[-1].startswith("restart held "), trace
+    assert len(list((tmp_path / "logs" / "queued").glob("*.json"))) == 2, "the queued specs were touched"
+    assert not any("decision=deferred" in line for line in _log(tmp_path)), _log(tmp_path)
+
+
+def test_queued_specs_with_a_dead_or_stale_job_end_mark_still_defer(tmp_path):
+    for n, mark in enumerate(((_dead_pid(), 5), (os.getpid(), 901), (os.getpid(), -60))):
+        box = tmp_path / str(n)
+        box.mkdir()
+        done, trace, hold = _gate(box, queued=1, mark=mark)
+        _deferred(box, done, trace, hold)
+        assert "queued=1" in done.stderr and "queued_held" not in done.stderr, (mark, done.stderr)
+    junk = tmp_path / "junk"
+    junk.mkdir()
+    done, trace, hold = _gate(junk, queued=1, mark=("x", 5))  # not a pid
+    _deferred(junk, done, trace, hold)
+
+
+def test_a_running_job_still_defers_under_a_live_job_end_mark(tmp_path):
+    """The mark excuses queued specs only: a running job (a child or a scope) still defers the lap."""
+    done, trace, hold = _gate(tmp_path, kid=True, queued=1, mark=(os.getpid(), 5))
+    _deferred(tmp_path, done, trace, hold)
+    assert "children=1" in done.stderr, done.stderr
+    scoped = tmp_path / "scoped"
+    scoped.mkdir()
+    done, trace, hold = _gate(
+        scoped, scopes="ttdev-job-428.scope loaded active running", queued=1, mark=(os.getpid(), 5)
+    )
+    _deferred(scoped, done, trace, hold)
+    assert "scopes=1" in done.stderr, done.stderr
+
+
+def test_the_mark_is_read_again_under_the_lap_s_own_hold(tmp_path):
+    """The broker drops its mark and dispatches a queued job between the first count and the recount: the recount
+    sees a queued spec with no live mark, and the lap defers instead of restarting over it."""
+    mark = tmp_path / "run" / "update-job-end-hold"
+    # `sleep` is the settle between the two counts: the broker's mark goes away there.
+    drop = f'sleep() {{ seen "sleep $*"; rm -f {mark}; }}\n'
+    done, trace, hold = _gate(tmp_path, queued=1, mark=(os.getpid(), 5), stand_ins=drop)
+    _deferred(tmp_path, done, trace, hold, where="under the dispatch hold", held=True)
+    assert "queued=1" in done.stderr and "queued_held" not in done.stderr, done.stderr
 
 
 def _stream_holder(tmp_path):

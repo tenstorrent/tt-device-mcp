@@ -72,7 +72,7 @@ def _run(tmp_path, body, *, health=(), env=None, pending=None, curl_fails=False,
         (root / "recovery.defer").write_text(pending)
     body = body.replace("INHIBIT=/run/tt-device-broker/device-op.lock\n", f"INHIBIT={tmp_path / 'device-op.lock'}\n")
     prelude = f"""set -u
-BR=main; ROOT={root}; VENV={venv}; STATE={root}/installed.sha; src_desc=test
+BR=main; ROOT={root}; VENV={venv}; STATE={root}/installed.sha; READY={root}/update-ready; src_desc=test
 installed_sha={_OLD}; remote_sha={_NEW}
 echo {_OLD} > "$STATE"
 HOLD={tmp_path}/dispatch-hold

@@ -129,7 +129,7 @@ def _lap(box, sha, *, now=10_000, health=_HEALTHY, job_polls=0, stand_ins=""):
         assert body.count(old) == 1, old
         body = body.replace(old, new)
     prelude = f"""set -u
-ROOT={root}; CLONE={root}/src; clone={root}/src; STATE={root}/installed.sha; VENV={tmp}/venv
+ROOT={root}; CLONE={root}/src; clone={root}/src; STATE={root}/installed.sha; READY={root}/update-ready; VENV={tmp}/venv
 BR=main; src_desc=test; TT_DEVICE_MCP_HEALTH_DIR={root}
 remote_sha={sha}
 log() {{  # "$* $(cat "$STATE")", read without a fork

@@ -191,6 +191,13 @@ full reset ladder runs first. The cycle itself comes after a clean OS shutdown,
 with the reason in `TT_DEVICE_MCP_POWER_CYCLE_REASON`; if that cannot start,
 nothing fires and the device stays held (spec 04 I88).
 
+### Updates on a busy box
+
+When a job ends on its own and the updater has an update ready (it deferred only for a busy box), the
+broker starts the update lap at once and holds the next dispatch while it runs, at most
+`TTDEV_UPDATE_JOB_END_HOLD_SEC` seconds (default 90; `0` turns it off). Queued jobs stay queued and run
+after the update's restart; a running job is never ended. Spec 01 I74.
+
 ## Reading chip state from other tools
 
 A read of a chip's sysfs telemetry (`/sys/class/tenstorrent/*/tt_*`) is a PCIe
