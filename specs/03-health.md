@@ -2235,7 +2235,8 @@ cooldown (spec 04 I65) holds longer.
   an open hold it never runs past the 10-min bound (04 I76). It adds at most the gap, less the idle time since the last close. (2) The wrapper
   (`deploy/tt-device-fabric-check.sh`) idles `TTDEV_FABRIC_STAGE_GAP_SEC` (4 s) after the validator closes before the
   dispatch stage (or the descriptor-less rerun) opens the chips, and `TTDEV_FABRIC_TRAY_GAP_SEC` (2 s) after each
-  tray's dispatch before the next tray's, so at most 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh. The gap before
+  tray's dispatch before the next tray's, so at most 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh. Each gap is counted
+  from the close to the microsecond, never in whole seconds, so it is never cut short. The gap before
   the dispatch stage and the gaps between trays come out of the dispatch stage's shared cap (`TTDEV_DISPATCH_TIMEOUT`),
   never past it; the descriptor-less rerun's gap (a topology mismatch only, 4 s) comes before that cap starts and is
   added to that path. The wrapper prints a UTC-timestamped `fabric-check: step <time> <what>` line at the

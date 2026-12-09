@@ -231,8 +231,17 @@ async def test_a_chip_off_the_bus_after_the_wait_refuses_the_pass(monkeypatch, t
 # ---- the wrapper: gaps between stages and trays, step lines, line-buffered runs ----
 
 
-def _wrapper(tmp_path, bus, *, with_stdbuf=True, **env_extra):
-    """The wrapper with stand-in validator and probe that stamp their start and end (epoch ms) into one file."""
+# Sleeps until ~30 ms before the next whole wall-clock second, where bash's $SECONDS ticks, so the run closes the
+# chips just before the wrapper's whole-second clock moves on.
+_BEFORE_TICK = "n=$(date +%s%N); n=$(((1970000000 - n % 1000000000) % 1000000000)); sleep 0.$(printf %09d $n)\n"
+
+
+def _wrapper(tmp_path, bus, *, with_stdbuf=True, close_before_tick=False, **env_extra):
+    """The wrapper with stand-in validator and probe that stamp their start and end (epoch ms) into one file.
+
+    close_before_tick: each run ends just before the wrapper's whole-second clock ticks, so a gap counted in whole
+    seconds would read a second already idle and come out a second short.
+    """
     root = tmp_path / "root"
     root.mkdir()
     stamps = tmp_path / "stamps"
@@ -250,7 +259,8 @@ def _wrapper(tmp_path, bus, *, with_stdbuf=True, **env_extra):
             f'echo "{tag} start $(date +%s%3N)" >>"{stamps}"\n'
             f'readlink /proc/$$/fd/1 >>"{stamps}.out"\n'
             "sleep 0.3\n"
-            f'echo "{tag} end $(date +%s%3N)" >>"{stamps}"\n'
+            + (_BEFORE_TICK if close_before_tick else "")
+            + f'echo "{tag} end $(date +%s%3N)" >>"{stamps}"\n'
         )
         f.chmod(0o755)
     env = {
@@ -282,6 +292,21 @@ def test_the_wrapper_idles_between_the_validator_and_each_tray(tmp_path):
     assert len(gaps) == 4
     assert gaps[0] >= 1.9, "the dispatch stage opens the chips only after the stage gap"
     assert all(g >= 0.9 for g in gaps[1:]), "each tray waits after the one before"
+
+
+def test_a_gap_is_counted_from_the_close_not_the_whole_second(tmp_path):
+    bus, _ = _pci_tree(tmp_path, [8, 8])
+    r, rows, _ = _wrapper(
+        tmp_path,
+        bus,
+        close_before_tick=True,
+        TTDEV_FABRIC_STAGE_GAP_SEC="2",
+        TTDEV_FABRIC_TRAY_GAP_SEC="1",
+        TTDEV_FABRIC_RAMP_GAP_MS="20",  # the wrapper sees a tray's close within the margin before the tick
+    )
+    assert r.returncode == 0, r.stderr
+    gaps = _gaps(rows)
+    assert len(gaps) == 2 and gaps[0] >= 1.9 and gaps[1] >= 0.9, gaps
 
 
 def test_a_zero_gap_waits_for_nothing(tmp_path):
