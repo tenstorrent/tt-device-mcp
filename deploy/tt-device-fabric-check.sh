@@ -182,8 +182,8 @@ fi
 cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
 # The gaps below are counted in microseconds from the close, never in whole $SECONDS, which tick on the wall clock's
 # second and would read a second already idle right after a close. dispatch_end is the dispatch stage's shared cap, in
-# $SECONDS (unset until it starts, so the rerun's gap, which comes before it, is not cut by it); last_close is when the
-# chips were last closed by a tt-metal run here.
+# microseconds on the same clock (unset until it starts, so the rerun's gap, which comes before it, is not cut by it);
+# last_close is when the chips were last closed by a tt-metal run here.
 STAGE_GAP="${TTDEV_FABRIC_STAGE_GAP_SEC:-4}"
 [[ "$STAGE_GAP" =~ ^[0-9]+$ ]] || STAGE_GAP=4
 TRAY_GAP="${TTDEV_FABRIC_TRAY_GAP_SEC:-2}"
@@ -200,7 +200,7 @@ command -v stdbuf >/dev/null 2>&1 && LINEBUF=(stdbuf -oL -eL)
 settle() {
     now_us
     local us=$(($1 * 1000000 - (now - last_close)))
-    [ -z "$dispatch_end" ] || [ "$us" -le $(((dispatch_end - SECONDS) * 1000000)) ] || us=$(((dispatch_end - SECONDS) * 1000000))
+    [ -z "$dispatch_end" ] || [ "$us" -le $((dispatch_end - now)) ] || us=$((dispatch_end - now))
     [ "$us" -gt 0 ] || return 0
     step "settling $(((us + 999999) / 1000000))s before $2"
     sleep "$((us / 1000000)).$(printf %06d $((us % 1000000)))"
@@ -368,7 +368,7 @@ DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/dist
     exit 0
 }
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
-[[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds: the shared cap below counts them
+[[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds, counted to the microsecond below
 DOUT="$(run_file dispatch.out)" || cannot_check "cannot create a file for the dispatch probe"
 trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 
@@ -485,9 +485,12 @@ kill_tree() {
 }
 
 aer_watch_start "$all_bdfs"
-dispatch_end=$((SECONDS + DTMO))
+now_us
+dispatch_end=$((now + DTMO * 1000000))
 dispatch() {
-    local left=$((dispatch_end - SECONDS)) pid killed=""
+    local pid killed="" left
+    now_us
+    left=$((dispatch_end - now))
     if [ "$left" -le 0 ]; then
         : >"$DOUT"
         drc=137
@@ -496,7 +499,7 @@ dispatch() {
     (
         [ "$#" -eq 0 ] || export TT_VISIBLE_DEVICES="$1"
         TT_METAL_OPERATION_TIMEOUT_SECONDS="${TTDEV_DISPATCH_OP_TIMEOUT:-25}" \
-            exec timeout --foreground --signal=KILL "$left" ${LINEBUF[@]+"${LINEBUF[@]}"} "$DBIN" >"$DOUT" 2>&1
+            exec timeout --foreground --signal=KILL "$((left / 1000000)).$(printf %06d $((left % 1000000)))" ${LINEBUF[@]+"${LINEBUF[@]}"} "$DBIN" >"$DOUT" 2>&1
     ) &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do

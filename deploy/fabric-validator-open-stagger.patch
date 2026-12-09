@@ -1,0 +1,152 @@
+Stagger each chip's move to the BUSY power state when the fabric validator opens the devices
+(tt-device-mcp, deploy/fabric-validator.pin).
+
+Stock UMD clocks every chip of the cluster up in one loop at the end of start_device
+(Cluster::set_power_state(BUSY)), with no pause between one chip's clock-up and the next, so a Galaxy,
+or the 8 chips of a tray, takes the BUSY step's load in quick succession. Chips have dropped off the bus
+in that window. This opens them one at a time,
+TTDEV_FABRIC_OPEN_GAP_MS ms apart, with the trays interleaved (the first chip of every tray, then the
+second chip of every tray, and so on; a tray is a PCI bus group, the high nibble of the bus number).
+The default gap is 75 ms for an open of more than 8 chips (the whole mesh) and 250 ms for an open of 8
+or fewer (one tray's dispatch probe); 0 keeps the stock loop. Every chip still gets the
+same ARC message and the same wait for its clock, so only when each chip goes BUSY moves. Cost: the gap
+times (chips - 1), e.g. +2.3 s for the 32-chip open and +1.75 s for each 8-chip tray open.
+
+Each chip's step is logged on stderr in the check script's own style, once its clock is up:
+`fabric-check: step <ISO time, to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`.
+A gap of 0 runs the stock loop and logs nothing.
+
+install-fabric-validator.sh applies this with `git apply` after checking out the pinned SHA and
+fails the build if it does not apply.
+
+--- a/tt_metal/third_party/umd/device/cluster.cpp
++++ b/tt_metal/third_party/umd/device/cluster.cpp
+@@ -11,14 +11,19 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
+ #include <filesystem>
+ #include <initializer_list>
++#include <limits>
+ #include <map>
+ #include <memory>
+ #include <optional>
+ #include <set>
+ #include <stdexcept>
+ #include <string>
++#include <thread>
+ #include <tt-logger/tt-logger.hpp>
+ #include <tuple>
+ #include <type_traits>
+@@ -968,9 +973,106 @@
+     wait_for_non_mmio_flush();
+ }
+ 
++// The trays of a set of chips, a chip of no PCI device last: the chips of one PCI bus group (the high nibble
++// of the bus number, as the cluster descriptor names a UBB tray) form a tray. Each tray's list is in chip id order.
++static std::map<uint32_t, std::vector<ChipId>> group_chips_by_tray(
++    const std::unordered_map<ChipId, std::unique_ptr<Chip>>& chips) {
++    std::map<uint32_t, std::vector<ChipId>> trays;
++    for (const auto& [chip_id, chip] : chips) {
++        TTDevice* tt_device = chip->get_tt_device();
++        const PCIDevice* pci_device = tt_device != nullptr ? tt_device->get_pci_device() : nullptr;
++        const uint32_t tray = pci_device == nullptr
++                                  ? std::numeric_limits<uint32_t>::max()
++                                  : (static_cast<uint32_t>(pci_device->get_device_info().pci_domain) << 8) |
++                                        (pci_device->get_device_info().pci_bus & 0xF0);
++        trays[tray].push_back(chip_id);
++    }
++    for (auto& [tray, ids] : trays) {
++        std::sort(ids.begin(), ids.end());
++    }
++    return trays;
++}
++
++// The order the chips go BUSY in: the first chip of every tray, then the second chip of every tray, and so on,
++// so two chips of one tray go a whole round of trays apart.
++static std::vector<ChipId> interleave_trays(const std::map<uint32_t, std::vector<ChipId>>& trays) {
++    std::size_t rounds = 0;
++    std::size_t total = 0;
++    for (const auto& [tray, ids] : trays) {
++        rounds = std::max(rounds, ids.size());
++        total += ids.size();
++    }
++    std::vector<ChipId> order;
++    order.reserve(total);
++    for (std::size_t round = 0; round < rounds; round++) {
++        for (const auto& [tray, ids] : trays) {
++            if (round < ids.size()) {
++                order.push_back(ids[round]);
++            }
++        }
++    }
++    return order;
++}
++
++// The pause between one chip's move to BUSY and the next's: TTDEV_FABRIC_OPEN_GAP_MS (0 = none, the stock
++// loop), else 75 ms for an open of more than one tray's 8 chips and 250 ms for one tray's.
++static uint32_t busy_gap_ms(std::size_t chips) {
++    const char* v = std::getenv("TTDEV_FABRIC_OPEN_GAP_MS");
++    if (v != nullptr && *v != '\0') {
++        char* end = nullptr;
++        unsigned long n = std::strtoul(v, &end, 10);
++        if (*end == '\0' && n <= 60000) {
++            return static_cast<uint32_t>(n);
++        }
++    }
++    return chips > 8 ? 75 : 250;
++}
++
+ void Cluster::set_power_state(DevicePowerState device_state) {
+-    for (auto& [_, chip] : chips_) {
+-        chip->set_power_state(device_state);
++    const uint32_t gap_ms = busy_gap_ms(chips_.size());
++    if (device_state != DevicePowerState::BUSY || gap_ms == 0) {
++        for (auto& [_, chip] : chips_) {
++            chip->set_power_state(device_state);
++        }
++        return;
++    }
++
++    // Stock, every chip is clocked up in one loop with no pause between one chip and the next, so a whole group
++    // of chips (a 32-chip Galaxy, or the 8 of a tray) takes the BUSY step's load in quick succession. Here chips
++    // go one at a time, gap apart, with the trays interleaved, and each step is logged with its time so a log
++    // shows when each chip went BUSY. Every chip still gets the same message and the same wait for its clock.
++    const auto trays = group_chips_by_tray(chips_);
++    const std::vector<ChipId> order = interleave_trays(trays);
++    std::unordered_map<ChipId, uint32_t> tray_of;
++    for (const auto& [tray, ids] : trays) {
++        for (const ChipId chip_id : ids) {
++            tray_of[chip_id] = tray;
++        }
++    }
++    for (std::size_t i = 0; i < order.size(); i++) {
++        if (i > 0) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
++        }
++        chips_.at(order[i])->set_power_state(device_state);
++        const auto now = std::chrono::system_clock::now();
++        const std::time_t secs = std::chrono::system_clock::to_time_t(now);
++        const long millis =
++            static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
++        std::tm utc{};
++        gmtime_r(&secs, &utc);
++        char stamp[40];
++        std::size_t n = std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &utc);
++        std::snprintf(stamp + n, sizeof(stamp) - n, ".%03ldZ", millis);
++        std::fprintf(
++            stderr,
++            "fabric-check: step %s chip %d BUSY (tray %x, %zu of %zu, gap %u ms)\n",
++            stamp,
++            static_cast<int>(order[i]),
++            static_cast<unsigned>(tray_of.at(order[i])),
++            i + 1,
++            order.size(),
++            static_cast<unsigned>(gap_ms));
++        std::fflush(stderr);
+     }
+ }
+ 
