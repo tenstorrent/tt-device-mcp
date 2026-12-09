@@ -1194,8 +1194,7 @@ device_hold_escalation_kind: str = ""  # machine-readable twin of the trigger te
 device_hold_escalation_stage: str = ""
 device_hold_escalation_stage_at: str = ""
 _forced_escalation_task: "Optional[asyncio.Task]" = None
-# Spec 04 I121: the job a confirmed all-chips blackout already ended, so it fires once per job, and its task.
-_class_c_preempted_job_ids: set = set()
+# Spec 04 I121: the in-flight task of a confirmed all-chips blackout's preempt.
 _class_c_preempt_task: "Optional[asyncio.Task]" = None
 # The host-action request (see RecoveryMechanism.host_action_requested) whose suppression of the
 # forced ladder was already logged: one line per request, not one per sampler tick.
@@ -3136,7 +3135,6 @@ def _reset_for_testing():
     _note_escalation_stage("")
     _forced_escalation_task = None
     _host_action_suppressed_logged = None
-    _class_c_preempted_job_ids.clear()
     _class_c_preempt_task = None
     reset_killed_job_ids.clear()
     preempt_forced_job_ids.clear()
@@ -11198,15 +11196,13 @@ def _on_all_chips_blackout(chips: set, expected: int) -> None:
         return
     if _class_c_preempt_task is not None and not _class_c_preempt_task.done():
         return
-    _class_c_preempted_job_ids.intersection_update(jobs)  # job ids are recycled: forget the ones that are gone
     job = next((j for j in jobs.values() if j.status == JobStatus.RUNNING and j.id not in reset_killed_job_ids), None)
-    if job is None or job.id in _class_c_preempted_job_ids or recovery_mechanism.host_action_pending() is not None:
+    if job is None or recovery_mechanism.host_action_pending() is not None:
         return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return  # no event loop (the sampler always has one; a sync unit test may not)
-    _class_c_preempted_job_ids.add(job.id)
     _class_c_preempt_task = loop.create_task(_class_c_preempt_job(job, set(chips), expected))
 
 

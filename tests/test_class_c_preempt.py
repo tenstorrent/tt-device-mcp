@@ -95,7 +95,6 @@ def rig(monkeypatch, clear_job_state):
     srv.preempt_forced_job_ids.discard("971")
     srv.reset_killed_job_ids.discard("971")
     srv.reset_killed_causes.pop("971", None)
-    srv._class_c_preempted_job_ids.discard("971")
     if proc.poll() is None:
         proc.kill()
     reaper.join(5)
@@ -208,7 +207,6 @@ async def test_a_job_a_reset_is_already_killing_is_not_preempted_again(rig):
     srv.reset_killed_job_ids.add(job.id)
     await _two_samples(_blackout())
     assert sent == [] and cycle.calls == []
-    assert job.id not in srv._class_c_preempted_job_ids
 
 
 @pytest.mark.asyncio
