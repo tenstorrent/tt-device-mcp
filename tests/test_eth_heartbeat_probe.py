@@ -352,3 +352,41 @@ def test_main_counts_an_off_bus_core_as_unreadable(monkeypatch, capsys):
     _per_core_reader(monkeypatch, {LOC_UP: _UP_ADVANCING, LOC: offbus})
     assert probe.main() == probe.EXIT_OK
     assert "eth-links: measured=1 down=0 unreadable=1" in capsys.readouterr().out
+
+
+# --- chip_label / main: the frozen line names the chip's PCI address -----------
+
+
+class _FakeDevice:
+    def __init__(self, dev_id, bdf, *, local=True, loc="0-25"):
+        self.id, self.is_local, self.active_eth_block_locations = dev_id, local, [loc]
+        tt = types.SimpleNamespace(
+            get_pci_device=lambda: types.SimpleNamespace(get_device_info=lambda: types.SimpleNamespace(pci_bdf=bdf))
+        )
+        self._umd_device = types.SimpleNamespace(get_local_tt_device=lambda: tt)
+
+    def is_blackhole(self):
+        return True
+
+    def is_wormhole(self):
+        return False
+
+
+def test_chip_label_carries_the_pci_address():
+    assert probe.chip_label(_FakeDevice(3, "0000:46:00.0")) == "dev3@0000:46:00.0"
+    assert probe.chip_label(_FakeDevice(7, "0000:46:00.0", local=False)) == "dev7@via 0000:46:00.0"
+
+
+def test_chip_label_falls_back_to_the_logical_id():
+    dev = _FakeDevice(3, "0000:46:00.0")
+    dev._umd_device = None
+    assert probe.chip_label(dev) == "dev3"
+
+
+def test_the_frozen_line_names_chip_address_and_core(monkeypatch, capsys):
+    ctx = types.SimpleNamespace(devices={3: _FakeDevice(3, "0000:46:00.0")})
+    monkeypatch.setattr(probe, "init_ttexalens", lambda: ctx)
+    monkeypatch.setattr(probe, "core_is_measurable", lambda *_a: True)
+    monkeypatch.setattr(probe, "heartbeat_verdict", lambda *_a: "frozen")
+    assert probe.main() == probe.EXIT_FROZEN
+    assert "active-eth core(s): dev3@0000:46:00.0:0-25\n" in capsys.readouterr().out

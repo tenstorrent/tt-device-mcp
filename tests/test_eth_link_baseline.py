@@ -89,10 +89,14 @@ async def test_a_frozen_read_stays_frozen_whatever_the_count(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_frozen_read_names_its_chip_and_cores(monkeypatch):
-    _stub_probe(monkeypatch, 3, f"{_count(4)}\nNo heartbeat detected on 2/4 active-eth core(s): dev3:0-25, dev3:0-26")
+    _stub_probe(
+        monkeypatch,
+        3,
+        f"{_count(4)}\nNo heartbeat detected on 2/4 active-eth core(s): dev3@0000:46:00.0:0-25, dev3@0000:46:00.0:0-26",
+    )
     ok, detail = await srv.health_monitor.verify_eth_heartbeat()
     assert ok is False
-    assert "dev3:0-25, dev3:0-26" in detail
+    assert "dev3@0000:46:00.0:0-25, dev3@0000:46:00.0:0-26" in detail
 
 
 @pytest.mark.asyncio
