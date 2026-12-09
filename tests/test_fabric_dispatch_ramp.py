@@ -23,9 +23,10 @@ from tt_device_mcp import telemetry
 _SCRIPT = Path(__file__).resolve().parent.parent / "deploy" / "tt-device-fabric-check.sh"
 
 
-def _start(tmp_path, probe_sleep, corrected=0):
-    """The wrapper in its own session with a probe that records its pid and sleeps: whole-mesh dispatch, or,
-    with ``corrected``, two bridges of 8 chips whose first chip the probe gives that many Advisory Non-Fatal records."""
+def _start(tmp_path, corrected=0):
+    """The wrapper in its own session with a probe that records its pid and waits for release or a signal:
+    whole-mesh dispatch, or, with ``corrected``, two bridges of 8 chips whose first chip the probe gives that
+    many Advisory Non-Fatal records."""
     bus, bdfs = _pci_tree(tmp_path, [8, 8] if corrected else [])
     root = tmp_path / "root"
     root.mkdir()
@@ -33,12 +34,15 @@ def _start(tmp_path, probe_sleep, corrected=0):
     validator.write_text("#!/bin/sh\necho validator-ran\n")
     validator.chmod(0o755)
     pidfile = tmp_path / "probe-pid"
+    release = tmp_path / "release-probe"
+    os.mkfifo(release)
+    release_write = release.open("r+b", buffering=0)
     probe = tmp_path / "distributed_program_dispatch"
     rise = ""
     if corrected:
         rise = f'printf "NonFatalErr {corrected}\\n" >"{bus / bdfs[sorted(bdfs)[0]][0]}/aer_dev_correctable"\n'
     probe.write_text(
-        f'#!/bin/bash\necho $$ >"{pidfile}.tmp"\nmv "{pidfile}.tmp" "{pidfile}"\n{rise}sleep {probe_sleep}\nexit 0\n'
+        f'#!/bin/bash\necho $$ >"{pidfile}.tmp"\nmv "{pidfile}.tmp" "{pidfile}"\n{rise}[ ! -e "{release}" ] || read -r <"{release}"\nexit 0\n'
     )
     probe.chmod(0o755)
     env = {
@@ -64,7 +68,7 @@ def _start(tmp_path, probe_sleep, corrected=0):
     while not pidfile.exists():
         assert proc.poll() is None and time.monotonic() < deadline, "the probe never started"
         time.sleep(0.05)
-    return proc, int(pidfile.read_text())
+    return proc, int(pidfile.read_text()), release_write
 
 
 def _state(pid):
@@ -85,19 +89,25 @@ def _wait_state(pid, states, seconds=5):
 
 @pytest.fixture
 def cleanup():
-    procs = []
-    yield procs.append
-    for proc in procs:
+    started = []
+    yield started.append
+    for proc, release_write in started:
+        release_write.close()
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.communicate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGCONT)
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=5)
 
 
 def test_the_dispatch_probe_stays_in_the_checks_process_group(tmp_path, cleanup):
-    proc, probe = _start(tmp_path, probe_sleep=30)
-    cleanup(proc)
+    proc, probe, release_write = _start(tmp_path)
+    cleanup((proc, release_write))
     assert os.getpgid(probe) == proc.pid, "a probe in a group of its own is out of the AER guard's reach"
 
 
@@ -256,20 +266,22 @@ def test_the_watch_polls_once_per_ramp_gap(tmp_path):
 @pytest.mark.parametrize("corrected", [0, 3])
 def test_a_paused_dispatch_resumes_and_passes(tmp_path, cleanup, corrected):
     """What the guard does on a corrected rise below its stop count: stop the group, then continue it."""
-    proc, probe = _start(tmp_path, probe_sleep=2, corrected=corrected)
-    cleanup(proc)
+    proc, probe, release_write = _start(tmp_path, corrected=corrected)
+    cleanup((proc, release_write))
     os.killpg(proc.pid, signal.SIGSTOP)
     assert _wait_state(probe, {"T"}), "the group's stop must reach the probe"
     assert proc.poll() is None
     os.killpg(proc.pid, signal.SIGCONT)
+    release_write.write(b"release\n")
+    (tmp_path / "release-probe").unlink()
     out, err = proc.communicate(timeout=30)
     assert proc.returncode == 0, err
     assert "dispatch OK" in err
 
 
 def test_an_abort_kills_the_dispatch_probe_and_the_check(tmp_path, cleanup):
-    proc, probe = _start(tmp_path, probe_sleep=30)
-    cleanup(proc)
+    proc, probe, release_write = _start(tmp_path)
+    cleanup((proc, release_write))
     os.killpg(proc.pid, signal.SIGKILL)
     proc.communicate(timeout=30)
     assert proc.returncode == -signal.SIGKILL, "the check does not end as a pass"
