@@ -11566,7 +11566,13 @@ def _preempt_kill_at(job: "Job", limit_end: float, now: Optional[float] = None) 
         job.contention_waiters = frozenset()
         return None
     if job.contention_since_monotonic is None or not (job.contention_waiters & waiters.keys()):
-        job.contention_since_monotonic = max(limit_end if now >= limit_end else 0.0, min(waiters.values()))
+        # A guest counts against a non-yield job only through the idle gate (I73), so its minute starts at the verdict
+        # that let it count, never at its older arrival: the worker always gets the full grace from the first idle read.
+        arrivals = [
+            now if getattr(jobs.get(k), "yield_at_once", False) and not job.yield_at_once else v
+            for k, v in waiters.items()
+        ]
+        job.contention_since_monotonic = max(limit_end if now >= limit_end else 0.0, min(arrivals))
     job.contention_waiters = frozenset(waiters)
     return job.contention_since_monotonic + _preempt_grace_sec(job)
 
@@ -14032,6 +14038,7 @@ async def _monitor_readopted_scope(job_id: str, scope: str):
         while await asyncio.to_thread(_scope_active, scope):
             poll = _SCOPE_POLL_SEC
             if preempt_limit is not None and job0.preemptable:
+                await _refresh_guest_idle(job0)
                 now = time.monotonic()
                 kill_at = _preempt_kill_at(job0, preempt_limit, now)
                 if kill_at is not None and now >= kill_at:

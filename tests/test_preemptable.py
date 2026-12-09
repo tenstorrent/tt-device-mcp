@@ -2895,7 +2895,7 @@ def test_a_waiting_guest_counts_against_a_serving_job_only_while_its_holder_is_i
     assert srv._preempt_kill_at(worker, 1000.0, now=120.0) is None
     _idle_verdict(monkeypatch, True)
     assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {"2": 110.0}
-    assert srv._preempt_kill_at(worker, 1000.0, now=120.0) == 110.0 + srv.PREEMPT_GRACE_SEC
+    assert srv._preempt_kill_at(worker, 1000.0, now=120.0) == 120.0 + srv.PREEMPT_GRACE_SEC
     ordinary = _waiting_job("3")
     ordinary.queued_monotonic = 105.0
     assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {"2": 110.0}
@@ -2903,6 +2903,68 @@ def test_a_waiting_guest_counts_against_a_serving_job_only_while_its_holder_is_i
     # A verdict nobody refreshed lapses to busy.
     monkeypatch.setitem(srv._guest_idle_state, "at", time.monotonic() - 3 * srv.GUEST_IDLE_TTL_SEC)
     assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {}
+
+
+def test_a_serving_job_gets_its_full_minute_from_the_first_idle_verdict_whatever_the_guest_waited(
+    monkeypatch, clear_job_state
+):
+    """I73: a guest that queued long before the holder went idle starts the minute at that verdict, not at its arrival;
+    busy again ends the contention and the next idle verdict starts a fresh minute."""
+    worker = srv.Job(id="1", owner="o", workspace="/", command="c", queued_at="", preemptable=True)
+    guest = _yield_job("2")
+    guest.queued_monotonic = 100.0
+    srv.jobs["2"] = guest
+    _idle_verdict(monkeypatch, False)
+    assert srv._preempt_kill_at(worker, 1000.0, now=200.0) is None
+    _idle_verdict(monkeypatch, True)
+    assert srv._preempt_kill_at(worker, 1000.0, now=300.0) == 300.0 + srv.PREEMPT_GRACE_SEC
+    assert srv._preempt_kill_at(worker, 1000.0, now=330.0) == 300.0 + srv.PREEMPT_GRACE_SEC
+    _idle_verdict(monkeypatch, False)
+    assert srv._preempt_kill_at(worker, 1000.0, now=340.0) is None
+    _idle_verdict(monkeypatch, True)
+    assert srv._preempt_kill_at(worker, 1000.0, now=400.0) == 400.0 + srv.PREEMPT_GRACE_SEC
+    # An ordinary waiter past the limit keeps its own arrival.
+    ordinary = _waiting_job("3")
+    ordinary.queued_monotonic = 1010.0
+    worker.contention_since_monotonic = None
+    worker.contention_waiters = frozenset()
+    assert srv._preempt_kill_at(worker, 1000.0, now=1100.0) == 1010.0 + srv.PREEMPT_GRACE_SEC
+
+
+@pytest.mark.asyncio
+async def test_a_readopted_serving_job_reads_the_idle_verdict_and_is_ended_for_a_guest_a_minute_later(
+    monkeypatch, tmp_path, clear_job_state
+):
+    """I73: after a broker restart the re-adopted worker's monitor asks the idle command too, so a queued guest runs
+    behind an idle worker, after the worker's own minute."""
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_path))
+    monkeypatch.setenv(srv.GUEST_IDLE_CMD_ENV, "x")
+    monkeypatch.setattr(srv, "_SCOPE_POLL_SEC", 0.01)
+    monkeypatch.setattr(srv, "PREEMPT_GRACE_SEC", 1)
+    monkeypatch.setattr(srv, "GUEST_IDLE_TTL_SEC", 0.05)
+    _recording_dirty(monkeypatch)
+    active = {"v": True}
+    stopped = []
+    monkeypatch.setattr(srv, "_scope_active", lambda scope: active["v"])
+
+    async def fake_idle(cmd):
+        return True
+
+    async def fake_kill(job_id, pid):
+        stopped.append((job_id, time.monotonic()))
+        active["v"] = False
+
+    monkeypatch.setattr(srv, "_run_guest_idle_cmd", fake_idle)
+    monkeypatch.setattr(srv, "_preempt_kill", fake_kill)
+    _readopted("024", served_sec=100, timeout_sec=1000)
+    guest = _yield_job("953")
+    guest.queued_monotonic = time.monotonic() - 100
+    srv.jobs["953"] = guest
+
+    t0 = time.monotonic()
+    await asyncio.wait_for(srv._monitor_readopted_scope("024", "ttdev-job-024.scope"), timeout=5)
+    assert [j for j, _ in stopped] == ["024"]
+    assert stopped[0][1] - t0 >= 1 - 0.05, "the re-adopted worker got no minute after the idle verdict"
 
 
 @pytest.mark.asyncio
