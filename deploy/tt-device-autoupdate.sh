@@ -34,7 +34,8 @@
 #
 # Idle-only: an update applies at an idle moment and never otherwise. It never interrupts an
 # in-flight device op, and it never takes the dispatch hold, drains, preempts or restarts the broker
-# while a non-preemptable job runs (a child, a job scope or a device holder), any job is queued, or
+# while a non-preemptable job runs (a child, a job scope or a device holder), any job is queued (but
+# for a job the broker itself holds back at a job end, below), or
 # a running preemptable job's holder does not say it is idle (spec 08 I24). The holder says so through
 # an optional command, TTDEV_UPDATE_IDLE_CMD in /etc/default/tt-device-broker: run as root through
 # bash with a 15 s limit, exit 0 = no work in flight and nothing holds the box; any other exit, a
@@ -47,6 +48,11 @@
 # behind the restart waits, persisted, for the new broker), and it counts again, and asks the
 # idle command again, under that hold: a job that appeared in between releases the hold at once
 # and defers. A preemptable job that is idle is then handed over by the broker's own preempt.
+# A box whose worker resubmits seconds after every job end is never idle at a timer lap, so the broker
+# starts this lap itself at a natural job end while an update is ready (a busy deferral writes
+# $ROOT/update-ready), and holds dispatch for a bounded time (spec 01 I74), marking that in $HOLD's
+# directory as update-job-end-hold. A job queued under a live mark is not busy: it stays queued,
+# persisted, and the new broker runs it (spec 08 I33).
 set -u
 
 [ -r /etc/default/tt-device-broker ] && . /etc/default/tt-device-broker
@@ -64,6 +70,10 @@ BR="${TTDEV_BRANCH:-}"; VENV="${TTDEV_VENV:-}"; ROOT="${TTDEV_ROOT:-}"
 # unprivileged user could write to it would be a way to choose what root installs.
 CLONE="$ROOT/src"
 STATE="$ROOT/installed.sha"
+# The sha that has passed every gate and waits only for an idle moment (spec 08 I33). Written by a
+# busy deferral, so the broker holds dispatch at a job end only for an update a lap could install; gone
+# when a gate defers again, when the sha is installed and when it is current.
+READY="$ROOT/update-ready"
 # Pinned to the version validated on hardware (40 active-eth cores, 0.5s read).
 ETH_EXALENS_VERSION="0.3.20"
 
@@ -202,6 +212,7 @@ while [ "${installed_sha%$'\n'}" != "$installed_sha" ]; do installed_sha="${inst
 # Tested first: the rm is the only process an idle lap would start.
 if [ "$installed_sha" = "$remote_sha" ]; then
     if [ -e "$ROOT/pending-head" ] || [ -L "$ROOT/pending-head" ]; then rm -f "$ROOT/pending-head" 2>/dev/null; fi
+    if [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null; fi
     exit 0
 fi
 
@@ -348,6 +359,7 @@ if [ "$APPLY_QUIET" -gt 0 ] 2>/dev/null || [ "$stagger" -gt 0 ]; then
             left=$quiet_left; [ "$bound_left" -lt "$left" ] && left=$bound_left
             echo "autoupdate: coalescing: head ${remote_sha:0:9} seen $(( now - p_seen ))s ago (quiet ${APPLY_QUIET}s), oldest unapplied $(( now - p_first ))s ago (bound ${APPLY_BOUND}s), host stagger ${stagger}s; applies in ${left}s if the branch stays put" >&2
             au_time apply_by $(( now + left ))
+            rm -f "$READY" 2>/dev/null || true
             au_log deferred "burst coalescing: head unchanged $(( now - p_seen ))s (quiet ${APPLY_QUIET}s), oldest unapplied $(( now - p_first ))s (bound ${APPLY_BOUND}s), stagger ${stagger}s; apply_by=$apply_by"
             exit 0
         fi
@@ -366,6 +378,7 @@ if [ "$MIN_APPLY" -gt 0 ] 2>/dev/null; then
         if [ -z "$broken" ]; then
             echo "autoupdate: rate-limited: last apply $(( now - last ))s ago (min ${MIN_APPLY}s); ${remote_sha:0:9} applies in $(( last + MIN_APPLY - now ))s" >&2
             au_time apply_by $(( last + MIN_APPLY ))
+            rm -f "$READY" 2>/dev/null || true
             au_log deferred "apply rate limit: last apply $(( now - last ))s ago (min ${MIN_APPLY}s); apply_by=$apply_by"
             exit 0
         fi
@@ -447,7 +460,7 @@ if [ -z "$why_restart" ]; then
     printf '%s\n' "$remote_sha" > "$STATE"
     # I23: the deferral clock belongs to an update not yet applied; a later one starts its own.
     rm -f "$ROOT/recovery.defer" 2>/dev/null || true
-    rm -f "$ROOT/pending-head" 2>/dev/null || true   # I21 coalescing: so does the bound
+    rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: so does the bound
     echo "autoupdate: ${installed_sha:0:9} -> ${remote_sha:0:9} changes only ${NO_RESTART_PATHS}; tree and installed.sha moved, no drain, broker not restarted${staged}" >&2
     EVENTS="${TT_DEVICE_MCP_HEALTH_DIR:-/var/lib/tt-device-broker/health}/health_events.jsonl"
     au_cap now date +%s.%N
@@ -578,6 +591,21 @@ hold_write() {
 }
 [ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" "$HOLD.idle.$$" 2>/dev/null || true' EXIT
 
+# The broker's job-end mark (spec 01 I74, 08 I33): "<broker pid> <epoch>". Live while the pid is alive
+# and the mark is no older than the broker's own bound on any dispatch hold (900 s); a dead, stale or
+# unreadable mark is none. Read-only here: the broker writes and removes it.
+JOBEND_MARK="${HOLD%/*}/update-job-end-hold"
+jobend_mark_live() {
+    local m="" mp="" me="" now
+    { IFS= read -r m < "$JOBEND_MARK"; } 2>/dev/null || return 1
+    read -r mp me _ <<< "$m"
+    [[ $mp =~ ^[0-9]+$ && $me =~ ^[0-9]+$ ]] || return 1
+    [ "$mp" -gt 0 ] || return 1
+    kill -0 "$mp" 2>/dev/null || [ -d "/proc/$mp" ] || return 1
+    au_now now
+    [ $(( now - me )) -le 900 ] && [ $(( now - me )) -ge -5 ]
+}
+
 # Idle gate (spec 08 I24), always on. A running job is re-adopted across a restart
 # (tests/test_readopt.py), but the restart still costs it: the socket drops for seconds under a
 # polling client, a client that reads the drop as a failure kills the job (and owes a kill reset),
@@ -617,10 +645,12 @@ count_busy() {
     au_cap out systemctl list-units --type=scope --state=running --no-legend --no-pager 'ttdev-job-*' 2>/dev/null
     scopes=0   # the lines naming a job scope, as `grep -c` counts them
     while IFS= read -r l; do [[ $l == *ttdev-job-* ]] && scopes=$((scopes+1)); done <<< "$out"
-    queued=0
+    queued=0; queued_held=""
     for q in "${TTDEV_LOG_DIR:-/var/log/tt-device-broker}"/queued/*.json; do
         [ -e "$q" ] && queued=$((queued+1))
     done
+    # Specs the broker itself holds back under its live job-end mark are no busy signal (spec 08 I33).
+    if [ "$queued" -gt 0 ] && jobend_mark_live; then queued_held=$queued; queued=0; fi
     busy=$(( kids + holders + ${scopes:-0} + queued ))
 }
 # The device-op bar above, asked again before the restart: the broker can start a device op (a
@@ -679,8 +709,9 @@ window_open() { [ -n "$WINDOW_FILE" ] && [ -e "$WINDOW_FILE" ]; }
 # A busy box defers: no drain, preempt or restart, and a hold taken is released (spec 08 I20, I24).
 defer_busy() {  # <where> <which test said busy>
     rm -f "$HOLD" 2>/dev/null || true
-    echo "autoupdate: $1: busy ($2; children=$kids holders=$holders scopes=${scopes:-0} queued=$queued); nothing drained or restarted, any hold released, the next lap retries" >&2
-    au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued) $1: $2; no drain, preempt or restart, any hold released, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
+    echo "$remote_sha" > "$READY" 2>/dev/null || true
+    echo "autoupdate: $1: busy ($2; children=$kids holders=$holders scopes=${scopes:-0} queued=$queued${queued_held:+ queued_held=$queued_held}); nothing drained or restarted, any hold released, the next lap retries" >&2
+    au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued${queued_held:+ queued_held=$queued_held}) $1: $2; no drain, preempt or restart, any hold released, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 }
 # The busy test, on the counts count_busy just made. Idle: returns with handover=0. A running job the
@@ -891,7 +922,7 @@ recovery_gate || :
 [ -n "$recovery_why" ] \
     && echo "autoupdate: broker recovery began during the install ($recovery_why); restarting, the install has changed the broker's code" >&2
 echo "$remote_sha" > "$STATE"
-rm -f "$ROOT/pending-head" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
+rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
 
 date +%s > "$LAST_APPLY" 2>/dev/null || true   # I21: the rate limit counts from this restart
 systemctl restart tt-device-broker
