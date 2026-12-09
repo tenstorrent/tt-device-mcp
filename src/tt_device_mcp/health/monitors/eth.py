@@ -407,7 +407,10 @@ def frozen_cores(text: str) -> str:
     """The built-in probe's own ``No heartbeat detected on N/M active-eth core(s): dev<i>@<pci address>:<core>, ...``
     line, bounded, or ``""`` when the output has none (an older probe, a crash, an operator override)."""
     m = _FROZEN_CORES.search(text or "")
-    return m.group(0).strip()[:_FROZEN_CORES_MAX] if m else ""
+    line = m.group(0).strip() if m else ""
+    if len(line) <= _FROZEN_CORES_MAX:
+        return line
+    return line[:_FROZEN_CORES_MAX].rsplit(", ", 1)[0] + ", ..."  # cut between entries, never mid-address
 
 
 async def check(

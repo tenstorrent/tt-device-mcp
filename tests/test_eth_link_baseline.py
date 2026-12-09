@@ -109,7 +109,9 @@ async def test_a_frozen_read_without_a_core_line_keeps_the_plain_message(monkeyp
 
 def test_the_frozen_core_line_is_bounded():
     text = "No heartbeat detected on 99/99 active-eth core(s): " + ", ".join(f"dev{i}:0-{i}" for i in range(200))
-    assert 0 < len(eth.frozen_cores(text)) <= 300
+    line = eth.frozen_cores(text)
+    assert 0 < len(line) <= 300 + len(", ...")
+    assert line.endswith(", ...") and line[:-5].rsplit(", ", 1)[1] in text.split(", ")
     assert eth.frozen_cores("all 4 active-eth core heartbeat(s) advancing") == ""
 
 
