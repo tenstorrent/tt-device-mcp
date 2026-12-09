@@ -180,25 +180,30 @@ if [ "$hp_need" -gt 0 ] && [[ "$hp_have" =~ ^[0-9]+$ ]] && [ "$hp_have" -lt "$hp
 fi
 
 cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
-# Whole seconds: the gaps below are counted in $SECONDS. dispatch_end is the dispatch stage's shared cap (unset until it
-# starts, so the rerun's gap, which comes before it, is not cut by it); last_close is when the chips were last closed
-# by a tt-metal run here.
+# The gaps below are counted in microseconds from the close, never in whole $SECONDS, which tick on the wall clock's
+# second and would read a second already idle right after a close. dispatch_end is the dispatch stage's shared cap, in
+# $SECONDS (unset until it starts, so the rerun's gap, which comes before it, is not cut by it); last_close is when the
+# chips were last closed by a tt-metal run here.
 STAGE_GAP="${TTDEV_FABRIC_STAGE_GAP_SEC:-4}"
 [[ "$STAGE_GAP" =~ ^[0-9]+$ ]] || STAGE_GAP=4
 TRAY_GAP="${TTDEV_FABRIC_TRAY_GAP_SEC:-2}"
 [[ "$TRAY_GAP" =~ ^[0-9]+$ ]] || TRAY_GAP=2
 dispatch_end=""
-last_close=$SECONDS
+# Sets now to the wall clock in microseconds.
+now_us() { now=${EPOCHREALTIME/[.,]/}; }
+now_us
+last_close=$now
 # Line-buffered output, so lines are not lost when the run is killed.
 LINEBUF=()
 command -v stdbuf >/dev/null 2>&1 && LINEBUF=(stdbuf -oL -eL)
 # Waits what is left of $1 seconds since the chips were last closed, never past the dispatch cap.
 settle() {
-    local want=$(($1 - (SECONDS - last_close)))
-    [ -z "$dispatch_end" ] || [ "$want" -le $((dispatch_end - SECONDS)) ] || want=$((dispatch_end - SECONDS))
-    [ "$want" -gt 0 ] || return 0
-    step "settling ${want}s before $2"
-    sleep "$want"
+    now_us
+    local us=$(($1 * 1000000 - (now - last_close)))
+    [ -z "$dispatch_end" ] || [ "$us" -le $(((dispatch_end - SECONDS) * 1000000)) ] || us=$(((dispatch_end - SECONDS) * 1000000))
+    [ "$us" -gt 0 ] || return 0
+    step "settling $(((us + 999999) / 1000000))s before $2"
+    sleep "$((us / 1000000)).$(printf %06d $((us % 1000000)))"
 }
 # A tt-metal run's output goes to a fixed file under $OUT (a temp file when $OUT is not writable), so a check killed
 # mid-run leaves the line-buffered output where an operator can read it; the next run overwrites it.
@@ -223,7 +228,8 @@ run_validator() {
         ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1
     fi
     rc=$?
-    last_close=$SECONDS
+    now_us
+    last_close=$now
     step "run_cluster_validation ended (exit $rc)"
     cat "$RUNLOG" >&2
     save_to_last "$RUNLOG"
@@ -502,7 +508,8 @@ dispatch() {
     # one last look: a rise in the final gap, or after the probe's last program, is still a rise
     [ -n "$aer_hit" ] || aer_rise
     if [ -n "$aer_hit" ]; then drc=1; aer_killed="$killed"; fi
-    last_close=$SECONDS
+    now_us
+    last_close=$now
 }
 
 # Tray by tray: the probe runs once per PCI host bridge (a tray) with only that bridge's chips visible,
