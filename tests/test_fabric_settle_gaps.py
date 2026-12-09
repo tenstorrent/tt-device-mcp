@@ -12,6 +12,7 @@ binaries and a PCI tree: no device is opened.
 import asyncio
 import re
 import subprocess
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -236,11 +237,12 @@ async def test_a_chip_off_the_bus_after_the_wait_refuses_the_pass(monkeypatch, t
 _BEFORE_TICK = "n=$(date +%s%N); n=$(((1970000000 - n % 1000000000) % 1000000000)); sleep 0.$(printf %09d $n)\n"
 
 
-def _wrapper(tmp_path, bus, *, with_stdbuf=True, close_before_tick=False, **env_extra):
+def _wrapper(tmp_path, bus, *, with_stdbuf=True, close_before_tick=False, scripts=None, **env_extra):
     """The wrapper with stand-in validator and probe that stamp their start and end (epoch ms) into one file.
 
     close_before_tick: each run ends just before the wrapper's whole-second clock ticks, so a gap counted in whole
-    seconds would read a second already idle and come out a second short.
+    seconds would read a second already idle and come out a second short. scripts: {tag: full script text} replacing a
+    stand-in.
     """
     root = tmp_path / "root"
     root.mkdir()
@@ -262,6 +264,8 @@ def _wrapper(tmp_path, bus, *, with_stdbuf=True, close_before_tick=False, **env_
             + (_BEFORE_TICK if close_before_tick else "")
             + f'echo "{tag} end $(date +%s%3N)" >>"{stamps}"\n'
         )
+        if scripts and tag in scripts:
+            f.write_text(scripts[tag].replace("STAMPS", str(stamps)))
         f.chmod(0o755)
     env = {
         "PATH": f"{bindir}:/usr/local/bin:/usr/bin:/bin" if with_stdbuf else "/usr/local/bin:/usr/bin:/bin",
@@ -332,6 +336,35 @@ def test_the_gaps_never_run_past_the_dispatch_cap(tmp_path):
     dispatch = [x for x in rows if x[0] == "dispatch"]
     assert dispatch == [] or dispatch[-1][2] - rows[0][2] < 8, "30 s gaps are cut to the 3 s cap"
     assert r.returncode == 77 and "dispatch probe hit its 3s cap" in r.stderr
+
+
+def test_the_dispatch_cap_is_counted_from_its_start_not_the_whole_second(tmp_path):
+    bus, _ = _pci_tree(tmp_path, [8, 8])
+    # The cap is set just after a whole second ticks; the first tray ends well before a later tick, so the hanging
+    # second tray starts a whole counted second late. A cap counted in whole seconds then runs almost a second over.
+    until_tick = "n=$(date +%s%N); n=$(((1000000000 + {} - n % 1000000000) % 1000000000)); sleep 0.$(printf %09d $n)\n"
+    scripts = {
+        "validator": "#!/bin/bash\n" + until_tick.format(20000000),
+        "dispatch": (
+            "#!/bin/bash\n"
+            'echo "dispatch start $(date +%s%3N)" >>STAMPS\n'
+            f'n=$(cat "{tmp_path}/count" 2>/dev/null || echo 0); echo $((n + 1)) >"{tmp_path}/count"\n'
+            '[ "$n" -eq 0 ] || exec sleep 30\n'
+            "sleep 1\n" + until_tick.format(850000000)
+        ),
+    }
+    r, rows, _ = _wrapper(
+        tmp_path,
+        bus,
+        scripts=scripts,
+        TTDEV_FABRIC_STAGE_GAP_SEC="0",
+        TTDEV_FABRIC_TRAY_GAP_SEC="0",
+        TTDEV_DISPATCH_TIMEOUT="4",
+    )
+    ended = time.time()
+    assert r.returncode == 77 and "dispatch probe hit its 4s cap" in r.stderr, r.stderr
+    first_start = next(t for tag, kind, t in rows if tag == "dispatch")
+    assert ended - first_start < 4.4, "the cap holds to the fraction of a second"
 
 
 def test_each_stage_prints_a_utc_timestamped_step_line(tmp_path):

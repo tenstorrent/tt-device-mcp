@@ -2238,7 +2238,7 @@ cooldown (spec 04 I65) holds longer.
   tray's dispatch before the next tray's, so at most 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh. Each gap is counted
   from the close to the microsecond, never in whole seconds, so it is never cut short. The gap before
   the dispatch stage and the gaps between trays come out of the dispatch stage's shared cap (`TTDEV_DISPATCH_TIMEOUT`),
-  never past it; the descriptor-less rerun's gap (a topology mismatch only, 4 s) comes before that cap starts and is
+  never past it, and the cap itself is counted to the microsecond (each probe gets a fractional `timeout`); the descriptor-less rerun's gap (a topology mismatch only, 4 s) comes before that cap starts and is
   added to that path. The wrapper prints a UTC-timestamped `fabric-check: step <time> <what>` line at the
   validator's start and end, each dispatch's start and end and each gap, and runs the tt-metal binaries line-buffered
   (`stdbuf -oL -eL`, where installed) into `validator.out` and `dispatch.out` under the check's output directory (a temp
