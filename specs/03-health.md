@@ -2221,6 +2221,31 @@ cooldown (spec 04 I65) holds longer.
   10-minute ladder (I78). Reason: on a site where the automatic fabric pass itself has cost chips,
   the broker's own start, install and post-job checks must not add traffic, while recovery stays on.
 
+- **I120 — A fabric pass never reopens the chips within seconds of their last close, and a killed pass shows its step.**
+  Two settle gaps, both counted from the last close, so time already idle counts. (1) The broker's first fabric
+  pass after a start (the startup gate's, once its hugepages are ready) waits until `TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC`
+  (default 60 s, 0 turns it off) have passed since the last of the start-up device reads closed the chips: the eth
+  self-test, the `tt-smi -s` snapshot and the eth heartbeat read (`DEVICE_CLOSE_CLOCK`, stamped when each ends, armed
+  once at start). The wait sits inside the check's reader quiesce (nothing else reopens the chips) and before the
+  pass's own clock and timeout, runs only where a pass is about to spawn (a host with no validator and no override
+  skips instead, and the opt-in no-fabric setting never reaches it), and is spent by that first pass, or by the first reset with a known time
+  (`FABRIC_DEBT.note_reset`): a pass after a job or a reset waits only for its own reset settle (04 I32). It sleeps in 5 s slices, ends as soon as a chip
+  leaves the bus (the gate then routes the drop as it does for I32's settle); after any wait the off-bus guard reads
+  again, so a pass is never run over a chip that left meanwhile. It shares I32's sliced sleep and hold-bound cut: under
+  an open hold it never runs past the 10-min bound (04 I76). It adds at most the gap, less the idle time since the last close. (2) The wrapper
+  (`deploy/tt-device-fabric-check.sh`) idles `TTDEV_FABRIC_STAGE_GAP_SEC` (4 s) after the validator closes before the
+  dispatch stage (or the descriptor-less rerun) opens the chips, and `TTDEV_FABRIC_TRAY_GAP_SEC` (2 s) after each
+  tray's dispatch before the next tray's, so at most 4 + 3 x 2 = 10 s on a four-tray, 32-chip mesh. The gap before
+  the dispatch stage and the gaps between trays come out of the dispatch stage's shared cap (`TTDEV_DISPATCH_TIMEOUT`),
+  never past it; the descriptor-less rerun's gap (a topology mismatch only, 4 s) comes before that cap starts and is
+  added to that path. The wrapper prints a UTC-timestamped `fabric-check: step <time> <what>` line at the
+  validator's start and end, each dispatch's start and end and each gap, and runs the tt-metal binaries line-buffered
+  (`stdbuf -oL -eL`, where installed) into `validator.out` and `dispatch.out` under the check's output directory (a temp
+  file where it is not writable), so a check killed mid-run shows its last step and leaves what the tool had printed; the broker's killed-pass
+  detail (`FABRIC-CHECK KILLED ...`) names the last step it saw. No other line of the wrapper's output changes, and no
+  verdict: the full check with fabric still runs before every lift (I78), and the mesh reset, the ladder and the power
+  cycle are untouched.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -2961,6 +2986,7 @@ refuses.
 | I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap`, `tests/test_fabric_dispatch_ramp.py` (all) |
 | I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_dispatch_ramp.py::test_the_dispatch_probe_stays_in_the_checks_process_group`, `tests/test_fabric_dispatch_ramp.py::test_a_paused_dispatch_resumes_and_passes`, `tests/test_fabric_dispatch_ramp.py::test_an_uncorrectable_record_during_the_dispatch_stops_it_and_fails_the_check`, `tests/test_fabric_dispatch_ramp.py::test_a_few_corrected_records_on_a_chip_do_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_routine_link_noise_on_a_root_port_does_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_corrected_records_on_a_chip_at_the_stop_count_stop_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_one_corrected_record_the_broker_counts_on_a_root_port_stops_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_the_root_port_behind_a_pcie_switch_is_the_one_watched_and_named`, `tests/test_fabric_dispatch_ramp.py::test_errors_on_a_tray_not_yet_dispatched_are_not_forgotten`, `tests/test_fabric_dispatch_ramp.py::test_counters_that_do_not_move_during_the_dispatch_pass`, `tests/test_fabric_dispatch_ramp.py::test_the_watch_polls_once_per_ramp_gap`, `tests/test_fabric_dispatch_ramp.py::test_an_abort_kills_the_dispatch_probe_and_the_check` |
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
+| I120 | `tests/test_fabric_settle_gaps.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

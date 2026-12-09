@@ -39,7 +39,7 @@ from tt_device_mcp.health.core import HealthState, Observation, Verdict
 from tt_device_mcp.health.evidence import capture_incident, health_dir, health_event
 from tt_device_mcp.health.monitors import eth, fabric, hostpci, pci
 from tt_device_mcp.health.pci_writer import PCI_WRITER
-from tt_device_mcp.health.post_reset import FABRIC_DEBT
+from tt_device_mcp.health.post_reset import DEVICE_CLOSE_CLOCK, FABRIC_DEBT, fabric_check_configured
 from tt_device_mcp.health.shutdown import CheckInterruptedByShutdown, interrupted_by_shutdown
 
 # How much of a fabric run's output the action-log row keeps for a run that got no healthy verdict: all of it, since the
@@ -1071,6 +1071,7 @@ class HealthMonitor:
                 raise
         finally:
             self.snapshot_proc = None
+            DEVICE_CLOSE_CLOCK.note_close()
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
     def _verify_device_health_body(self, expected_count: int, *, timeout_sec: float = 90.0) -> tuple[bool, str]:
@@ -1181,23 +1182,51 @@ class HealthMonitor:
 
         A chip whose config vendor ID reads all-ones is off the bus: the check is not run over it (its traffic would
         reach a dead endpoint) and fails, so the hold stays and recovery takes it."""
+        refusal = self._off_bus_refusal()
+        if refusal:
+            return False, refusal
+        quiesce = getattr(self._deps, "quiesce_readers", None)
+        scope = quiesce("the fabric check", self._readers_log) if quiesce is not None else contextlib.nullcontext()
+        async with scope:
+            if await self._fabric_start_settle():
+                # The wait is long enough for a chip to leave the bus: the pass is not run over one that did.
+                refusal = self._off_bus_refusal()
+                if refusal:
+                    return False, refusal
+            # Spec 03 I101: the traffic pass starts the device; no gated chip config read until it ends.
+            with pcie_quiet.window("fabric"):
+                return await self._verify_fabric_health_timed(timeout_sec, **({"light": True} if light else {}))
+
+    def _off_bus_refusal(self) -> str:
+        """The failed-check detail when a chip's config vendor ID reads all-ones (off the bus), else "": the pass is
+        not run over a dead endpoint, so the hold stays and recovery takes it."""
         try:
             off = pci.chips_off_bus()
         except Exception:  # noqa: BLE001 - an unreadable config space never stops the check
             off = []
-        if off:
-            detail = f"chip(s) {', '.join(off)} read all-ones vendor ID (off the bus); the fabric check was not run"
-            health_event("fabric_check_refused_off_bus", chips=off)
-            log = self._logger()
-            if log:
-                log.error(f"FABRIC {detail}")
-            return False, f"fabric check FAILED: {detail}"
-        quiesce = getattr(self._deps, "quiesce_readers", None)
-        scope = quiesce("the fabric check", self._readers_log) if quiesce is not None else contextlib.nullcontext()
-        async with scope:
-            # Spec 03 I101: the traffic pass starts the device; no gated chip config read until it ends.
-            with pcie_quiet.window("fabric"):
-                return await self._verify_fabric_health_timed(timeout_sec, **({"light": True} if light else {}))
+        if not off:
+            return ""
+        detail = f"chip(s) {', '.join(off)} read all-ones vendor ID (off the bus); the fabric check was not run"
+        health_event("fabric_check_refused_off_bus", chips=off)
+        log = self._logger()
+        if log:
+            log.error(f"FABRIC {detail}")
+        return f"fabric check FAILED: {detail}"
+
+    async def _fabric_start_settle(self) -> float:
+        """Spec 03 I120: the broker's first fabric pass after a start waits until the start-up device reads (the eth
+        self-test, the snapshot, the heartbeat read) closed the chips ``fabric_start_settle_sec`` ago, with the readers
+        stopped so nothing reopens them. It runs only where a pass is about to spawn (a host with no validator and no
+        override skips instead), and is spent by it: a pass after a job or a reset waits only for its own reset settle.
+        Returns the seconds waited.
+        """
+        if not DEVICE_CLOSE_CLOCK.armed or not fabric_check_configured():
+            return 0.0
+        settle = getattr(self._deps, "fabric_start_settle", None)
+        try:
+            return await settle(self._readers_log) if settle is not None else 0.0
+        finally:
+            DEVICE_CLOSE_CLOCK.spend()
 
     def _readers_log(self, line: str) -> None:
         log = self._logger()
@@ -1629,17 +1658,20 @@ class HealthMonitor:
         never killed: a chip under them may be off the bus and still attached (spec 03 I84), and the power cycle ends
         them."""
         why, self._fabric_killed = self._fabric_killed, ""
+        # Spec 03 I120: the wrapper's last timestamped step line shows where a killed pass was.
+        step = fabric.last_step(text)
+        step = f" (last step: {step})" if step else ""
         status = "stopped" if wedged else "killed"
         self._write_action_log("[broker]fabric-check", cmd, dt, status, rc, output=_action_log_output(text))
         self.last_fabric_ok = None
         self.last_fabric_skipped = False
         if wedged:
             FABRIC_DEBT.note_fabric_killed(f"fabric check stopped ({wedged})")
-            detail = f"fabric check stopped after {dt:.0f}s: {wedged}; no verdict, the power cycle is next"
+            detail = f"fabric check stopped after {dt:.0f}s: {wedged}{step}; no verdict, the power cycle is next"
             health_event("fabric_check_no_verdict", cause="pci_wedged", reason=wedged[:400])
         else:
             detail = (
-                f"{FABRIC_KILLED_BY_ISOLATION} ({dt:.0f}s, exit {rc}): {why}; no verdict, "
+                f"{FABRIC_KILLED_BY_ISOLATION} ({dt:.0f}s, exit {rc}): {why}{step}; no verdict, "
                 "fabric unknown, a full pass is owed after recovery"
             )
             health_event("fabric_check_no_verdict", cause="killed_by_dead_chip_isolation", reason=why[:400], rc=rc)
@@ -1931,6 +1963,7 @@ class HealthMonitor:
         try:
             ok, detail = await self._verify_eth_heartbeat_body(timeout_sec)
         finally:
+            DEVICE_CLOSE_CLOCK.note_close()
             if not self._eth_drop_measured:
                 self.last_eth_link_drop = ""
         metrics.probe_observed("eth_heartbeat", _verdict_label(ok), time.monotonic() - _t0)

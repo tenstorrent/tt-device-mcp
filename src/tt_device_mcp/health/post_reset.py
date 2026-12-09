@@ -38,6 +38,23 @@ from tt_device_mcp.health.monitors import fabric
 # behind a live link) that only a power cycle brought back; no check started 60 s or more after one did.
 POST_RESET_SETTLE_SEC = 90.0
 
+# Spec 03 I120: the idle gap the broker's first fabric pass waits for after its start-up reads closed the chips
+# (the eth self-test, the ``tt-smi -s`` snapshot, the eth heartbeat read). A chip reopened within seconds of that
+# close fell off the bus at the pass's first open; a full open ~2 min after the last close lost none in ~970. The
+# gap counts from the last close, so a start already idle that long waits for nothing. ``TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC``
+# overrides it (0 turns the wait off).
+FABRIC_START_SETTLE_SEC = 60.0
+FABRIC_START_SETTLE_ENV = "TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC"
+
+
+def fabric_start_settle_sec() -> float:
+    """The configured start-up idle gap, read at use: the env value when it is a number >= 0, else the default."""
+    raw = os.environ.get(FABRIC_START_SETTLE_ENV, "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else FABRIC_START_SETTLE_SEC
+    except ValueError:
+        return FABRIC_START_SETTLE_SEC
+
 
 class FabricDebt:
     """Process-wide record of the newest reset no healthy fabric pass has followed yet."""
@@ -83,6 +100,8 @@ class FabricDebt:
         reset happened (time.monotonic(); default now, 0.0 unknown); the latest one is kept. ``tenant_job`` names
         the running job that reset its own chips: the debt stays that job's only while every reset behind it is."""
         at = time.monotonic() if at is None else at
+        if at > 0.0:
+            DEVICE_CLOSE_CLOCK.spend()  # a real reset has its own settle (I32): the start-up gap is not added to it
         was, self.owed = self.owed, what
         if tenant_job and (not was or self.tenant_job == tenant_job):
             self.tenant_job, self.tenant_wall = tenant_job, time.time()
@@ -150,13 +169,46 @@ class FabricDebt:
     def runs_here(expected: int) -> bool:
         """Whether a fabric pass can run on this host at all: a mesh (more than one chip) with a fabric
         check configured, and the automatic pass not switched off (spec 03 I119)."""
-        return expected > 1 and fabric.auto_enabled() and _fabric_check_configured()
+        return expected > 1 and fabric.auto_enabled() and fabric_check_configured()
 
 
-def _fabric_check_configured() -> bool:
+def fabric_check_configured() -> bool:
     """Whether a fabric pass can run here at all: ``fabric.build_command`` is not None, read without
     the cache directories that builds as a side effect."""
     return bool(os.environ.get("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "").strip()) or fabric.validator_missing() is None
 
 
 FABRIC_DEBT = FabricDebt()
+
+
+class DeviceCloseClock:
+    """When the broker last closed the chips, and whether the first fabric pass of this start still waits on it.
+
+    ``note_close`` stamps every close of a broker-side device reader (the eth self-test, the ``tt-smi -s`` snapshot, the
+    eth heartbeat read). ``arm`` (once, at broker start) makes the next fabric pass wait out ``startup_wait_left``;
+    ``spend`` ends that for the rest of the process, so a pass after a job or a reset never waits here (a reset has its
+    own settle, ``POST_RESET_SETTLE_SEC``)."""
+
+    def __init__(self) -> None:
+        self.last_close: float = 0.0
+        self.armed: bool = False
+
+    def note_close(self) -> None:
+        self.last_close = time.monotonic()
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def spend(self) -> None:
+        self.armed = False
+
+    def startup_wait_left(self, gap_sec: float, now: Optional[float] = None) -> float:
+        """Seconds still to wait before the first fabric pass: ``gap_sec`` since the last close, 0 when disarmed, when
+        nothing closed yet, or when the box has been idle that long."""
+        if not self.armed or self.last_close <= 0.0 or gap_sec <= 0.0:
+            return 0.0
+        now = time.monotonic() if now is None else now
+        return max(0.0, gap_sec - (now - self.last_close))
+
+
+DEVICE_CLOSE_CLOCK = DeviceCloseClock()

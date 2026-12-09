@@ -327,6 +327,8 @@ Behavior).
 | `TTDEV_DISPATCH_TARGET`, `TTDEV_DISPATCH_BIN_REL`, `TTDEV_PREJOB_DISPATCH_TARGET`, `TTDEV_PREJOB_DISPATCH_BIN_REL` | pin file | Dispatch-probe build targets/artifacts |
 | `TTDEV_DISPATCH_BIN` | validator `distributed_program_dispatch` | Fabric-check dispatch stage binary (run once per 8-chip PCI bridge, 03 I117) |
 | `TTDEV_DISPATCH_TIMEOUT` | 90 | Fabric-check dispatch stage timeout, shared by all its runs |
+| `TTDEV_FABRIC_STAGE_GAP_SEC`, `TTDEV_FABRIC_TRAY_GAP_SEC` | 4, 2 | Fabric-check wrapper: idle seconds after the validator closes the chips before the dispatch stage opens them, and after each tray's dispatch before the next tray's; the dispatch stage's gap and the tray gaps are taken from its shared cap, the descriptor-less rerun's is not (03 I120); not a whole number >= 0 reads as the default |
+| `TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC` | 60 | Broker: seconds since the start-up device reads closed the chips that the first fabric pass waits for before it spawns; 0 turns it off (03 I120) |
 | `TTDEV_DISPATCH_OP_TIMEOUT` | 25 | `TT_METAL_OPERATION_TIMEOUT_SECONDS` for the dispatch stage |
 | `TTDEV_DISPATCH_RUNTIME_ROOT`, `TTDEV_DISPATCH_CACHE` | validator `current/`, broker cache | Runtime root/cache for the pre-job dispatch probe (src, server.py) |
 | `TTDEV_ETH_CHECK_PYTHON` | unset (validator env, then fallbacks) | Interpreter for the eth probe (src) |
