@@ -399,6 +399,17 @@ def parse_link_count(text: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+_FROZEN_CORES = re.compile(r"^No heartbeat detected on .*$", re.MULTILINE)
+_FROZEN_CORES_MAX = 300
+
+
+def frozen_cores(text: str) -> str:
+    """The built-in probe's own ``No heartbeat detected on N/M active-eth core(s): dev<i>:<core>, ...``
+    line, bounded, or ``""`` when the output has none (an older probe, a crash, an operator override)."""
+    m = _FROZEN_CORES.search(text or "")
+    return m.group(0).strip()[:_FROZEN_CORES_MAX] if m else ""
+
+
 async def check(
     argv: list[str],
     env: dict[str, str],

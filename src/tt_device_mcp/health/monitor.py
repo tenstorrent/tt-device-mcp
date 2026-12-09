@@ -2086,5 +2086,6 @@ class HealthMonitor:
                 eth.forget_python()
             return None, f"{ETH_COULD_NOT_CHECK}: {reason}"
         if ok is False:
-            return False, f"a frozen active-eth core ({dt:.0f}s): {reason}"
+            cores = "" if override else eth.frozen_cores(text)
+            return False, f"a frozen active-eth core ({dt:.0f}s): {cores or reason}"
         return True, f"all active-eth cores advancing ({dt:.0f}s)"

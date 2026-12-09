@@ -88,6 +88,28 @@ async def test_a_frozen_read_stays_frozen_whatever_the_count(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_frozen_read_names_its_chip_and_cores(monkeypatch):
+    _stub_probe(monkeypatch, 3, f"{_count(4)}\nNo heartbeat detected on 2/4 active-eth core(s): dev3:0-25, dev3:0-26")
+    ok, detail = await srv.health_monitor.verify_eth_heartbeat()
+    assert ok is False
+    assert "dev3:0-25, dev3:0-26" in detail
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_read_without_a_core_line_keeps_the_plain_message(monkeypatch):
+    _stub_probe(monkeypatch, 3, "garbled")
+    ok, detail = await srv.health_monitor.verify_eth_heartbeat()
+    assert ok is False
+    assert "heartbeat not advancing" in detail
+
+
+def test_the_frozen_core_line_is_bounded():
+    text = "No heartbeat detected on 99/99 active-eth core(s): " + ", ".join(f"dev{i}:0-{i}" for i in range(200))
+    assert 0 < len(eth.frozen_cores(text)) <= 300
+    assert eth.frozen_cores("all 4 active-eth core heartbeat(s) advancing") == ""
+
+
+@pytest.mark.asyncio
 async def test_an_override_is_judged_on_its_exit_code_alone(monkeypatch):
     srv.health_monitor.eth_link_drop(12)
     monkeypatch.setenv("TT_DEVICE_MCP_ETH_HEARTBEAT_CMD", "exit 0")
