@@ -2789,7 +2789,8 @@ def test_only_a_yield_at_once_job_is_shortened(clear_job_state):
     # A waiter that yields itself is nothing to the yielder, but is contention for a plain preemptable job.
     srv.jobs["994"].yield_at_once = True
     assert srv._preempt_kill_at(yielder, 100.0, now=121.0) is None
-    assert srv._preempt_kill_at(plain, 100.0, now=121.0) is not None
+    # ... and, with no idle verdict, none for a plain preemptable job either (I73's idle gate).
+    assert srv._preempt_kill_at(plain, 100.0, now=121.0) is None
 
 
 def test_the_label_of_a_yield_at_once_job_counts_down_from_no_minute(clear_job_state):
@@ -2874,3 +2875,153 @@ def test_an_ordinary_job_queues_ahead_of_yield_at_once_jobs(clear_job_state):
     q.put_nowait("4")
     q.put_nowait("5")
     assert list(q._queue) == ["1", "4", "5", "2", "3"]
+
+
+def _idle_verdict(monkeypatch, ok):
+    monkeypatch.setitem(srv._guest_idle_state, "ok", ok)
+    monkeypatch.setitem(srv._guest_idle_state, "at", time.monotonic())
+
+
+def test_a_waiting_guest_counts_against_a_serving_job_only_while_its_holder_is_idle(monkeypatch, clear_job_state):
+    """I73: a queued yield-at-once guest is no waiter for a plain preemptable job (a serving worker) unless the idle
+    verdict says idle. Idle: it counts, also inside the job's limit, but an ordinary waiter does not count there."""
+    worker = srv.Job(id="1", owner="o", workspace="/", command="c", queued_at="", preemptable=True)
+    guest = _yield_job("2")
+    guest.queued_monotonic = 110.0
+    srv.jobs["2"] = guest
+    _idle_verdict(monkeypatch, False)
+    assert srv._preempt_waiters(worker, now=120.0, past_limit=True) == {}
+    assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {}
+    assert srv._preempt_kill_at(worker, 1000.0, now=120.0) is None
+    _idle_verdict(monkeypatch, True)
+    assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {"2": 110.0}
+    assert srv._preempt_kill_at(worker, 1000.0, now=120.0) == 110.0 + srv.PREEMPT_GRACE_SEC
+    ordinary = _waiting_job("3")
+    ordinary.queued_monotonic = 105.0
+    assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {"2": 110.0}
+    assert set(srv._preempt_waiters(worker, now=120.0, past_limit=True)) == {"2", "3"}
+    # A verdict nobody refreshed lapses to busy.
+    monkeypatch.setitem(srv._guest_idle_state, "at", time.monotonic() - 3 * srv.GUEST_IDLE_TTL_SEC)
+    assert srv._preempt_waiters(worker, now=120.0, past_limit=False) == {}
+
+
+@pytest.mark.asyncio
+async def test_the_idle_command_runs_only_for_a_queued_guest_behind_a_serving_job(monkeypatch, clear_job_state):
+    """I73: unset, no guest queued, or a yield-at-once running job: busy and the command never runs. Otherwise its
+    exit 0 is idle, cached for GUEST_IDLE_TTL_SEC."""
+    worker = srv.Job(id="1", owner="o", workspace="/", command="c", queued_at="", preemptable=True)
+    ran = []
+
+    async def fake(cmd):
+        ran.append(cmd)
+        return cmd == "idle"
+
+    monkeypatch.setattr(srv, "_run_guest_idle_cmd", fake)
+    monkeypatch.delenv(srv.GUEST_IDLE_CMD_ENV, raising=False)
+    srv.jobs["2"] = _yield_job("2")
+    await srv._refresh_guest_idle(worker)
+    assert ran == [] and not srv._guest_idle_ok()
+    monkeypatch.setenv(srv.GUEST_IDLE_CMD_ENV, "idle")
+    await srv._refresh_guest_idle(_yield_job("9"))
+    assert ran == []
+    del srv.jobs["2"]
+    await srv._refresh_guest_idle(worker)
+    assert ran == []
+    srv.jobs["2"] = _yield_job("2")
+    monkeypatch.setitem(srv._guest_idle_state, "at", float("-inf"))
+    await srv._refresh_guest_idle(worker)
+    await srv._refresh_guest_idle(worker)
+    assert ran == ["idle"] and srv._guest_idle_ok()
+    monkeypatch.setenv(srv.GUEST_IDLE_CMD_ENV, "busy")
+    monkeypatch.setitem(srv._guest_idle_state, "at", float("-inf"))
+    await srv._refresh_guest_idle(worker)
+    assert ran == ["idle", "busy"] and not srv._guest_idle_ok()
+    del srv.jobs["2"]
+    await srv._refresh_guest_idle(worker)
+    assert not srv._guest_idle_ok()
+
+
+@pytest.mark.asyncio
+async def test_the_idle_command_is_idle_only_on_exit_0_inside_its_limit(monkeypatch):
+    """I73: exit 0 is idle; a non-zero exit, a timeout or a failure to start is busy, and a timed-out command is killed."""
+    killed = []
+
+    class _Proc:
+        pid = 4242
+        returncode = None
+
+        def __init__(self, rc, hang=False):
+            self.rc, self.hang = rc, hang
+
+        async def wait(self):
+            if self.hang:
+                await asyncio.sleep(60)
+            return self.rc
+
+    procs = {"0": _Proc(0), "1": _Proc(1), "hang": _Proc(0, hang=True)}
+
+    async def spawn(*argv, **kw):
+        assert argv[:2] == ("bash", "-c")
+        if argv[2] == "nospawn":
+            raise OSError("no bash")
+        return procs[argv[2]]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(srv, "note_broker_internal", lambda pid: None)
+    monkeypatch.setattr(srv.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+    monkeypatch.setattr(srv, "GUEST_IDLE_CMD_TIMEOUT_SEC", 0.1)
+    assert await srv._run_guest_idle_cmd("0") is True
+    assert await srv._run_guest_idle_cmd("1") is False
+    assert await srv._run_guest_idle_cmd("nospawn") is False
+    assert killed == []
+    assert await srv._run_guest_idle_cmd("hang") is False
+    assert killed == [(4242, signal.SIGKILL)]
+
+
+@pytest.mark.asyncio
+async def test_a_guest_ends_a_serving_job_only_when_the_holder_is_idle(monkeypatch, clear_job_state):
+    """I73: a plain preemptable job far inside its limit is never signalled for a queued guest while the idle command
+    says busy; when it says idle the job is signalled after its minute, and when the guest leaves first, never."""
+    _free_device_lock(monkeypatch)
+    _no_workspace_activation(monkeypatch)
+    _recording_post_job_gate(monkeypatch)
+    _recording_dirty(monkeypatch)
+    _fast_preempt(monkeypatch, grace=1, kill_grace=1)
+    monkeypatch.setenv(srv.GUEST_IDLE_CMD_ENV, "x")
+    verdict = {"idle": False}
+
+    async def fake(cmd):
+        return verdict["idle"]
+
+    monkeypatch.setattr(srv, "_run_guest_idle_cmd", fake)
+    monkeypatch.setattr(srv, "GUEST_IDLE_TTL_SEC", 0.05)
+    worker = srv.Job(
+        id="997",
+        owner="server",
+        workspace="/tmp",
+        command="sleep 60",
+        queued_at="t",
+        timeout_sec=1000,
+        preemptable=True,
+    )
+    srv.jobs["997"] = worker
+    sent = _recording_signals(monkeypatch, worker)
+    await srv.get_job_queue().put("997")
+    runner = asyncio.create_task(srv.job_runner())
+    try:
+        await _until_running(worker)
+        guest = _yield_job("998")
+        guest.queued_monotonic = time.monotonic()
+        srv.jobs["998"] = guest
+        await asyncio.sleep(1.5)
+        assert sent == [], f"a busy worker was signalled for a guest: {sent}"
+        assert worker.contention_since_monotonic is None
+        assert srv.preempt_label(worker) == "PREEMPTABLE 16.7min"
+        verdict["idle"] = True
+        await _until(lambda: sent, "an idle worker was not ended for a waiting guest", limit_sec=8)
+        guest.status = srv.JobStatus.KILLED
+        await _until_finished(worker, limit_sec=10)
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    assert sent[0][1] is signal.SIGTERM

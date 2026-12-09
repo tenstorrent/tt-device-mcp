@@ -11365,6 +11365,13 @@ def _bounded_hung_silence(value) -> Optional[int]:
 PREEMPT_POLL_SEC = 1.0
 # The exit code (sysexits.h EX_TEMPFAIL) a preemptable job returns when it hands the device back to a waiting job.
 EX_TEMPFAIL = 75
+# Spec 01 I73: the operator command (root, via `bash`) whose exit 0 says the holder of a running non-yield preemptable
+# job (a serving worker) has no work in flight. Unset, a non-zero exit or a timeout is busy. Its verdict is kept this
+# long, and it runs only while a yield-at-once job is queued behind such a job.
+GUEST_IDLE_CMD_ENV = "TTDEV_GUEST_IDLE_CMD"
+GUEST_IDLE_TTL_SEC = 5.0
+GUEST_IDLE_CMD_TIMEOUT_SEC = 15.0
+_guest_idle_state = {"ok": False, "at": float("-inf")}
 
 
 # Spec 01 I20: a pending update is contention too. While the auto-updater holds dispatch (a live,
@@ -11463,6 +11470,66 @@ def _preempted_exit0_needs_no_check(job: "Job") -> bool:
     return exit0 and fsm.state is ServerState.HEALTHY and not _kill_reset_debt()
 
 
+def _guest_idle_ok() -> bool:
+    """True while the operator idle command last said idle, no older than GUEST_IDLE_TTL_SEC (spec 01 I73).
+    A verdict nobody refreshed lapses to busy, so a stale 'idle' never ends a serving worker."""
+    return _guest_idle_state["ok"] and time.monotonic() - _guest_idle_state["at"] <= 2 * GUEST_IDLE_TTL_SEC
+
+
+async def _run_guest_idle_cmd(cmd: str) -> bool:
+    """Run the operator idle command: True only for exit 0 inside GUEST_IDLE_CMD_TIMEOUT_SEC."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bash",
+            "-c",
+            cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            preexec_fn=os.setsid,
+        )
+        note_broker_internal(proc.pid)
+        return await aio.wait_for(proc.wait(), timeout=GUEST_IDLE_CMD_TIMEOUT_SEC) == 0
+    except Exception:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        return False
+
+
+async def _refresh_guest_idle(job: "Job") -> None:
+    """Keep the idle verdict current for running non-yield preemptable ``job``: ask the operator command (at most once
+    per GUEST_IDLE_TTL_SEC) only while a yield-at-once job is queued, and read busy when none is, the command is unset
+    or it fails (spec 01 I73)."""
+    state = _guest_idle_state
+    cmd = os.environ.get(GUEST_IDLE_CMD_ENV, "").strip()
+    guest_queued = any(j.status == JobStatus.QUEUED and j.yield_at_once for j in jobs.values())
+    if job.yield_at_once or not job.preemptable or not cmd or not guest_queued:
+        state["ok"] = False
+        return
+    if time.monotonic() - state["at"] < GUEST_IDLE_TTL_SEC:
+        return
+    state["at"] = time.monotonic()
+    state["ok"] = await _run_guest_idle_cmd(cmd)
+
+
+def _preempt_waiters(job: "Job", now: Optional[float] = None, past_limit: bool = True) -> dict:
+    """The waiters that make running preemptable ``job`` end, by id with their arrival (time.monotonic). Past its limit:
+    every queued job, an update and a hold bound included. A yield-at-once ``job`` leaves out other yield-at-once jobs
+    (I73). A queued yield-at-once guest counts against any other preemptable job only while the operator idle command
+    says its holder is idle (_guest_idle_ok); it then counts before the limit too, never an ordinary waiter."""
+    now = time.monotonic() if now is None else now
+    if job.yield_at_once:
+        return _waiter_arrivals(now, skip_yielders=True) if past_limit else {}
+    idle = _guest_idle_ok()
+    if past_limit:
+        return _waiter_arrivals(now, skip_yielders=not idle)
+    if idle:
+        return {k: v for k, v in _waiter_arrivals(now, update=False).items() if jobs[k].yield_at_once}
+    return {}
+
+
 def _preempt_grace_sec(job: "Job") -> int:
     """The grace before the broker signals a preemptable job: a minute, none for a yield-at-once job (I73)."""
     return 0 if job.yield_at_once else PREEMPT_GRACE_SEC
@@ -11480,9 +11547,7 @@ def _preempt_contended(limit_end: float, job: "Job") -> bool:
     """Contention for a job whose limit ends at ``limit_end`` (time.monotonic): past it AND at
     least one job waiting (for a yield-at-once ``job``, one that does not yield itself). Reads only; the
     grace minute's clock is _preempt_kill_at's."""
-    if time.monotonic() < limit_end:
-        return False
-    return bool(_waiter_arrivals(skip_yielders=job.yield_at_once))
+    return bool(_preempt_waiters(job, past_limit=time.monotonic() >= limit_end))
 
 
 def _preempt_kill_at(job: "Job", limit_end: float, now: Optional[float] = None) -> Optional[float]:
@@ -11495,13 +11560,13 @@ def _preempt_kill_at(job: "Job", limit_end: float, now: Optional[float] = None) 
     have fallen between polls, so the minute restarts too: an unsure case gives the running job more time, never less.
     Everything is on time.monotonic(), so a wall-clock step or a DST change moves nothing."""
     now = time.monotonic() if now is None else now
-    waiters = _waiter_arrivals(now, skip_yielders=job.yield_at_once) if now >= limit_end else {}
+    waiters = _preempt_waiters(job, now, now >= limit_end)
     if not waiters:
         job.contention_since_monotonic = None
         job.contention_waiters = frozenset()
         return None
     if job.contention_since_monotonic is None or not (job.contention_waiters & waiters.keys()):
-        job.contention_since_monotonic = max(limit_end, min(waiters.values()))
+        job.contention_since_monotonic = max(limit_end if now >= limit_end else 0.0, min(waiters.values()))
     job.contention_waiters = frozenset(waiters)
     return job.contention_since_monotonic + _preempt_grace_sec(job)
 
@@ -11517,7 +11582,7 @@ def preempt_label(job: "Job") -> Optional[str]:
         if job.preempt_killed_monotonic is not None:
             return "PREEMPTING 0s"
         now = time.monotonic()
-        waiters = _waiter_arrivals(now, skip_yielders=job.yield_at_once)
+        waiters = _preempt_waiters(job, now)
         if job.contention_since_monotonic is not None and job.contention_waiters & waiters.keys():
             left = max(0, math.ceil(job.contention_since_monotonic + _preempt_grace_sec(job) - now))
             return f"PREEMPTING {left}s"
@@ -14964,7 +15029,9 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                     # or for silence; once a job is queued the reaper applies to it as to any other. A pending update is
                     # no waiter here: it preempts past the limit (spec 01 I20) but never makes a silent job before its
                     # limit reapable.
-                    spared = job.preemptable and not _waiter_arrivals(update=False, skip_yielders=job.yield_at_once)
+                    spared = job.preemptable and not _waiter_arrivals(
+                        update=False, skip_yielders=job.yield_at_once or not _guest_idle_ok()
+                    )
                     # Past its limit with a job waiting, the preemption owns the stop: its grace minute sends no signal
                     # and its kill is bounded (PREEMPT_GRACE_SEC, then PREEMPT_KILL_GRACE_SEC). A reap here would signal
                     # the job inside the minute it was promised. Before the limit a silent job is still reaped.
@@ -15044,6 +15111,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 announced = False
                 contended = False
                 while True:
+                    await _refresh_guest_idle(job)
                     now = time.monotonic()
                     kill_at = _preempt_kill_at(job, limit_end, now)
                     if kill_at is not None and now >= kill_at:
