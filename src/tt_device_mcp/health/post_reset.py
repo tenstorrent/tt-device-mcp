@@ -92,6 +92,12 @@ class FabricDebt:
         if not was:
             (journal or health_event)("post_reset_fabric_owed", reset=what)
 
+    def note_reset_ended(self) -> None:
+        """The newest reset behind the open debt has just finished: its settle counts from now, not from its start
+        (a mesh reset runs ~30-60s). A debt with no reset time (a broker start, a killed pass) stays without one."""
+        if self.owed and self.reset_monotonic > 0.0:
+            self.reset_monotonic = time.monotonic()
+
     def settle_left(self, settle_sec: float, now: Optional[float] = None) -> float:
         """Seconds the newest owed reset still has to settle before the full check runs: 0 when
         nothing is owed, its time is unknown, it is older than ``settle_sec``, or a gate already
