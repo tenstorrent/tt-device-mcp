@@ -4162,7 +4162,33 @@ async def test_a_clean_software_exit_skips_the_forced_fabric_pass_and_journals_i
     assert srv.fsm.state is ServerState.HEALTHY
 
 
-_AER_ROW = {"chip": 3, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 2, "aer": {"correctable": 1}}
+@pytest.mark.asyncio
+async def test_correctable_aer_during_a_clean_software_exit_still_takes_the_eth_read(monkeypatch, tmp_path):
+    """Spec 03 I36. Correctable AER counts on chips that still read present do not force the pass: the eth read decides."""
+    calls = _clean_exit_gate(monkeypatch, tmp_path)
+    monkeypatch.setattr(srv, "_pcie_cycle", {"job": "093", "job_rows": [_COR_ROW]})
+    events = []
+    patch_health_event(monkeypatch, lambda kind, **f: events.append((kind, f)))
+
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=1)
+
+    assert [e for e in events if e[0] == "post_job_fabric_skipped"], events
+    assert calls["eth"] == 1 and calls["fabric"] == 0 and calls["resets"] == 0
+
+
+_AER_ROW = {"chip": 3, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 2, "aer": {"nonfatal": 1}}
+_COR_ROW = {
+    "chip": 3,
+    "bdf": "0000:41:00.0",
+    "root_port": "0000:40:01.1",
+    "tray": 2,
+    "aer": {"cor": 17},
+    "rp_aer": {"cor": 2},
+}
+_LINK_ROW = {
+    "chip": 3, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 2,
+    "link": {"before": {"speed": "32.0 GT/s", "width": 16}, "after": {"speed": "16.0 GT/s", "width": 16}},
+}  # fmt: skip
 _BUS_ROW = {"chip": 3, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 2, "gone": True}
 
 
@@ -4176,6 +4202,7 @@ _BUS_ROW = {"chip": 3, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray
         "disarmed",
         "dirty",
         "aer-during-job",
+        "link-change-during-job",
         "off-bus-during-job",
         "contained-chip",
         "reported-fault",
@@ -4198,6 +4225,8 @@ async def test_a_failed_job_still_forces_the_fabric_pass_unless_every_skip_condi
         fsm_dirty(srv, "job 090 crashed", why="job_killed")
     elif case == "aer-during-job":
         monkeypatch.setattr(srv, "_pcie_cycle", {"job": "093", "job_rows": [_AER_ROW]})
+    elif case == "link-change-during-job":
+        monkeypatch.setattr(srv, "_pcie_cycle", {"job": "093", "job_rows": [_LINK_ROW]})
     elif case == "off-bus-during-job":
         monkeypatch.setattr(srv, "_pcie_cycle", {"job": "093", "job_rows": [_BUS_ROW]})
     elif case == "contained-chip":

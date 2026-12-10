@@ -332,6 +332,32 @@ async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre
     assert _pre_pass_row(pre_pass)["ran"] is False
 
 
+_JOB_ROW = {"chip": 18, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 3}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "resets"),
+    [
+        ({"aer": {"cor": 17}, "rp_aer": {"cor": 1}}, 0),
+        ({"aer": {"cor": 3, "nonfatal": 1}}, 1),
+        ({"link": {"before": {"speed": "32.0 GT/s", "width": 16}, "after": {"speed": "8.0 GT/s", "width": 16}}}, 1),
+    ],
+    ids=["correctable-only", "nonfatal", "link-change"],
+)
+async def test_a_plain_exit_resets_for_job_aer_unless_every_row_is_correctable(pre_pass, monkeypatch, row, resets):
+    """Correctable AER counts alone keep the eth path and its no-reset settle of the plain debt; any other row in the
+    job's PCIe record pays the debt with the present-mesh reset, then the full pass."""
+    monkeypatch.setattr(srv, "_pcie_cycle", {"job": "007", "job_rows": [{**_JOB_ROW, **row}]})
+    srv._owe_kill_reset(_PLAIN_DEBT)
+    srv._note_plain_exit_debt(False)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    assert len(pre_pass["resets"]) == resets
+    assert pre_pass["fabric"] == ([1] if resets else [])
+    assert ("post_job_fabric_skipped" in pre_pass["events"]) is (not resets)
+    assert srv._kill_reset_debt() == ""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "read",
