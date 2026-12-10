@@ -109,18 +109,44 @@ def quick_post_kill_settle(monkeypatch):
 def reset_post_reset_fabric_debt():
     """Clear the process-wide post-reset fabric debt (spec 04 I32) around every test: a reset one
     test drove must not hold a release in the next."""
-    from tt_device_mcp.health.post_reset import FABRIC_DEBT, LAST_ENDED
+    from tt_device_mcp.health.post_reset import DEVICE_CLOSE_CLOCK, FABRIC_DEBT, LAST_ENDED
 
     LAST_ENDED.__init__()
+    DEVICE_CLOSE_CLOCK.__init__()  # a start-up test arms it: the next fabric pass must not wait its 60 s (03 I120)
     FABRIC_DEBT.owed = ""
     FABRIC_DEBT.pass_monotonic = 0.0
     FABRIC_DEBT.reset_monotonic = FABRIC_DEBT.settle_served = 0.0
     FABRIC_DEBT.tenant_job, FABRIC_DEBT.tenant_wall = "", 0.0
     yield
+    DEVICE_CLOSE_CLOCK.__init__()
     FABRIC_DEBT.owed = ""
     FABRIC_DEBT.pass_monotonic = 0.0
     FABRIC_DEBT.reset_monotonic = FABRIC_DEBT.settle_served = 0.0
     FABRIC_DEBT.tenant_job, FABRIC_DEBT.tenant_wall = "", 0.0
+
+
+_REAL_ASYNCIO_SLEEP = asyncio.sleep
+
+
+@pytest.fixture(autouse=True)
+def no_wall_settle_sleep(monkeypatch):
+    """The post-reset settle (spec 04 I32, 90 s) and the fabric start settle (03 I120, 60 s) run on a fake clock: the
+    same slices, chip checks and seconds returned, no wall time. A ladder test that resets a 32-chip mesh otherwise
+    sleeps the whole settle. A test that stubs ``asyncio.sleep`` (the settle's own tests) still gets every slice."""
+
+    async def settle_sleep(left, chips_gone, on_gone):
+        waited = 0.0
+        while waited < left:
+            step = min(srv.POST_RESET_SETTLE_SLICE_SEC, left - waited)
+            await asyncio.sleep(0 if asyncio.sleep is _REAL_ASYNCIO_SLEEP else step)
+            waited += step
+            gone = chips_gone() if waited < left else 0
+            if gone:
+                on_gone(waited, gone)
+                break
+        return waited
+
+    monkeypatch.setattr(srv, "_settle_sleep", settle_sleep)
 
 
 @pytest.fixture(autouse=True)
