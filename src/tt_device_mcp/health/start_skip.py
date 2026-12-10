@@ -15,10 +15,9 @@ The record is read from rows every build already writes (``gate``, and ``fabric_
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Iterable, Optional
 
 # A pass older than this is not "the last check" any more: aging chips and drift get a full look.
 PASS_MAX_AGE_SEC = 24 * 3600.0
@@ -32,8 +31,6 @@ _BENIGN = frozenset(
     {
         "device_op_begin",
         "device_op_end",
-        "pollers_quiesced",
-        "pollers_restarted",
         "dispatch_recheck",
         "fabric_check_context",
         "fabric_check_aer",
@@ -71,40 +68,12 @@ class Decision:
     reason: str
     passed_at: Optional[float] = None
     age_s: Optional[float] = None
-    events: dict = field(default_factory=dict)
 
     def line(self) -> str:
         rec = ""
         if self.passed_at is not None:
-            rec = f"; last full pass at {self.passed_at:.0f} ({self.age_s:.0f}s ago), events since: " + (
-                ", ".join(f"{k}={v}" for k, v in sorted(self.events.items())) or "none"
-            )
+            rec = f"; last full pass at {self.passed_at:.0f} ({self.age_s:.0f}s ago)"
         return f"startup check {'skipped' if self.skip else 'ran'}: {self.reason}{rec}"
-
-
-def load_rows(paths: Iterable[Path]) -> tuple[list[dict], int]:
-    """``(rows, unreadable)`` over the journal files, oldest first: the roll, then the current file. A file
-    that is missing contributes nothing; a line that is not a JSON object counts as unreadable, because the
-    row it hid may be the one that forbids a skip."""
-    rows: list[dict] = []
-    bad = 0
-    for path in paths:
-        try:
-            with open(path, errors="replace") as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        rec = None
-                    if isinstance(rec, dict):
-                        rows.append(rec)
-                    else:
-                        bad += 1
-        except OSError:
-            continue
-    return rows, bad
 
 
 def read_stamp(path: Path) -> Optional[float]:
@@ -114,10 +83,6 @@ def read_stamp(path: Path) -> Optional[float]:
     except OSError:
         return None
     return float(int(text, 10)) if text.isdigit() else None
-
-
-def _doubt(reason: str, **kw: Any) -> Decision:
-    return Decision(False, reason, **kw)
 
 
 def _fabric_pass(row: dict) -> bool:
@@ -193,26 +158,21 @@ def decide(
     *,
     now: float,
     boot_wall: float,
-    start_wall: float,
     pid: int,
     stamp: Optional[float],
     same_boot: bool,
     expected: int,
     present: int,
-    unreadable: int = 0,
 ) -> Decision:
-    """The start-skip decision. ``rows`` are the journal rows, oldest first; ``now`` and ``boot_wall``
-    (the host's boot time) and ``start_wall`` (this broker process's start) are wall-clock epochs;
-    ``stamp`` is the updater's last-apply epoch, if it is readable."""
-    if stamp is None or not (0.0 <= start_wall - stamp <= STAMP_WINDOW_SEC):
-        return _doubt("no update restart mark within the last %ds" % STAMP_WINDOW_SEC)
+    """The start-skip decision. ``rows`` are the journal rows, oldest first, read strictly; ``now`` (this
+    broker process's start) and ``boot_wall`` (the host's boot time) are wall-clock epochs; ``stamp`` is the
+    updater's last-apply epoch, if it is readable."""
+    if stamp is None or not (0.0 <= now - stamp <= STAMP_WINDOW_SEC):
+        return Decision(False, "no update restart mark within the last %ds" % STAMP_WINDOW_SEC)
     if not same_boot:
-        return _doubt("the host rebooted since the last check")
+        return Decision(False, "the host rebooted since the last check")
     if expected <= 0 or present != expected:
-        return _doubt(f"chip count {present} of {expected} expected")
-    if unreadable:
-        return _doubt(f"{unreadable} unreadable line(s) in the health record")
-    rows = [r for r in rows if isinstance(r, dict)]
+        return Decision(False, f"chip count {present} of {expected} expected")
     if any(
         r.get("kind") == "broker_start"
         and r.get("pid") != pid
@@ -220,17 +180,17 @@ def decide(
         and r["ts"] >= stamp
         for r in rows
     ):
-        return _doubt("the update mark was already used by an earlier start")
+        return Decision(False, "the update mark was already used by an earlier start")
     last = _last_full_pass(rows)
     if last is None:
-        return _doubt("no full check pass on record")
+        return Decision(False, "no full check pass on record")
     passed_at, row_ts = last
     age = now - passed_at
     ctx = {"passed_at": passed_at, "age_s": age}
     if passed_at < boot_wall:
-        return _doubt("the last full pass is from before this boot", **ctx)
+        return Decision(False, "the last full pass is from before this boot", **ctx)
     if age < 0 or age > PASS_MAX_AGE_SEC:
-        return _doubt("the last full pass is too old", **ctx)
+        return Decision(False, "the last full pass is too old", **ctx)
     since = [
         r
         for r in rows
@@ -240,5 +200,5 @@ def decide(
     ]
     for r in since:
         if not _row_is_benign(r):
-            return _doubt(f"{r.get('kind')} since the last full pass", **ctx)
+            return Decision(False, f"{r.get('kind')} since the last full pass", **ctx)
     return Decision(True, "update restart on a running host, last full check green, nothing since", passed_at, age)

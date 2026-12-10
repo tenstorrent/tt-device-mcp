@@ -140,7 +140,6 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     CONFIG_UNREADABLE,
     DEFER,
     DEVICE_CLOSE_CLOCK,
-    EVENTS_FILE,
     FABRIC_DEBT,
     FABRIC_INFLIGHT_FILE,
     FABRIC_KILLED_BY_ISOLATION,
@@ -17066,18 +17065,15 @@ def _decide_startup_skip() -> start_skip.Decision:
             # it cut off may have left the mesh anywhere.
             return start_skip.Decision(False, "the last broker was cut off mid fabric check")
         present = len(_present_chip_indices())
-        rows, bad = start_skip.load_rows([health_dir() / (EVENTS_FILE + ".1"), health_dir() / EVENTS_FILE])
         return start_skip.decide(
-            rows,
+            read_health_events(strict=True),  # an unreadable line may hide the row that forbids a skip
             now=start_wall,
             boot_wall=float(_boot_btime_id() or "inf"),
-            start_wall=start_wall,
             pid=os.getpid(),
             stamp=start_skip.read_stamp(Path(_broker_root()) / "last-apply"),
             same_boot=fsm.restarted_this_boot,
             expected=health_monitor.expected(present),
             present=present,
-            unreadable=bad,
         )
     except Exception as e:  # noqa: BLE001 - doubt runs the full check
         return start_skip.Decision(False, f"the decision could not be made ({type(e).__name__}: {e})")
@@ -17099,6 +17095,10 @@ async def _release_startup_on_cheap_reads(decision: start_skip.Decision) -> str:
     with FABRIC_DEBT.carried_pass() as only_start:
         if not only_start:
             return f"a reset is owed a fabric pass: {FABRIC_DEBT.owed}"
+        if _fault_episode_open():
+            # The carried pass vouches for the start's own hold only: a fault opened since the decision lifts
+            # on a full check (spec 03 I78, I127).
+            return f"a hold for {fsm.record.why} opened since the decision"
         if not _clear_device_dirty(verified=True, why="startup: update restart, last full check green"):
             return "the verified lift was refused"
         FABRIC_DEBT.keep_carry()
@@ -17135,18 +17135,18 @@ async def _verify_fabric_on_start() -> None:
         _startup_verify_ready_wall = time.time()
         _sync_fsm_readopted_jobs()  # spec 03 I76: fsm.json gets the check's deadline
         decision = _startup_skip_decision
-        if decision is not None and decision.skip and readopted:
-            decision = start_skip.Decision(False, "a job re-adopted from the previous broker is running")
-        if decision is not None and decision.skip:
-            why_not = await _release_startup_on_cheap_reads(decision)
-            if not why_not:
-                if logger:
-                    logger.info(f"STARTUP {decision.line()}")
-                return
-            decision = start_skip.Decision(False, why_not, decision.passed_at, decision.age_s)
-        if decision is not None and logger:
-            logger.info(f"STARTUP {decision.line()}")
         if decision is not None:
+            if decision.skip and readopted:
+                decision = start_skip.Decision(False, "a job re-adopted from the previous broker is running")
+            elif decision.skip:
+                why_not = await _release_startup_on_cheap_reads(decision)
+                if not why_not:
+                    if logger:
+                        logger.info(f"STARTUP {decision.line()}")
+                    return
+                decision = start_skip.Decision(False, why_not, decision.passed_at, decision.age_s)
+            if logger:
+                logger.info(f"STARTUP {decision.line()}")
             health_event("startup_check_ran", reason=decision.reason)
         auto_fabric = fabric.auto_enabled()
         if not auto_fabric and logger:

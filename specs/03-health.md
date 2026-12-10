@@ -2353,10 +2353,13 @@ cooldown (spec 04 I65) holds longer.
   the broker still reads host PCI (every expected chip present) and the ARC heartbeats (every expected chip
   advancing) inside the device op, with no chip opened and no fabric run; a read not green runs the full check.
   Only then does the broker lift the startup hold, through the same verified clear every hold lift uses, carrying
-  the last full pass for that one clear (`FabricDebt.carried_pass`): the debt owed for the start is settled only if the clear happened (a refused clear leaves it owed), and the
-  carried pass is gone when the clear returns, so every later lift and every other start still needs a full check
-  that just passed (I78). Each start logs one line, `startup check skipped|ran:
-  <why>; last full pass at <t> (<n>s ago), events since: ...`, and a skip writes a `startup_check_skipped` row; a
+  the last full pass for that one clear (`FabricDebt.carried_pass`): the debt owed for the start is settled only if
+  the clear happened (a refused clear leaves it owed), and the carried pass is gone when the clear returns, so every
+  later lift and every other start still needs a full check that just passed (I78). The carry vouches for the
+  start's own startup hold only: the decision is made before the sampler and the dead-chip and AER watches run, so
+  if any other hold has opened since (the record is held for a reason other than `startup_unverified`), the lift is
+  refused, the pass clock stays unset and the full check runs. Each start logs one line, `startup check skipped|ran:
+  <why>; last full pass at <t> (<n>s ago)`, and a skip writes a `startup_check_skipped` row; a
   start that ran the check for a doubt writes `startup_check_ran` with the reason. The decision is the pure
   function `health/start_skip.decide`; it reads rows every build already writes, so the install that ships it can
   skip. The previous process's clean exit is not on record in any build before this one: the evidence that it

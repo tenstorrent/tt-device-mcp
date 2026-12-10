@@ -164,21 +164,23 @@ class FabricDebt:
         """Spec 03 I127: stand the last full pass in for the one a start would run, for one hold lift.
 
         Yields whether the open debt is only the broker start's own (any other owed reset keeps its
-        debt, and the caller must not lift). While the block runs the debt is clear and the pass clock
-        reads fresh. The caller calls ``keep_carry`` once the lift happened: only then does the debt
-        stay settled (one ``carried`` row); otherwise it is owed again. The pass clock is cleared on
-        the way out, so the freshness rule of every later lift is unchanged."""
+        debt, the pass clock stays as it is, and the caller must not lift). While the block runs the
+        debt is clear and the pass clock reads fresh. The caller calls ``keep_carry`` once the lift
+        happened: only then does the debt stay settled (one ``carried`` row); otherwise it is owed
+        again. The pass clock is cleared on the way out, so the freshness rule of every later lift is
+        unchanged."""
         only_start = self.owed == "broker start"
         saved = (self.owed, self.tenant_job, self.tenant_wall)
         self._carry_kept = False
         if only_start:
             self.owed = self.tenant_job = ""
             self.tenant_wall = 0.0
-        self.pass_monotonic = time.monotonic()
+            self.pass_monotonic = time.monotonic()
         try:
             yield only_start
         finally:
-            self.pass_monotonic = 0.0
+            if only_start:
+                self.pass_monotonic = 0.0
             if only_start and self._carry_kept:
                 health_event("post_reset_fabric_settled", reset=saved[0], carried=True)
             elif only_start and not self.owed:

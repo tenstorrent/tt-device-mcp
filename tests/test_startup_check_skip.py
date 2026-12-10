@@ -12,7 +12,8 @@ import json
 import pytest
 
 from tt_device_mcp import server as srv
-from tt_device_mcp.health import post_reset, start_skip
+from tt_device_mcp.fsm import FsmRecord, ServerState
+from tt_device_mcp.health import evidence, post_reset, start_skip
 from tt_device_mcp.health.monitors.heartbeat import Verdict
 from tt_device_mcp.health.post_reset import FabricDebt
 
@@ -55,7 +56,6 @@ def _decide(rows, **kw):
     args = dict(
         now=NOW,
         boot_wall=BOOT,
-        start_wall=START,
         pid=PID,
         stamp=STAMP,
         same_boot=True,
@@ -80,7 +80,7 @@ def test_skip_on_a_clean_update_restart():
     d = _decide(_rows(*clean_job))
     assert d.skip, d.reason
     assert d.passed_at == PASS_AT and d.age_s == NOW - PASS_AT
-    assert "skipped" in d.line() and "events since: none" in d.line()
+    assert "skipped" in d.line()
 
 
 def test_a_non_update_start_skips_nothing():
@@ -98,14 +98,16 @@ def test_a_new_boot_runs_the_full_check():
     assert "before this boot" in _decide(_rows(), boot_wall=PASS_AT + 1).reason
 
 
-def test_a_missing_or_corrupt_record_runs_the_full_check(tmp_path):
+def test_a_missing_or_corrupt_record_runs_the_full_check(tmp_path, monkeypatch):
     assert "no full check pass" in _decide([]).reason
     assert "no full check pass" in _decide(_rows(passed=False)).reason
-    assert "unreadable" in _decide(_rows(), unreadable=1).reason
-    path = tmp_path / "events.jsonl"
-    path.write_text(json.dumps(_gate_pass()) + "\n{torn")
-    rows, bad = start_skip.load_rows([tmp_path / "nope", path])
-    assert len(rows) == 1 and bad == 1
+    monkeypatch.setattr(evidence, "HEALTH_DIR", tmp_path)
+    monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState.HEALTHY, why="", since="x"))
+    (tmp_path / evidence.EVENTS_FILE).write_text(json.dumps(_gate_pass()) + "\n{torn")
+    assert len(evidence.read_health_events()) == 1  # the report readers still skip a torn line
+    with pytest.raises(ValueError):
+        evidence.read_health_events(strict=True)
+    assert "could not be made" in srv._decide_startup_skip().reason
     assert start_skip.read_stamp(tmp_path / "missing") is None
     (tmp_path / "stamp").write_text("12x\n")
     assert start_skip.read_stamp(tmp_path / "stamp") is None
@@ -121,7 +123,11 @@ def test_a_pass_that_is_not_green_or_too_old_runs_the_full_check():
     assert "gate since" in _decide(failed).reason
     failed_check = _rows({"kind": "fabric_check_outcome", "check": "x", "outcome": "fail"})
     assert "fabric_check_outcome since" in _decide(failed_check).reason
-    assert "too old" in _decide(_rows(), now=PASS_AT + start_skip.PASS_MAX_AGE_SEC + 1).reason
+    old = NOW - start_skip.PASS_MAX_AGE_SEC - 1
+    assert (
+        "too old"
+        in _decide([{"ts": old - 60, "kind": "broker_start", "pid": 1}, _gate_pass(at=old)], boot_wall=old - 100).reason
+    )
 
 
 def test_a_post_job_gate_without_a_fabric_pass_is_no_doubt_but_a_startup_one_is():
@@ -231,13 +237,6 @@ def test_a_previous_broker_cut_off_mid_check_runs_the_full_check(monkeypatch, tm
     assert (tmp_path / srv.FABRIC_INFLIGHT_FILE).exists()  # left for journal_interrupted_fabric_check
 
 
-def test_a_hold_lift_without_a_carried_pass_is_still_refused(monkeypatch):
-    """The skip carries the pass for its one lift; a dirty device lifted any other way needs a pass just made."""
-    monkeypatch.setattr(srv, "FABRIC_DEBT", FabricDebt())
-    srv.FABRIC_DEBT.owed = "broker start"
-    assert srv.FABRIC_DEBT.pass_monotonic == 0.0 and not srv.FABRIC_DEBT.passed_since_start
-
-
 # ---- the broker side: the cheap reads, the carried lift, the log row ------------------------------
 
 
@@ -274,6 +273,21 @@ async def test_the_skip_lifts_through_the_verified_clear_and_journals_the_row(br
     assert seen == [(True, "", True)]  # debt settled and the carried pass fresh, for this lift only
     assert srv.FABRIC_DEBT.pass_monotonic == 0.0 and srv.FABRIC_DEBT.owed == ""
     assert [k for k, _ in broker] == ["post_reset_fabric_settled", "startup_check_skipped"]
+
+
+async def test_a_fault_hold_opened_after_the_decision_is_not_lifted_on_the_carried_pass(broker, monkeypatch):
+    """Spec 03 I127/I78: the carried pass vouches for the start's own hold only."""
+    cleared = []
+    monkeypatch.setattr(srv, "_clear_device_dirty", lambda **k: cleared.append(k) or True)
+    monkeypatch.setattr(
+        srv.fsm, "_record", FsmRecord(state=ServerState.RECOVERING, why="startup_unverified", since="x")
+    )
+    srv.fsm.on_fault("eth_frozen", detail="AER fault after the decision", dirty=False)  # opened by this process
+    why = await srv._release_startup_on_cheap_reads(start_skip.Decision(True, "ok", PASS_AT, 10.0))
+    assert "eth_frozen" in why and cleared == []
+    assert srv.fsm.state is ServerState.RECOVERING and srv.fsm.record.why == "eth_frozen"
+    assert srv.FABRIC_DEBT.owed == "broker start" and srv.FABRIC_DEBT.pass_monotonic == 0.0
+    assert broker == []  # no startup_check_skipped, no settle row
 
 
 async def test_a_refused_lift_leaves_the_start_owing_its_pass_and_journals_no_settle(broker, monkeypatch):
