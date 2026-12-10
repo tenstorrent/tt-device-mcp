@@ -2366,6 +2366,23 @@ cooldown (spec 04 I65) holds longer.
   line in its log) is copied the same way by the next run before it overwrites the log. The newest 20 copies stay,
   and only older files of that name pattern are deleted. Log lines and files only: no gap, ramp, stagger, link or
   pass rule changes.
+- **I126 — Every fabric check logs what ran before it and how it ended.** At the start of each check the broker runs
+  (start-up, post-job light or full, post-reset verify, ladder rung verify, hold lift, operator reset verify, idle
+  re-check) it writes one `FABRIC check <id> start` log line and one `fabric_check_context` health event carrying the
+  `phase` (and whether the check is `light`), what ended last (`last`: the last job with its id and the chips
+  enumerated when it stopped, the last reset command or rung, or the broker start; a reset with a start and no end
+  counts from its start), the seconds since that job ended
+  and since that reset ended (a reset the broker did not run through its reset funnel has a start time only), the
+  seconds since the chips were last closed, the chips expected and the reset the fabric debt still owes; a figure the
+  broker does not know is `null`. At the end it writes one `FABRIC check <id> end` line and one `fabric_check_outcome`
+  event under the same `check` id: `pass`, `fail`, `killed` (I82), `skipped` (the check reached no verdict: a wedged PCI bus stopped it before the
+  traffic pass), `cancelled` or `error` (the check raised), the seconds the check took
+  and, when the wrapper printed a step or a chip loss was named, the stage, the tray (root complex) and each lost
+  chip with its PCI address, root complex and seconds into the check, read from the wrapper's step lines and the I125
+  loss text, never a second source. Each wrapper step line names its stage (`validator stage: ...`,
+  `dispatch stage: ...`) and, for a per-tray dispatch, the tray. Log lines and events only: when, where and how often
+  a check runs, its pass rule, timeouts and every recovery are unchanged, and a failure to write them never fails
+  the check.
 
 ## Interfaces
 
@@ -3114,6 +3131,7 @@ refuses.
 | I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the classifier fixtures, the one-reader deadline), `tests/test_eth_heartbeat_probe.py` (the probe's stub reads) |
 | I124 | `tests/test_fabric_partial_run.py` (all) |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
+| I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_fabric_settle_gaps.py::test_each_stage_prints_a_utc_timestamped_step_line` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

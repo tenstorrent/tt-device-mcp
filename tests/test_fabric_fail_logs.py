@@ -35,11 +35,14 @@ def test_the_traffic_launch_is_a_step_line_between_the_validators_start_and_end(
     r, _, _ = _wrapper(tmp_path, bus, validator_body=f'echo "{_RAMP}"\nsleep 0.6')
     assert r.returncode == 0, r.stderr
     steps = re.findall(r"fabric-check: step \S+ (.*)", r.stderr)
-    traffic = "traffic started (32 chips in 4 trays interleaved, 1 per step, 100 ms gap, order 0,8,16,24, all launched after 3100 ms)"
+    traffic = "validator stage: traffic started on every tray (32 chips in 4 trays interleaved, 1 per step, 100 ms gap, order 0,8,16,24, all launched after 3100 ms)"
     assert traffic in steps, r.stderr
     i = steps.index(traffic)
-    assert steps[i - 1] == "run_cluster_validation started" and steps[i + 1].startswith("run_cluster_validation ended")
-    assert any(s.startswith("dispatch started on tray") for s in steps), "the per-tray dispatch lines stay"
+    assert steps[i - 1] == "validator stage: run_cluster_validation started on every tray"
+    assert steps[i + 1].startswith("validator stage: run_cluster_validation ended")
+    assert any(
+        s.startswith("dispatch stage: dispatch started on tray") for s in steps
+    ), "the per-tray dispatch lines stay"
     assert (
         "step " in (_out(tmp_path) / "last-run.log").read_text()
         and traffic in (_out(tmp_path) / "last-run.log").read_text()

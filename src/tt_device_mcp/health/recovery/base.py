@@ -30,7 +30,7 @@ from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.health.monitors.heartbeat import returned_chips
 from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
-from tt_device_mcp.health.post_reset import FABRIC_DEBT
+from tt_device_mcp.health.post_reset import FABRIC_DEBT, LAST_ENDED
 from tt_device_mcp.health.recovery import ipmi_guard, power_cycle_reason
 from tt_device_mcp.health.recovery.power_cycle_reason import PowerCycleReason
 
@@ -1563,6 +1563,7 @@ class RecoveryMechanism:
             # scope_active() while the detached scope keeps cycling, so clearing here cannot
             # amputate a chip mid-reset.
             self.reset_in_flight = False
+            LAST_ENDED.note_reset_ended()
             # Restore the pollers only when no reset scope is still cycling the chips off the bus.
             # Restarting the tt-telemetry / metrics pollers to read MMIO at off-bus endpoints drives the
             # root complex past its RAS threshold and reboots the whole host — the reboot this quiesce

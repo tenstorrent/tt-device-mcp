@@ -3633,7 +3633,7 @@ class GalaxyRecovery(Recovery):
             if unqueued:
                 health_event("gone_chip_bridge_reset_unqueued", chips=unqueued, reason="sbr_not_fired")
         if sbr_healed:
-            healthy, evidence = await self._verify_device(expected, log, run_fabric=True)
+            healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase="idle-recheck")
             FABRIC_DEBT.note_evidence(evidence)
             if healthy:
                 self.deps.clear_device_reported_fault("idle off-bus escalation: bridge reset recovered the mesh")

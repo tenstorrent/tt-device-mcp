@@ -373,15 +373,20 @@ def test_each_stage_prints_a_utc_timestamped_step_line(tmp_path):
     assert r.returncode == 0, r.stderr
     steps = re.findall(r"^fabric-check: step (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (.+)$", r.stderr, re.MULTILINE)
     assert [s[1] for s in steps] == [
-        "run_cluster_validation started",
-        "run_cluster_validation ended (exit 0)",
+        "validator stage: run_cluster_validation started on every tray",
+        "validator stage: run_cluster_validation ended on every tray (exit 0)",
         *[
             line
             for root in sorted(bdfs)
-            for line in (f"dispatch started on tray {root}", f"dispatch ended on tray {root} (exit 0)")
+            for line in (
+                f"dispatch stage: dispatch started on tray {root}",
+                f"dispatch stage: dispatch ended on tray {root} (exit 0)",
+            )
         ],
     ]
-    assert fabric.last_step(r.stderr) == f"dispatch ended on tray {sorted(bdfs)[-1]} (exit 0) at {steps[-1][0]}"
+    last = sorted(bdfs)[-1]
+    assert fabric.last_step(r.stderr) == f"dispatch stage: dispatch ended on tray {last} (exit 0) at {steps[-1][0]}"
+    assert fabric.step_stage_tray(fabric.last_step(r.stderr)) == ("dispatch", last)
     assert "dispatch OK: every chip ran a program (2 trays one at a time)" in r.stderr
 
 
@@ -390,7 +395,10 @@ def test_the_whole_mesh_path_prints_its_steps_too(tmp_path):
     r, _, _ = _wrapper(tmp_path, bus, TTDEV_FABRIC_STAGE_GAP_SEC="0")
     assert r.returncode == 0, r.stderr
     got = [s[1] for s in re.findall(r"^fabric-check: step (\S+) (.+)$", r.stderr, re.MULTILINE)]
-    assert got[-2:] == ["dispatch started (whole mesh)", "dispatch ended (whole mesh, exit 0)"]
+    assert got[-2:] == [
+        "dispatch stage: dispatch started (whole mesh)",
+        "dispatch stage: dispatch ended (whole mesh, exit 0)",
+    ]
 
 
 def test_the_tt_metal_binaries_run_line_buffered_where_stdbuf_exists(tmp_path):

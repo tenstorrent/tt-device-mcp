@@ -67,7 +67,8 @@
 # A run that leaves a stage out or names trays says `PARTIAL run` and exits 79 when nothing failed; a failure
 # keeps its own exit code (1 unhealthy, 77 cannot check).
 #
-# Each stage prints `fabric-check: step <UTC time> <what>` (validator, each tray's dispatch, each gap), and the
+# Each stage prints `fabric-check: step <UTC time> <stage> stage: <what>` (validator, each tray's dispatch, each gap;
+# the tray is named where the step is one tray's, `every tray` or `whole mesh` where it is all), and the
 # tt-metal binaries run line-buffered (stdbuf, where installed) into $OUT/validator.out and $OUT/dispatch.out, so a
 # check killed mid-run shows where it was and leaves what the tool had printed. The validator's traffic launch is a
 # step too (`traffic started`). Every failed run's log is kept as $OUT/fabric-fail-<UTC stamp>.log, the newest 20.
@@ -281,13 +282,14 @@ last_close=$now
 # Line-buffered output, so lines are not lost when the run is killed.
 LINEBUF=()
 command -v stdbuf >/dev/null 2>&1 && LINEBUF=(stdbuf -oL -eL)
-# Waits what is left of $1 seconds since the chips were last closed, never past the dispatch cap.
+# Waits what is left of $1 seconds since the chips were last closed, never past the dispatch cap. $2 names what
+# waits, $3 its stage (validator or dispatch) for the step line.
 settle() {
     now_us
     local us=$(($1 * 1000000 - (now - last_close)))
     [ -z "$dispatch_end" ] || [ "$us" -le $((dispatch_end - now)) ] || us=$((dispatch_end - now))
     [ "$us" -gt 0 ] || return 0
-    step "settling $(((us + 999999) / 1000000))s before $2"
+    step "$3 stage: settling $(((us + 999999) / 1000000))s before $2"
     sleep "$((us / 1000000)).$(printf %06d $((us % 1000000)))"
 }
 # A tt-metal run's output goes to a fixed file under $OUT (a temp file when $OUT is not writable), so a check killed
@@ -305,7 +307,7 @@ traffic_watch() {
         line="$(grep -m1 -o 'Traffic start ramp:.*' "$RUNLOG" 2>/dev/null)" && break
         sleep 0.2
     done
-    [ -n "$line" ] && step "traffic started (${line#Traffic start ramp: })"
+    [ -n "$line" ] && step "validator stage: traffic started on every tray (${line#Traffic start ramp: })"
     return 0
 }
 run_validator() {
@@ -314,7 +316,7 @@ run_validator() {
     # pass is what has been power-cycling these hosts (spec 03 I115). With no descriptor the
     # light run is meaningless (nothing left to check), so it falls back to the traffic pass.
     light_ran=""
-    step "run_cluster_validation started"
+    step "validator stage: run_cluster_validation started on every tray"
     if [ -n "$LIGHT" ] && [ "$#" -gt 0 ]; then
         light_ran=1
         log "running run_cluster_validation (light: no traffic pass)"
@@ -328,7 +330,7 @@ run_validator() {
     rc=$?
     now_us
     last_close=$now
-    step "run_cluster_validation ended (exit $rc)"
+    step "validator stage: run_cluster_validation ended on every tray (exit $rc)"
     cat "$RUNLOG" >&2
     save_to_last "$RUNLOG"
 }
@@ -354,7 +356,7 @@ if [ "$rc" -ne 0 ] && [ -n "$DESC" ] && grep -q "Connection mismatch detected" "
     TOPO="TOPOLOGY MISMATCH vs $DESC: $n_missing missing, $n_extra extra port connections (tray ids come from PCI bus numbers)"
     log "$TOPO"
     log "rerunning once without the descriptor: traffic over every discovered link"
-    settle "$STAGE_GAP" "the descriptor-less rerun"
+    settle "$STAGE_GAP" "the descriptor-less rerun" validator
     run_validator
 fi
 
@@ -650,22 +652,22 @@ where=""
 gap=$STAGE_GAP
 if [ "${#groups[@]}" -eq 0 ]; then
     log "fabric healthy; dispatching a program to every chip via the mesh (typ 14s, cap ${DTMO}s)"
-    settle "$STAGE_GAP" "the dispatch stage"
-    step "dispatch started (whole mesh)"
+    settle "$STAGE_GAP" "the dispatch stage" dispatch
+    step "dispatch stage: dispatch started (whole mesh)"
     dispatch
-    step "dispatch ended (whole mesh, exit $drc)"
+    step "dispatch stage: dispatch ended (whole mesh, exit $drc)"
 else
     lead="fabric healthy;"
     [ -z "$PARTIAL" ] || lead="PARTIAL run ($PARTIAL):"
     log "$lead dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
     for g in "${groups[@]}"; do
         where=" on tray ${g%% *}"
-        settle "$gap" "the dispatch${where}"
+        settle "$gap" "the dispatch${where}" dispatch
         gap=$TRAY_GAP
         log "dispatch${where}: ${g#* }"
-        step "dispatch started${where}"
+        step "dispatch stage: dispatch started${where}"
         dispatch "${g#* }"
-        step "dispatch ended${where} (exit $drc)"
+        step "dispatch stage: dispatch ended${where} (exit $drc)"
         [ "$drc" -eq 0 ] || break
         log "dispatch OK${where}"
     done

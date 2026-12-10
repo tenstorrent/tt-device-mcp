@@ -1028,7 +1028,7 @@ class Recovery(ABC):
         isolation) is a failed verify at once, with no retry and no wait (:meth:`_note_post_reset_pass`). Returns
         ``(healthy, evidence, fabric_retries)``."""
         isolated_before = set(map(str, self.deps.isolated_chips()))
-        healthy, evidence = await self._verify_device(expected, log)
+        healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
         healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         retries = 0
         not_built = None
@@ -1060,7 +1060,7 @@ class Recovery(ABC):
                     f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
                 )
                 await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
-            healthy, evidence = await self._verify_device(expected, log)
+            healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         if healthy and expected > 1 and self._fabric_ran_but_unverified(evidence):
             log(
@@ -1163,7 +1163,7 @@ class Recovery(ABC):
             # a dead endpoint the cooldown exists to prevent.
             self.mechanism.last_reset_monotonic = time.monotonic()
             self.monitor.last_fabric_ok = None  # the pre-reset verdict describes a mesh that is gone
-            healthy, evidence = await self._verify_device(expected, log)
+            healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             FABRIC_DEBT.note_evidence(evidence)
             self.mechanism.last_reset_failed = not healthy
             return healthy
