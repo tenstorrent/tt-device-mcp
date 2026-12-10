@@ -2292,6 +2292,19 @@ cooldown (spec 04 I65) holds longer.
   a pass the gate ran, so the lift test (I78) still applies. The mesh reset, the ladder at the 10-minute mark, the
   full ladder and last-chance sweep before a power cycle, and the sweep's timing are untouched.
 
+- **I124 — An operator can run one stage or some trays of the fabric check; that run is a partial run, never a verdict.**
+  `deploy/tt-device-fabric-check.sh` takes two command-line options and no environment variable for either (the
+  environment never narrows what a check runs): `--stages validator|dispatch|all` (default `all`) and
+  `--dispatch-trays <root complex list>` (for example `pci0000:80,pci0000:c0`: only those trays, in that order, each
+  of the probe's 8 chips; a tray that is absent or not 8 chips, an unknown option or stage, or a tray list with
+  `--stages validator`, is refused with exit 77 before any chip opens, and a named tray never falls back to the
+  whole mesh). `--stages dispatch` needs the dispatch probe only, not the validator binary. The broker's own call
+  sites pass neither option, so they run both stages in their usual order over every tray. A run with a stage left
+  out or a tray list prints `PARTIAL run (stages ..., trays ...)` as its verdict and exits `FABRIC_CHECK_PARTIAL_RC`
+  (79) when nothing it ran failed; a failure keeps its own exit (1, 77, 78). The broker reads 79 on an operator
+  wrapper like 77 and 78: no verdict (`None`), so it neither lifts a hold nor resets, and `FABRIC_DEBT.note_fabric`
+  stamps no fresh pass and settles no reset's debt. Only a full check passes a hold's lift (I78, I8, I11).
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -3036,6 +3049,7 @@ refuses.
 | I120 | `tests/test_fabric_settle_gaps.py` (all) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
+| I124 | `tests/test_fabric_partial_run.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

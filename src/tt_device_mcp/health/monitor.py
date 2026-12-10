@@ -31,6 +31,7 @@ from tt_device_mcp.constants import (
     ETH_REAP_SEC,
     FABRIC_CHECK_CANNOT_CHECK_RC,
     FABRIC_CHECK_HARDWARE_FAULT_RC,
+    FABRIC_CHECK_PARTIAL_RC,
     FABRIC_CHECK_TIMEOUT_SEC,
 )
 from tt_device_mcp.device_holders import note_broker_internal
@@ -1542,7 +1543,11 @@ class HealthMonitor:
             # An operator's own wrapper has already done its own interpretation and reports it
             # purely through its exit code — its stdout is never run through classify(), which
             # means something only for the built-in validator's own output signatures.
-            ok = None if rc in (FABRIC_CHECK_CANNOT_CHECK_RC, FABRIC_CHECK_HARDWARE_FAULT_RC) else rc == 0
+            ok = (
+                None
+                if rc in (FABRIC_CHECK_CANNOT_CHECK_RC, FABRIC_CHECK_HARDWARE_FAULT_RC, FABRIC_CHECK_PARTIAL_RC)
+                else rc == 0
+            )
             reason = _override_reason(text)
             if rc == FABRIC_CHECK_HARDWARE_FAULT_RC:
                 # The wrapper's own verdict line names the missing cable; the validator's what() does not.

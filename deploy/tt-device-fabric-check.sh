@@ -18,6 +18,9 @@
 #   exit 78  => HARDWARE FAULT: the cabling descriptor's links are missing with none extra (a cable
 #               absent or dead) and the traffic-only rerun gave no verdict. The broker holds it as a
 #               known fabric fault and pages once; it never resets or climbs the ladder for it.
+#   exit 79  => PARTIAL: a run the operator narrowed with --stages or --dispatch-trays (below) finished with
+#               nothing failing. It measured only part of the check, so it is no verdict: the broker never
+#               treats it as a pass (it lifts no hold, stamps no fresh full pass) and never resets on it.
 #   exit *   => fabric UNHEALTHY -> the broker resets the device.
 #
 # The distinction between 0 and 77 is the whole contract. This script used to
@@ -55,6 +58,15 @@
 #                             (TTDEV_DISPATCH_TIMEOUT), never past it: 1 + 3 x 1 = 4 s on a four-tray, 32-chip mesh.
 #                             The descriptor-less rerun's gap (a topology mismatch only) is a further 1 s before it.
 #
+# Options (command line only, never env: what the broker's own check runs must not change by environment). The
+# broker's own call sites pass none, so they run both stages, validator first, over every tray in root-complex order.
+#   --stages validator|dispatch|all   run only the validator stage, only the dispatch stage (the validator, its
+#                             descriptor and the topology rerun are left out), or both (default).
+#   --dispatch-trays <list>   dispatch only these trays, in this order: PCI root complexes (pci0000:80), comma
+#                             separated. Each must hold exactly the probe's 8 chips; no whole-mesh fallback.
+# A run that leaves a stage out or names trays says `PARTIAL run` and exits 79 when nothing failed; a failure
+# keeps its own exit code (1 unhealthy, 77 cannot check).
+#
 # Each stage prints `fabric-check: step <UTC time> <what>` (validator, each tray's dispatch, each gap), and the
 # tt-metal binaries run line-buffered (stdbuf, where installed) into $OUT/validator.out and $OUT/dispatch.out, so a
 # check killed mid-run shows where it was and leaves what the tool had printed.
@@ -62,6 +74,7 @@ set -u
 
 EXIT_CANNOT_CHECK=77
 EXIT_HARDWARE_FAULT=78
+EXIT_PARTIAL=79
 
 # Spec 03 I115: the broker's post-job fabric check runs light — the fabric is opened and every
 # inter-chip link is counted against the cabling, without the all-link traffic pass (which
@@ -81,6 +94,34 @@ log() {
 step() { log "step $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
 cannot_check() { log "$* -> CANNOT CHECK (exit $EXIT_CANNOT_CHECK; broker will not reset on this)"; exit "$EXIT_CANNOT_CHECK"; }
 
+STAGES=all
+DISPATCH_TRAYS=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --stages=* | --dispatch-trays=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;;
+        --stages | --dispatch-trays)
+            [ "$#" -ge 2 ] || cannot_check "option $1 needs a value (usage: --stages validator|dispatch|all, --dispatch-trays pci0000:80,pci0000:00)"
+            if [ "$1" = --stages ]; then STAGES="$2"; else DISPATCH_TRAYS="$2"; fi
+            shift 2 ;;
+        *) cannot_check "unknown option '$1' (usage: --stages validator|dispatch|all, --dispatch-trays pci0000:80,pci0000:00)" ;;
+    esac
+done
+case "$STAGES" in all | validator | dispatch) ;; *) cannot_check "--stages '$STAGES' is none of validator, dispatch, all" ;; esac
+if [ -n "$DISPATCH_TRAYS" ]; then
+    [ "$STAGES" != validator ] || cannot_check "--dispatch-trays with --stages validator: no dispatch stage runs"
+    [[ "$DISPATCH_TRAYS" =~ ^pci[0-9a-f]{4}:[0-9a-f]{2}(,pci[0-9a-f]{4}:[0-9a-f]{2})*$ ]] ||
+        cannot_check "--dispatch-trays '$DISPATCH_TRAYS' is not a comma list of PCI root complexes like pci0000:80"
+fi
+# A run that does less than the whole check never reads as a pass (spec 03 I8/I11).
+PARTIAL=""
+[ "$STAGES" = all ] && [ -z "$DISPATCH_TRAYS" ] || PARTIAL="stages $STAGES${DISPATCH_TRAYS:+, trays $DISPATCH_TRAYS}"
+partial_exit() {
+    log "PARTIAL run ($PARTIAL): part of the check, not a verdict on the fabric -> exit $EXIT_PARTIAL (the broker never reads it as a pass: no hold lifts, no fresh full pass)"
+    exit "$EXIT_PARTIAL"
+}
+# The end of a run in which nothing failed.
+finish_ok() { [ -z "$PARTIAL" ] || partial_exit; exit 0; }
+
 VROOT="${TTDEV_VALIDATOR_ROOT:-/opt/tt-device-broker/validator}"
 CURRENT="$VROOT/current"
 ITERS="${TTDEV_FABRIC_ITERS:-1}"
@@ -91,7 +132,7 @@ export TT_METAL_CACHE="${TTDEV_FABRIC_CACHE:-/var/cache/tt-device-broker/fabric-
 mkdir -p "$TT_METAL_CACHE" 2>/dev/null || true
 
 BIN="${TTDEV_FABRIC_BIN:-$CURRENT/build/tools/scaleout/run_cluster_validation}"
-[ -x "$BIN" ] || cannot_check "pinned validator not built yet ('$BIN'); see tt-device-fabric-validator.service"
+[ "$STAGES" = dispatch ] || [ -x "$BIN" ] || cannot_check "pinned validator not built yet ('$BIN'); see tt-device-fabric-validator.service"
 
 # run_cluster_validation resolves its kernels from the runtime root and has an RPATH
 # into its own build tree, so it must run against the checkout it was built from —
@@ -116,7 +157,9 @@ export TT_METAL_HOME="$RUNTIME_ROOT"
 # it. So the descriptor is now opt-in per host, and every machine gets the traffic check.
 DESC="${TTDEV_FABRIC_DESCRIPTOR:-}"
 desc_argv=()
-if [ -n "$DESC" ]; then
+if [ "$STAGES" = dispatch ]; then
+    log "validator stage left out (--stages dispatch)"
+elif [ -n "$DESC" ]; then
     [ -f "$DESC" ] || cannot_check "cabling descriptor '$DESC' missing"
     desc_argv=(--cabling-descriptor-path "$DESC")
     log "descriptor: $DESC (adds golden-topology validation)"
@@ -179,6 +222,21 @@ if [ "$hp_need" -gt 0 ] && [[ "$hp_have" =~ ^[0-9]+$ ]] && [ "$hp_have" -lt "$hp
     cannot_check "hugepage pool not ready: $hp_have/$hp_need 1G pages allocated ($HP_NR)"
 fi
 
+# --dispatch-trays: refused here, before any stage opens a chip, when a named tray is absent or is not the probe's 8
+# chips (a named tray never falls back to the whole mesh).
+PROBE_CHIPS=8
+sel=()
+if [ -n "$DISPATCH_TRAYS" ]; then
+    found="${!tray[*]}"
+    IFS=, read -ra want <<<"$DISPATCH_TRAYS"
+    for w in "${want[@]}"; do
+        [ -n "${tray[$w]:-}" ] || cannot_check "--dispatch-trays names $w, which has no Tenstorrent chip here (trays found: ${found:-none})"
+        IFS=, read -ra chips <<<"${tray[$w]}"
+        [ "${#chips[@]}" = "$PROBE_CHIPS" ] || cannot_check "--dispatch-trays: $w holds ${#chips[@]} chips, not the probe's $PROBE_CHIPS; no whole-mesh fallback on a named tray"
+        sel+=("$w ${tray[$w]}")
+    done
+fi
+
 cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
 # The gaps below are counted in microseconds from the close, never in whole $SECONDS, which tick on the wall clock's
 # second and would read a second already idle right after a close. dispatch_end is the dispatch stage's shared cap, in
@@ -234,6 +292,10 @@ run_validator() {
     cat "$RUNLOG" >&2
     save_to_last "$RUNLOG"
 }
+TOPO=""
+topo_ok() { [ -z "$TOPO" ] || log "$TOPO"; }
+# The validator stage runs down to the closing fi below (not indented, to keep the diff readable).
+if [ "$STAGES" != dispatch ]; then
 run_validator "${desc_argv[@]}"
 
 # TOPOLOGY MISMATCH: the links the validator discovered are not the ones the descriptor names. Its
@@ -241,7 +303,6 @@ run_validator "${desc_argv[@]}"
 # not there, mismatches on every run. Not a measurement by itself:
 # rerun once without the descriptor so traffic still crosses every discovered link, and classify
 # that run with the chain below. A pass carries the marker as the last line before exit 0.
-TOPO=""
 n_missing=0 n_extra=0
 if [ "$rc" -ne 0 ] && [ -n "$DESC" ] && grep -q "Connection mismatch detected" "$RUNLOG"; then
     read -r n_missing n_extra < <(awk '
@@ -256,8 +317,6 @@ if [ "$rc" -ne 0 ] && [ -n "$DESC" ] && grep -q "Connection mismatch detected" "
     settle "$STAGE_GAP" "the descriptor-less rerun"
     run_validator
 fi
-topo_ok() { [ -z "$TOPO" ] || log "$TOPO"; }
-
 
 # UNHEALTHY is a VERDICT, and only the validator can return one. It reaches that verdict in exactly
 # one place — generate_link_metrics comes back with an unhealthy link and --hard-fail turns it into
@@ -342,6 +401,11 @@ fi
 # A measured-bad verdict must never collide with the cannot-check or hardware-fault sentinels.
 case "$rc" in "$EXIT_CANNOT_CHECK" | "$EXIT_HARDWARE_FAULT") rc=1 ;; esac
 [ "$rc" -eq 0 ] || exit "$rc"
+fi
+if [ "$STAGES" = validator ]; then
+    topo_ok
+    partial_exit
+fi
 
 # ---- dispatch ----------------------------------------------------------------------------------
 # A green fabric is not a usable mesh. The validator drives inter-chip ETHERNET traffic and never
@@ -363,9 +427,10 @@ case "$rc" in "$EXIT_CANNOT_CHECK" | "$EXIT_HARDWARE_FAULT") rc=1 ;; esac
 # cap cannot be trusted to say anything.
 DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/distributed_program_dispatch}"
 [ -x "$DBIN" ] || {
+    [ "$STAGES" != dispatch ] && [ -z "$DISPATCH_TRAYS" ] || cannot_check "pinned dispatch probe not built ('$DBIN'), and this run was asked to dispatch"
     log "pinned dispatch probe not built ('$DBIN'); fabric verdict stands on its own"
     topo_ok
-    exit 0
+    finish_ok
 }
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
 [[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds, counted to the microsecond below
@@ -523,9 +588,12 @@ dispatch() {
 # per TTDEV_FABRIC_RAMP_GAP_MS step (default 100 ms), and the AER watch above looks at the counters once per
 # step, so a rise stops the dispatch before every chip has started.
 # Anything but 2+ bridges of exactly the probe's 8 chips dispatches to the whole mesh.
-PROBE_CHIPS=8
 groups=()
-[ -n "$no_tray" ] || mapfile -t groups < <(for root in "${!tray[@]}"; do echo "$root ${tray[$root]}"; done | sort)
+if [ -n "$DISPATCH_TRAYS" ]; then
+    groups=("${sel[@]}")
+elif [ -z "$no_tray" ]; then
+    mapfile -t groups < <(for root in "${!tray[@]}"; do echo "$root ${tray[$root]}"; done | sort)
+fi
 split=""
 uneven=""
 for g in "${groups[@]}"; do
@@ -534,7 +602,7 @@ for g in "${groups[@]}"; do
     split="${split:+$split, }${g%% *}:$n"
     [ "$n" = "$PROBE_CHIPS" ] || uneven=1
 done
-if [ "${#groups[@]}" -lt 2 ] || [ -n "$uneven" ]; then
+if [ -z "$DISPATCH_TRAYS" ] && { [ "${#groups[@]}" -lt 2 ] || [ -n "$uneven" ]; }; then
     log "tray-by-tray dispatch needs >= 2 PCI host bridges of $PROBE_CHIPS chips each, found ${split:-none}; dispatching to the whole mesh"
     groups=()
 fi
@@ -548,7 +616,9 @@ if [ "${#groups[@]}" -eq 0 ]; then
     dispatch
     step "dispatch ended (whole mesh, exit $drc)"
 else
-    log "fabric healthy; dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
+    lead="fabric healthy;"
+    [ -z "$PARTIAL" ] || lead="PARTIAL run ($PARTIAL):"
+    log "$lead dispatching a program to every chip, ${#groups[@]} trays one at a time (cap ${DTMO}s for all)"
     for g in "${groups[@]}"; do
         where=" on tray ${g%% *}"
         settle "$gap" "the dispatch${where}"
@@ -573,7 +643,7 @@ if [ -n "$aer_hit" ]; then
 fi
 
 case "$drc" in
-    0)   log "dispatch OK: every chip ran a program${where}"; topo_ok; exit 0 ;;
+    0)   log "dispatch OK: every chip ran a program${where}"; topo_ok; finish_ok ;;
     # Killed at the cap. We did NOT measure a wedge — we failed to measure at all, and this is the
     # exact verdict that reset this host in a loop when the probe itself was the slow thing. A real
     # dispatch hang comes back through the operation timeout as a non-zero exit above, so nothing

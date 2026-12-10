@@ -197,6 +197,11 @@ FABRIC_CHECK_CANNOT_CHECK_RC = 77
 # once (spec 03 I47).
 FABRIC_CHECK_HARDWARE_FAULT_RC = 78
 
+# The fabric check wrapper exits with this when an operator narrowed the run with ``--stages`` or
+# ``--dispatch-trays`` and nothing failed: part of the check, so no verdict. Never a pass: it lifts no
+# hold and stamps no fresh full pass (goals 8/11; spec 03). The broker's own call sites pass neither option.
+FABRIC_CHECK_PARTIAL_RC = 79
+
 # The recovery ladder's three named rungs, in severity order (0..2) — the one place that names
 # them. Lives here, not in health/recovery/stages/ (the package these actually name), so
 # metrics.py can import it directly: importing a package submodule always runs that package's
