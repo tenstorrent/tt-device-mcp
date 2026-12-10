@@ -25,15 +25,40 @@ STAMP_WINDOW_SEC = 120.0
 
 # Rows that may sit between the last full pass and this start. Anything else is doubt: a reset, a
 # hold, a power cycle, a killed or failed job, a chip fault all write a row outside this list.
-_BENIGN = frozenset({
-    "device_op_begin", "device_op_end", "pollers_quiesced", "pollers_restarted",
-    "dispatch_recheck", "fabric_check_context", "fabric_check_aer", "fabric_start_settle",
-    "kill_reset_not_needed", "broker_start", "startup_hugepages", "startup_fabric_hold",
-    "startup_fabric_released", "startup_check_skipped", "queue_restored", "queue_restore_expired",
-    "dead_chip_watch_armed", "offbus_watch_armed", "autoupdate_apply", "autoupdate_applied_no_restart",
-    "post_reset_fabric_settled", "device_dirty_cleared", "pcie_aer_delta", "post_job_fabric_skipped",
-    "post_job_pre_pass_reset", "gate", "startup_health", "fabric_check_outcome", "post_reset_fabric_owed",
-})
+_BENIGN = frozenset(
+    {
+        "device_op_begin",
+        "device_op_end",
+        "pollers_quiesced",
+        "pollers_restarted",
+        "dispatch_recheck",
+        "fabric_check_context",
+        "fabric_check_aer",
+        "fabric_start_settle",
+        "kill_reset_not_needed",
+        "broker_start",
+        "startup_hugepages",
+        "startup_fabric_hold",
+        "startup_fabric_released",
+        "startup_check_skipped",
+        "queue_restored",
+        "queue_restore_expired",
+        "dead_chip_watch_armed",
+        "offbus_watch_armed",
+        "autoupdate_apply",
+        "autoupdate_applied_no_restart",
+        "post_reset_fabric_settled",
+        "device_dirty_cleared",
+        "pcie_aer_delta",
+        "post_job_pre_pass_reset",
+        "update_job_end_hold_start",
+        "update_job_end_hold_end",
+        "gate",
+        "startup_health",
+        "fabric_check_outcome",
+        "post_reset_fabric_owed",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -48,7 +73,8 @@ class Decision:
         rec = ""
         if self.passed_at is not None:
             rec = f"; last full pass at {self.passed_at:.0f} ({self.age_s:.0f}s ago), events since: " + (
-                ", ".join(f"{k}={v}" for k, v in sorted(self.events.items())) or "none")
+                ", ".join(f"{k}={v}" for k, v in sorted(self.events.items())) or "none"
+            )
         return f"startup check {'skipped' if self.skip else 'ran'}: {self.reason}{rec}"
 
 
@@ -92,13 +118,20 @@ def _doubt(reason: str, **kw: Any) -> Decision:
 
 def _fabric_pass(row: dict) -> bool:
     f = row.get("fabric")
-    return (isinstance(f, dict) and f.get("result") == "pass" and not f.get("links_short")
-            and not f.get("missing_vs_cabling") and not f.get("extra_vs_cabling"))
+    return (
+        isinstance(f, dict)
+        and f.get("result") == "pass"
+        and not f.get("links_short")
+        and not f.get("missing_vs_cabling")
+        and not f.get("extra_vs_cabling")
+    )
 
 
 def _gate_green(row: dict) -> bool:
-    return row.get("healthy") is True and not row.get("unverified") and (
-        row.get("fabric") is None or _fabric_pass(row))
+    """A healthy gate row. A non-startup gate that ran no fabric check says so (`result` "none") and is no doubt."""
+    f = row.get("fabric")
+    ran_none = row.get("phase") != "startup" and isinstance(f, dict) and f.get("result") == "none"
+    return row.get("healthy") is True and not row.get("unverified") and (f is None or ran_none or _fabric_pass(row))
 
 
 def _last_full_pass(rows: list[dict]) -> Optional[tuple[float, float]]:
@@ -137,8 +170,6 @@ def _row_is_benign(r: dict) -> bool:
         return not r.get("chips")
     if k == "post_job_pre_pass_reset":
         return r.get("ran") is False and r.get("job_exit") in (0, None)
-    if k == "post_job_fabric_skipped":
-        return r.get("reason") == "clean_software_exit" and r.get("exit_code") in (0, None)
     if k == "startup_health":
         return r.get("healthy") is True
     if k == "fabric_check_aer":
@@ -173,8 +204,13 @@ def decide(
     if unreadable:
         return _doubt(f"{unreadable} unreadable line(s) in the health record")
     rows = [r for r in rows if isinstance(r, dict)]
-    if any(r.get("kind") == "broker_start" and r.get("pid") != pid
-           and isinstance(r.get("ts"), (int, float)) and r["ts"] >= stamp for r in rows):
+    if any(
+        r.get("kind") == "broker_start"
+        and r.get("pid") != pid
+        and isinstance(r.get("ts"), (int, float))
+        and r["ts"] >= stamp
+        for r in rows
+    ):
         return _doubt("the update mark was already used by an earlier start")
     last = _last_full_pass(rows)
     if last is None:
@@ -186,8 +222,13 @@ def decide(
         return _doubt("the last full pass is from before this boot", **ctx)
     if age < 0 or age > PASS_MAX_AGE_SEC:
         return _doubt("the last full pass is too old", **ctx)
-    since = [r for r in rows if isinstance(r.get("ts"), (int, float)) and r["ts"] > passed_at
-             and not (r.get("kind") == "broker_start" and r.get("pid") == pid)]
+    since = [
+        r
+        for r in rows
+        if isinstance(r.get("ts"), (int, float))
+        and r["ts"] > passed_at
+        and not (r.get("kind") == "broker_start" and r.get("pid") == pid)
+    ]
     for r in since:
         if not _row_is_benign(r):
             return _doubt(f"{r.get('kind')} since the last full pass", **ctx)

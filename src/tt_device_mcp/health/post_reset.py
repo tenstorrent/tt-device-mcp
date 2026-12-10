@@ -78,6 +78,7 @@ class FabricDebt:
         # fabric-ok marker is judged against (spec 04 I32).
         self.tenant_job: str = ""
         self.tenant_wall: float = 0.0
+        self._carry_kept: bool = False
         # Run on every settle (owed -> clear): see add_settle_listener.
         self._settle_listeners: "list[Callable[[], None]]" = []
 
@@ -94,16 +95,19 @@ class FabricDebt:
         journal: Optional[Callable[..., None]] = None,
         at: Optional[float] = None,
         tenant_job: str = "",
+        stamp: bool = True,
     ) -> None:
         """A reset (or a broker start) happened: the fabric is unproven until a pass clears it.
         Journaled on the transition only; a newer reset while owed just renames it. ``journal``
         replaces the synchronous append (spec 03 I92 passes the detached writer). ``at`` is when the
         reset happened (time.monotonic(); default now, 0.0 unknown); the latest one is kept. ``tenant_job`` names
-        the running job that reset its own chips: the debt stays that job's only while every reset behind it is."""
+        the running job that reset its own chips: the debt stays that job's only while every reset behind it is. ``stamp`` False leaves the checks' context log
+        alone: the funnel stamps the reset where it actually starts, after its refusals."""
         at = time.monotonic() if at is None else at
         if at > 0.0:
             DEVICE_CLOSE_CLOCK.spend()  # a real reset has its own settle (I32): the start-up gap is not added to it
-            LAST_ENDED.note_reset_started(what, at)
+            if stamp:
+                LAST_ENDED.note_reset_started(what, at)
         was, self.owed = self.owed, what
         if tenant_job and (not was or self.tenant_job == tenant_job):
             self.tenant_job, self.tenant_wall = tenant_job, time.time()
@@ -160,12 +164,14 @@ class FabricDebt:
         """Spec 03 I127: stand the last full pass in for the one a start would run, for one hold lift.
 
         Yields whether the open debt is only the broker start's own (any other owed reset keeps its
-        debt, and the caller must not lift). The debt settles with ``carried`` on its row, the pass
-        clock reads fresh while the block runs, and it is cleared again on the way out, so the
-        freshness rule of every later lift is unchanged."""
+        debt, and the caller must not lift). While the block runs the debt is clear and the pass clock
+        reads fresh. The caller calls ``keep_carry`` once the lift happened: only then does the debt
+        stay settled (one ``carried`` row); otherwise it is owed again. The pass clock is cleared on
+        the way out, so the freshness rule of every later lift is unchanged."""
         only_start = self.owed == "broker start"
+        saved = (self.owed, self.tenant_job, self.tenant_wall)
+        self._carry_kept = False
         if only_start:
-            health_event("post_reset_fabric_settled", reset=self.owed, carried=True)
             self.owed = self.tenant_job = ""
             self.tenant_wall = 0.0
         self.pass_monotonic = time.monotonic()
@@ -173,6 +179,14 @@ class FabricDebt:
             yield only_start
         finally:
             self.pass_monotonic = 0.0
+            if only_start and self._carry_kept:
+                health_event("post_reset_fabric_settled", reset=saved[0], carried=True)
+            elif only_start and not self.owed:
+                self.owed, self.tenant_job, self.tenant_wall = saved
+
+    def keep_carry(self) -> None:
+        """The lift inside ``carried_pass`` happened: the start's debt stays settled."""
+        self._carry_kept = True
 
     def note_evidence(self, evidence: Optional[dict]) -> None:
         """Fold the fabric verdict of a verify pass's evidence in, when that pass ran one."""

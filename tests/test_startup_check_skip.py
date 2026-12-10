@@ -26,8 +26,19 @@ PID = 4242
 
 def _gate_pass(at=PASS_AT, **extra):
     row = {
-        "ts": at, "kind": "gate", "phase": "startup", "healthy": True, "unverified": "", "dirty": False,
-        "fabric": {"result": "pass", "missing_vs_cabling": 0, "extra_vs_cabling": 0, "links_short": False, "age_s": 0.0},
+        "ts": at,
+        "kind": "gate",
+        "phase": "startup",
+        "healthy": True,
+        "unverified": "",
+        "dirty": False,
+        "fabric": {
+            "result": "pass",
+            "missing_vs_cabling": 0,
+            "extra_vs_cabling": 0,
+            "links_short": False,
+            "age_s": 0.0,
+        },
     }
     row.update(extra)
     return row
@@ -42,7 +53,14 @@ def _rows(*after, passed=True):
 
 def _decide(rows, **kw):
     args = dict(
-        now=NOW, boot_wall=BOOT, start_wall=START, pid=PID, stamp=STAMP, same_boot=True, expected=32, present=32,
+        now=NOW,
+        boot_wall=BOOT,
+        start_wall=START,
+        pid=PID,
+        stamp=STAMP,
+        same_boot=True,
+        expected=32,
+        present=32,
     )
     args.update(kw)
     return start_skip.decide(rows, **args)
@@ -50,8 +68,12 @@ def _decide(rows, **kw):
 
 def test_skip_on_a_clean_update_restart():
     clean_job = [
-        {"kind": "device_op_begin"}, {"kind": "device_op_end"}, {"kind": "post_job_fabric_skipped",
-         "reason": "clean_software_exit", "exit_code": 0}, {"kind": "pcie_aer_delta", "chips": []},
+        {"kind": "device_op_begin"},
+        {"kind": "device_op_end"},
+        {"kind": "pcie_aer_delta", "chips": []},
+        {"kind": "update_job_end_hold_start", "job_id": "j", "pending": 1},
+        {"kind": "update_job_end_hold_end"},
+        {"kind": "gate", "phase": "post-job", "healthy": True, "unverified": "", "fabric": {"result": "none"}},
         {"kind": "post_job_pre_pass_reset", "ran": False, "job_exit": 0},
         {"kind": "broker_start", "pid": PID},
     ]
@@ -100,6 +122,12 @@ def test_a_pass_that_is_not_green_or_too_old_runs_the_full_check():
     failed_check = _rows({"kind": "fabric_check_outcome", "check": "x", "outcome": "fail"})
     assert "fabric_check_outcome since" in _decide(failed_check).reason
     assert "too old" in _decide(_rows(), now=PASS_AT + start_skip.PASS_MAX_AGE_SEC + 1).reason
+
+
+def test_a_post_job_gate_without_a_fabric_pass_is_no_doubt_but_a_startup_one_is():
+    none = {"kind": "gate", "phase": "post-job", "healthy": True, "unverified": "", "fabric": {"result": "none"}}
+    assert _decide(_rows(none)).skip
+    assert not _decide(_rows(dict(none, phase="startup"))).skip
 
 
 def test_a_light_check_is_no_full_pass():
@@ -203,8 +231,27 @@ async def test_the_skip_lifts_through_the_verified_clear_and_journals_the_row(br
     d = start_skip.Decision(True, "ok", PASS_AT, 10.0)
     assert await srv._release_startup_on_cheap_reads(d) == ""
     assert seen == [(True, "", True)]  # debt settled and the carried pass fresh, for this lift only
-    assert srv.FABRIC_DEBT.pass_monotonic == 0.0
+    assert srv.FABRIC_DEBT.pass_monotonic == 0.0 and srv.FABRIC_DEBT.owed == ""
     assert [k for k, _ in broker] == ["post_reset_fabric_settled", "startup_check_skipped"]
+
+
+async def test_a_refused_lift_leaves_the_start_owing_its_pass_and_journals_no_settle(broker, monkeypatch):
+    monkeypatch.setattr(srv, "_clear_device_dirty", lambda **k: False)
+    why = await srv._release_startup_on_cheap_reads(start_skip.Decision(True, "ok", PASS_AT, 10.0))
+    assert "refused" in why
+    assert srv.FABRIC_DEBT.owed == "broker start" and srv.FABRIC_DEBT.pass_monotonic == 0.0
+    assert broker == []
+
+
+@pytest.mark.parametrize("state", ["recovering", "down"])
+def test_an_episode_the_last_broker_left_open_runs_the_full_check(monkeypatch, tmp_path, state):
+    from tt_device_mcp.fsm import FsmRecord, ServerState
+
+    monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState(state), why="gate_error", since="x"))
+    d = srv._decide_startup_skip()
+    assert not d.skip and "not healthy" in d.reason
+    monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState.HEALTHY, why="", since="x", dirty=True))
+    assert not srv._decide_startup_skip().skip
 
 
 @pytest.mark.parametrize(
@@ -301,3 +348,73 @@ async def test_a_job_re_adopted_from_the_previous_broker_runs_the_full_check(ver
     monkeypatch.setattr(srv, "sorted", lambda s: ["ttdev-job-1.scope"], raising=False)
     await srv._verify_fabric_on_start()
     assert verify == ["startup"]
+
+
+# ---- the checks' context log: what a start reads must name a real job and a real reset start -------
+
+
+@pytest.mark.parametrize("job_id, stamped", [(None, ""), ("j-9", "j-9")])
+async def test_a_runner_error_stamps_a_job_end_only_when_a_job_was_dequeued(monkeypatch, job_id, stamped):
+    from tt_device_mcp.health.post_reset import LAST_ENDED
+
+    monkeypatch.setattr(LAST_ENDED, "job", "")
+    calls = iter([RuntimeError("boom"), None])
+
+    async def loop():
+        err = next(calls)
+        if err:
+            raise err
+
+    async def verify(*a, **k):
+        return None
+
+    monkeypatch.setattr(srv, "_job_runner_loop", loop)
+    monkeypatch.setattr(srv, "_verify_device_after_job", verify)
+    monkeypatch.setattr(srv, "_mark_device_dirty", lambda *a, **k: None)
+    monkeypatch.setattr(srv, "runner_job_id", job_id)
+    await srv.job_runner()
+    assert LAST_ENDED.job == stamped
+
+
+def test_a_debt_noted_without_the_stamp_leaves_the_reset_start_to_the_funnel(monkeypatch):
+    from tt_device_mcp.health.post_reset import LAST_ENDED
+
+    monkeypatch.setattr(LAST_ENDED, "reset_start", 0.0)
+    debt = FabricDebt()
+    debt.note_reset("tt-smi -r", stamp=False)
+    assert debt.owed == "tt-smi -r" and LAST_ENDED.reset_start == 0.0
+    debt.note_reset("tt-smi -r")
+    assert LAST_ENDED.reset_start > 0.0
+
+
+@pytest.mark.parametrize("refused, stamped", [("a holder is still open", False), ("", True)])
+async def test_the_funnel_stamps_the_reset_start_only_when_the_reset_starts(monkeypatch, refused, stamped):
+    from tt_device_mcp.health.post_reset import LAST_ENDED
+
+    mech = srv.recovery_mechanism
+    monkeypatch.setattr(LAST_ENDED, "reset_start", 0.0)
+    monkeypatch.setattr(srv, "FABRIC_DEBT", FabricDebt())
+    monkeypatch.setattr(mech, "reset_fence", None, raising=False)
+
+    async def pollers(active, log):
+        return []
+
+    async def restore(*a, **k):
+        return None
+
+    async def readers(argv, owner, log):
+        return refused
+
+    async def nothing(*a, **k):
+        return None
+
+    async def run(argv, log, owner="[broker]health-gate", *a, **k):
+        return 0, ""
+
+    monkeypatch.setattr(mech, "_set_device_pollers", pollers)
+    monkeypatch.setattr(mech, "restore_pollers", restore)
+    monkeypatch.setattr(mech, "clear_readers_before_reset", readers)
+    monkeypatch.setattr(mech, "cpld_dump_before_recovery", nothing)
+    monkeypatch.setattr(mech, "run_scoped", run)
+    await mech.reset_with_quiesce(["tt-smi", "-r"], lambda m: None)
+    assert (LAST_ENDED.reset_start > 0.0) is stamped

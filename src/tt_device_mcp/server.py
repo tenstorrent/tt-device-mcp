@@ -14644,8 +14644,8 @@ async def job_runner():
                 current_process = None
                 current_job_id = None
                 post_job_gate_pending = True
-                if LAST_ENDED.job != (job_id or ""):  # the normal exit already stamped this job, chips included
-                    LAST_ENDED.note_job_ended(job_id or "", None)
+                if job_id and LAST_ENDED.job != job_id:  # the normal exit already stamped this job, chips included
+                    LAST_ENDED.note_job_ended(job_id, None)
             if failed_job is not None:
                 # FAILED is terminal: a restart must not restore the spec and run the job again.
                 _forget_queued_job(failed_job.id)
@@ -17051,10 +17051,15 @@ def _startup_pollers_log(msg: str) -> None:
 
 
 def _decide_startup_skip() -> start_skip.Decision:
-    """Spec 03 I127: whether this start may skip the startup fabric check. Decided from the journal before this
-    start writes a row of its own to it; any error is doubt."""
+    """Spec 03 I127: whether this start may skip the startup fabric check. Decided from the fsm record the last broker
+    left (healthy, clean) and the journal, before this start writes a row of its own; any error is doubt."""
     start_wall = time.time()
     try:
+        rec = fsm.record
+        if rec.state is not ServerState.HEALTHY or rec.dirty:
+            # An episode the last broker left open is adopted as it was (boot_merge): a hold the journal may not
+            # show lifts only on a full check.
+            return start_skip.Decision(False, f"the last broker left the record at {rec.state.value}, not healthy")
         present = len(_present_chip_indices())
         rows, bad = start_skip.load_rows([health_dir() / (EVENTS_FILE + ".1"), health_dir() / EVENTS_FILE])
         return start_skip.decide(
@@ -17091,6 +17096,7 @@ async def _release_startup_on_cheap_reads(decision: start_skip.Decision) -> str:
             return f"a reset is owed a fabric pass: {FABRIC_DEBT.owed}"
         if not _clear_device_dirty(verified=True, why="startup: update restart, last full check green"):
             return "the verified lift was refused"
+        FABRIC_DEBT.keep_carry()
     health_event(
         "startup_check_skipped", reason=decision.reason, last_full_pass=decision.passed_at, age_s=decision.age_s
     )
