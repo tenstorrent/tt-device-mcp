@@ -9,6 +9,8 @@ gate run here; only the device reads are scripted. The address a core is read at
 layout class (``ring``, ``flat144``, ``flat112``), so every class is read here at its own address.
 """
 
+import os
+
 import pytest
 
 from tests.test_eth_heartbeat_probe import CTX, LOC, FakeContext, FakeDevice, _fast_window, probe
@@ -409,6 +411,24 @@ def test_the_broker_classifies_a_tt_metal_tree_by_its_dev_msgs_header(tmp_path, 
 )
 def test_a_header_with_no_go_messages_is_unclassified(tmp_path, text):
     assert eth.classify_core_state_layout(_tree(tmp_path, text)) is None
+
+
+def test_a_header_that_is_a_named_pipe_is_unclassified_and_never_blocks(tmp_path):
+    inc = tmp_path / "tt_metal" / "hw" / "inc" / "hostdev"
+    inc.mkdir(parents=True)
+    os.mkfifo(inc / "dev_msgs.h")
+    assert eth.classify_core_state_layout(tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_a_direct_job_falls_back_to_the_brokers_tt_metal_home_and_a_scoped_one_does_not(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_METAL_HOME", str(_tree(tmp_path, _HEADERS["flat144"])))
+    monkeypatch.delenv("TTDEV_GUEST_IDLE_CMD", raising=False)
+    job = srv.Job(id="j", owner="u", workspace="/tmp", command="x", queued_at="t", timeout_sec=10)
+    monkeypatch.setattr(srv, "privsep_prefix_for", lambda uid: None)
+    assert (await srv._core_state_job(job)).layout == "flat144"
+    monkeypatch.setattr(srv, "privsep_prefix_for", lambda uid: ["sudo"])
+    assert (await srv._core_state_job(job)).layout is None
 
 
 def test_no_tree_or_no_header_is_unclassified(tmp_path):

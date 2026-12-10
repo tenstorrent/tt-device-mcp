@@ -13383,8 +13383,18 @@ def _clean_software_exit_code(job: "Job") -> Optional[int]:
 async def _core_state_job(job: "Job") -> eth.CoreStateJob:
     """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
     tt-metal tree it ran from (a plain read of its ``dev_msgs.h``, off the event loop; none when unknown) and whether it
-    was a guest job on a serving box (a yield-at-once job while ``TTDEV_GUEST_IDLE_CMD`` is set)."""
-    layout = await asyncio.to_thread(eth.classify_core_state_layout, (job.env_vars or {}).get("TT_METAL_HOME"))
+    was a guest job on a serving box (a yield-at-once job while ``TTDEV_GUEST_IDLE_CMD`` is set). The path is the
+    submitter's, so the read is bounded and refuses anything but a regular file."""
+    scoped = (
+        privsep_prefix_for(job.peer_uid) is not None
+    )  # a scoped job gets only its env_vars, a direct one the broker's too
+    home = (job.env_vars or {}).get("TT_METAL_HOME") or (None if scoped else os.environ.get("TT_METAL_HOME"))
+    try:
+        layout = await aio.wait_for(
+            asyncio.to_thread(eth.classify_core_state_layout, home), timeout=JOB_OUTPUT_PREFLIGHT_TIMEOUT_SEC
+        )
+    except Exception:  # a tree that cannot be read in time is an unknown layout, never a stuck gate
+        layout = None
     guest = job.yield_at_once and bool(os.environ.get(GUEST_IDLE_CMD_ENV, "").strip())
     return eth.CoreStateJob(layout=layout, guest=guest)
 

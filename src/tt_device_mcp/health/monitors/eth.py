@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -429,7 +430,11 @@ def classify_core_state_layout(tt_metal_home) -> Optional[str]:
     if not tt_metal_home:
         return None
     try:
-        with open(Path(str(tt_metal_home)) / _DEV_MSGS_HEADER, encoding="utf-8", errors="replace") as fh:
+        # The path is the submitter's: O_NONBLOCK so a named pipe cannot block the open, and only a regular file is read.
+        fd = os.open(Path(str(tt_metal_home)) / _DEV_MSGS_HEADER, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
             text = fh.read(_DEV_MSGS_MAX_BYTES)
     except OSError:
         return None

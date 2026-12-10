@@ -2296,7 +2296,7 @@ cooldown (spec 04 I65) holds longer.
   Tensix core still running its kernel: the core's run signal (the top byte of its `go_msg` word in L1) is then not
   `RUN_MSG_DONE`, and the next tenant's dispatch hangs on it. Where that word sits depends on the tt-metal build the
   finished job ran, so the broker reads the layout class from the job's own
-  `<TT_METAL_HOME>/tt_metal/hw/inc/hostdev/dev_msgs.h` (a plain file read, never a device read) and hands it to the
+  `<TT_METAL_HOME>/tt_metal/hw/inc/hostdev/dev_msgs.h` (a plain file read of a regular file only, bounded in time, never a device read; the tree is the job's `TT_METAL_HOME`, or the broker's own for a job that runs as the broker) and hands it to the
   probe as `TTDEV_CORE_STATE_LAYOUT`: `ring` (the header has `struct go_ring_t`: `go_messages` at mailbox offset +1168,
   9 rows of 8 slots of 4 bytes, read as one 72-word block), `flat144` (no ring, `cross_node_dfb_offset` present: one
   word at +1168) or `flat112` (neither: one word at +912); the mailbox base is 96. The live ring word is
