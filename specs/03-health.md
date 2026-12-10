@@ -2276,6 +2276,20 @@ cooldown (spec 04 I65) holds longer.
   per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
 
+- **I122 — The post-job gate reuses a full check that just passed after the job ended.** A hold's escalation check
+  (the last-chance sweep, the ladder's check) can pass while a tenant's job is already stopped; that job's post-job
+  gate then has nothing new to learn from a second full check with fabric, which takes a minute and more and keeps
+  the hold past its budget. The post-job gate skips the check and takes the pass as its fabric verdict only when it
+  meets the hold lift's own rule (I78, one helper `_fresh_full_pass_unproven`): a healthy fabric verdict on every
+  cabled link (a pass short of the cabling fails, I71), no older than `HOLD_LIFT_PASS_FRESH_SEC` (300 s) and newer
+  than the hold's latest fault, and in addition newer than the moment the job's process and leftovers were gone
+  (`job_stopped_monotonic`, stamped before the post-job gate). A reset since the pass (it voids the pass and owes a
+  new one), a debt for a job the broker stopped (I69), a deferred clean stop, an idle gate, a pre-job or startup gate
+  and a gate with no job-end stamp run the check as before. The gate logs the reuse (`fabric_pass_reused`: the
+  pass's age and how long after the job's end it finished). The reused verdict goes through the same release stage as
+  a pass the gate ran, so the lift test (I78) still applies. The mesh reset, the ladder at the 10-minute mark, the
+  full ladder and last-chance sweep before a power cycle, and the sweep's timing are untouched.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -3019,6 +3033,7 @@ refuses.
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I120 | `tests/test_fabric_settle_gaps.py` (all) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
+| I122 | `tests/test_post_job_fabric_reuse.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

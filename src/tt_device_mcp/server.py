@@ -1425,6 +1425,9 @@ JOB_COOLDOWN_SEC = float(os.environ.get("TT_DEVICE_MCP_JOB_COOLDOWN_SEC", "0"))
 # When the last job's device work (including its post-job fabric pass) finished, in monotonic
 # seconds. 0.0 until a job ends this process, so the first job after a boot never waits.
 last_job_end_monotonic: float = 0.0
+# When the newest job's process and its leftovers were gone (monotonic seconds), stamped before its post-job gate
+# runs, 0.0 until a job ends this process. A passing full check newer than it covers that job (spec 03 I122).
+job_stopped_monotonic: float = 0.0
 
 # Per-owner submission burst cap. The incident's benchmark sweep queued ten 32-chip jobs in
 # ~90s — one every ~11s — and draining them back-to-back with no idle is what walked a tray off
@@ -4490,25 +4493,37 @@ def _trust_fabric_ok(job: Job) -> str:
 HOLD_LIFT_PASS_FRESH_SEC = 300.0
 
 
-def _hold_lift_unproven() -> str:
-    """Why the open hold may not lift now, or "" when it may (spec 03 I78): the one test every lift passes, whatever the
-    hold's class or latch. A hold lifts only when the full health check, fabric included, has just passed: a healthy
-    fabric verdict on the full cabling (a pass that finds fewer links than the cabling expects FAILS, I71) no older than
-    ``HOLD_LIFT_PASS_FRESH_SEC`` and newer than the hold's latest fault. Nothing to lift (HEALTHY) and a host where no
-    fabric pass can run (a single chip, no fabric check configured) leave it to the caller's own verified check."""
-    if fsm.state is ServerState.HEALTHY or health_monitor is None:
-        return ""
-    if not FABRIC_DEBT.runs_here(health_monitor.expected(len(_present_chip_indices()))):
-        return ""
+def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
+    """Why the newest full check with fabric is no proof the device is fit now, or "" when it is (spec 03 I78, I122): a
+    healthy fabric verdict on the full cabling (a pass that finds fewer links than the cabling expects FAILS, I71) no
+    older than ``HOLD_LIFT_PASS_FRESH_SEC``, newer than the hold's latest fault and newer than ``not_before``
+    (monotonic; 0.0 for no bound). The one freshness rule the hold lift and the post-job gate's reuse share."""
     at = FABRIC_DEBT.pass_monotonic
     if not at:
         return "no fabric pass has passed on the full cabling"
     if at < fsm.fault_monotonic:
         return "the last passing fabric pass is older than the hold's latest fault"
+    if at <= not_before:
+        return "the last passing fabric pass is older than the job's end"
     age = time.monotonic() - at
     if age > HOLD_LIFT_PASS_FRESH_SEC:
         return f"the last passing fabric pass is {age:.0f}s old"
+    verdict = health_monitor.fabric_verdict() if health_monitor is not None else {}
+    if verdict.get("result") == "fail" or verdict.get("links_short"):
+        return "the last fabric verdict is no pass on every cabled link"
     return ""
+
+
+def _hold_lift_unproven() -> str:
+    """Why the open hold may not lift now, or "" when it may (spec 03 I78): the one test every lift passes, whatever the
+    hold's class or latch. A hold lifts only when the full health check, fabric included, has just passed
+    (``_fresh_full_pass_unproven``). Nothing to lift (HEALTHY) and a host where no fabric pass can run (a single chip,
+    no fabric check configured) leave it to the caller's own verified check."""
+    if fsm.state is ServerState.HEALTHY or health_monitor is None:
+        return ""
+    if not FABRIC_DEBT.runs_here(health_monitor.expected(len(_present_chip_indices()))):
+        return ""
+    return _fresh_full_pass_unproven()
 
 
 def _clear_device_dirty(*, verified: bool = False, why: str = "unrecorded") -> bool:
@@ -8295,6 +8310,35 @@ async def device_health_gate(
             and (held_unproven or ((not prejob) and (dirty or force_fabric or (run_fabric and stale))))
         )
         full = other_full or owed_full
+        # Spec 03 I122: a post-job gate that would start a full check right after one passed (a hold's escalation check
+        # that ran while this job was stopped) reuses that pass when it meets the rule a hold lift does, and is newer
+        # than this job's end. A debt the broker owes for a stopped job, a reset since and an idle gate keep the check.
+        reuse_fabric = False
+        if (
+            full
+            and phase == "post-job"
+            and job_log_file is not None
+            and with_recover
+            and not kill_reset
+            and deferral is None
+            and not _post_reset_debt()
+            and job_stopped_monotonic > 0.0
+            and FABRIC_DEBT.runs_here(expected)
+        ):
+            reuse_fabric = not _fresh_full_pass_unproven(not_before=job_stopped_monotonic)
+        if reuse_fabric:
+            reused_age = time.monotonic() - FABRIC_DEBT.pass_monotonic
+            _log(
+                f"full check with fabric passed {reused_age:.0f}s ago, after the job ended and after the latest fault — "
+                f"reusing it, no second check"
+            )
+            health_event(
+                "fabric_pass_reused",
+                phase=phase,
+                age_s=round(reused_age, 1),
+                after_job_end_s=round(FABRIC_DEBT.pass_monotonic - job_stopped_monotonic, 1),
+                fabric=_lift_fabric(),
+            )
         # A clean post-job exit still gets the passive eth read when the rung is armed (I30): chips that all tick say
         # nothing about a wedged eth core, and the next tenant is the one who finds it. The read costs ~1s and pushes no
         # traffic. A frozen verdict holds below; a read that reaches no verdict runs the full pass inside this same
@@ -8340,7 +8384,7 @@ async def device_health_gate(
         healthy, evidence = await fsm.observe(
             expected,
             _log,
-            run_fabric=full,
+            run_fabric=full and not reuse_fabric,
             run_eth=run_eth,
             fabric_stale=stale or skip_forced,
             eth_no_verdict_reset=plain_reset_first,
@@ -8348,6 +8392,9 @@ async def device_health_gate(
             phase=phase,
             recovery=recovery,
         )
+        if reuse_fabric:
+            reused = {"ok": True, "detail": f"reused: the full check passed {reused_age:.0f}s ago"}
+            evidence = {**evidence, "fabric": reused}
         state = HealthState.from_evidence(evidence, phase=phase, expected=expected)
         fabric_ok = state.fabric_ok
         pcie: dict = {}
@@ -8373,7 +8420,7 @@ async def device_health_gate(
             _pcie_cycle.clear()
             if dirty_job and pcie:
                 dirty_job = {**dirty_job, "pcie": pcie}
-        if fabric_ok is not None:
+        if fabric_ok is not None and not reuse_fabric:
             last_fabric_check_monotonic = time.monotonic()
         # The probe pass skipped the fabric pass for a reset: the read had no verdict, host-pci and the snapshot (every
         # chip, ARC healthy) were OK, and no fabric pass ran. The mesh is not proven, so it is not healthy.
@@ -14729,6 +14776,7 @@ async def _settle_verification_job(job: "Job") -> bool:
 
 async def _job_runner_loop():
     global current_process, current_job_id, last_job_end_monotonic, post_job_gate_pending, runner_job_id
+    global job_stopped_monotonic
 
     if logger:
         logger.info("JOB_RUNNER started, waiting for jobs...")
@@ -15621,6 +15669,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
 
                 async with get_lock():
                     job.finished_at = datetime.now().isoformat()
+                    job_stopped_monotonic = time.monotonic()
                     current_process = None
                     current_job_id = None
                     post_job_gate_pending = True
