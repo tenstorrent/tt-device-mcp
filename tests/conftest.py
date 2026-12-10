@@ -109,8 +109,9 @@ def quick_post_kill_settle(monkeypatch):
 def reset_post_reset_fabric_debt():
     """Clear the process-wide post-reset fabric debt (spec 04 I32) around every test: a reset one
     test drove must not hold a release in the next."""
-    from tt_device_mcp.health.post_reset import FABRIC_DEBT
+    from tt_device_mcp.health.post_reset import FABRIC_DEBT, LAST_ENDED
 
+    LAST_ENDED.__init__()
     FABRIC_DEBT.owed = ""
     FABRIC_DEBT.pass_monotonic = 0.0
     FABRIC_DEBT.reset_monotonic = FABRIC_DEBT.settle_served = 0.0

@@ -145,6 +145,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     FAULT_CLASS_ALL_OFF,
     HOLD_ESCALATION_REARM_SEC,
     HOLD_FABRIC_UNVERIFIED,
+    LAST_ENDED,
     OUTCOME_RECOVERED,
     OUTCOME_TERMINAL,
     OUTCOME_WAITING,
@@ -15668,6 +15669,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 async with get_lock():
                     job.finished_at = datetime.now().isoformat()
                     job_stopped_monotonic = time.monotonic()
+                    LAST_ENDED.note_job_ended(job_id, len(_present_chip_indices()), job_stopped_monotonic)
                     current_process = None
                     current_job_id = None
                     post_job_gate_pending = True

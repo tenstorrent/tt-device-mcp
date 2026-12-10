@@ -22,6 +22,7 @@ import re
 import signal
 import subprocess
 import time
+import uuid
 from datetime import datetime
 from typing import Callable, Optional
 
@@ -38,10 +39,10 @@ from tt_device_mcp.constants import (
 from tt_device_mcp.device_holders import note_broker_internal
 from tt_device_mcp.health import chip_state, pcie_quiet
 from tt_device_mcp.health.core import HealthState, Observation, Verdict
-from tt_device_mcp.health.evidence import capture_incident, health_dir, health_event
+from tt_device_mcp.health.evidence import capture_incident, health_dir, health_event, health_event_detached
 from tt_device_mcp.health.monitors import eth, fabric, hostpci, pci
 from tt_device_mcp.health.pci_writer import PCI_WRITER
-from tt_device_mcp.health.post_reset import DEVICE_CLOSE_CLOCK, FABRIC_DEBT, fabric_check_configured
+from tt_device_mcp.health.post_reset import DEVICE_CLOSE_CLOCK, FABRIC_DEBT, LAST_ENDED, fabric_check_configured
 from tt_device_mcp.health.shutdown import CheckInterruptedByShutdown, interrupted_by_shutdown
 
 # How much of a fabric run's output the action-log row keeps for a run that got no healthy verdict: all of it, since the
@@ -297,6 +298,8 @@ AER_BURST_REASON = "AER burst on chip(s)"
 AER_RISE_REASON = "AER rise on the root port of chip(s)"
 # The chip ids a dead-chip reason names ("chip(s) 13,14 left the PCIe bus", "AER burst on chip(s) 13, 14 ...").
 _REASON_CHIPS_RE = re.compile(r"chip\(s\) (\d+(?:, ?\d+)*)")
+# One chip's part of what ``_dropped_chips_where`` appends: '; chip 13 0000:88:00.0 (pci0000:80) at 34s'.
+_LOSS_WHERE_RE = re.compile(r"; chip (\d+) (\S+) \(([^)\s]+)\)(?: at (\d+)s)?")
 
 
 def fabric_killed_by_aer(detail: str) -> bool:
@@ -426,6 +429,8 @@ class HealthMonitor:
         # The phase label ("startup", "pre-job", "post-job", ...) of the pass now running, so a
         # check started inside it can label its per-check records (spec 03 I118).
         self.check_phase: Optional[str] = None
+        # The chip count the running pass expects, for the context its fabric checks log (spec 03 I126).
+        self._check_expected: Optional[int] = None
         # Spec 03 I118: the current check's AER snapshot and start temps, set once its run starts.
         self._aer_before_check: Optional[dict] = None
         self._temps_start: Optional[dict] = None
@@ -545,6 +550,7 @@ class HealthMonitor:
             if indices is None:
                 indices = await asyncio.to_thread(self._present_chip_indices)
             expected = self.expected(len(indices))
+        self._check_expected = expected
         observations: list[Observation] = []
 
         def _record(monitor: str, ok: Optional[bool], detail: str, evidence: Optional[dict] = None) -> None:
@@ -1250,6 +1256,8 @@ class HealthMonitor:
         # snapshot even when the body raised or skipped the traffic pass.
         self._aer_before_check = None
         self._temps_start = None
+        check_id, _wall0 = uuid.uuid4().hex[:8], datetime.now()
+        self._fabric_check_context(check_id, light)
         try:
             ok, detail = await self._verify_fabric_health_body(timeout_sec, **({"light": True} if light else {}))
         except asyncio.CancelledError as e:
@@ -1260,6 +1268,10 @@ class HealthMonitor:
                 "shutdown" if isinstance(e, CheckInterruptedByShutdown) else "cancelled",
             )
             await self._fabric_check_aer_record(self._aer_before_check, None, interrupted=True)
+            self._fabric_check_outcome(check_id, "cancelled", "", time.monotonic() - _t0, _wall0)
+            raise
+        except Exception:
+            self._fabric_check_outcome(check_id, "error", "", time.monotonic() - _t0, _wall0)
             raise
         finally:
             _fabric_inflight_end()
@@ -1268,7 +1280,85 @@ class HealthMonitor:
         await self._fabric_check_aer_record(self._aer_before_check, None)
         metrics.probe_observed("fabric", _verdict_label(ok), time.monotonic() - _t0)
         self._note_fabric_verdict(ok, detail)
+        self._fabric_check_outcome(check_id, self._fabric_outcome[1], detail, time.monotonic() - _t0, _wall0)
         return ok, detail
+
+    def _fabric_check_context(self, check_id: str, light: bool) -> None:
+        """Spec 03 I126: at the start of every fabric check, one log line and one ``fabric_check_context`` event: the
+        phase, what ended last before it (the last job with its chip count, the last reset, or the broker start), the
+        seconds since each ended and since the chips were last closed (None where unknown), and the chips expected.
+        Logging only: nothing reads it back, and it never fails the check."""
+        try:
+            ctx = {
+                **LAST_ENDED.snapshot(),
+                "check": check_id,
+                "phase": self.check_phase or "unknown",
+                "light": light,
+                "expected": self._check_expected,
+                "owed": FABRIC_DEBT.owed or None,
+            }
+            health_event_detached("fabric_check_context", **ctx)
+            log = self._logger()
+            if log:
+                job = (
+                    f"job {ctx['job']} ({ctx['job_chips']} chips) ended {ctx['since_job_end_s']}s ago"
+                    if ctx["job"]
+                    else "no job yet"
+                )
+                reset = (
+                    f"reset {ctx['reset']} ended {ctx['since_reset_end_s']}s ago"
+                    if ctx["reset"] and ctx["since_reset_end_s"] is not None
+                    else (
+                        f"reset {ctx['reset']} started {ctx['since_reset_start_s']}s ago"
+                        if ctx["reset"]
+                        else "no reset yet"
+                    )
+                )
+                log.info(
+                    f"FABRIC check {check_id} start: phase={ctx['phase']}{' light' if light else ''}, last ended: {ctx['last']};"
+                    f" {job}; {reset}; chips closed {ctx['since_close_s']}s ago; expected {ctx['expected']} chips"
+                )
+        except Exception:  # noqa: BLE001 - logging must never fail the check
+            pass
+
+    def _fabric_check_outcome(
+        self, check_id: str, outcome: str, detail: str, seconds: float, started: datetime
+    ) -> None:
+        """Spec 03 I126: the end of the check ``_fabric_check_context`` opened, under the same ``check`` id: how it ended
+        (pass, fail, killed, skipped, cancelled) and, where the wrapper printed a step or a chip loss was named, the
+        stage and tray and each lost chip with its PCI address, root complex and seconds into the check. Read from the
+        wrapper's own step lines and the loss text ``_dropped_chips_where`` builds, never a second source."""
+        try:
+            ran = self.last_fabric_output_at is not None and self.last_fabric_output_at >= started
+            step = fabric.last_step(self.last_fabric_output) if ran else ""
+            stage, tray = fabric.step_stage_tray(step)
+            lost = [
+                {"chip": int(m[0]), "bdf": m[1], "root_complex": m[2], "at_s": int(m[3]) if m[3] else None}
+                for m in _LOSS_WHERE_RE.findall(detail or "")
+            ]
+            tray = tray or (lost[0]["root_complex"] if lost else "")
+            health_event_detached(
+                "fabric_check_outcome",
+                check=check_id,
+                outcome=outcome,
+                seconds=round(seconds, 1),
+                stage=stage or None,
+                tray=tray or None,
+                last_step=step or None,
+                lost=lost,
+                detail=(detail or "")[:200],
+            )
+            log = self._logger()
+            if log:
+                where = f", stage {stage or '?'}, tray {tray or '?'}" if outcome != "pass" else ""
+                gone = "".join(
+                    f"; chip {c['chip']} {c['bdf']} ({c['root_complex']})"
+                    + (f" at {c['at_s']}s" if c["at_s"] is not None else "")
+                    for c in lost
+                )
+                log.info(f"FABRIC check {check_id} end: {outcome} after {seconds:.0f}s{where}{gone}")
+        except Exception:  # noqa: BLE001 - logging must never fail the check
+            pass
 
     def _note_fabric_verdict(self, ok: Optional[bool], detail: str) -> None:
         """Keep what fabric_verdict() reports: pass/fail/skipped, and how far the links the check found

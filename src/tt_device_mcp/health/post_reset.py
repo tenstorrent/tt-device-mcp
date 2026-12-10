@@ -102,6 +102,7 @@ class FabricDebt:
         at = time.monotonic() if at is None else at
         if at > 0.0:
             DEVICE_CLOSE_CLOCK.spend()  # a real reset has its own settle (I32): the start-up gap is not added to it
+            LAST_ENDED.note_reset_started(what, at)
         was, self.owed = self.owed, what
         if tenant_job and (not was or self.tenant_job == tenant_job):
             self.tenant_job, self.tenant_wall = tenant_job, time.time()
@@ -212,3 +213,59 @@ class DeviceCloseClock:
 
 
 DEVICE_CLOSE_CLOCK = DeviceCloseClock()
+
+
+class LastEnded:
+    """What ended last before a fabric check, for the context every check logs (spec 03 I126): the newest job and the
+    newest reset with the moment each ended, and when this broker started. Read-only bookkeeping: nothing decides on it.
+
+    All times are ``time.monotonic()``. A reset's start is stamped where the debt is marked (``FabricDebt.note_reset``)
+    and its end where the reset funnel returns; a reset with a start and no later end (a bridge reset, a PCI rescan)
+    reports no end, never a guessed one."""
+
+    def __init__(self) -> None:
+        self.broker_start: float = time.monotonic()
+        self.job: str = ""
+        self.job_chips: Optional[int] = None
+        self.job_end: float = 0.0
+        self.reset: str = ""
+        self.reset_start: float = 0.0
+        self.reset_end: float = 0.0
+
+    def note_job_ended(self, job: str, chips: Optional[int] = None, at: Optional[float] = None) -> None:
+        """The job's process stopped (before the gate's check): ``chips`` is how many chips were enumerated then."""
+        self.job, self.job_chips = job, chips
+        self.job_end = time.monotonic() if at is None else at
+
+    def note_reset_started(self, what: str, at: float) -> None:
+        self.reset, self.reset_start = what, at
+
+    def note_reset_ended(self, at: Optional[float] = None) -> None:
+        """The newest reset has just finished (its funnel returned); a funnel exit that started none ends nothing."""
+        if self.reset_start > self.reset_end:
+            self.reset_end = time.monotonic() if at is None else at
+
+    def snapshot(self, now: Optional[float] = None) -> dict:
+        """``last`` ("job", "reset" or "broker start": whichever ended last), the job and the reset with the seconds since
+        each ended (None when unknown), and the seconds since the chips were last closed (None before any close)."""
+        now = time.monotonic() if now is None else now
+
+        def ago(then: float) -> Optional[float]:
+            return round(now - then, 1) if then > 0.0 else None
+
+        reset_end = self.reset_end if self.reset_end >= self.reset_start else 0.0
+        newest = max((self.job_end, "job"), (reset_end, "reset"), (self.broker_start, "broker start"))
+        return {
+            "last": newest[1],
+            "job": self.job or None,
+            "job_chips": self.job_chips,
+            "since_job_end_s": ago(self.job_end),
+            "reset": self.reset or None,
+            "since_reset_end_s": ago(reset_end),
+            "since_reset_start_s": ago(self.reset_start),
+            "since_broker_start_s": ago(self.broker_start),
+            "since_close_s": ago(DEVICE_CLOSE_CLOCK.last_close),
+        }
+
+
+LAST_ENDED = LastEnded()

@@ -244,6 +244,18 @@ def last_step(text: str) -> str:
     return f"{found[-1][1].strip()} at {found[-1][0]}" if found else ""
 
 
+_STEP_STAGE = re.compile(r"^(validator|dispatch) stage: ")
+_STEP_TRAY = re.compile(r"\bon tray (pci[0-9a-f]{4}:[0-9a-f]{2})")
+
+
+def step_stage_tray(step: str) -> tuple[str, str]:
+    """The stage ("validator", "dispatch") and the tray (root complex) a ``last_step`` text names, "" for what it does
+    not: a step of the whole mesh or of every tray names no one tray (spec 03 I126)."""
+    stage = _STEP_STAGE.match(step or "")
+    tray = _STEP_TRAY.search(step or "")
+    return (stage.group(1) if stage else "", tray.group(1) if tray else "")
+
+
 def find_topology_marker(output: str) -> Optional[str]:
     m = _TOPOLOGY_MARKER.search(output or "")
     return m.group(0).strip() if m else None
