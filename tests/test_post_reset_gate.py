@@ -830,17 +830,6 @@ def test_a_terminal_rung_on_a_measured_fault_still_goes_down(mesh):
     assert srv.fsm.state is ServerState.DOWN
 
 
-# The 10-17 class-J episode (job killed, glx_reset 62 s): the first pass proved all 128 links, then its
-# dispatch probe hung in UMD start-up until the wrapper's 90 s cap (77, 133 s); the re-check passed (57 s).
-DISPATCH_CAP_77 = {
-    "snapshot": {"ok": True},
-    "fabric": {
-        "ok": None,
-        "detail": "fabric check COULD NOT RUN (133s; exit 77, output in /x/fabric.log): fabric-check: dispatch "
-        "probe hit its 90s cap without a verdict (typical is 14s) -> CANNOT CHECK (exit 77; broker will not "
-        "reset on this)",
-    },
-}
 NO_TRAINED_LINK_77 = {"snapshot": {"ok": True}, "fabric": {"ok": None, "detail": "no link was tested (77)"}}
 
 
@@ -868,46 +857,9 @@ async def _replay_post_reset_verify(monkeypatch, passes):
 
 
 @pytest.mark.asyncio
-async def test_a_dispatch_cap_77_after_a_reset_rechecks_at_once_and_class_j_fits_its_budget(mesh, monkeypatch):
-    """Spec 04 I84. The validator had moved traffic across every link, so the links were trained: the eth-training wait
-    cannot help, and the re-check runs at once."""
-    healthy, spent, sleeps, fabric_asked = await _replay_post_reset_verify(
-        monkeypatch, [(133.0, DISPATCH_CAP_77), (57.0, FOK)]
-    )
-    assert healthy is True
-    assert sleeps == [], "no eth-training wait after a dispatch-cap 77"
-    assert fabric_asked == [True, True], "both passes are the full check, fabric included"
-    ttr = 1 + 62 + 3 + spent + 5
-    assert ttr == 261 and ttr < 300
-
-
-@pytest.mark.asyncio
 async def test_a_no_trained_link_77_after_a_reset_still_waits_for_eth_training(mesh, monkeypatch):
     healthy, spent, sleeps, _ = await _replay_post_reset_verify(monkeypatch, [(40.0, NO_TRAINED_LINK_77), (45.0, FOK)])
     assert healthy is True and sleeps == [60.0] and spent == 145.0
-
-
-@pytest.mark.asyncio
-async def test_a_dispatch_cap_77_that_persists_never_releases(mesh, monkeypatch):
-    """Lift only on a fresh pass: a re-check that still reaches no verdict is UNKNOWN, held, not a pass."""
-    healthy, _, sleeps, fabric_asked = await _replay_post_reset_verify(
-        monkeypatch, [(133.0, DISPATCH_CAP_77), (133.0, DISPATCH_CAP_77)]
-    )
-    assert healthy is None and sleeps == [] and fabric_asked == [True, True]
-
-
-def test_the_wrapper_reason_names_the_dispatch_cap_over_a_validator_error_line():
-    """The I84 test reads the reason; an error line the validator logged above must not hide the cap."""
-    from tt_device_mcp.health.monitor import _override_reason
-    from tt_device_mcp.health.monitors import fabric
-
-    text = (
-        "2026-10-17 15:09:16.6 | error    |     Distributed | link retry on chip 3 (x.cpp:1)\n"
-        "fabric-check: fabric healthy\n"
-        "fabric-check: dispatch probe hit its 90s cap without a verdict (typical is 14s) -> CANNOT CHECK\n"
-    )
-    assert fabric.names_dispatch_cap(_override_reason(text))
-    assert not fabric.names_dispatch_cap("no link was tested (77)")
 
 
 # --- a job's fabric-ok marker (spec 04 I32) ---------------------------------------------------------------------------
@@ -955,16 +907,6 @@ async def _post_job_gate(job):
 
 def _rejected(events):
     return [f["why"] for k, f in events if k == "tenant_fabric_ok_rejected"]
-
-
-@pytest.mark.asyncio
-async def test_a_trusted_fabric_ok_marker_runs_the_light_check_and_settles_the_tenant_reset(monkeypatch, tmp_path):
-    lights, events, job = _marker_gate(monkeypatch, tmp_path)
-    _write_marker(tmp_path)
-    await _post_job_gate(job)
-    assert lights == [True], "a job that proved its fabric after its own reset paid the traffic pass"
-    assert FABRIC_DEBT.owed == "" and srv.fsm.state is ServerState.HEALTHY
-    assert ("tenant_fabric_ok_trusted", {"job": "job-7"}) in events and not _rejected(events)
 
 
 def _symlinked(tp):
@@ -1048,18 +990,6 @@ async def test_the_gate_runs_light_only_for_the_job_whose_marker_was_trusted(mon
     lights, events, job = _marker_gate(monkeypatch, tmp_path)
     await srv._verify_device_after_job(None, job_exit0=True, fabric_ok_job="job-6")
     assert lights == [False]
-
-
-@pytest.mark.asyncio
-async def test_a_light_check_that_finds_fewer_links_keeps_the_debt_and_the_hold(monkeypatch, tmp_path):
-    """A trusted marker only picks the check: the light open still counts every link against the cabling, and a
-    failure escalates like a failed full check; the debt clears only on a pass."""
-    lights, events, job = _marker_gate(monkeypatch, tmp_path, fabric=(False, "fewer links than the cabling"))
-    _write_marker(tmp_path)
-    await _post_job_gate(job)
-    assert lights[0] is True
-    assert FABRIC_DEBT.owed == "tenant job job-7"
-    assert srv.fsm.state is not ServerState.HEALTHY
 
 
 @pytest.mark.asyncio

@@ -213,7 +213,7 @@ def _detect_block() -> str:
     """The installer's machine-detection step, verbatim: from its banner to the fabric-check step."""
     text = _INSTALLER.read_text()
     start = text.index('echo "==> detect machine type')
-    return text[start : text.index("# Post-job fabric traffic check", start)]
+    return text[start : text.index("# Post-job fabric check", start)]
 
 
 def _fresh_install(tmp_path, smi_json, *, dmi=None, extra_env=None):

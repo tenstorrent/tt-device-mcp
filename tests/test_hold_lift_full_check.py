@@ -18,7 +18,6 @@ from tests.conftest import fsm_dirty, fsm_healthy, patch_health_event, patch_rec
 from tests.test_device_safety import _fast_verify_setup, _setup_down_offbus, _setup_selfheal_hold
 from tests.test_eth_timeout_retry import ADVANCING
 from tests.test_eth_timeout_retry import mesh as eth_mesh  # noqa: F401  (fixture)
-from tests.test_fabric_topology_mismatch import _LOST
 from tests.test_post_reset_gate import mesh  # noqa: F401
 from tests.test_reset_full_check_goal8 import PATHS as RESET_PATHS
 from tests.test_reset_full_check_goal8 import _drive, rig  # noqa: F401  (fixture)
@@ -289,14 +288,14 @@ async def test_an_operator_reset_whose_release_the_funnel_refuses_reports_unveri
 
 # --- the real fabric pass on a wrapper that exits 0 but finds a cabled link missing ---------------
 
-WRAPPER_LOST = f"{_LOST}TOPOLOGY MISMATCH vs d: 1 missing, 0 extra port connections\nall links ok\n"
+WRAPPER_FAILED = "fabric-open: FAILED: a cabled link is down\n"
 RELEASES = ("device_dirty_cleared", "device_released", "startup_fabric_released", "reset_verified")
 
 
 @pytest.fixture
 def wrapper(monkeypatch, tmp_path, eth_mesh):  # noqa: F811
     """The eth-timeout tests' mesh (the real probe pass, leaf probes stubbed) whose fabric pass is the monitor's own, on
-    an operator wrapper that always exits 0."""
+    an operator wrapper that exits 1 while the fabric is bad."""
     st = eth_mesh
     st.update(eth=ADVANCING, fabric_bad=True, fields=[])
     m = srv.health_monitor
@@ -317,12 +316,12 @@ def wrapper(monkeypatch, tmp_path, eth_mesh):  # noqa: F811
     monkeypatch.setattr(monitor_mod, "health_dir", lambda: hdir)
     monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {"a": 0xC1})
     monkeypatch.setattr(monitor_mod, "health_event", lambda ev, **f: None)
-    monkeypatch.setattr(fabric, "build_command", lambda descriptor=True: (["run_cluster_validation"], {}))
-    monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root", "/x/d"))
+    monkeypatch.setattr(fabric, "build_command", lambda: (["fabric_open_probe"], {}))
+    monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root"))
 
     async def check(argv, env, **kw):
         st["fabric"].append(len(st["resets"]))
-        return 0, WRAPPER_LOST if st["fabric_bad"] else "all links ok\n"
+        return (1, WRAPPER_FAILED) if st["fabric_bad"] else (0, "fabric healthy\n")
 
     monkeypatch.setattr(fabric, "check", check)
 
@@ -359,12 +358,12 @@ def _released(st) -> list:
 
 @pytest.mark.asyncio
 async def test_a_post_job_wrapper_pass_with_a_port_missing_holds_and_admits_no_job(wrapper):
-    """(a) The job ends, the wrapper exits 0 but its marker says 1 missing, 0 extra: that check FAILED.
+    """(a) The job ends and the operator wrapper exits 1: that check FAILED.
     The device is held, the next job's door stays shut, and nothing releases it."""
     await srv._device_health_gate(None, phase="post-job", run_fabric=False, force_fabric=True)
     assert wrapper["fabric"], "the post-job gate ran the fabric pass"
-    assert srv.health_monitor.fabric_verdict()["links_short"] is True
-    assert srv.fsm.state is not ServerState.HEALTHY, "a check short of the cabling never passes"
+    assert srv.health_monitor.fabric_verdict()["result"] == "fail"
+    assert srv.fsm.state is not ServerState.HEALTHY, "a failed check never passes"
     assert srv._device_unavailable_for_tenant(), "no next job on a mesh with a cabled link missing"
     assert not _released(wrapper)
     await srv._device_health_gate(None, phase="pre-job", run_fabric=False)  # the next job's door
@@ -394,49 +393,7 @@ async def test_a_kill_reset_whose_full_check_still_finds_the_port_missing_never_
     assert len(cycles) == 1 and not _released(wrapper)
 
 
-@pytest.mark.asyncio
-async def test_a_latched_topology_hold_whose_bound_ladder_leaves_the_port_missing_power_cycles_once(
-    wrapper, monkeypatch
-):
-    """(c) The lift's first job failed on the fabric, so the I42 latch (``topology_hw_fault``) is set and the device is
-    held."""
-    mon = srv.health_monitor
-    wrapper["reset_heals"] = False
-    monkeypatch.setenv("TT_DEVICE_MCP_AUTO_POWER_CYCLE", "1")
-    cycles = _stub_power_cycle(monkeypatch)
-    monkeypatch.setattr(mon, "topology_lift_pending", True)
-    why = mon.note_job_after_topology_lift(True, "... could not find any forwarding direction ...")
-    assert mon.topology_hw_fault, "the I42 latch is set"
-    srv._hold_device_fabric_unverified(f"job 9: {why}")
-    _past_the_bound(monkeypatch)
-    await srv._force_escalate_stuck_hold()
-    assert wrapper["resets"] and min(wrapper["fabric"]) >= 1, "every fabric pass ran after a reset"
-    verdict = mon.fabric_verdict()
-    assert verdict["result"] == "fail" and verdict["links_short"] is True
-    assert len(cycles) == 1, "the bound's ladder did not heal it: one power cycle"
-    seen = (len(wrapper["resets"]), len(wrapper["fabric"]))
-    await srv._force_escalate_stuck_hold()
-    assert len(cycles) == 1 and (len(wrapper["resets"]), len(wrapper["fabric"])) == seen
-    assert mon.topology_hw_fault, "the bound keeps the I42 latch"
-    assert srv.fsm.state is not ServerState.HEALTHY and not _released(wrapper)
-    assert "device_released" not in wrapper["events"]
-    cleared = [f.get("latch") for n, f in wrapper["fields"] if n == "hold_bound_latch_cleared"]
-    assert "topology_hw_fault" not in cleared
-
-
-def test_a_shortfall_reads_short(monkeypatch):
-    """The fabric verdict every lift event carries (spec 03 I78). More ports missing than extra is
-    ``links_short`` (I71), whatever the pass said."""
-    m = srv.health_monitor
-    monkeypatch.setattr(m, "last_fabric_ok", False)
-    marker = fabric.topology_marker("d", 1, 0, (["tray 1 QSFP_DD 2"], []))
-    m._note_fabric_verdict(False, f"fabric links healthy on discovered links (50s); {marker}")
-    v = m.fabric_verdict()
-    assert v["missing_vs_cabling"] == 1 and v["links_short"] is True
-    assert "excused_ports" not in v
-
-
-SHORT = (False, f"{fabric.LINKS_MISSING}: {fabric.topology_marker('d', 1, 0, (['tray 1 QSFP_DD 2'], []))}")
+SHORT = (False, "fabric check FAILED (exit 1)")
 REFUSALS = ("post_reset_release_refused", "hold_lift_refused")
 
 
@@ -483,7 +440,7 @@ async def test_every_release_event_carries_the_passing_fabric_verdict_and_a_shor
         assert not released and srv.fsm.state is not ServerState.HEALTHY, names
         for n, f in fields:
             if n in REFUSALS:
-                assert f["fabric"]["result"] == "fail" and f["fabric"]["links_short"] is True, (n, f)
+                assert f["fabric"]["result"] == "fail", (n, f)
         return
     assert released and srv.fsm.state is ServerState.HEALTHY, names
     for n, f in released:

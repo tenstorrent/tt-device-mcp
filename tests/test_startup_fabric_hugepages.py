@@ -19,7 +19,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from tests.conftest import fsm_dirty, patch_health_event, patch_recovery
-from tests.test_fabric_topology_mismatch import _LOST, _LOST_PORT, topo  # noqa: F401 (fixture)
 from tt_device_mcp import server as srv
 from tt_device_mcp.constants import FABRIC_CHECK_CANNOT_CHECK_RC
 from tt_device_mcp.fsm import ServerState
@@ -1087,47 +1086,6 @@ async def test_the_crash_reset_runs_the_full_check_and_releases_only_on_a_pass(
 
 
 @pytest.mark.asyncio
-async def test_the_crash_reset_keeps_the_hold_on_a_pass_with_links_missing(
-    monkeypatch,
-    tmp_path,
-    clear_job_state,
-    topo,  # noqa: F811
-):
-    """Lift only on a fresh pass (I62 with I71 and I78): after the crash's present-mesh reset, the full check's traffic
-    passes on every discovered link while a port connection of the cabling is missing."""
-    m, state = topo
-    state["first"] = _LOST  # the descriptor run: one QSFP-DD connection gone
-    state["rerun"] = (0, "all links ok\n")  # the traffic-only rerun on the links that are left
-    since = (datetime.now() - timedelta(seconds=galaxy_mod._present_mesh_reset_grace_sec() + 5)).isoformat()
-    _hold_77_crash(monkeypatch, tmp_path, since=since)
-    resets, _ = _present_rung_chain(monkeypatch, {"ok": None})
-    verdicts = []
-
-    async def verify(expected, log, run_fabric=True, **_):
-        ok, detail = await m._verify_fabric_health_body(60)  # the real verdict on that output
-        verdicts.append((run_fabric, ok, detail))
-        return ok is not False, {"snapshot": {"ok": True}, "fabric": {"ok": ok, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-
-    await srv._attempt_idle_relift()
-
-    assert len(resets) == 1, "the crash's one present-mesh reset ran"
-    assert [v[:2] for v in verdicts] == [(True, False)], "its full check ran the fabric pass, and FAILED"
-    assert verdicts[0][2].startswith("fabric check FAILED") and _LOST_PORT in verdicts[0][2]
-    assert srv.fsm.state is not ServerState.HEALTHY and srv._recovery_degraded()
-    assert srv.device_hold_episode_since == since, "the hold's episode and clock are kept"
-    assert srv._hold_lift_unproven(), "no passing fabric pass on the full cabling"
-    assert srv._clear_device_dirty(verified=True, why="test lift") is False, "the lift funnel refuses"
-    assert srv.fsm.state is not ServerState.HEALTHY
-
-    monkeypatch.setattr(srv, "last_relift_monotonic", 0.0)
-    await srv._attempt_idle_relift()
-    assert all(ok is False for _, ok, _ in verdicts), "every later check finds the link still missing"
-    assert srv.fsm.state is not ServerState.HEALTHY, "a later tick never lifts on the short-link pass"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("drop", ["", _DROP], ids=["crash", "eth_drop"])
 async def test_a_tick_before_the_grace_does_not_push_the_reset_past_it(monkeypatch, tmp_path, clear_job_state, drop):
     """A relift tick that comes while the hold is younger than the grace gets not-due from the rung."""
@@ -1221,11 +1179,11 @@ def test_a_validator_crash_77_keeps_its_no_reset_exclusions(monkeypatch, tmp_pat
 # until someone restarted the broker.
 
 
-def _validator(tmp_path, monkeypatch, *, binary=True, descriptor=None):
+def _validator(tmp_path, monkeypatch, *, binary=True):
     root = tmp_path / "validator"
     current = root / "current"
     if binary:
-        b = current / "build" / "tools" / "scaleout" / "run_cluster_validation"
+        b = current / "build" / "programming_examples" / "distributed" / "fabric_open_probe"
         b.parent.mkdir(parents=True)
         b.write_text("#!/bin/sh\n")
         b.chmod(0o755)
@@ -1233,10 +1191,6 @@ def _validator(tmp_path, monkeypatch, *, binary=True, descriptor=None):
     monkeypatch.setenv("TTDEV_FABRIC_CACHE", str(tmp_path / "cache"))
     for k in ("TTDEV_FABRIC_BIN", "TTDEV_FABRIC_RUNTIME_ROOT", "TT_DEVICE_MCP_FABRIC_CHECK_CMD"):
         monkeypatch.delenv(k, raising=False)
-    if descriptor is None:
-        monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
-    else:
-        monkeypatch.setenv("TTDEV_FABRIC_DESCRIPTOR", str(current / descriptor))
     return current
 
 
@@ -1250,20 +1204,8 @@ def test_validator_missing_is_none_once_the_install_lands(tmp_path, monkeypatch)
     current = _validator(tmp_path, monkeypatch)
     assert srv.fabric.validator_missing() is None
     argv, env = srv.fabric.build_command()
-    assert argv[0] == str(current / "build/tools/scaleout/run_cluster_validation")
-    assert "--cabling-descriptor-path" not in argv
+    assert argv == [str(current / "build/programming_examples/distributed/fabric_open_probe")], "no arguments"
     assert env["TT_METAL_RUNTIME_ROOT"] == str(current)
-
-
-def test_validator_missing_waits_for_a_configured_descriptor(tmp_path, monkeypatch):
-    """The descriptor can live under the same `current` link, so it lands with it."""
-    current = _validator(tmp_path, monkeypatch, descriptor="galaxy.textproto")
-    assert "cabling descriptor" in srv.fabric.validator_missing()
-    assert srv.fabric.build_command() is None
-    (current / "galaxy.textproto").write_text("")
-    assert srv.fabric.validator_missing() is None
-    argv, _ = srv.fabric.build_command()
-    assert argv[1:3] == ["--cabling-descriptor-path", str(current / "galaxy.textproto")]
 
 
 def _startup_77_gate(monkeypatch, gate_calls):

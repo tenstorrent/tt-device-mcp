@@ -84,7 +84,7 @@ start` is the only supported way to bring one up.
   site's own hook cannot hit the same trap. Anything unparseable becomes 1 here — a step whose
   outcome cannot be read is not evidence the device is clean — while the server's own
   `_parse_post_step_exit_code` deliberately falls to 0, since there the input is a request body
-  and forcing on garbage would let any caller buy itself a ~45s traffic pass.
+  and forcing on garbage would let any caller buy itself a fabric open.
   The deadline that produces a "deadline overrun" bounds only the CLI's own reply, not the
   broker's device work: server-side, `post-step`'s deadline is one absolute budget for the WHOLE
   route — the straggler reclaim and the gate together, not the gate alone, since a two-round

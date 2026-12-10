@@ -120,7 +120,6 @@ and job exit statuses never hit disk.
 | Pending power-cycle marker for other users of the box (spec 04 I88: `possible` while a step that can end in a cycle runs, `requested` once the cycle is asked for, removed when the hold lifts; in the unit's `RuntimeDirectory=`, so gone when the broker stops) | `/run/tt-device-broker/power-cycle-pending.json` (0644, atomic rename) | same (needs root; a daemon that cannot write it logs and goes on) | fixed |
 | Remembered Tenstorrent root ports and chip archs (`tt_pci_topology.json`, spec 04 I23) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Chip-to-PCI-bus map at the last clean fabric pass (`fabric_ok_asic_bus.json`, spec 03 I42) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
-| Topology mismatch cached per chip-to-bus map and descriptor (`fabric_topology_mismatch.json`, spec 03 I45) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Killed holders stuck on a dead chip, with the boot id and the episode start (`dead_chip_stuck.json`, spec 04 I77) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Server log + job logs | `/var/log/tt-device-broker/` (the unit passes `--log-dir`; the bare server defaults to CWD) | `<state>/` | `--log-dir` |
 | Stats | `<log-dir>/stats/` → `/var/log/tt-device-broker/stats/` | `<state>/stats/` | follows `--log-dir` |
@@ -317,24 +316,18 @@ Behavior).
 | `TTDEV_NO_LOCK` | unset | Back-compat: force cooperative (no lock) |
 | `TTDEV_LOCK` | unset (0) | Read by `apply-host-config.sh`: `1` opts the host into the device lock (spec 05 I9) — renders `TT_DEVICE_MCP_DEVICE_GROUP=ttdev` and `TT_DEVICE_MCP_DEVICE_LOCK=1` into the unit, empties `ttdev` of people and installs the udev rule; unset or `0` leaves the host as it was; `tt-device-mcp unlock` sets it to `0` |
 | `TTDEV_RESET_MODE`, `TTDEV_FABRIC_CHECK_CMD`, `TTDEV_ETH_HEARTBEAT_CMD`, `TTDEV_RESET_MIN_DEAD_FRAC`, `TTDEV_SELFHEAL_RELIFT`, `TTDEV_EXPECTED_CHIPS`, `TTDEV_AUTO_POWER_CYCLE`, `TTDEV_AUTO_FABRIC`, `TTDEV_PREJOB_DISPATCH`, `TTDEV_POLLER_SERVICES` | unset | Per-host config keys; each renders the same-named `TT_DEVICE_MCP_*` unit env line (values already in the unit survive an update; an unset `TTDEV_EXPECTED_CHIPS` is derived from the machine type, spec 08 I28) |
-| `TTDEV_FABRIC_DESCRIPTOR` | galaxy: shipped descriptor; else unset | Cabling descriptor for the fabric check (src, fabric.py) |
-| `TTDEV_FABRIC_BIN` | validator `run_cluster_validation` | Fabric validator binary override (src) |
+| `TTDEV_FABRIC_BIN` | validator `build/programming_examples/distributed/fabric_open_probe` | Fabric check tool override (src and the wrapper; 03 I128) |
 | `TTDEV_FABRIC_RUNTIME_ROOT` | validator `current/` | `TT_METAL_HOME` for the fabric check (src) |
 | `TTDEV_FABRIC_CACHE` | `/var/cache/tt-device-broker/fabric-tt-metal-cache` | `TT_METAL_CACHE` for the fabric check (src) |
-| `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Validator output dir (src) |
-| `TTDEV_FABRIC_ITERS` | 1 | Traffic iterations (src) |
-| `TTDEV_FABRIC_RAMP_CHIPS`, `TTDEV_FABRIC_RAMP_GAP_MS` | 1, 100 | Pinned validator (deploy/fabric-validator-ramp.patch): chips whose traffic starts together, and ms between those groups, with the trays interleaved (one chip of each tray per round, PCIe order within a tray, so one tray's chips start a round of trays apart); gap 0 starts every chip at once. Read from the broker's environment, which the fabric check inherits |
+| `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Fabric-check wrapper output dir (`open.out`, `fabric-fail-<stamp>.log`, `last-run.log`) |
 | `TTDEV_FABRIC_OPEN_GAP_MS` | 25 (more than 8 chips open), 100 (8 or fewer) | Pinned validator (deploy/fabric-validator-open-stagger.patch, 03 I121): ms between one chip's move to the BUSY power state and the next's when the devices open, with the trays interleaved; 0 keeps the stock loop; a value that is not a whole number up to 60000 is ignored. Read from the broker's environment, which the fabric check inherits |
-| `TTDEV_FABRIC_LAST_RUN_MAX_BYTES` | 4194304 | Fabric-check wrapper: size past which `last-run.log` keeps only the head and tail of a validator run's output (per run); not a byte count >= 1024 reads as the default |
+| `TTDEV_FABRIC_OPEN_TIMEOUT` | 180 | Fabric-check wrapper: seconds the open may take before the check reports CANNOT CHECK (77) |
+| `TTDEV_FABRIC_POLL_MS` | 100 (at least 20) | Fabric-check wrapper: how often it reads the AER counters while the open runs (03 I118) |
+| `TTDEV_FABRIC_LAST_RUN_MAX_BYTES` | 4194304 | Fabric-check wrapper: size past which `last-run.log` keeps only the head and tail of the open's output; not a byte count >= 1024 reads as the default |
 | `TTDEV_HUGEPAGES_1G_NR`, `TTDEV_PCI_DEVICES_DIR` | `/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages`, `/sys/bus/pci/devices` | Fabric-check wrapper: where its hugepage-pool check reads (tests point them at stand-ins) |
 | `TTDEV_VALIDATOR_ROOT` | `/opt/tt-device-broker/validator` | Pinned-validator install root (src + installer) |
-| `TTDEV_VALIDATOR_REPO`, `TTDEV_VALIDATOR_SHA`, `TTDEV_VALIDATOR_TOOLCHAIN`, `TTDEV_VALIDATOR_TARGET`, `TTDEV_VALIDATOR_BIN_REL`, `TTDEV_VALIDATOR_DESCRIPTOR_REL`, `TTDEV_VALIDATOR_PATCHES` | `deploy/fabric-validator.pin` | Validator build pin (repo, SHA, toolchain, target, artifact paths, patches) |
-| `TTDEV_DISPATCH_TARGET`, `TTDEV_DISPATCH_BIN_REL`, `TTDEV_PREJOB_DISPATCH_TARGET`, `TTDEV_PREJOB_DISPATCH_BIN_REL` | pin file | Dispatch-probe build targets/artifacts |
-| `TTDEV_DISPATCH_BIN` | validator `distributed_program_dispatch` | Fabric-check dispatch stage binary (run once per 8-chip PCI bridge, 03 I117) |
-| `TTDEV_DISPATCH_TIMEOUT` | 90 | Fabric-check dispatch stage timeout, shared by all its runs |
-| `TTDEV_FABRIC_STAGE_GAP_SEC`, `TTDEV_FABRIC_TRAY_GAP_SEC` | 1, 1 | Fabric-check wrapper: idle seconds after the validator closes the chips before the dispatch stage opens them, and after each tray's dispatch before the next tray's; the dispatch stage's gap and the tray gaps are taken from its shared cap, the descriptor-less rerun's is not (03 I120); not a whole number >= 0 reads as the default |
+| `TTDEV_VALIDATOR_REPO`, `TTDEV_VALIDATOR_SHA`, `TTDEV_VALIDATOR_TOOLCHAIN`, `TTDEV_VALIDATOR_TARGET`, `TTDEV_VALIDATOR_BIN_REL`, `TTDEV_VALIDATOR_PATCHES` | `deploy/fabric-validator.pin` | Validator build pin (repo, SHA, toolchain, target, artifact paths, patches) |
 | `TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC` | 60 | Broker: seconds since the start-up device reads closed the chips that the first fabric pass waits for before it spawns; 0 turns it off (03 I120) |
-| `TTDEV_DISPATCH_OP_TIMEOUT` | 25 | `TT_METAL_OPERATION_TIMEOUT_SECONDS` for the dispatch stage |
 | `TTDEV_DISPATCH_RUNTIME_ROOT`, `TTDEV_DISPATCH_CACHE` | validator `current/`, broker cache | Runtime root/cache for the pre-job dispatch probe (src, server.py) |
 | `TTDEV_ETH_CHECK_PYTHON` | unset (validator env, then fallbacks) | Interpreter for the eth probe (src) |
 | `TTDEV_ETH_CHECK_PROBE` | built-in staged probe | Eth probe script override (src) |

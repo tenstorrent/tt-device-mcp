@@ -42,7 +42,7 @@ gets through anyway.
     `TT_DEV_DIR` at it itself (the pattern `tests/test_device_safety.py`'s gate tests already
     use, `tests/test_slurm_steps.py`'s `_present_chips` helper now too).
   - **Fabric probe**: `TTDEV_VALIDATOR_ROOT` → empty temp dir; `TTDEV_FABRIC_BIN`,
-    `TTDEV_FABRIC_RUNTIME_ROOT`, `TTDEV_FABRIC_DESCRIPTOR`, `TT_DEVICE_MCP_FABRIC_CHECK_CMD`
+    `TTDEV_FABRIC_RUNTIME_ROOT`, `TT_DEVICE_MCP_FABRIC_CHECK_CMD`
     all cleared; `TTDEV_FABRIC_CACHE` redirected (its fallback is a hardcoded real
     `/var/cache` path that `build_command()` would mkdir).
   - **Eth-heartbeat probe**: `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TTDEV_ETH_CHECK_PYTHON`,

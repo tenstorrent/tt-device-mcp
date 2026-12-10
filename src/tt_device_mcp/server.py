@@ -5426,10 +5426,7 @@ _TOPOLOGY_VALIDATOR_LINE = "Connection mismatch detected"
 
 
 def _names_topology_mismatch(text: str) -> bool:
-    # A dispatch failure on a green fabric is a measured fault, never a topology hold (spec 04 I30),
-    # even when the descriptor run before it downgraded a "Connection mismatch detected" line. Nor
-    # is a pass that found descriptor ports missing (spec 03 I71): that is a failed check.
-    if fabric.names_dispatch_failure(text) or fabric.names_links_missing(text):
+    if fabric.names_links_missing(text):
         return False
     return text.startswith(_TOPOLOGY_HOLD) or _TOPOLOGY_VALIDATOR_LINE in text
 
@@ -5671,14 +5668,9 @@ def _kill_reset_debt() -> str:
 
 
 def _validator_line_names_topology(output: str) -> bool:
-    """The validator's mismatch line in the last fabric output, unless the dispatch probe after it
-    failed: then the wrapper's verdict is the dispatch failure (spec 04 I30), or the pass found
-    descriptor ports missing: then the verdict is that failure (spec 03 I71)."""
-    return (
-        _TOPOLOGY_VALIDATOR_LINE in output
-        and not fabric.names_dispatch_failure(output)
-        and not fabric.names_links_missing(output)
-    )
+    """The validator's mismatch line in the last fabric output, unless the pass named missing links:
+    then the verdict is that failure (spec 03 I71)."""
+    return _TOPOLOGY_VALIDATOR_LINE in output and not fabric.names_links_missing(output)
 
 
 def _known_fabric_fault_hold() -> bool:
@@ -8369,16 +8361,6 @@ async def device_health_gate(
         # or a step only. Read-only telemetry: the verdict below never reads them.
         pcie_on = phase in ("post-job", "post-step")
         pcie_before = await _pcie_snapshot() if pcie_on else {}
-        # Spec 03 I115: the post-job gate's fabric check runs light, but only after a job that
-        # ended with exit 0, on a HEALTHY device, where the pass cannot decide a hold lift.
-        fabric_light = (
-            job_exit0
-            and fsm.state is ServerState.HEALTHY
-            and not other_full
-            and (not owed_full or (bool(fabric_ok_job) and FABRIC_DEBT.tenant_job == fabric_ok_job))
-            and not device_fault_reported
-            and health_monitor.last_fabric_ok is not False
-        )
         healthy, evidence = await fsm.observe(
             expected,
             _log,
@@ -8386,7 +8368,6 @@ async def device_health_gate(
             run_eth=run_eth,
             fabric_stale=stale or skip_forced,
             eth_no_verdict_reset=plain_reset_first,
-            fabric_light=fabric_light,
             phase=phase,
             recovery=recovery,
         )
@@ -8866,12 +8847,6 @@ async def device_health_gate(
             sbr_candidates=len(isolated_chips),
             scope_active=bool(await asyncio.to_thread(recovery_mechanism.scope_active)),
         )
-        # Spec 03 I55: the fabric moved traffic but mesh dispatch failed. On a present mesh no self-heal clears that
-        # (measured: a 100-min eth_frozen hold with no exit), so it earns the present-mesh reset once per hold episode;
-        # the full check, fabric included, decides the release after it.
-        dispatch_failed = fabric_ok is False and fabric.names_dispatch_failure(health_monitor.last_fabric_output or "")
-        if dispatch_failed and not _dispatch_reset_spent:
-            ev = replace(ev, dispatch_reset_due=True)
         # Spec 03 I69: the same one reset, shared latch, for a job the broker stopped mid-run.
         if kill_reset_due and not _dispatch_reset_spent:
             ev = replace(ev, kill_reset_due=True)
@@ -8982,18 +8957,7 @@ async def device_health_gate(
             # Name the ACTUAL cause. off_bus==0 is a present mesh (every chip on the bus) held for
             # an eth/fabric fault — "0/32 off-bus below the reset floor" reads as nonsense to
             # anyone watching. Only a real drop (off_bus>0) is an off-bus hold.
-            if dispatch_failed and ev.off_bus == 0 and _dispatch_reset_spent:
-                why = (
-                    f"gate/{phase}: dispatch failed on a green fabric over a present mesh (all "
-                    f"{expected} chips on the bus) — held; this episode's present-mesh reset already ran"
-                )
-            elif dispatch_failed and ev.off_bus == 0:
-                why = (
-                    f"gate/{phase}: dispatch failed on a green fabric over a present mesh (all "
-                    f"{expected} chips on the bus, {ev.frozen_chips} ARC-frozen) — held; no present-mesh "
-                    f"reset has run this episode"
-                )
-            elif ev.off_bus == 0:
+            if ev.off_bus == 0:
                 why = (
                     f"gate/{phase}: eth/fabric fault on a present mesh (all {expected} chips on "
                     f"the bus) — held for self-heal, not reset"

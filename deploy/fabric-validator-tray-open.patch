@@ -1,0 +1,107 @@
+Add the fabric health step to the pinned validator tree (tt-device-mcp, deploy/fabric-validator.pin).
+
+A new example, fabric_open_probe: one FABRIC_1D open of the whole 4x8 mesh, a synchronize and a close, with
+nothing run on the chips. It makes the same tt-metal calls, in the same order and with the same defaults, as
+the ttnn sequence get_num_devices, set_fabric_config(FABRIC_1D), open_mesh_device(MeshShape(4, 8)),
+synchronize_device, close_mesh_device, set_fabric_config(DISABLED). A host that does not show 32 devices exits 2
+without opening anything. The default strict reliability mode makes the open fail when a cabled link is down.
+The program sets TTDEV_FABRIC_OPEN_GAP_MS=0 so the open takes the stock clock-up loop.
+
+diff --git a/tt_metal/programming_examples/distributed/5_fabric_open_probe/CMakeLists.txt b/tt_metal/programming_examples/distributed/5_fabric_open_probe/CMakeLists.txt
+new file mode 100644
+index 0000000..65a2980
+--- /dev/null
++++ b/tt_metal/programming_examples/distributed/5_fabric_open_probe/CMakeLists.txt
+@@ -0,0 +1,22 @@
++set(FABRIC_OPEN_PROBE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/fabric_open_probe.cpp)
++add_executable(fabric_open_probe ${FABRIC_OPEN_PROBE_SRC})
++
++target_link_libraries(
++    fabric_open_probe
++    PUBLIC
++        tt_metal
++        pthread
++)
++
++if(TARGET TT::CommonPCH)
++    tt_reuse_precompile_headers(fabric_open_probe TT::CommonPCH)
++endif()
++
++target_include_directories(fabric_open_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++
++set_target_properties(
++    fabric_open_probe
++    PROPERTIES
++        RUNTIME_OUTPUT_DIRECTORY
++            ${PROJECT_BINARY_DIR}/programming_examples/distributed
++)
+diff --git a/tt_metal/programming_examples/distributed/5_fabric_open_probe/fabric_open_probe.cpp b/tt_metal/programming_examples/distributed/5_fabric_open_probe/fabric_open_probe.cpp
+new file mode 100644
+index 0000000..90357be
+--- /dev/null
++++ b/tt_metal/programming_examples/distributed/5_fabric_open_probe/fabric_open_probe.cpp
+@@ -0,0 +1,55 @@
++// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
++//
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdlib>
++#include <exception>
++#include <iostream>
++
++#include <tt-metalium/distributed.hpp>
++#include <tt-metalium/host_api.hpp>
++#include <tt-metalium/mesh_device.hpp>
++#include <tt-metalium/experimental/fabric/fabric.hpp>
++
++// Fabric health step (tt-device-mcp, deploy/fabric-validator.pin): one FABRIC_1D open of the whole 4x8 mesh,
++// a synchronize and a close, with nothing run on the chips. The same tt-metal calls, in the same order, as the
++// ttnn calls get_num_devices, set_fabric_config(FABRIC_1D), open_mesh_device(MeshShape(4, 8)),
++// synchronize_device, close_mesh_device and set_fabric_config(DISABLED), with the same defaults.
++//
++// The open uses the default strict reliability mode, which fails when a cabled link is down or untrained.
++// A host that does not show 32 devices exits 2 without opening anything; any failure of the open exits 1 with
++// a `fabric-open: FAILED` line naming the cause; 0 is a clean open, synchronize and close.
++int main() {
++    using namespace tt::tt_metal;
++    using namespace tt::tt_metal::distributed;
++
++    // The stock chip clock-up loop, as the plain open uses it (see fabric-validator-open-stagger.patch).
++    setenv("TTDEV_FABRIC_OPEN_GAP_MS", "0", 1);
++
++    const size_t devices = GetNumAvailableDevices();
++    std::cout << "fabric-open: devices " << devices << std::endl;
++    if (devices != 32) {
++        std::cout << "fabric-open: FAILED: expected 32 devices, found " << devices << "; nothing opened" << std::endl;
++        return 2;
++    }
++
++    try {
++        tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_1D);
++        std::cout << "fabric-open: opening 4x8 mesh" << std::endl;
++        auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(4, 8)));
++        Synchronize(mesh_device.get(), std::nullopt);
++        std::cout << "fabric-open: synchronized" << std::endl;
++        mesh_device->close();
++        mesh_device.reset();
++        tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
++    } catch (const std::exception& e) {
++        std::cout << "fabric-open: FAILED: " << e.what() << std::endl;
++        try {
++            tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
++        } catch (...) {
++        }
++        return 1;
++    }
++    std::cout << "fabric-open: OK closed" << std::endl;
++    return 0;
++}
+diff --git a/tt_metal/programming_examples/distributed/CMakeLists.txt b/tt_metal/programming_examples/distributed/CMakeLists.txt
+index 7dcd7fc..fbd5bff 100644
+--- a/tt_metal/programming_examples/distributed/CMakeLists.txt
++++ b/tt_metal/programming_examples/distributed/CMakeLists.txt
+@@ -2,3 +2,4 @@ add_subdirectory(1_distributed_program_dispatch)
+ add_subdirectory(2_distributed_buffer_rw)
+ add_subdirectory(3_distributed_eltwise_add)
+ add_subdirectory(4_distributed_trace_and_events)
++add_subdirectory(5_fabric_open_probe)

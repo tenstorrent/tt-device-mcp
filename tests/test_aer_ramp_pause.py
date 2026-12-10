@@ -312,7 +312,7 @@ def _wire(monkeypatch, m, check, ramp_events):
     monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
     import tt_device_mcp.health.monitors.fabric as fabric_mod
 
-    monkeypatch.setattr(fabric_mod, "build_command", lambda descriptor=True: (["rcv"], {}))
+    monkeypatch.setattr(fabric_mod, "build_command", lambda: (["rcv"], {}))
     monkeypatch.setattr(fabric_mod, "check", check)
     patch_health_event(monkeypatch, lambda kind, **f: ramp_events.append((kind, f)))
     # monitor.py's own health_event binding (spec 03 I118 events fire from the abort closure)

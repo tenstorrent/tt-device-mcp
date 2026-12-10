@@ -522,7 +522,6 @@ class Recovery(ABC):
         run_eth: bool = False,
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
-        fabric_light: bool = False,
     ) -> tuple[bool, dict]:
         """Is the mesh usable? A thin adapter over :meth:`HealthMonitor.update` — the ONE probe
         pass implementation (see monitor.py); this method exists only as the seam
@@ -544,7 +543,6 @@ class Recovery(ABC):
             run_eth=run_eth,
             fabric_stale=fabric_stale,
             eth_no_verdict_reset=eth_no_verdict_reset,
-            fabric_light=fabric_light,
             expected=expected,
             log=log,
         )
@@ -1043,19 +1041,11 @@ class Recovery(ABC):
                 )
                 break
             retries += 1
-            if fabric.names_dispatch_cap(evidence["fabric"].get("detail", "")):
-                # I84: the validator already moved traffic across every link, so they were trained;
-                # only the dispatch probe ran out its cap. The eth-training wait buys nothing here.
-                log(
-                    f"post-reset fabric passed its links but the dispatch probe hit its cap (77) — "
-                    f"re-checking now, no eth-training wait (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
-                )
-            else:
-                log(
-                    f"post-reset fabric found no trained link (77) — waiting {POST_RESET_FABRIC_RETRY_SLEEP_SEC:.0f}s "
-                    f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
-                )
-                await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
+            log(
+                f"post-reset fabric found no trained link (77) — waiting {POST_RESET_FABRIC_RETRY_SLEEP_SEC:.0f}s "
+                f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
+            )
+            await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
             healthy, evidence = await self._verify_device(expected, log)
             healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         if healthy and expected > 1 and self._fabric_ran_but_unverified(evidence):

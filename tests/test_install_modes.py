@@ -325,7 +325,7 @@ def _env_file_block(tmp_path):
 @pytest.mark.parametrize("umask", ["077", "0"])
 def test_the_broker_env_file_is_0644_whatever_the_callers_umask(tmp_path, umask):
     block, target = _env_file_block(tmp_path)
-    script = f"umask {umask}\nR=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}\n"
+    script = f"umask {umask}\nR=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}\n"
     subprocess.run(["bash", "-c", script], check=True)
     assert target.stat().st_mode & 0o7777 == 0o644
 
@@ -333,7 +333,7 @@ def test_the_broker_env_file_is_0644_whatever_the_callers_umask(tmp_path, umask)
 def test_the_guest_idle_command_survives_repeated_install_config_rewrites(tmp_path):
     block, target = _env_file_block(tmp_path)
     command = "'/opt/serving/idle check' --owner 'box owner' --note '\"ready\"'"
-    setup = "R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n"
+    setup = "R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n"
     for caller_value in (command, ""):
         # The old file's other settings must not leak into the new one (a caller's branch wins).
         target.write_text(f"TTDEV_BRANCH=old-branch\nTTDEV_GUEST_IDLE_CMD={shlex.quote(command)}\n")
@@ -360,7 +360,7 @@ def test_an_unset_guest_idle_command_adds_no_config_key(tmp_path):
         [
             "bash",
             "-c",
-            f"R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}",
+            f"R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}",
         ],
         check=True,
     )

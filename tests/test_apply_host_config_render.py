@@ -107,7 +107,6 @@ def test_seam_preserves_the_existing_render(tmp_path):
     unit = _render(tmp_path, _GALAXY)
     assert "Environment=TT_DEVICE_MCP_RESET_MODE=galaxy" in unit
     assert "Environment=TT_DEVICE_MCP_FABRIC_CHECK_CMD=/opt/tt-device-broker/fabric-check.sh" in unit
-    assert "Environment=TTDEV_FABRIC_DESCRIPTOR=" in unit
     assert "Type=notify" in unit and "WatchdogSec=300" in unit
 
 

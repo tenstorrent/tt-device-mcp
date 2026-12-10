@@ -366,11 +366,10 @@ the queue and a running job outlive the broker process.
   reset clock is taken at dispatch), and the hold is still fabric-only after the read. With no
   reset since it started, the pass is folded in as the monitor's own healthy pass would be: it
   settles the post-reset fabric debt a broker start or a reset left (spec 04 I32) and ends a known
-  fabric fault (spec 03 I46). A pass whose output carries a topology marker ran on the discovered
-  links only and is folded in for nothing; the monitor's own pass handles it (spec 03 I45). The
+  fabric fault (spec 03 I46). The
   lift is reported only when the release went through. Anything else keeps the hold for the
   bounded recovery (`verification_not_lifted`): a differing environment, an unhealthy read, a reset
-  since the start, a fault landing during the read, a topology marker or a refused release. A
+  since the start, a fault landing during the read, or a refused release. A
   failed check never releases the device. An `eth` job never lifts it.
 - **I66** — A `tt_device_job_run` whose client goes away kills its job. A client cancel
   (`notifications/cancelled`) and a dropped HTTP stream both cancel the tool's handler; the
@@ -453,7 +452,7 @@ the queue and a running job outlive the broker process.
   branch included: ids recycle (001-999), and a leftover marker would end a later job with the same
   id `KILLED` by recovery and excuse it from the reset it owes (spec 03 I69).
   A recovery-killed job that exited 0 is no clean job: it already reads `KILLED` when the clean gate
-  runs, so the I42/I46 fabric notes read it as failed (a fabric error in its tail still counts) and
+  runs, so the I46 fabric note reads it as failed (a fabric error in its tail still counts) and
   it is no proof the last release was right, so the 04 I82 hold carry stays open. Reason: recovery
   took the device during this job, and an exit 0 that raced the kill does not show the mesh was fit.
   This only keeps a check or an episode open; it skips none. The job owes no second reset (no I69
@@ -492,7 +491,7 @@ the queue and a running job outlive the broker process.
   dispatched: other jobs are queued`, the log says `Resubmit when the box is idle.`, a
   `fabric_request_refused` health event is recorded, and nothing else changes (no reset, no hold, no
   release). With the setting unset the request runs as before. Reason: an explicit pass is the one
-  fabric traffic such a site still wants, and it must not land beside a job or stream.
+  fabric open such a site still wants, and it must not land beside a job or stream.
 
 - **I73 — A yield-at-once job gives the device back within seconds when a job that does not yield
   queues.** A job submitted with `yield_at_once` (CLI `--yield-at-once`; `Job.yield_at_once`;
@@ -735,7 +734,7 @@ flowchart LR
 - The `finally` block: stop a privsep job's scope and sweep the job's leftover processes (I4), clear the
   job's exit file (this broker saw the exit itself), stamp `finished_at`, record stats, classify device evidence
   (I14), write the log footer, run the post-job health gate
-  (`_verify_device_after_job` — snapshot always, fabric traffic pass forced on any
+  (`_verify_device_after_job` — snapshot always, fabric open forced on any
   non-success; internals spec 03), on a non-success record any chip still at the busy
   clock (spec 03, B-post-job clock check), mark the mesh-rest clock, and sweep retention (I13).
   The finished job's caller is released before the post-job gate, so the gate never

@@ -28,10 +28,10 @@ from tt_device_mcp.health.post_reset import FABRIC_DEBT
 LINKS = 12
 
 
-def _wire(monkeypatch, tmp_path, st, descriptor: str = ""):
+def _wire(monkeypatch, tmp_path, st):
     """The broker's own eth read and fabric pass on stand-ins: the eth probe measures ``LINKS`` up
-    links, one fewer while ``st['bad']``; the validator (``descriptor`` empty: none configured)
-    passes on the links it discovers, as a descriptor-less run does with a link down."""
+    links, one fewer while ``st['bad']``; the fabric open
+    passes on the links it discovers, as it does with a link down."""
     m = srv.health_monitor
     hdir = tmp_path / "health"
     hdir.mkdir()
@@ -51,20 +51,18 @@ def _wire(monkeypatch, tmp_path, st, descriptor: str = ""):
     monkeypatch.setattr(eth, "check", eth_check)
 
     async def fabric_check(argv, env, **kw):
-        assert "--cabling-descriptor-path" not in argv or descriptor
         return 0, "all links ok\n"
 
     for attr, value in (
         ("topology_hw_fault", ""),
-        ("topology_lift_pending", False),
         ("_fabric_check_cmd", lambda: ""),
         ("_begin_action_row", lambda *a, **k: None),
         ("_write_action_log", lambda *a, **k: None),
     ):
         monkeypatch.setattr(m, attr, value)
-    monkeypatch.setattr(fabric, "build_command", lambda descriptor=True: (["run_cluster_validation"], {}))
+    monkeypatch.setattr(fabric, "build_command", lambda: (["fabric_open_probe"], {}))
     monkeypatch.setattr(fabric, "check", fabric_check)
-    monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root", descriptor))
+    monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root"))
     return m
 
 
@@ -98,18 +96,6 @@ async def test_a_descriptorless_full_check_fails_on_a_link_drop_and_passes_a_ful
     else:
         assert obs["eth_heartbeat"].verdict is Verdict.HEALTHY and obs["fabric"].verdict is Verdict.HEALTHY
         assert FABRIC_DEBT.owed == "", "a full pass settles the debt"
-
-
-@pytest.mark.asyncio
-async def test_a_descriptor_run_judges_the_links_itself(monkeypatch, tmp_path):
-    """With a descriptor the validator compares the links and names what is missing, so a clean
-    descriptor run is not overruled by the count (that path is the descriptor's own, I45/I71)."""
-    st = {"bad": True}
-    m = _wire(monkeypatch, tmp_path, st, descriptor="/x/d")
-    await m.verify_eth_heartbeat()
-    assert m.last_eth_link_drop
-    ok, _ = await m._verify_fabric_health_body(60)
-    assert ok is True
 
 
 def test_an_operator_verification_pass_is_not_adopted_over_a_drop(monkeypatch, tmp_path):

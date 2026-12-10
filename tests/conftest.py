@@ -497,10 +497,10 @@ def _seal_real_hardware(monkeypatch, tmp_dirs):
     # A host running this suite may have the real pinned fabric validator installed at the
     # default TTDEV_VALIDATOR_ROOT (see health.monitors.fabric.build_command) — point it at an
     # empty dir so an unset TT_DEVICE_MCP_FABRIC_CHECK_CMD reliably resolves to "no built-in
-    # validator either", never to a real binary that would push traffic across a live mesh.
-    # TTDEV_FABRIC_BIN/_RUNTIME_ROOT/_DESCRIPTOR each override VROOT-derived resolution outright,
+    # validator either", never to a real binary that would open a live mesh.
+    # TTDEV_FABRIC_BIN/_RUNTIME_ROOT each override VROOT-derived resolution outright,
     # so clearing VROOT alone is not a real sandbox while any of them could be ambient (a leaked
-    # setenv from another test, a host-level env file) — clear all three, and the override
+    # setenv from another test, a host-level env file) — clear both, and the override
     # command itself, so every test starts from the same "nothing configured or installed" floor.
     monkeypatch.setenv("TTDEV_VALIDATOR_ROOT", str(tmp_dirs.mktemp("no-fabric-validator")))
     # A fabric check stops the host's device readers first (a real `systemctl stop`, which the spawn
@@ -508,7 +508,6 @@ def _seal_real_hardware(monkeypatch, tmp_dirs):
     monkeypatch.setattr(srv._recovery_deps, "quiesce_readers", None)
     monkeypatch.delenv("TTDEV_FABRIC_BIN", raising=False)
     monkeypatch.delenv("TTDEV_FABRIC_RUNTIME_ROOT", raising=False)
-    monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
     monkeypatch.delenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", raising=False)
     # Same sandboxing for the eth-heartbeat probe (health.monitors.eth) — a host running this
     # suite may have a REAL tt-metal python_env somewhere that can `import ttexalens` (this box

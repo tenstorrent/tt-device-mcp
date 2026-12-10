@@ -24,7 +24,7 @@ job boundary.
 ## Invariants
 
 No hold is unbounded. Every rule below that keeps a hold without a reset, a rung or a climb (I16,
-I34, I40's fallback, I42, I46, I47, spec 04 I29/I30, and a 77-only hold with
+I34, I40's fallback, I46, I47, spec 04 I29/I30, and a 77-only hold with
 `TT_DEVICE_MCP_FABRIC_RELIFT=0`) applies only while the hold is younger than the 10-min bound
 (spec 04 I76). At the bound the broker runs its own full reset ladder, then the power cycle when the
 full health check after it, fabric included, still fails; only the bounded boot / post-power-cycle
@@ -66,10 +66,10 @@ cooldown (spec 04 I65) holds longer.
   could not run learned nothing, and a pass is healthy only when no probe that ran said otherwise.
   A crash or hang inside a check is UNHEALTHY, not inconclusive (`health.core.Verdict`).
 - **I9 — Probe order is gentlest-first with short-circuit.** `HealthMonitor.update()`: host PCI →
-  ARC heartbeat → tt-smi snapshot → passive eth heartbeat → fabric traffic pass. A failed host-PCI
+  ARC heartbeat → tt-smi snapshot → passive eth heartbeat → fabric open. A failed host-PCI
   check, a frozen heartbeat, or a failed snapshot skips everything heavier; a frozen eth core MUST
-  block the traffic pass (the pass is what shoves a frozen chip off the PCIe bus); an eth SKIP
-  falls through to the pass.
+  block the fabric open (the open is what shoves a frozen chip off the PCIe bus); an eth SKIP
+  falls through to the open.
 
   **Host PCI** (`monitors/hostpci.py`) leads because it is the only probe that needs nothing to
   have worked yet: pure sysfs bus reads, no device open, no ioctl, no UMD. It judges two things,
@@ -166,8 +166,7 @@ cooldown (spec 04 I65) holds longer.
   (spec 04 I13 — the operator's clock, not a submitter's), on a `run_fabric` caller only when
   no pass is fresher than `FABRIC_CHECK_MIN_INTERVAL_SEC` (default 1200s), and post-job on a
   clean exit only when that exit's eth read reached no verdict (I30; a link-count-drop skip only
-  when no passing pass is fresher than that interval). The post-job traffic pass itself runs light
-  after a job that ended with exit 0, when it cannot decide a hold lift (I115).
+  when no passing pass is fresher than that interval). Every one of these runs the same check, one device open (I128).
 - **I13 — The gate never resets over a tenant.** A foreign holder (uid ≥ `MIN_TENANT_UID`,
   1000, or below it in a broker job/exec scope or named in `TT_DEVICE_MCP_TENANT_UIDS`; 04 I6)
   skips the gate untouched: verification is deferred, an existing hold outlives the skip
@@ -323,25 +322,23 @@ cooldown (spec 04 I65) holds longer.
   is rewritten with the current count). An all-advancing read that measured fewer links than the
   mark is a skip, not a pass: the probe does not read a link that is down, so the count is the
   only place the loss shows. In the gate's own pass that changes the record (SKIPPED, not a
-  HEALTHY eth reading) and not the route, since the traffic pass runs on a skip as on a pass. On a
-  host with no cabling descriptor (`TTDEV_FABRIC_DESCRIPTOR` unset) it also changes that pass's
-  verdict: the validator builds its mesh from the links it discovers, so a down link is left out
-  and the traffic over the rest passes. Such a pass, while the last eth read counted below the
-  mark, is a FAILED fabric check (`fabric_links_unseen`), never adopted (nor an operator
+  HEALTHY eth reading) and not the route, since the fabric check runs on a skip as on a pass. It also
+  changes the verdict of a pass that came with a down link left out: such a pass, while the last eth read counted
+  below the mark, is a FAILED fabric check (`fabric_links_unseen`), never adopted (nor an operator
   verification job's, spec 01 I21) and never settling a post-reset debt (04 I32): the device stays
   held and takes the ladder, the 10-min hold ceiling, then the host rung, like any measured fabric
   fault. A clean exit's read that counts the drop fails the check the same way, without the pass
   and whatever its rate limit (I30). The drop belongs to the read that counted it: every eth read
   (the self-test's included) that prints no count (a crash, its own timeout, a 77, a disarmed
   reader, an override) clears it, so an old drop never fails a pass on a mesh a reset has since
-  healed. With a descriptor the validator compares the links itself (I45). A new mark (no file, or
+  healed. A new mark (no file, or
   an unreadable one rewritten) is journaled `eth_link_baseline_seeded`: those are the only ways
   the mark comes down. It also changes the idle relift: an `eth_frozen` hold whose frozen core's link went down stays held
   instead of lifting on the cores that are left. A frozen verdict stays frozen. An operator
   override is still judged on its exit code alone.
 - **I29 — An externally-driven read-only pass records but never acts.** `with_recover=False`
   journals its verdict, holds an unhealthy device, and freezes an incident bundle, but enters no
-  rung of the ladder and never runs the fabric traffic pass regardless of `run_fabric`,
+  rung of the ladder and never runs the fabric check regardless of `run_fabric`,
   `force_fabric`, or a dirty device. An unhealthy verdict marks the device dirty with
   `why="probe_unhealthy"` (`fsm.FAULTS`) — never `job_killed`, since no job is in play — leaving
   the device dirty for the next gate: the prologue that drives it is on the critical path of every
@@ -496,20 +493,13 @@ cooldown (spec 04 I65) holds longer.
   reader) runs the full fabric pass inside the same gate, exactly as a failed job's does, so its
   exit 77 holds fabric-unverified on a multi-chip mesh (I17). A read whose cores all advanced
   but whose measured link count is below the host's high-water mark (I28) is a skip of another
-  kind: the drop stays until an operator deletes `eth_link_baseline.json` or a topology-mismatch
-  lift re-baselines it (I45), so on a host with a cabling descriptor it runs the fabric
-  pass only when no pass is fresher than `FABRIC_CHECK_MIN_INTERVAL_SEC`, and only a PASSING one
-  counts: when the last fabric verdict failed or is unknown, the gate runs the pass again, so a
-  hold on a failed pass is never released by a later clean exit inside that window. Otherwise the
-  gate records the eth read SKIPPED and releases, as on a disarmed host. Without that limit every
-  clean job on such a host paid a 45–100s pass. With no descriptor no traffic pass can see the
-  drop (I28), so neither the limit nor the pass applies: the check fails at once
+  kind: the drop stays until an operator deletes `eth_link_baseline.json`, and the check fails at once
   (`fabric_links_unseen`, no pass run) and the gate holds and takes the ladder, as after a reset. Accepted trade-off: a built-in read
   that armed in 9–10s outlasts its own 9s bound here, so that host pays the fabric pass after
   every clean job — fail-closed, and journaled. Only the startup self-test's arming (I28) turns
   this on; a disarmed host keeps the old clean-exit gate: snapshot only. The Slurm `post-step`
   gate on an exit-0 step gets the same read with the same fallback: its worst case (the 10s read,
-  then a traffic pass bounded by `FABRIC_CHECK_TIMEOUT_SEC`) is no more than a failed step's
+  then a fabric check bounded by `FABRIC_CHECK_TIMEOUT_SEC`) is no more than a failed step's
   forced pass already costs inside the same step deadline (spec 07 I9), and an overrun answers
   `inconclusive` while the gate runs on (I29). The read-only `pre-step` pass never runs it.
   Rationale: on the field data behind this rule, 76–87% of post-job passes were this light
@@ -599,7 +589,7 @@ cooldown (spec 04 I65) holds longer.
 - **I39 — A startup pass that a missing prerequisite turned into a 77 is owed again once it lands.**
   The broker can start before `install-fabric-validator.sh` publishes the pinned validator's
   `current` link (its timer runs minutes after boot), and the startup pass then exits 77. When the
-  validator (its binary, runtime root and, if configured, cabling descriptor) was missing as the
+  validator (its binary or runtime root) was missing as the
   startup pass began, or the I33 hugepage wait ran out, and the pass leaves a 77-only hold (I34),
   the broker watches for the missing pieces with stat and sysfs reads only, backing off from 5 s to
   60 s, for up to `STARTUP_PREREQ_WAIT_SEC` (2.5 h, past the validator service's own start
@@ -633,57 +623,14 @@ cooldown (spec 04 I65) holds longer.
   (spec 04 I29), the device held until a full check with fabric passes. A 77-only hold that followed
   no reset releases as above.
   Idle path only: no added time between
-  jobs. The hardware fault of the first job after a
-  topology-mismatch lift (I42) is no 77 at all: its check runs and FAILS, so it takes the ladder;
-  on the watchdog path its bound is one sampler tick (I42, spec 04 I76). A
-  topology mismatch whose traffic-only rerun could not run is inside it (I45). Below the 10-min
+  jobs. Below the 10-min
   bound the deadline escalation resets neither (spec 04 I30); at the bound it runs the full ladder,
   then the power cycle (spec 04 I76). The validator's `Encountered
   unrecoverable state` (links still missing after its retrains) is a measured fault, never a 77.
-- **I42 — A cabling-descriptor topology mismatch is never a reset; its lift is bounded by one job.**
-  When the validator stops on `Connection mismatch detected` (the links it discovered are not the
-  descriptor's; tray ids come from PCI bus numbers, so a moved uplink or an absent cable mismatches
-  on every run), `classify()` returns a skip whose detail starts with `topology mismatch`, never a
-  measured-bad verdict. The built-in path and `deploy/tt-device-fabric-check.sh` rerun once without
-  the descriptor, so traffic still crosses every discovered link, and classify that run with the
-  usual table: bad links are still a fault, a run that did not measure stays a topology skip (77).
-  A pass is OK and carries the `TOPOLOGY MISMATCH vs <descriptor>: N missing, M extra` marker (the
-  wrapper's last line before exit 0), followed by the port connections by name
-  (`; missing ports: ...; extra ports: ...`). Any missing port connection FAILS the check (I71),
-  whatever the extras; only extras alone lift. The broker journals `fabric_topology_mismatch` with
-  the trays whose chips moved since the last clean pass (`fabric_ok_asic_bus.json` in the health dir) and
-  pages the operator once per distinct mismatch. The first job after that lift is watched: if it
-  fails on the fabric, the skipped links are a fault: the device is held fabric-unverified, the fabric
-  reads measured-bad, the cached mismatch is dropped, and while this latch stands a mismatch FAILS the
-  check (with I71's port names) instead of lifting. The check is never withheld: the hold takes the
-  ladder like any measured fabric fault, with no grace (I56): the present-mesh reset on the next idle
-  relift, its full post-reset check with fabric, then the power-cycle rung if the ports stay missing.
-  When no idle relift reset ran first (a dirty device, a tenant, a host action pending), the 600 s
-  watchdog window runs that ladder itself: while the latch stands the hold is never a no-reset
-  topology hold (spec 04 I30), whatever mismatch line the lift left in the last fabric output.
-  Nor is a 77 after its reset a no-reset cause (spec 04 I29): the latch is read before every
-  mismatch check, so neither the post-reset output (the traffic-only rerun keeps the descriptor
-  run's mismatch line) nor a hold detail or reason naming the mismatch parks it without the host rung.
-  The latch pages nobody; the operator (cabling) is the ladder's own end, after a power cycle left
-  the ports missing. Only a clean pass without the marker clears it (I78): an operator reset keeps
-  it, its post-reset check re-tests, and only that check's clean pass ends it, so no broker restart
-  is needed. Time to recover (class D, a
-  measured fabric fault, 15 min budget): the failed pass (~66 s plus the ~19 s descriptor rerun),
-  the present-mesh reset (~4 min) and its full check, then the host rung no later than the 600 s
-  stuck-hold ceiling when the idle relift ran the reset (only the bounded boot/post-cycle cooldown
-  may delay it). Class D exception, the watchdog path (no idle relift reset ran first): its
-  bound is one sampler tick (`TT_DEVICE_MCP_SAMPLE_INTERVAL_SEC`, 10 s),
-  not 10 min, and the kill switch does not stop it (spec 04 I76): the full ladder starts about
-  10 s into the hold, and its reset, full check and last-chance sweep put the host rung no later
-  than about 10.7 min into the hold (was 14-16 min with the ladder at the 10 min mark). The 10 min
-  mark runs the full ladder again only if the hold still stands and no host action is pending.
-  Against before the latch: a withheld check on every relift and on the operator reset, an
-  open-ended hold (55+ min measured) and no power-cycle rung. The startup gate
-  takes the same path: a lost link there FAILS (I71) and the carried hold stays held. The 10-min bound (spec 04 I76) holds
-  here too: the latch stands through it (the latched hold already takes the ladder), and a
-  post-ladder check that still finds a port missing (I71) or, under the latch, any mismatch FAILS, so
-  the power cycle follows and the device is never released. Any later job is outside the bound. A clean pass without the
-  marker ends the lift.
+- **I42 — Removed: the check is one device open (I128).** It reads no cabling descriptor, so there is no
+  mismatch verdict, no traffic-only rerun, no `TOPOLOGY MISMATCH` marker, no mismatch lift or latch and no
+  `fabric_topology_mismatch` event. A missing or down link fails the open itself and the hold takes the ladder like
+  any measured fabric fault.
 - **I43 — A foreign-holder hold whose holder is gone is verified at once, not reset at the ceiling.**
   A hold placed only because a tenant held the device when the gate wanted to verify
   (`why == "foreign_holder"`) carries no measured fault. When the idle relift reaches it (the generic
@@ -716,24 +663,8 @@ cooldown (spec 04 I65) holds longer.
   The sampler drives one detached scan every 60 s. The broker never kills, signals or otherwise
   touches the holder: this only tells a person who to ask, because nothing bounds a hold beside a
   live tenant (I13).
-- **I45 — A topology-mismatch lift re-baselines the eth link mark for its chip-to-bus map.** A
-  lift (I42) keys `eth_link_baseline.json` to the current chip-to-PCI-bus map and keeps the pre-lift
-  mark as `high_water`; the next eth read sets the mark at the links it measured (the ones the
-  traffic-only pass just crossed) and journals `eth_link_rebaselined`, so the heartbeat vouches for
-  the reduced mesh instead of skipping on every read. The mark never goes below `high_water` (I71):
-  a read below `high_water` stays a drop, and a mark an earlier broker lowered is restored to `high_water` on the next read. From then on the mark is a high-water rule
-  again: a link lost after the re-baseline is a drop (I28), and a later lift on the same map keeps
-  that mark. A read on another map (trays moved again) falls back to `high_water`. A clean pass
-  without the marker restores `high_water` as the mark. The built-in path caches the mismatch per
-  chip-to-bus map and descriptor (`fabric_topology_mismatch.json` in the health dir), including
-  one whose rerun could not measure: while both match, a gate skips the descriptor run that can
-  only throw the same mismatch (~19 s) and goes straight to the traffic-only rerun. The cache is
-  dropped by a clean pass without the marker, and by an eth read on the keyed map whose count
-  differs from the re-baselined mark (the cabling changed), so the next pass runs the descriptor
-  again. Deleting either file re-baselines by hand. A traffic-only rerun that could not run arms
-  the same re-baseline keyed to this mesh, so the hold it leaves takes the bounded fallback (I40),
-  but never at a mark lowered to the links that are left (I71); a release on a topology-mismatch hold is a lift, bounded
-  by its first job (I42).
+- **I45 — Removed: the check is one device open (I128).** With no mismatch lift there is no re-baseline of the eth
+  link mark and no cached mismatch; the mark stays a plain high-water mark (I28).
 - **I46 — Jobs that keep dying on the fabric after passes that could not run are a known fault,
   held without a reset.** A finished job that failed on the fabric's routing (`could not find any
   forwarding direction`, `fabric router sync: timeout`, `waiting for active ethernet core`) right
@@ -750,16 +681,12 @@ cooldown (spec 04 I65) holds longer.
   try, with the streak left one short so the next job that dies the same way declares it again.
   Bounds the loop one Galaxy host ran: a 77, a reset, a release on another 77, and the next job
   dead on routing, 24 resets in 2.5 h.
-- **I47 — A missing cable is a hardware verdict, not a pass that could not run.** When the
-  descriptor run reports a connection mismatch whose cabling-descriptor links are missing with
-  none extra and the traffic-only rerun
-  reaches no verdict, the pass is a HARDWARE FAULT: the broker declares the I46 known fabric fault
-  at once (`fabric_known_fault`, `cause=missing_cable`, the missing count and the descriptor in
-  its reason), pages once per distinct reason and holds without a reset as I46 does, with the same
-  expiry. The wrapper reports it as exit 78 (`FABRIC_CHECK_HARDWARE_FAULT_RC`), and a configured
-  check that exits 78 is read the same way; a validator that measured bad links never leaves on
-  77 or 78. A rerun that passes FAILS the check by port name (I71), and one that measures bad links stays UNHEALTHY. No reset, re-power or ladder rung reconnects a cable: without this the pass was a 77
-  and the broker reset and climbed until the 77 bound ran out.
+- **I47 — A missing cable reported by an operator's wrapper is a hardware verdict, not a pass that could not run.**
+  An operator's own check (`TT_DEVICE_MCP_FABRIC_CHECK_CMD`) that exits 78 (`FABRIC_CHECK_HARDWARE_FAULT_RC`) is a
+  HARDWARE FAULT: the broker declares the I46 known fabric fault at once (`fabric_known_fault`, `cause=missing_cable`),
+  pages once per distinct reason and holds without a reset as I46 does, with the same expiry. The shipped
+  `deploy/tt-device-fabric-check.sh` never returns 78 (I128). No reset, re-power or ladder rung reconnects a cable:
+  without this the pass was a 77 and the broker reset and climbed until the 77 bound ran out.
 - **I48 — A 77-only hold re-checks on a backoff and is never stranded.** The idle relift re-runs
   the fabric pass of a 77-only hold (I34) only once its next step of
   120, 300, 600, 1200 s is due (the last step repeating; a hold
@@ -862,20 +789,8 @@ cooldown (spec 04 I65) holds longer.
   post-job gate, so it adds nothing to the between-jobs path. It is status only: it never kills,
   signals or holds a job, and no reset or health path reads it. The job keeps its total idle time
   (footer `DEVICE IDLE:`, `idle_total_sec`).
-- **I55 — A dispatch failure on a green fabric over a present mesh resets once, then re-proves.**
-  When the fabric wrapper's links pass but its mesh dispatch fails (`dispatch FAILED on a green
-  fabric`), every expected chip is on the bus, no chip reads ARC-frozen and the eth heartbeat gave
-  no positive frozen reading, the gate does not hold the mesh for self-heal: no idle read can see a
-  dispatch path come back, so that hold had no exit but the relift and the deadline escalation.
-  It fires the present-mesh rung (`tt-smi -glx_reset`) once per hold episode, and only the full
-  post-reset check (fabric traffic and the dispatch probe) releases the device. A failed post-reset
-  check keeps it held and goes on up the bounded ladder (the host rungs when opted in, the idle
-  relift and the hold deadline); a second dispatch failure in the same episode takes the
-  self-heal hold and that ladder, never a second gate reset.
-  The fabric verdict names the dispatch failure: `first_reason()` reads the wrapper's dispatch line
-  first and, past a `TOPOLOGY MISMATCH` marker, never the descriptor run's downgraded
-  `Connection mismatch detected`; a hold naming a dispatch failure is never a topology-mismatch
-  hold (spec 04 I30). The below-floor and frozen-eth hold messages promise an escalation only when
+- **I55 — Removed: a dispatch failure on a green fabric no longer exists (I128), so no gate reset follows one.**
+  What stays: The below-floor and frozen-eth hold messages promise an escalation only when
   it is armed, and the off-bus hold message promises the whole-tray power cycle (spec 04 I37) only
   while the auto power cycle is armed; otherwise it says the broker cannot power-cycle the drop.
   With `TT_DEVICE_MCP_FORCE_ESCALATE=0` they say that the ladder still runs at the
@@ -906,7 +821,7 @@ cooldown (spec 04 I65) holds longer.
   device. Only once per hold episode: after that episode's reset came back unverified (a 77 again),
   a persistent crash is a 77-only hold again and keeps I48/I40 and the I40 fallback (whose climb
   after an unverified reset is spec 04 I29), never a second reset from this rule. The I53
-  exclusions apply, bar the I42 latch: that is a measured fault and takes the ladder itself. A relift tick that comes before the present-mesh grace (120 s) gets not-due
+  exclusions apply. A relift tick that comes before the present-mesh grace (120 s) gets not-due
   from the rung and makes the next relift due at the grace end, not one relift interval later, so
   the reset starts within one sampler interval (10 s) of the grace; the same holds for an I53
   eth-drop 77. Time-to-recover for this class drops from the I40 bound (about 17 minutes) to the
@@ -915,9 +830,7 @@ cooldown (spec 04 I65) holds longer.
   the spec 04 I76 bound runs the full ladder 10 minutes after the hold opened and, if the full
   check after it still fails, requests the power cycle; worst case 10 minutes plus the ladder and
   check, then the power cycle and its boot cooldown. No step of this path lifts the hold without a
-  passing full check, fabric included: a post-reset pass whose traffic crossed every discovered link
-  while ports of the cabling are missing has FAILED (I71), so the hold, its episode and its clock
-  stay, and the climb and the spec 04 I76 bound own it (no lift, I78).
+  passing full check, fabric included: a post-reset pass that fails keeps the hold, its episode and its clock, and the climb and the spec 04 I76 bound own it (no lift, I78).
 - **I63 — A probe killed by a host shutdown or the broker's own stop is not a verdict.** systemd
   stops a unit by signalling its whole cgroup, so a host reboot SIGTERMs a running fabric,
   eth-heartbeat or tt-smi probe in the same instant it SIGTERMs the broker. A probe
@@ -1058,7 +971,7 @@ cooldown (spec 04 I65) holds longer.
   (`_JOB_LOG_FATAL_MARKERS`: `failed to initialize FW`, `potential hang detected, the device is
   unrecoverable`; never a generic word). A hit owes the same debt, with the reason `job log: <marker>`
   in the `kill_reset_owed` row and the gate's hold reason, and the gate runs as for a failed job:
-  the full check, fabric included, never the light I115 pass or the I36 shortcut. A marker only in
+  the full check, fabric included, never the I36 shortcut. A marker only in
   older output or only in the log header (the command line), a clean log, a clean exit-0 job with no marker, and a job with a non-zero exit (whose
   path is as above) are unchanged. Time to recover (the runtime-init class): one reset, then one full check, as below
   (~3-5 min on a Galaxy).
@@ -1066,7 +979,7 @@ cooldown (spec 04 I65) holds longer.
   re-adopted job (spec 01 I7) that its timeout, a requested kill or a preemption
   stopped; that path drops the job's requested-kill and forced-preemption marks at the job's end
   either way. A job a reset or recovery killed (its own
-  kill), and one that named a known fabric or topology fault (held without a reset, I42/I46), owe
+  kill), and one that named a known fabric fault (held without a reset, I46), owe
   none. Every process tree the broker kills logs one INFO line in server.log (`JOB_RUNNER
   job_id=<id> KILLED process tree: reason=<why>; ...`) naming the unit or process group and pids
   it stopped and the ladder step that ended it: the timeout, hung and kill ladders, a preemption
@@ -1217,12 +1130,12 @@ cooldown (spec 04 I65) holds longer.
   included) and the hold stays with the bounded escalation of I23 if that does not heal it.
   Time to recover (class J): from the release of the last holder to the gate's start is at most
   one recheck period plus one sampler tick, against waiting up to the 600 s ceiling before.
-  The same idle gate takes a dirty `fabric_unverified` hold under the I42 latch (the monitor's
+  The same idle gate takes a dirty `fabric_unverified` hold under a latch (the monitor's
   `topology_hw_fault` is set): the failed job's dirty mark keeps the latched hold's `why`, so the
   read-only relift bails on it (I21) and it waited for the 600 s bound. The post-job gate is the
   wrong tool there, since it holds a present mesh below the galaxy-reset floor, so this case runs
   the relift's own present-mesh rung with no grace (I56, the fabric was measured bad), under the
-  same guards and once per episode. Its full post-reset check, fabric and descriptor included,
+  same guards and once per episode. Its full post-reset check, fabric included,
   alone releases and ends the latch; a failure climbs to the host rung at once (spec 04 I79), and
   the 10-min bound (spec 04 I76) asks for no second host rung. A fabric-unverified hold with no
   latch (a 77) keeps its owners (I29, I40). Time to recover (class D, dirty latched hold, empty
@@ -1231,26 +1144,9 @@ cooldown (spec 04 I65) holds longer.
   less than the 120 s present-mesh grace ago, the rung waits (no reset) and that tick does not spend
   the episode's gate, so the next 10 s tick retries and the reset starts at most 120 s (plus one
   tick) after the previous reset started, never at the 600 s bound; still one reset per episode.
-- **I71 — Descriptor ports missing after a passing traffic-only rerun fail the check.** A rerun
-  without the descriptor (I42) crosses only the links it discovered, so a pass there does not make
-  a lost link healthy: a job that routes over the whole mesh fails on it (`Could not find any
-  forwarding direction`). When the topology marker of an OK pass (built-in path or a wrapper that
-  exits 0) names any missing port connection at all, whatever the extra count, the pass is FAILED: the detail starts
-  `fabric check FAILED` and names the missing ports (`fabric links missing: N port connection(s)
-  of the cabling descriptor missing, M extra, ...: <ports>`; at most 16 names, then `(+K more)`;
-  names a wrapper did not print are taken from the validator lines above the marker). The broker
-  journals `fabric_links_missing` with `missing_ports` and `extra_ports`, logs it at error level and
-  drops the cached mismatch (I45), so the post-reset check runs the descriptor again instead of the
-  cache. `/health` carries `fabric_topology` (`verdict` `failed` or `lift`, `missing_ports`,
-  `extra_ports`, `marker`), null after a clean pass on the full topology. This is a measured fault,
-  never a topology hold: `fabric links missing` is exempt from the no-reset topology guards (I42,
-  spec 04 I30), so the hold takes the measured-fault present-mesh reset on the first idle relift
-  (I56), the full check after it (fabric included) decides the release, and a reset that did not
-  heal climbs to the host rung at the ladder end. The eth link mark is never lowered to the links
-  that are left (I45). Time to recover
-  (class D, a measured fabric fault): the failed pass (~66 s plus the ~19 s descriptor run), the
-  reset (~4 min), then the host rung within the class budget, against before: a lift, a failed
-  first job and an open-ended no-reset hold. No added time between jobs on a healthy mesh.
+- **I71 — Removed: the check is one device open (I128).** There is no cabling descriptor and no traffic-only rerun, so
+  no pass can carry missing ports; a missing or down link fails the open itself. The eth link mark is never lowered
+  to the links that are left (I28).
 
 - **I72 — While the device is held, `/health` says what the hold is and what fires next,
   read-only.** While the FSM is RECOVERING or DOWN, `/health` carries `hold_class`,
@@ -1487,9 +1383,8 @@ cooldown (spec 04 I65) holds longer.
   outcome fold: the gate, the idle relift and its self-heal, foreign-holder (I43) and off-bus (I52)
   lifts, the operator reset's verify (spec 04 I13), the verification job, the I40 bound and the
   10-min bound (spec 04 I76). "Just passed" means the newest healthy fabric verdict is at most
-  `HOLD_LIFT_PASS_FRESH_SEC` (300 s) old and newer than the hold's latest fault. A pass that finds
-  fewer links than the cabling expects has failed (I71), and under the I42 latch any mismatch
-  fails. Every release and refusal
+  `HOLD_LIFT_PASS_FRESH_SEC` (300 s) old and newer than the hold's latest fault. A pass that fails
+  fails the lift. Every release and refusal
   event carries `fabric`, that verdict: `result`, `missing_vs_cabling`/`extra_vs_cabling`,
   `links_short` (any ports missing, whatever the extras) and `age_s`. Only the
   shortfall is logged: the validator prints no link totals. A refused lift journals
@@ -1546,7 +1441,7 @@ cooldown (spec 04 I65) holds longer.
 - **I81 — A missing validator is its own no-verdict class: no reset, no eth-training wait, shown
   on `/health`, build requested.** When the fabric check runs the pinned validator (no
   `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, or one naming the shipped `tt-device-fabric-check.sh`) and its
-  binary, runtime root or configured cabling descriptor is not on disk
+  binary or runtime root is not on disk
   (`fabric.validator_not_built`, stat calls only), the 77 it gives measured nothing. It is the
   77-only hold of I34, never the generic present-mesh hold, and it owes no reset and counts as no
   link fault (spec 04 I29: no host rung). A post-reset check that hits it takes no eth-training
@@ -1564,11 +1459,11 @@ cooldown (spec 04 I65) holds longer.
   a full pass owed.** When a chip leaves the bus, `_kill_device_holders` SIGKILLs the in-flight
   fabric pass with every other holder and marks it (`HealthMonitor.note_fabric_check_killed`). That
   run's exit (-9) is the broker's, not the links': on the built-in and the operator-wrapper path
-  alike, whatever its output, and in the descriptor run or the traffic-only rerun (I45) alike,
+  alike, whatever its output,
   `verify_fabric_health` returns `None` with a detail naming the kill,
   journals `fabric_check_no_verdict` (`cause: killed_by_dead_chip_isolation`) and writes the
-  jobs-list row with status `killed`. A kill in the descriptor run starts no rerun. It is never a
-  failed verdict and never a link-fault class (no I42/I71 latch, no I47 missing-cable fault,
+  jobs-list row with status `killed`. It is never a
+  failed verdict and never a link-fault class (no I47 missing-cable fault,
   `fabric_verdict()` never `fail`), and not a 77 either (`last_fabric_skipped` stays
   false, so no I46 route-fault streak and no `fabric_check_unavailable` page). `last_fabric_ok`
   becomes unknown and the earlier pass stops vouching for anything: the post-reset fabric debt
@@ -2080,25 +1975,8 @@ cooldown (spec 04 I65) holds longer.
   no class gets a new wait; a validator crash on the fabric check now ends in seconds, not at the
   check's timeout.
 
-- **I115 — The post-job fabric check runs light; every hold-deciding check keeps the traffic pass.**
-  The post-job gate's fabric check drops the all-link Ethernet traffic pass and runs the validator
-  light: it opens the fabric and counts every inter-chip link against the cabling descriptor
-  (`TTDEV_FABRIC_DESCRIPTOR`); fewer links than expected still fails the check and the device stays
-  held with the existing bounded recovery. With no descriptor the light run has nothing to count
-  against and keeps the traffic pass, and a chip-to-bus map that does not match the descriptor goes
-  to the traffic-only rerun as before (I45). The gate's own probes still confirm every expected chip
-  is on PCIe with a live ARC heartbeat. The light shape applies only after a tenant job that ended
-  with exit 0 — a failed, killed, timed-out, reaped or preempted job keeps the traffic pass, even when
-  its clean software exit drops the forced pass (I36) — and only while the check cannot decide
-  a hold lift: a HEALTHY device (no hold, dirty or clean), no kill-reset debt, no deferred kill reset, no
-  runtime-reported device fault, and the last fabric verdict not UNHEALTHY. A reset the job ran itself
-  owes the full pass (spec 04 I32) unless the job's trusted fabric-ok marker vouches for it: then the
-  light open runs and settles that debt, and a broker reset in the debt keeps the full pass. Any check that can
-  release or refuse a hold — a dirty or failed-job gate, the dirty-idle gate, startup, the
-  recovery ladder, hold-deadline and post-reset checks, an operator reset — keeps the traffic pass
-  unchanged. An operator's `TT_DEVICE_MCP_FABRIC_CHECK_CMD` wrapper gets
-  `TT_DEVICE_MCP_FABRIC_LIGHT=1` for a light run; the shipped `deploy/tt-device-fabric-check.sh`
-  then skips its traffic pass, and a wrapper that ignores it runs as before.
+- **I115 — Removed: the check is one device open (I128).** There is no light post-job fabric check and no
+  `TT_DEVICE_MCP_FABRIC_LIGHT`: every fabric check, after a job or not, is the same one open.
 
 - **I116 — A job that did not exit 0 is followed by one reset, then the full check.** The I69 debt
   is also owed for a job that ended FAILED or KILLED with a nonzero exit code and no broker stop
@@ -2110,7 +1988,7 @@ cooldown (spec 04 I65) holds longer.
   that check releases the device. A failed reset or a failed post-reset check holds the device
   into the bounded ladder, never a release on a partial check. The exclusions are I69's: a job our
   own reset killed, one that named a known fabric or topology fault, and an exit-0 job, whose
-  I115 light path is unchanged. The debt rides I69's path: one shared I55/I61/I69 latch, the same
+  path is unchanged. The debt rides I69's path: one shared I61/I69 latch, the same
   cooldowns and deferral, the kill-reset settle, and the startup gate pays a debt it finds (I74).
   The debt for the nonzero exit alone (the "plain" debt) gives way to the I36 shortcut, because the
   shortcut runs no traffic pass for a reset to precede: the debt stays open through the eth read,
@@ -2130,45 +2008,20 @@ cooldown (spec 04 I65) holds longer.
   the reset and its post-reset verify, not the reset alone, and the full-check time is in
   `gate_sec`. The exit-0 path logs `skipped`.
 
-- **I117 — The fabric check's dispatch test runs one tray at a time.** After the validator closes,
-  `deploy/tt-device-fabric-check.sh` runs its dispatch probe (`distributed_program_dispatch`, one 2x4
-  mesh) once per PCI host bridge, each run seeing only that bridge's chips (`TT_VISIBLE_DEVICES`),
-  and starts the next only after the previous process has exited. On a Galaxy that is 4 runs of 8
-  chips in place of one run that brings up all 32 chips at once. Within a run the probe opens its
-  fixed 2x4 mesh in one process (opening chips one at a time costs about 14 s each; the open itself
-  already powers up and launches firmware chip by chip) and then gives the chips their programs
-  as a ramp: the pinned build's probe is patched (`deploy/fabric-validator-dispatch-ramp.patch`, I30)
-  to enqueue one chip's program per step, `TTDEV_FABRIC_RAMP_CHIPS` (1) chips at a time,
-  `TTDEV_FABRIC_RAMP_GAP_MS` (100) apart, the knobs of the link-test ramp; 0 ms enqueues back to
-  back. That costs about the gap times 7 per tray (+0.7 s a tray, +2.8 s on a Galaxy). The script
-  also watches AER (I118): before the first tray it reads the AER counters of every chip and of
-  each chip's root port (the first PCI function above it in its own domain, as the broker's
-  `pcie_guard` reads it) from sysfs, and again once per gap while a probe runs and once after it
-  ends; a rise that I118's rule counts as a stop kills the probe, stops the remaining trays and
-  fails the check as unhealthy (exit 1), naming the chip and its root port. The probe
-  runs under `timeout --foreground`, so it also stays in the check's own process group, where the
-  broker's guard (I118) can stop it; plain GNU `timeout` moved it to a group of its own, out of the
-  guard's reach. It is the code's default, with no
-  switch, drop-in or config. It applies only when the box has two or more bridges of exactly 8 chips
-  each; any other shape (one bridge, uneven bridges, no chips seen) dispatches to the whole mesh as
-  before. Nothing else changes: links are still counted with the whole mesh open, every chip still
-  gets a program, a failed or capped tray ends the loop and fails or cannot-checks the whole check
-  with the tray named (`dispatch FAILED on a green fabric on tray <bridge>`), and only a pass on every
-  tray lets the check pass (I55). All runs share one cap (`TTDEV_DISPATCH_TIMEOUT`, 90 s): each gets
-  the time left of it, so the stage never outlasts the cap and a hang in a late tray is cannot-check,
-  not unhealthy. The added time is the per-run open and close of the extra trays.
+- **I117 — Removed: the check is one device open (I128).** There is no dispatch stage, per-tray dispatch or ramp
+  patch; the pre-job single-kernel dispatch probe is a separate gate.
 
-- **I118 — The fabric check's traffic ramp pauses on a corrected-AER rise on a chip endpoint or link noise on its root port.**
+- **I118 — The fabric check's open pauses on a corrected-AER rise on a chip endpoint or link noise on its root port.**
   A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
   fabric check runs is the signature that preceded every traced single-chip off-bus drop of this class:
-  the drop came seconds into all-link traffic, after a ~14-record rise in 2 s. While the check runs, a
+  the drop came seconds into the fabric's link traffic, after a ~14-record rise in 2 s. While the check runs, a
   corrected-only rise on a chip endpoint below I92's stop count does not stop the readers: the watch
   latches it (`AER_RAMP_PAUSE_COUNT` (2) to `AER_STOP_COUNT`-1 corrected-only records on one endpoint
-  in `AER_STOP_WINDOW_SEC`), and the check's abort closure SIGSTOPs the traffic child — the pause —
+  in `AER_STOP_WINDOW_SEC`), and the check's abort closure SIGSTOPs the open — the pause —
   giving the path time to settle so the chip stays on the bus. `AER_RAMP_PAUSE_QUIET_SEC` (2.5 s)
   without a rise, counted from the last poll that still saw one, resumes it (SIGCONT), all within
   `AER_RAMP_PAUSE_MAX_SEC` (10 s) per pause. A second rise while paused, or a pause past the budget,
-  aborts the run: the traffic group is killed (never left stopped, and never taken for a PCI-wedged
+  aborts the run: the check's process group is killed (never left stopped, and never taken for a PCI-wedged
   reader, I76 and I84: a chip that may be off the bus is not read again, so the kill is the trade of
   the abort), and the check returns a FAIL with its own cause, `aer_ramp_abort` (journal event
   `fabric_check_aborted`), never a pass on fewer links and never a no-verdict. The device stays held
@@ -2179,21 +2032,19 @@ cooldown (spec 04 I65) holds longer.
   had stays. A counted record on a root port (advisory, uncorrectable or unclassified) stops the
   readers at one record whatever its class, and so does any uncorrectable record on any port, a rise
   with no class data, and a corrected rise at or above `AER_STOP_COUNT` on an endpoint.
-  The guard covers the whole check process group, the dispatch stage's probe included (I117: it
-  runs under `timeout --foreground`, so it is in that group). The guard reacts in seconds and cannot
-  tell the dispatch from the link test, so the dispatch stage also watches itself (I117 above: one
-  look per ramp gap, `TTDEV_FABRIC_RAMP_GAP_MS`), against the baseline taken before the first tray.
-  Its stop rule leaves what the guard pauses on to the guard, so a pause the guard owns still resumes: a rise
-  in any uncorrectable counter (`aer_dev_nonfatal`, `aer_dev_fatal`, a root port's
-  `aer_rootport_total_err_*`) on a chip or its root port, a counted corrected record (the
-  Advisory Non-Fatal row, `NonFatalErr`) on a root port, or `AER_STOP_COUNT` (4) of them on a chip,
-  anywhere in the stage, stops the probe and the remaining trays and exits 1 naming the chip and
-  root port; the broker then holds and recovers. Routine link-noise rows and fewer corrected records
-  on a chip never stop it: the script leaves those to the guard's pause and resume, so a box with
-  steady corrected noise below these counts passes. The script mirrors `AER_STOP_COUNT` and a test
-  pins the two equal. Two cases are deliberately stricter than the guard: one uncorrectable record on a
-  chip stops the stage at once, and the counts accumulate over the whole stage, not over
-  `AER_STOP_WINDOW_SEC`. It is never a pass on the chips reached and never a skipped dispatch.
+  The guard covers the whole check process group; the wrapper runs the open under `timeout --foreground`, so it stays
+  in that group. The wrapper also watches itself (I128): it reads the AER counters of every chip and of each chip's
+  root port (the first PCI function above it in its own domain, as the broker's `pcie_guard` reads it) from sysfs
+  before the open, every `TTDEV_FABRIC_POLL_MS` (100 ms) while it runs and once after it ends. Its stop rule leaves
+  what the guard pauses on to the guard, so a pause the guard owns still resumes: a rise in any uncorrectable counter
+  (`aer_dev_nonfatal`, `aer_dev_fatal`, a root port's `aer_rootport_total_err_*`) on a chip or its root port, a
+  counted corrected record (the Advisory Non-Fatal row, `NonFatalErr`) on a root port, or `AER_STOP_COUNT` (4) of them
+  on a chip, anywhere in the check, kills the open and exits 1 naming the chip and root port; the broker then holds
+  and recovers. Routine link-noise rows and fewer corrected records on a chip never stop it: the script leaves those
+  to the guard's pause and resume, so a box with steady corrected noise below these counts passes. The script mirrors
+  `AER_STOP_COUNT` and a test pins the two equal. Two cases are deliberately stricter than the guard: one uncorrectable
+  record on a chip stops the check at once, and the counts accumulate over the whole check, not over
+  `AER_STOP_WINDOW_SEC`. It is never a pass on a chip that fell.
   The latch never outlives its check: it clears when the check stops or the burst's window empties.
   Every fabric check logs one `fabric_check_aer` health event — per-chip AER deltas (endpoint and
   root port, `pcie_aer.delta`), the check phase (an interrupted check records against its own
@@ -2232,7 +2083,7 @@ cooldown (spec 04 I65) holds longer.
   the broker's own start, install and post-job checks must not add traffic, while recovery stays on.
 
 - **I120 — A fabric pass never reopens the chips within seconds of their last close, and a killed pass shows its step.**
-  Two settle gaps, both counted from the last close, so time already idle counts. (1) The broker's first fabric
+  One settle gap, counted from the last close, so time already idle counts: the broker's first fabric
   pass after a start (the startup gate's, once its hugepages are ready) waits until `TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC`
   (default 60 s, 0 turns it off) have passed since the last of the start-up device reads closed the chips: the eth
   self-test, the `tt-smi -s` snapshot and the eth heartbeat read (`DEVICE_CLOSE_CLOCK`, stamped when each ends, armed
@@ -2242,39 +2093,27 @@ cooldown (spec 04 I65) holds longer.
   (`FABRIC_DEBT.note_reset`): a pass after a job or a reset waits only for its own reset settle (04 I32). It sleeps in 5 s slices, ends as soon as a chip
   leaves the bus (the gate then routes the drop as it does for I32's settle); after any wait the off-bus guard reads
   again, so a pass is never run over a chip that left meanwhile. It shares I32's sliced sleep and hold-bound cut: under
-  an open hold it never runs past the 10-min bound (04 I76). It adds at most the gap, less the idle time since the last close. (2) The wrapper
-  (`deploy/tt-device-fabric-check.sh`) idles `TTDEV_FABRIC_STAGE_GAP_SEC` (1 s) after the validator closes before the
-  dispatch stage (or the descriptor-less rerun) opens the chips, and `TTDEV_FABRIC_TRAY_GAP_SEC` (1 s) after each
-  tray's dispatch before the next tray's, so at most 1 + 3 x 1 = 4 s on a four-tray, 32-chip mesh. Each gap is counted
-  from the close to the microsecond, never in whole seconds, so it is never cut short. The gap before
-  the dispatch stage and the gaps between trays come out of the dispatch stage's shared cap (`TTDEV_DISPATCH_TIMEOUT`),
-  never past it, and the cap itself is counted to the microsecond (each probe gets a fractional `timeout`); the descriptor-less rerun's gap (a topology mismatch only, 1 s) comes before that cap starts and is
-  added to that path. The wrapper prints a UTC-timestamped `fabric-check: step <time> <what>` line at the
-  validator's start and end, each dispatch's start and end and each gap, and runs the tt-metal binaries line-buffered
-  (`stdbuf -oL -eL`, where installed) into `validator.out` and `dispatch.out` under the check's output directory (a temp
-  file where it is not writable), so a check killed mid-run shows its last step and leaves what the tool had printed; the broker's killed-pass
-  detail (`FABRIC-CHECK KILLED ...`) names the last step it saw. No other line of the wrapper's output changes, and no
+  an open hold it never runs past the 10-min bound (04 I76). It adds at most the gap, less the idle time since the last close. The wrapper (`deploy/tt-device-fabric-check.sh`) prints a UTC-timestamped `fabric-check: step <time> <what>` line at
+  the open's start and end and runs the tool line-buffered (`stdbuf -oL -eL`, where installed) into `open.out` under
+  the check's output directory (a temp file where it is not writable), so a check killed mid-run shows its last step
+  and leaves what the tool had printed; the broker's killed-pass detail (`FABRIC-CHECK KILLED ...`) names the last
+  step it saw. The check has one open, so there are no gaps between stages or trays. No other line of the wrapper's output changes, and no
   verdict: the full check with fabric still runs before every lift (I78), and the mesh reset, the ladder and the power
   cycle are untouched.
 
 - **I121 — The fabric check's device open brings the chips to BUSY one at a time.** Stock UMD clocks every chip of
   the cluster up in one loop at the end of its device start (`Cluster::set_power_state(BUSY)`), with no pause between
   one chip's clock-up and the next, so a group of chips (the 32 of a Galaxy, or the 8 of a tray) takes the BUSY
-  step's load in quick succession, and chips have dropped off the bus in that window. The pinned validator build is patched (`deploy/fabric-validator-open-stagger.patch`,
+  step's load in quick succession, and chips have dropped off the bus in that window. The pinned build is patched (`deploy/fabric-validator-open-stagger.patch`,
   08 I30) so the loop moves one chip at a time, `TTDEV_FABRIC_OPEN_GAP_MS` apart, with the trays interleaved (the first
   chip of every tray, then the second of every tray, and so on, a tray being a PCI bus group: the high nibble of the
-  bus number). The default gap is 25 ms when more than 8 chips open together (the link test's open of the whole mesh)
-  and 100 ms when 8 or fewer do (one tray's dispatch probe), so two chips of one tray are 4 gaps (100 ms) apart in the
-  first and 100 ms apart in the second; 0 keeps the stock loop (no pause, no step lines). A value that is not a whole number up
+  bus number). The default gap is 25 ms when more than 8 chips open together (the fabric check's open of the whole mesh)
+  and 100 ms when 8 or fewer do, so two chips of one tray are 4 gaps (100 ms) apart; 0 keeps the stock loop (no pause, no step lines). A value that is not a whole number up
   to 60000 is ignored. Every chip still gets the same ARC message and the same wait for its clock, and the patch
   decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
-  (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the validator
-  stage's output (and a failing stage's, in `fabric.log`) shows when each chip went BUSY; a passing dispatch stage keeps
-  only its last tray's lines, in the dispatch output file. The added time is the gap times
-  (chips - 1) per open: 0.775 s for the 32-chip open and 0.7 s for each tray's, 3.575 s in all on a four-tray Galaxy
-  (1.55 s if the dispatch runs on the whole mesh instead of tray by tray); the descriptor-less rerun on a topology
-  mismatch opens the whole mesh once more, so that path adds another 0.775 s (4.35 s in all). The patch sits in the
-  pinned build, so any binary of it that opens the chips, the optional pre-job dispatch probe included, pays the same
+  (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the open's output (`open.out`, and a failing check's `fabric-fail-<stamp>.log`) shows when each chip went BUSY. The added time is the gap times
+  (chips - 1) per open: 0.775 s for the 32-chip open. The patch sits in the pinned build, so any binary of it that
+  opens the chips, the pre-job dispatch probe included, pays the same
   per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
 
@@ -2282,8 +2121,7 @@ cooldown (spec 04 I65) holds longer.
   (the last-chance sweep, the ladder's check) can pass while a tenant's job is already stopped; that job's post-job
   gate then has nothing new to learn from a second full check with fabric, which takes a minute and more and keeps
   the hold past its budget. The post-job gate skips the check and takes the pass as its fabric verdict only when it
-  meets the hold lift's own rule (I78, one helper `_fresh_full_pass_unproven`): a healthy fabric verdict on every
-  cabled link (a pass short of the cabling fails, I71), no older than `HOLD_LIFT_PASS_FRESH_SEC` (300 s) and newer
+  meets the hold lift's own rule (I78, one helper `_fresh_full_pass_unproven`): a healthy fabric verdict, no older than `HOLD_LIFT_PASS_FRESH_SEC` (300 s) and newer
   than the hold's latest fault, and in addition newer than the moment the job's process and leftovers were gone
   (`job_stopped_monotonic`, stamped before the post-job gate). A reset since the pass (it voids the pass and owes a
   new one), a debt for a job the broker stopped (I69), a deferred clean stop, an idle gate, a pre-job or startup gate
@@ -2292,29 +2130,35 @@ cooldown (spec 04 I65) holds longer.
   a pass the gate ran, so the lift test (I78) still applies. The mesh reset, the ladder at the 10-minute mark, the
   full ladder and last-chance sweep before a power cycle, and the sweep's timing are untouched.
 
-- **I124 — An operator can run one stage or some trays of the fabric check; that run is a partial run, never a verdict.**
-  `deploy/tt-device-fabric-check.sh` takes two command-line options and no environment variable for either (the
-  environment never narrows what a check runs): `--stages validator|dispatch|all` (default `all`) and
-  `--dispatch-trays <root complex list>` (for example `pci0000:80,pci0000:c0`: only those trays, in that order, each
-  of the probe's 8 chips; a tray that is absent or not 8 chips, an unknown option or stage, or a tray list with
-  `--stages validator`, is refused with exit 77 before any chip opens, and a named tray never falls back to the
-  whole mesh). `--stages dispatch` needs the dispatch probe only, not the validator binary. The broker's own call
-  sites pass neither option, so they run both stages in their usual order over every tray. A run with a stage left
-  out or a tray list prints `PARTIAL run (stages ..., trays ...)` as its verdict and exits `FABRIC_CHECK_PARTIAL_RC`
-  (79) when nothing it ran failed; a failure keeps its own exit (1, 77, 78). The broker reads 79 on an operator
-  wrapper like 77 and 78: no verdict (`None`), so it neither lifts a hold nor resets, and `FABRIC_DEBT.note_fabric`
-  stamps no fresh pass and settles no reset's debt. Only a full check passes a hold's lift (I78, I8, I11).
+- **I124 — Removed: the check is one device open (I128).** `deploy/tt-device-fabric-check.sh` takes no option, so
+  there is no partial run and no exit 79; a check that is not the whole open does not exist.
 - **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check
   was doing.** The `fabric check KILLED by dead-chip isolation` line (I82) keeps its reason first (so the AER
   prefixes still classify it) and adds, per chip the reason names, its PCI address, its root complex and the seconds
   into the check (`; chip 29 0000:86:00.0 (pci0000:80) at 16s`; a chip the broker removed is read from its
-  removal record, `?` marks a part sysfs no longer has), then the check's last step line. The wrapper prints a
-  `traffic started` step line when the validator's patched launch loop reports every chip's traffic launched; a light
-  run prints none. A run that exits with anything but 0 or 79 copies `last-run.log`, with any tt-metal output written
+  removal record, `?` marks a part sysfs no longer has), then the check's last step line. A run that exits with anything but 0 copies `last-run.log`, with any tt-metal output written
   after its last line, to `fabric-fail-<UTC stamp>.log` beside it; a run SIGKILLed before it could (no `run exit`
   line in its log) is copied the same way by the next run before it overwrites the log. The newest 20 copies stay,
-  and only older files of that name pattern are deleted. Log lines and files only: no gap, ramp, stagger, link or
-  pass rule changes.
+  and only older files of that name pattern are deleted. Log lines and files only: no stagger, link or pass rule changes.
+- **I128 — The fabric check is one device open.** The full check's only device open is one FABRIC_1D open of the whole
+  4x8 mesh, a synchronize and a close: the pinned build's `fabric_open_probe` tool (`deploy/fabric-validator-tray-open.patch`,
+  08 I30) gets the device count, sets the fabric config FABRIC_1D, opens a 4x8 mesh (a count other than 32 fails before
+  the open), synchronizes, closes and sets the fabric config back to DISABLED. Its exit code is the verdict: 0 healthy,
+  77 cannot check (tool or runtime root absent, the 1G hugepage pool not ready, or the time cap hit with no verdict),
+  anything else unhealthy. The open's own strict link check fails a missing or down link, so no cabling descriptor is
+  read and no link count is compared with one. Around the open the wrapper keeps the per-chip PCIe AER watch and kill
+  (I118, its stop count the broker's `AER_STOP_COUNT`) and, after the open, reads the PCIe tree once more: a chip there
+  before and gone now fails the check. Every failure line names the chip, its PCI address, its tray (PCI root complex)
+  and the seconds into the check. No traffic round, per-chip program or per-tray dispatch exists, and no option,
+  environment variable or setting turns one on: `deploy/tt-device-fabric-check.sh` and the broker's own command take no
+  argument, and an option is refused with exit 77 before any chip opens. Also gone with them: the cabling descriptor and
+  its compare, `run_cluster_validation`, the traffic-only rerun, the topology-mismatch marker and lift (I42, I45, I71),
+  the light post-job check (I115), the per-tray dispatch stage (I117), the partial run and exit 79 (I124), the
+  present-mesh reset on a dispatch failure (I55) and the ramp patches. Kept: exit 77 (cannot check) and 78 (hardware
+  fault, from an operator's own wrapper, I47), the pre-job single-kernel dispatch probe, the open-stagger patch (I121),
+  `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
+  pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
+  than once adds device load of its own, and the open already proves the links.
 
 ## Interfaces
 
@@ -2857,7 +2701,7 @@ refuses.
 | I15 | `tests/test_device_safety.py::test_an_unverified_clear_holds_the_device`, `tests/test_device_safety.py::test_a_gate_that_errored_holds`, `tests/test_device_safety.py::test_a_clean_device_is_not_held_by_an_unverified_clear`, `tests/test_device_safety.py::test_a_dirty_flag_dropped_without_a_check_leaves_a_durable_trace`, `tests/test_device_safety.py::test_a_verified_clear_names_itself_and_records_it_was_verified` |
 | I16 | `tests/test_device_safety.py::test_a_frozen_eth_verdict_is_held_not_reset`, `tests/test_device_safety.py::test_a_frozen_eth_verdict_holds_the_door_even_when_not_pre_dirty`, `tests/test_device_safety.py::test_frozen_eth_reset_needs_both_kill_switches`, `tests/test_device_safety.py::test_eth_heartbeat_hang_reads_as_frozen_not_skipped` |
 | I16 (a reader killed on its timeout is reaped within the caller's bound) | `tests/test_eth_probe.py::test_run_probe_reaps_its_timed_out_child_before_returning`, `tests/test_eth_link_baseline.py::test_the_eth_read_reaps_its_killed_reader_within_the_outer_bound` |
-| I17 | `tests/test_device_safety.py::test_dirty_device_is_not_reset_when_the_fabric_cannot_be_checked`, `tests/test_device_safety.py::test_an_unverified_fabric_is_never_recorded_as_verified_healthy`, `tests/test_fabric_probe.py::test_fabric_classification[77-cannot check-None]`, `tests/test_fabric_check_reason.py::test_first_reason_prefers_the_cause_over_the_terminate_banner`, `tests/test_fabric_check_reason.py::test_builtin_path_skip_detail_names_the_cause`, `tests/test_fabric_check_reason.py::test_override_path_reason_names_the_cause`, `tests/test_fabric_check_reason.py::test_wrapper_77_final_line_keeps_the_validators_first_error_line`, `tests/test_startup_fabric_hugepages.py::test_override_reason_finds_the_cause`, `tests/test_startup_fabric_hugepages.py::test_a_77_run_keeps_its_stderr_tail_and_exit_code_in_an_incident_bundle` |
+| I17 | `tests/test_device_safety.py::test_dirty_device_is_not_reset_when_the_fabric_cannot_be_checked`, `tests/test_device_safety.py::test_an_unverified_fabric_is_never_recorded_as_verified_healthy`, `tests/test_fabric_probe.py::test_fabric_classification[77-cannot check-None]`, `tests/test_fabric_check_reason.py::test_first_reason_prefers_the_cause_over_the_terminate_banner`, `tests/test_fabric_check_reason.py::test_builtin_path_skip_detail_names_the_cause`, `tests/test_fabric_check_reason.py::test_override_path_reason_names_the_cause`, `tests/test_fabric_check_reason.py::test_wrapper_failed_open_final_line_keeps_the_tools_first_error_line`, `tests/test_startup_fabric_hugepages.py::test_override_reason_finds_the_cause`, `tests/test_startup_fabric_hugepages.py::test_a_77_run_keeps_its_stderr_tail_and_exit_code_in_an_incident_bundle` |
 | I18 | `tests/test_device_safety.py::test_a_healthy_device_is_not_reset_just_because_a_job_timed_out`, `tests/test_device_safety.py::test_a_runtime_reported_fault_holds_the_device` |
 | I19 | `tests/test_device_safety.py::test_a_dead_chip_is_isolated_without_waiting_for_the_device_lock`, `tests/test_device_safety.py::test_a_chip_dead_on_two_consecutive_samples_is_isolated`, `tests/test_device_safety.py::test_a_transient_all_ones_does_not_amputate_a_chip`, `tests/test_device_safety.py::test_a_reset_in_flight_must_not_look_like_dead_chips`, `tests/test_device_safety.py::test_a_reset_that_outlives_our_wait_still_shields_its_chips`, `tests/test_device_safety.py::test_every_chip_at_once_is_a_global_event_not_32_dead_chips`, `tests/test_device_safety.py::test_a_dead_chip_kills_the_processes_that_still_map_it` |
 | I19 (the release wait follows the remove and the kill and ends when the killed holders let go; one gone costs one scan; one still holding at the bound is named and the device stays dirty; the wait is bounded; the device is dirty and resets are fenced before the wait; the wait runs off the sampler loop) | `tests/test_holder_release_wait.py::test_the_release_wait_follows_the_remove_and_kill_and_ends_when_the_holder_lets_go`, `tests/test_holder_release_wait.py::test_a_dead_chip_whose_killed_holders_are_gone_costs_one_scan`, `tests/test_holder_release_wait.py::test_a_killed_holder_still_holding_at_the_bound_goes_on_to_removal_and_a_dirty_hold`, `tests/test_holder_release_wait.py::test_the_device_is_held_before_the_release_wait_starts`, `tests/test_holder_release_wait.py::test_the_release_wait_runs_off_the_sampler_loop` |
@@ -2875,7 +2719,7 @@ refuses.
 | I28 | `tests/test_rung_arming.py::test_a_fast_clean_read_arms_the_rung`, `tests/test_rung_arming.py::test_a_frozen_verdict_still_counts_as_armed`, `tests/test_rung_arming.py::test_a_slow_read_never_arms`, `tests/test_rung_arming.py::test_a_cannot_check_read_leaves_the_rung_off_with_a_reason`, `tests/test_rung_arming.py::test_a_disarmed_rung_skips_instead_of_delivering_a_verdict`, `tests/test_rung_arming.py::test_the_armed_flag_is_not_inherited_from_a_stale_environment` |
 | I28 (the probe reports its link count; exit codes unchanged) | `tests/test_eth_heartbeat_probe.py::test_main_counts_a_down_link_and_still_reads_ok`, `tests/test_eth_heartbeat_probe.py::test_main_frozen_keeps_its_exit_code_with_the_count_line`, `tests/test_eth_heartbeat_probe.py::test_main_all_links_down_is_still_cannot_check`, `tests/test_eth_heartbeat_probe.py::test_main_counts_an_off_bus_core_as_unreadable` |
 | I28 (link high-water mark; a drop is unverified, not a pass) | `tests/test_eth_link_baseline.py::test_the_link_count_is_parsed_from_the_probe_output`, `tests/test_eth_link_baseline.py::test_the_link_baseline_keeps_its_high_water_mark`, `tests/test_eth_link_baseline.py::test_an_unreadable_link_baseline_fails_closed_once_then_rebaselines`, `tests/test_eth_link_baseline.py::test_an_advancing_read_that_lost_a_link_is_not_a_pass`, `tests/test_eth_link_baseline.py::test_an_advancing_read_at_the_mark_passes_and_ratchets`, `tests/test_eth_link_baseline.py::test_a_frozen_read_stays_frozen_whatever_the_count`, `tests/test_eth_link_baseline.py::test_an_override_is_judged_on_its_exit_code_alone`, `tests/test_eth_link_baseline.py::test_a_link_drop_is_recorded_as_skipped_and_the_traffic_pass_still_runs`, `tests/test_device_safety.py::test_idle_relift_holds_a_frozen_core_whose_link_went_down`, `tests/test_eth_link_baseline.py::test_the_selftest_seeds_the_link_baseline` |
-| I28 (no descriptor: a passing traffic pass over a link drop fails the check) | `tests/test_eth_link_drop_no_descriptor.py::test_a_descriptorless_full_check_fails_on_a_link_drop_and_passes_a_full_count`, `tests/test_eth_link_drop_no_descriptor.py::test_a_descriptor_run_judges_the_links_itself`, `tests/test_eth_link_drop_no_descriptor.py::test_an_operator_verification_pass_is_not_adopted_over_a_drop`, `tests/test_eth_link_drop_no_descriptor.py::test_a_new_link_mark_is_journaled`, `tests/test_eth_link_drop_no_descriptor.py::test_a_post_reset_link_drop_with_no_descriptor_fails_and_never_releases`, `tests/test_eth_link_drop_no_descriptor.py::test_a_post_reset_check_that_finds_every_link_releases`, `tests/test_eth_link_drop_no_descriptor.py::test_the_held_drop_runs_the_ladder_at_the_10_min_mark_then_the_host_rung` |
+| I28 (no descriptor: a passing traffic pass over a link drop fails the check) | `tests/test_eth_link_drop_no_descriptor.py::test_a_descriptorless_full_check_fails_on_a_link_drop_and_passes_a_full_count``tests/test_eth_link_drop_no_descriptor.py::test_an_operator_verification_pass_is_not_adopted_over_a_drop`, `tests/test_eth_link_drop_no_descriptor.py::test_a_new_link_mark_is_journaled`, `tests/test_eth_link_drop_no_descriptor.py::test_a_post_reset_link_drop_with_no_descriptor_fails_and_never_releases`, `tests/test_eth_link_drop_no_descriptor.py::test_a_post_reset_check_that_finds_every_link_releases`, `tests/test_eth_link_drop_no_descriptor.py::test_the_held_drop_runs_the_ladder_at_the_10_min_mark_then_the_host_rung` |
 | I28 (no descriptor: a clean exit's drop fails without the pass, whatever the rate limit; a full count releases) | `tests/test_eth_link_drop_no_descriptor.py::test_a_clean_exit_link_drop_fails_without_a_pass_whatever_the_rate_limit`, `tests/test_eth_link_drop_no_descriptor.py::test_a_clean_exit_full_count_releases_without_a_pass`, `tests/test_eth_link_drop_no_descriptor.py::test_the_clean_post_job_gate_holds_a_descriptorless_drop_inside_the_fabric_interval` |
 | I28 (the drop belongs to the read that counted it) | `tests/test_eth_link_drop_no_descriptor.py::test_a_read_with_no_count_leaves_no_old_drop_to_fail_a_healed_mesh`, `tests/test_eth_link_drop_no_descriptor.py::test_a_counted_read_still_below_the_mark_still_fails`, `tests/test_eth_link_drop_no_descriptor.py::test_a_selftest_read_with_no_count_clears_an_old_drop` |
 | I28 (a failed self-test is retried while idle) | `tests/test_eth_link_baseline.py::test_a_failed_selftest_rearms_from_the_idle_tick`, `tests/test_eth_link_baseline.py::test_the_idle_relift_tick_drives_the_rearm`, `tests/test_eth_link_baseline.py::test_the_rearm_is_rate_limited`, `tests/test_eth_link_baseline.py::test_the_rearm_waits_for_an_idle_device`, `tests/test_eth_link_baseline.py::test_a_job_queued_before_the_lock_is_taken_cancels_the_rearm`, `tests/test_eth_link_baseline.py::test_a_selftest_that_could_not_check_is_retryable`, `tests/test_eth_link_baseline.py::test_a_host_with_no_eth_reader_is_retried_at_the_idle_pace` |
@@ -2908,24 +2752,21 @@ refuses.
 | I30 (a frozen clean-exit read holds, never resets) | `tests/test_device_safety.py::test_a_frozen_eth_read_after_a_clean_job_holds_without_a_reset`, `tests/test_monitor.py::test_update_run_eth_never_runs_fabric_after_a_frozen_eth_core` |
 | I30 (a read with no verdict runs the fabric pass in the same gate; its 77 holds) | `tests/test_device_safety.py::test_a_clean_exit_eth_read_with_no_verdict_runs_the_fabric_pass_in_the_same_gate`, `tests/test_device_safety.py::test_a_fallback_fabric_pass_that_cannot_check_holds_fabric_unverified`, `tests/test_monitor.py::test_update_run_eth_runs_fabric_when_eth_reaches_no_verdict` |
 | I30 (the reader's python is resolved once per process, re-resolved on change or a crashed read) | `tests/test_eth_probe.py::test_resolved_python_is_cached_across_calls`, `tests/test_eth_probe.py::test_build_on_every_gate_spawns_the_import_check_once`, `tests/test_eth_probe.py::test_repointing_current_re_resolves`, `tests/test_eth_probe.py::test_a_changed_pin_re_resolves`, `tests/test_eth_probe.py::test_a_cached_python_that_disappears_re_resolves`, `tests/test_eth_probe.py::test_no_python_is_cached_only_for_the_negative_ttl`, `tests/test_eth_probe.py::test_an_import_check_timeout_is_not_cached_as_no_python`, `tests/test_eth_probe.py::test_forget_python_forces_a_fresh_import_check`, `tests/test_device_safety.py::test_a_crashed_builtin_eth_read_drops_the_cached_python`, `tests/test_device_safety.py::test_a_builtin_eth_read_that_cannot_spawn_drops_the_cached_python`, `tests/test_device_safety.py::test_an_override_eth_read_with_no_verdict_keeps_the_cached_python` |
-| I30 (a link-count-drop skip runs the fabric pass at most once per interval, with a descriptor; with none it fails at once) | `tests/test_device_safety.py::test_a_link_drop_after_clean_jobs_pays_at_most_one_fabric_pass_per_interval`, `tests/test_eth_link_drop_no_descriptor.py::test_the_clean_post_job_gate_holds_a_descriptorless_drop_inside_the_fabric_interval` |
-| I30 (only a recent passing fabric pass covers a link-count-drop skip; a failed one runs the pass again and stays held) | `tests/test_eth_link_drop_post_reset.py::test_a_failed_fabric_pass_is_never_cover_for_a_link_drop_skip`, `tests/test_eth_link_drop_post_reset.py::test_a_passing_fabric_pass_still_covers_a_link_drop_skip`, `tests/test_eth_link_drop_post_reset.py::test_a_skipped_fabric_pass_after_a_green_one_is_not_logged_as_cover` |
+| I30 (a link-count-drop skip runs the fabric pass at most once per interval, with a descriptor; with none it fails at once) | `tests/test_eth_link_drop_no_descriptor.py::test_the_clean_post_job_gate_holds_a_descriptorless_drop_inside_the_fabric_interval` |
 | I30 (a disarmed host keeps the snapshot-only clean exit) | `tests/test_device_safety.py::test_a_clean_job_does_not_pay_for_a_fabric_pass`, `tests/test_device_safety.py::test_a_disarmed_host_keeps_the_clean_exit_gate_unchanged`, `tests/test_monitor.py::test_update_without_run_eth_or_fabric_reads_no_eth` |
 | I30 (a clean Slurm post-step reads eth on an armed host, with the same hold and fallback; a failed step and the read-only pre-step do not) | `tests/test_slurm_steps.py::test_a_clean_post_step_on_an_armed_host_asks_for_the_eth_read`, `tests/test_device_safety.py::test_a_frozen_eth_read_after_a_clean_job_holds_without_a_reset`, `tests/test_device_safety.py::test_a_clean_exit_eth_read_with_no_verdict_runs_the_fabric_pass_in_the_same_gate` (both parametrized over post-job/post-step) |
 | I31 | `tests/test_device_safety.py::test_a_short_chip_count_is_a_degraded_reason_at_dispatch`, `tests/test_device_safety.py::test_the_sampler_dirties_a_short_count_after_two_samples`, `tests/test_device_safety.py::test_a_host_with_no_baseline_is_unchanged_by_the_count_check`, `tests/test_device_safety.py::test_a_short_count_under_an_off_bus_hold_stays_held`, `tests/test_device_safety.py::test_health_checks_off_skip_the_count_check` |
 | I32 | `tests/test_device_safety.py::test_a_stale_verdict_runs_the_heartbeat_once_before_dispatch`, `tests/test_device_safety.py::test_a_fresh_verdict_runs_no_recheck`, `tests/test_device_safety.py::test_a_failing_recheck_holds_the_job_at_the_door`, `tests/test_device_safety.py::test_the_dispatch_recheck_never_runs_the_fabric_pass`, `tests/test_device_safety.py::test_a_frozen_eth_read_at_the_recheck_holds_not_resets`, `tests/test_device_safety.py::test_the_dispatch_recheck_off_switch_tenant_and_errors`, `tests/test_device_safety.py::test_the_dispatch_recheck_skips_the_eth_read_beside_a_scoped_holder` |
-| I33 | `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_reports_a_short_pool_behind_identity_or_no_iommu`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_is_none_when_nothing_says_the_pool_is_short`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_counts_pci_functions_not_chips`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_needs_a_page_only_per_identity_mapped_function`, `tests/test_startup_fabric_hugepages.py::test_the_broker_waits_only_when_the_expected_chip_count_is_set`, `tests/test_startup_fabric_hugepages.py::test_startup_fabric_pass_waits_for_hugepages_then_runs`, `tests/test_startup_fabric_hugepages.py::test_a_startup_hold_with_the_pool_ready_reaches_the_full_check_within_10s`, `tests/test_startup_fabric_hugepages.py::test_startup_records_cannot_check_when_hugepages_stay_short`, `tests/test_startup_fabric_hugepages.py::test_a_dirty_carried_episode_still_runs_the_startup_gate`, `tests/test_fabric_check_reason.py::test_wrapper_77s_on_a_short_hugepage_pool_without_running_the_validator`, `tests/test_fabric_check_reason.py::test_wrapper_runs_the_validator_when_no_hugepage_is_owed`, `tests/test_fabric_check_reason.py::test_wrapper_names_a_failed_hugepage_pin_as_the_pool_not_ready`, `tests/test_fabric_check_reason.py::test_wrapper_saves_the_whole_validator_output_in_last_run_log`, `tests/test_fabric_check_reason.py::test_wrapper_last_run_log_keeps_both_ends_past_its_cap`, `tests/test_fabric_check_reason.py::test_a_malformed_last_run_cap_falls_back_to_the_default`, `tests/test_boot_hugepage_race.py::test_a_broker_that_sees_the_pool_waits_for_it_before_the_startup_pass`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_ready_after_wait_is_recorded_and_released`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_short_is_recorded_and_still_held`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_no_wait_is_recorded`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_opt_out_is_recorded_and_never_waits`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_short_with_a_dirty_episode_is_recorded_and_runs_the_gate` |
+| I33 | `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_reports_a_short_pool_behind_identity_or_no_iommu`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_is_none_when_nothing_says_the_pool_is_short`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_counts_pci_functions_not_chips`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_needs_a_page_only_per_identity_mapped_function`, `tests/test_startup_fabric_hugepages.py::test_the_broker_waits_only_when_the_expected_chip_count_is_set`, `tests/test_startup_fabric_hugepages.py::test_startup_fabric_pass_waits_for_hugepages_then_runs`, `tests/test_startup_fabric_hugepages.py::test_a_startup_hold_with_the_pool_ready_reaches_the_full_check_within_10s`, `tests/test_startup_fabric_hugepages.py::test_startup_records_cannot_check_when_hugepages_stay_short`, `tests/test_startup_fabric_hugepages.py::test_a_dirty_carried_episode_still_runs_the_startup_gate`, `tests/test_fabric_check_reason.py::test_wrapper_77s_on_a_short_hugepage_pool_without_running_the_validator`, `tests/test_fabric_check_reason.py::test_wrapper_runs_the_validator_when_no_hugepage_is_owed`, `tests/test_fabric_check_reason.py::test_wrapper_77s_on_a_short_hugepage_pool_without_running_the_validator`, `tests/test_fabric_check_reason.py::test_wrapper_saves_the_whole_tool_output_in_last_run_log`, `tests/test_fabric_check_reason.py::test_wrapper_last_run_log_keeps_both_ends_past_its_cap`, `tests/test_fabric_check_reason.py::test_a_malformed_last_run_cap_falls_back_to_the_default`, `tests/test_boot_hugepage_race.py::test_a_broker_that_sees_the_pool_waits_for_it_before_the_startup_pass`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_ready_after_wait_is_recorded_and_released`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_short_is_recorded_and_still_held`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_no_wait_is_recorded`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_opt_out_is_recorded_and_never_waits`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_short_with_a_dirty_episode_is_recorded_and_runs_the_gate` |
 | I34 | `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_arms_the_fabric_relift_not_the_generic_escalation`, `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_has_an_off_switch`, `tests/test_startup_fabric_hugepages.py::test_a_fabric_hold_after_a_measured_fail_is_not_77_only`, `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_reruns_the_fabric_pass_and_never_resets`, `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_waits_for_hugepages`, `tests/test_startup_fabric_hugepages.py::test_the_hold_deadline_still_escalates_a_measured_fabric_fault`, `tests/test_startup_fabric_hugepages.py::test_the_forced_escalation_bails_on_a_77_only_hold`, `tests/test_device_safety.py::test_a_startup_gate_77_leaves_a_77_only_hold_that_no_path_resets`, `tests/test_validator_not_built.py::test_the_10_min_bound_still_forces_a_not_built_hold` |
 | I36 | `tests/test_device_safety.py::test_a_clean_software_exit_skips_the_forced_fabric_pass_and_journals_it`, `tests/test_device_safety.py::test_a_failed_job_still_forces_the_fabric_pass_unless_every_skip_condition_holds`, `tests/test_device_safety.py::test_a_failed_quick_check_after_a_clean_software_exit_ends_as_a_forced_pass_does`, `tests/test_device_safety.py::test_clean_software_exit_code`, `tests/test_device_safety.py::test_the_runner_tells_the_post_job_gate_when_a_failed_job_ended_in_a_clean_software_exit`, `tests/test_device_safety.py::test_a_runner_error_still_forces_the_post_job_fabric_pass`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset` |
-| I39 | `tests/test_startup_fabric_hugepages.py::test_validator_missing_names_what_is_not_installed`, `tests/test_startup_fabric_hugepages.py::test_validator_missing_is_none_once_the_install_lands`, `tests/test_startup_fabric_hugepages.py::test_validator_missing_waits_for_a_configured_descriptor`, `tests/test_startup_fabric_hugepages.py::test_a_startup_77_without_the_validator_starts_the_watch`, `tests/test_startup_fabric_hugepages.py::test_a_startup_77_with_the_validator_present_starts_no_watch`, `tests/test_startup_fabric_hugepages.py::test_a_startup_hugepages_timeout_starts_the_watch`, `tests/test_startup_fabric_hugepages.py::test_the_watch_owes_the_pass_once_the_validator_lands`, `tests/test_startup_fabric_hugepages.py::test_the_watch_also_waits_for_the_hugepages`, `tests/test_startup_fabric_hugepages.py::test_the_watch_stops_once_the_hold_is_settled_elsewhere`, `tests/test_startup_fabric_hugepages.py::test_the_watch_gives_up_after_its_bound`, `tests/test_startup_fabric_hugepages.py::test_the_owed_pass_runs_once_with_the_relift_off_and_lifts_on_healthy`, `tests/test_startup_fabric_hugepages.py::test_the_owed_pass_is_owed_once`, `tests/test_startup_fabric_hugepages.py::test_an_owed_pass_does_not_carry_to_another_episode` |
-| I40 | `tests/test_startup_fabric_hugepages.py::test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_under_its_bound_still_just_holds`, `tests/test_startup_fabric_hugepages.py::test_the_first_job_hardware_fault_takes_the_ladder_without_the_grace`, `tests/test_device_safety.py::test_a_reset_that_leaves_the_fabric_unverified_is_unknown`, `tests/test_device_safety.py::test_an_idle_reset_whose_fabric_stays_77_does_not_climb_to_a_host_rung`, `tests/test_fabric_probe.py::test_fabric_classification`, `tests/test_fabric_check_reason.py::test_wrapper_reports_links_missing_after_retrains_as_resettable_not_77`, `tests/test_startup_fabric_hugepages.py::test_the_77_age_bound_counts_from_the_fsm_stamp`, `tests/test_startup_fabric_hugepages.py::test_an_unparseable_stamp_falls_back_to_the_retry_count`, `tests/test_post_reset_gate.py::test_the_77_fallback_never_releases_a_reset_with_no_passing_fabric_pass` |
+| I39 | `tests/test_startup_fabric_hugepages.py::test_validator_missing_names_what_is_not_installed`, `tests/test_startup_fabric_hugepages.py::test_validator_missing_is_none_once_the_install_lands`, `tests/test_startup_fabric_hugepages.py::test_a_startup_77_without_the_validator_starts_the_watch`, `tests/test_startup_fabric_hugepages.py::test_a_startup_77_with_the_validator_present_starts_no_watch`, `tests/test_startup_fabric_hugepages.py::test_a_startup_hugepages_timeout_starts_the_watch`, `tests/test_startup_fabric_hugepages.py::test_the_watch_owes_the_pass_once_the_validator_lands`, `tests/test_startup_fabric_hugepages.py::test_the_watch_also_waits_for_the_hugepages`, `tests/test_startup_fabric_hugepages.py::test_the_watch_stops_once_the_hold_is_settled_elsewhere`, `tests/test_startup_fabric_hugepages.py::test_the_watch_gives_up_after_its_bound`, `tests/test_startup_fabric_hugepages.py::test_the_owed_pass_runs_once_with_the_relift_off_and_lifts_on_healthy`, `tests/test_startup_fabric_hugepages.py::test_the_owed_pass_is_owed_once`, `tests/test_startup_fabric_hugepages.py::test_an_owed_pass_does_not_carry_to_another_episode` |
+| I40 | `tests/test_startup_fabric_hugepages.py::test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_under_its_bound_still_just_holds`, `tests/test_startup_fabric_hugepages.py::test_the_first_job_hardware_fault_takes_the_ladder_without_the_grace`, `tests/test_device_safety.py::test_a_reset_that_leaves_the_fabric_unverified_is_unknown`, `tests/test_device_safety.py::test_an_idle_reset_whose_fabric_stays_77_does_not_climb_to_a_host_rung`, `tests/test_fabric_probe.py::test_fabric_classification``tests/test_startup_fabric_hugepages.py::test_the_77_age_bound_counts_from_the_fsm_stamp`, `tests/test_startup_fabric_hugepages.py::test_an_unparseable_stamp_falls_back_to_the_retry_count`, `tests/test_post_reset_gate.py::test_the_77_fallback_never_releases_a_reset_with_no_passing_fabric_pass` |
 | Fabric action-log row keeps the whole output (head and tail past its ceiling) | `tests/test_startup_fabric_hugepages.py::test_a_skipped_fabric_run_keeps_its_output_in_the_action_log`, `tests/test_startup_fabric_hugepages.py::test_a_failed_fabric_run_keeps_its_full_output_in_the_action_log`, `tests/test_startup_fabric_hugepages.py::test_only_output_past_the_ceiling_is_cut_and_both_ends_kept` |
-| I42 | `tests/test_fabric_check_reason.py::test_a_topology_mismatch_is_a_skip_not_a_measurement`, `tests/test_fabric_check_reason.py::test_an_ok_carrying_the_topology_marker_stays_ok_and_names_the_mismatch`, `tests/test_fabric_check_reason.py::test_wrapper_reruns_a_topology_mismatch_without_the_descriptor_and_ends_on_the_marker`, `tests/test_fabric_check_reason.py::test_wrapper_topology_rerun_that_measures_bad_links_is_unhealthy`, `tests/test_fabric_check_reason.py::test_wrapper_topology_rerun_that_cannot_measure_is_77_and_says_so`, `tests/test_fabric_topology_mismatch.py::test_moved_trays_names_only_chips_whose_tray_changed`, `tests/test_fabric_topology_mismatch.py::test_a_mismatch_reruns_traffic_only_and_an_ok_names_it_and_pages_once`, `tests/test_fabric_topology_mismatch.py::test_a_mismatch_whose_rerun_measures_bad_links_is_unhealthy`, `tests/test_fabric_topology_mismatch.py::test_a_mismatch_whose_rerun_cannot_measure_stays_a_topology_skip`, `tests/test_fabric_topology_mismatch.py::test_the_lift_is_bounded_by_the_first_job_only`, `tests/test_fabric_topology_mismatch.py::test_a_fabric_failure_on_the_first_job_fails_the_next_mismatch_and_never_withholds_the_check`, `tests/test_fabric_topology_mismatch.py::test_a_clean_pass_clears_the_first_job_latch`, `tests/test_fabric_topology_mismatch.py::test_the_hold_bound_keeps_the_latch_so_a_discovered_links_pass_is_not_a_pass`, `tests/test_fabric_topology_mismatch.py::test_a_first_job_that_fails_off_the_fabric_is_not_a_topology_fault`, `tests/test_startup_fabric_hugepages.py::test_the_first_job_hardware_fault_takes_the_ladder_without_the_grace`, `tests/test_startup_fabric_hugepages.py::test_the_first_job_hardware_fault_is_no_77_no_reset_cause`, `tests/test_startup_fabric_hugepages.py::test_a_latched_hold_whose_77_names_the_mismatch_is_no_77_no_reset_cause`, `tests/test_device_safety.py::test_a_latched_hold_whose_sweep_still_reads_a_mismatch_77_climbs_to_the_host_rung`, `tests/test_fabric_links_missing.py::test_a_latched_hold_resets_and_a_post_reset_mismatch_fails_and_climbs`, `tests/test_fabric_links_missing.py::test_a_latched_hold_no_relift_reset_takes_the_ladder_at_the_ceiling`, `tests/test_fabric_links_missing.py::test_a_latched_hold_whose_reset_heals_releases_only_on_a_full_pass`, `tests/test_fabric_links_missing.py::test_an_operator_reset_keeps_the_latch_and_only_a_clean_fabric_pass_ends_it` |
 | I43 | `tests/test_device_safety.py::test_a_gone_foreign_holder_hold_lifts_on_the_full_check_without_a_reset`, `tests/test_device_safety.py::test_a_failed_fast_verify_falls_back_to_the_ceiling_reset`, `tests/test_device_safety.py::test_a_failed_fast_verify_inside_the_ceiling_holds`, `tests/test_device_safety.py::test_a_healthy_read_does_not_lift_over_a_named_fault_or_a_bad_fabric_verdict`, `tests/test_device_safety.py::test_the_fast_verify_never_probes_beside_a_tenant`, `tests/test_device_safety.py::test_the_fast_verify_does_not_lift_a_hold_re_dirtied_mid_verify`, `tests/test_device_safety.py::test_idle_relift_escalates_a_generic_arms_neither_hold`, `tests/test_hold_bound.py::test_every_hold_kind_runs_the_ladder_at_the_bound_then_the_host_rung` |
 | I44 | `tests/test_idle_holder.py::test_a_flat_holder_past_the_threshold_is_named_once_and_never_signalled`, `tests/test_idle_holder.py::test_cpu_time_moving_restarts_the_clock`, `tests/test_idle_holder.py::test_broker_jobs_and_system_holders_are_never_counted`, `tests/test_idle_holder.py::test_a_child_of_the_broker_is_never_counted`, `tests/test_idle_holder.py::test_a_reused_pid_is_a_new_process`, `tests/test_idle_holder.py::test_a_gone_holder_is_forgotten`, `tests/test_idle_holder.py::test_read_proc_cpu_reads_this_process_and_none_for_a_gone_pid`, `tests/test_idle_holder.py::test_the_sampler_spawn_is_rate_limited` |
-| I45 | `tests/test_fabric_topology_mismatch.py::test_a_lift_rebaselines_the_eth_mark_at_the_discovered_links`, `tests/test_fabric_topology_mismatch.py::test_trays_moving_again_drop_the_rebaseline_back_to_the_high_water_mark`, `tests/test_fabric_topology_mismatch.py::test_a_clean_pass_without_the_marker_restores_the_high_water_rule`, `tests/test_fabric_topology_mismatch.py::test_a_cached_mismatch_skips_the_descriptor_run_on_the_same_bus_map_only`, `tests/test_fabric_topology_mismatch.py::test_a_rerun_that_cannot_measure_never_lowers_the_mark_for_the_bounded_fallback`, `tests/test_startup_fabric_hugepages.py::test_a_topology_mismatch_whose_rerun_77s_takes_the_bounded_fallback` |
 | I46 | `tests/test_fabric_known_fault.py::test_two_jobs_dying_on_routing_after_77_passes_are_a_known_fault`, `tests/test_fabric_known_fault.py::test_anything_else_breaks_the_streak`, `tests/test_fabric_known_fault.py::test_a_healthy_fabric_verdict_ends_the_known_fault`, `tests/test_fabric_known_fault.py::test_the_known_fault_is_bounded_and_rearms_one_short`, `tests/test_fabric_known_fault.py::test_the_runner_holds_a_known_fabric_fault_without_the_dirty_reset`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_under_its_bound_still_just_holds`, `tests/test_device_safety.py::test_the_deadline_escalation_holds_a_known_fabric_fault_without_a_reset` |
-| I47 | `tests/test_fabric_cable_fault.py::test_a_missing_cable_is_a_hardware_verdict_held_and_paged_once`, `tests/test_fabric_cable_fault.py::test_a_missing_cable_whose_rerun_passes_fails_the_check_by_port_name`, `tests/test_fabric_cable_fault.py::test_a_moved_tray_with_no_rerun_verdict_stays_a_topology_skip`, `tests/test_fabric_cable_fault.py::test_an_override_wrapper_exit_78_is_the_hardware_verdict`, `tests/test_fabric_cable_fault.py::test_the_broker_holds_a_missing_cable_outside_the_77_bound_without_a_reset`, `tests/test_fabric_cable_fault.py::test_wrapper_exits_78_on_a_missing_cable_whose_rerun_cannot_measure`, `tests/test_fabric_cable_fault.py::test_wrapper_measured_bad_links_never_exit_on_a_sentinel` |
+| I47 | `tests/test_fabric_cable_fault.py::test_a_missing_cable_is_a_hardware_verdict_held_and_paged_once``tests/test_fabric_cable_fault.py::test_an_override_wrapper_exit_78_is_the_hardware_verdict`, `tests/test_fabric_cable_fault.py::test_the_broker_holds_a_missing_cable_outside_the_77_bound_without_a_reset` |
 | I48 | `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_reruns_the_pass_only_once_its_step_is_due`, `tests/test_startup_fabric_hugepages.py::test_a_77_recheck_advances_the_backoff_step`, `tests/test_startup_fabric_hugepages.py::test_a_terminal_rung_on_a_77_only_hold_keeps_it_recovering`, `tests/test_startup_fabric_hugepages.py::test_a_hugepage_77_rechecks_every_30s_and_spends_no_retry`, `tests/test_startup_fabric_hugepages.py::test_a_hugepage_77_hold_past_its_age_bound_takes_the_fallback`, `tests/test_boot_hugepage_race.py::test_the_startup_pass_that_77s_on_the_pool_is_lifted_once_it_fills` |
 | I49 | `tests/test_boot_fabric_reverify.py::test_a_carried_down_fabric_hold_reopens_on_a_startup_77`, `tests/test_boot_fabric_reverify.py::test_the_reopened_hold_lifts_on_a_healthy_relift`, `tests/test_boot_fabric_reverify.py::test_a_reopened_hold_that_77s_again_is_held_without_a_reset_then_bounded`, `tests/test_boot_fabric_reverify.py::test_with_the_relift_off_the_reopened_hold_gets_only_the_owed_pass`, `tests/test_boot_fabric_reverify.py::test_a_carried_dirty_down_of_another_cause_reopens_on_a_clean_startup_77`, `tests/test_boot_fabric_reverify.py::test_a_same_boot_down_is_not_reopened`, `tests/test_boot_fabric_reverify.py::test_a_carried_down_with_a_finding_is_not_reopened`, `tests/test_boot_fabric_reverify.py::test_reopen_after_boot_is_one_shot_and_needs_a_known_other_boot`, `tests/test_boot_hugepage_race.py::test_the_startup_pass_that_77s_on_the_pool_is_lifted_once_it_fills`, `tests/test_boot_hugepage_race.py::test_a_missing_cable_found_once_the_pool_fills_keeps_the_box_held` |
 | I50 | `tests/test_fabric_check_interrupted.py::test_a_check_in_flight_is_marked_and_cleared`, `tests/test_fabric_check_interrupted.py::test_a_mark_left_by_a_stopped_broker_is_journaled_once_at_startup`, `tests/test_fabric_check_interrupted.py::test_an_unreadable_mark_is_still_journaled`, `tests/test_fabric_check_interrupted.py::test_a_cancelled_check_is_journaled_at_once`, `tests/test_fabric_check_interrupted.py::test_startup_journals_the_interruption_before_anything_else` |
@@ -2947,12 +2788,9 @@ refuses.
 | Sampler idle coverage | `tests/test_device_safety.py::test_an_idle_all_gone_drop_is_confirmed_by_the_sampler_and_put_on_the_timeline`, `tests/test_device_safety.py::test_an_all_gone_drop_on_a_held_not_dirty_box_still_journals_and_goes_dirty`, `tests/test_device_safety.py::test_an_all_chips_blackout_needs_two_samples_before_it_dirties_the_device`, `tests/test_device_safety.py::test_sampler_drives_the_idle_hold_ledger` |
 | Eth/fabric exit-code contract | `tests/test_eth_probe.py::test_exit_laundering[0-True]`, `tests/test_eth_probe.py::test_exit_laundering[3-False]`, `tests/test_eth_probe.py::test_exit_laundering[77-None]`, `tests/test_eth_probe.py::test_hung_read_is_skipped_not_frozen`, `tests/test_fabric_probe.py::test_fabric_classification[0-all links healthy-True]`, `tests/test_fabric_probe.py::test_fabric_classification[None-partial output before hang-False]` |
 | B-Post-job clock check | `tests/test_device_safety.py::test_aiclk_left_busy_names_only_chips_above_the_idle_clock`, `tests/test_device_safety.py::test_a_job_that_left_chips_busy_is_recorded`, `::test_a_busy_clock_the_gates_killed_fabric_pass_left_is_not_the_jobs`, `::test_an_idle_job_end_and_an_idle_clock_after_the_gate_is_not_news`, `::test_the_busy_clock_is_blamed_on_the_job_only_when_read_busy_at_its_end`, `tests/test_job_kill_reset.py::test_the_runner_hands_the_job_end_clock_and_the_gates_fabric_pass_to_the_record`, `tests/test_job_kill_reset.py::test_an_off_bus_clock_read_is_not_a_busy_clock` |
-| I55 (a green-fabric dispatch failure on a present mesh: one glx_reset, then the full check; release only on a pass) | `tests/test_dispatch_failure_reset.py::test_dispatch_failure_on_a_present_mesh_resets_once_then_runs_the_full_check`, `tests/test_dispatch_failure_reset.py::test_a_second_dispatch_failure_in_the_episode_holds_instead_of_resetting_again` |
-| I55 (a failed post-reset check stays held and climbs the bounded ladder) | `tests/test_dispatch_failure_reset.py::test_a_failed_post_reset_check_stays_held_and_climbs` |
-| I55 (the verdict names the dispatch failure, never the downgraded mismatch) | `tests/test_dispatch_failure_reset.py::test_first_reason_names_the_dispatch_failure_over_a_downgraded_mismatch`, `tests/test_dispatch_failure_reset.py::test_a_dispatch_failure_hold_is_not_a_topology_mismatch` |
 | I55 (floor message honest, the whole-tray power cycle promised only while armed) | `tests/test_dispatch_failure_reset.py::test_floor_message_promises_escalation_only_when_armed` |
 | I56 (a proven fault on a present mesh resets on the first relift: a measured fabric failure, or a frozen eth read; an unknown read with no measured failure keeps the grace) | `tests/test_device_safety.py::test_idle_relift_resets_a_measured_fabric_failure_without_the_grace`, `tests/test_device_safety.py::test_idle_relift_keeps_the_grace_without_a_measured_fabric_failure`, `tests/test_device_safety.py::test_idle_relift_resets_a_confirmed_frozen_eth_core_without_the_grace`, `tests/test_device_safety.py::test_idle_relift_paces_a_frozen_eth_reset_after_a_recent_reset`, `tests/test_post_reset_gate.py::test_the_measured_fabric_failure_reset_on_the_first_relift`, `tests/test_post_reset_gate.py::test_a_frozen_eth_reset_runs_the_full_check_and_a_failed_check_keeps_the_hold` (the real reset path: the verify after it runs the fabric pass, release only on a healthy verdict, a failed check keeps the hold and the 10-min ladder, 04 I32/I32a, I76) |
-| I62 | `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_escalates_on_the_first_relift`, `tests/test_startup_fabric_hugepages.py::test_a_tick_before_the_grace_does_not_push_the_reset_past_it`, `tests/test_startup_fabric_hugepages.py::test_a_not_due_tick_past_the_grace_keeps_the_interval`, `tests/test_startup_fabric_hugepages.py::test_the_crash_reset_runs_the_full_check_and_releases_only_on_a_pass`, `tests/test_startup_fabric_hugepages.py::test_the_crash_reset_keeps_the_hold_on_a_pass_with_links_missing`, `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_gets_no_second_reset_after_an_unverified_one`, `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_keeps_its_no_reset_exclusions`, `tests/test_startup_fabric_hugepages.py::test_the_replayed_crash_hold_with_links_down_escalates_present` |
+| I62 | `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_escalates_on_the_first_relift`, `tests/test_startup_fabric_hugepages.py::test_a_tick_before_the_grace_does_not_push_the_reset_past_it`, `tests/test_startup_fabric_hugepages.py::test_a_not_due_tick_past_the_grace_keeps_the_interval`, `tests/test_startup_fabric_hugepages.py::test_the_crash_reset_runs_the_full_check_and_releases_only_on_a_pass`, `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_gets_no_second_reset_after_an_unverified_one`, `tests/test_startup_fabric_hugepages.py::test_a_validator_crash_77_keeps_its_no_reset_exclusions`, `tests/test_startup_fabric_hugepages.py::test_the_replayed_crash_hold_with_links_down_escalates_present` |
 | I63 (a probe killed during a shutdown raises, journaled; no verdict) | `tests/test_check_interrupted_by_shutdown.py::test_a_probe_killed_during_shutdown_raises_and_is_journaled`, `tests/test_check_interrupted_by_shutdown.py::test_fabric_interrupted_by_shutdown_is_journaled_and_not_a_verdict`, `tests/test_check_interrupted_by_shutdown.py::test_tt_smi_killed_during_shutdown_raises_else_fails` |
 | I63 (no host rung, no further rung, no release over a shutdown-killed post-reset verify) | `tests/test_check_interrupted_by_shutdown.py::test_post_reset_verify_killed_by_shutdown_requests_no_host_rung_and_releases_nothing` |
 | I63 (a timeout kill and a signal outside a shutdown fail as before) | `tests/test_check_interrupted_by_shutdown.py::test_a_timeout_kill_keeps_the_old_failure_even_during_shutdown`, `tests/test_check_interrupted_by_shutdown.py::test_a_signal_outside_shutdown_keeps_the_old_failure`, `tests/test_check_interrupted_by_shutdown.py::test_fabric_signal_and_timeout_outside_shutdown_still_fail`, `tests/test_check_interrupted_by_shutdown.py::test_a_clean_or_failing_exit_never_asks` |
@@ -2970,12 +2808,11 @@ refuses.
 | I66 (a hung present chip is held once and never removed; no hold under a reset or a whole-mesh stall; the hold lifts only on a full check with every cabled link) | `tests/test_reader_audit.py::test_a_hung_present_chip_is_held_once_and_never_removed`, `tests/test_reader_audit.py::test_no_hung_chip_hold_under_a_reset_or_a_whole_mesh_stall`, `tests/test_reader_audit.py::test_a_hung_chip_hold_lifts_only_on_a_full_check_with_every_cabled_link` |
 | I66 (the job-end snapshot's hwmon power, temperature and limits, no other snapshot reads them: read under the same gate, a lost or fenced chip not read, a missing file null) | `tests/test_chip_power_snapshot.py::test_the_snapshot_records_power_temperature_and_limits_in_their_units`, `tests/test_chip_power_snapshot.py::test_a_missing_file_or_hwmon_folder_records_null`, `tests/test_chip_power_snapshot.py::test_a_lost_chip_s_hwmon_files_are_never_read`, `tests/test_chip_power_snapshot.py::test_a_fence_set_mid_hwmon_stops_the_next_read`, `tests/test_chip_power_snapshot.py::test_a_default_snapshot_does_no_hwmon_read` |
 | I65 (a release wakes a held job at once; a wake while still held never dispatches; wakes cannot spin the gate) | `tests/test_tenant_hold_wake.py::test_startup_release_dispatches_a_held_job_within_a_second`, `tests/test_tenant_hold_wake.py::test_a_wake_while_still_held_does_not_dispatch`, `tests/test_tenant_hold_wake.py::test_a_release_from_another_thread_wakes_the_hold` |
-| I55 (a rung fired from a clean exit opens the hold episode first; a failed post-reset check never releases) | `tests/test_dispatch_failure_reset.py::test_a_clean_exit_dispatch_failure_whose_reset_fails_stays_held` |
 | I61 (a timed-out read is read once more after the settle; a measured retry carries on as a first-try measurement, no reset, no fabric pass) | `tests/test_eth_timeout_retry.py::test_a_timed_out_read_that_measures_on_retry_needs_no_reset_or_fabric_pass`, `tests/test_eth_timeout_retry.py::test_a_frozen_retry_holds_as_a_first_try_frozen_read_does` |
 | I61 (a retry still unmeasured runs the fabric pass: a pass releases with no reset, a fail holds with today's reset path; the goal-11 release rule) | `tests/test_eth_timeout_retry.py::test_two_timeouts_then_a_passing_fabric_pass_releases_with_no_reset`, `tests/test_eth_timeout_retry.py::test_two_timeouts_then_a_failing_fabric_pass_stays_held`, `tests/test_eth_timeout_retry.py::test_nothing_releases_the_device_without_a_passed_fabric_pass` |
 | I61 (the readers are stopped for the post-job read and restored on every exit | `tests/test_eth_timeout_retry.py::test_the_readers_are_stopped_for_the_read_and_restored`, `tests/test_eth_timeout_retry.py::test_the_readers_are_restored_when_the_read_raises` |
 | I61 (every other shape keeps today's path) | `tests/test_eth_timeout_retry.py::test_other_no_verdict_reads_are_not_retried`, `tests/test_eth_timeout_retry.py::test_host_pci_not_ok_is_not_retried` |
-| I68 (a dirty job_killed/foreign_holder hold with nothing queued gets the post-job gate, fabric forced, once per episode; a dirty I42-latched hold gets the present-mesh rung with no grace instead, an unlatched one does not; a failure keeps the hold; anything else owning the device defers it) | `tests/test_holder_release_wait.py::test_a_dirty_killed_hold_with_an_empty_queue_runs_the_full_post_job_gate_once`, `tests/test_holder_release_wait.py::test_a_failed_idle_gate_keeps_the_hold_and_runs_once_per_episode`, `tests/test_holder_release_wait.py::test_an_idle_gate_that_raises_keeps_the_device_held`, `tests/test_holder_release_wait.py::test_the_idle_gate_is_rate_limited`, `tests/test_holder_release_wait.py::test_no_idle_gate_while_anything_else_owns_the_device`, `tests/test_fabric_links_missing.py::test_a_dirty_latched_hold_with_an_empty_queue_takes_the_idle_gate_at_once`, `tests/test_fabric_links_missing.py::test_a_paced_present_rung_does_not_spend_the_dirty_latched_idle_gate`, `tests/test_fabric_links_missing.py::test_an_unlatched_dirty_fabric_hold_does_not_take_the_idle_gate` |
+| I68 (a dirty job_killed/foreign_holder hold with nothing queued gets the post-job gate, fabric forced, once per episode; a dirty I42-latched hold gets the present-mesh rung with no grace instead, an unlatched one does not; a failure keeps the hold; anything else owning the device defers it) | `tests/test_holder_release_wait.py::test_a_dirty_killed_hold_with_an_empty_queue_runs_the_full_post_job_gate_once`, `tests/test_holder_release_wait.py::test_a_failed_idle_gate_keeps_the_hold_and_runs_once_per_episode`, `tests/test_holder_release_wait.py::test_an_idle_gate_that_raises_keeps_the_device_held`, `tests/test_holder_release_wait.py::test_the_idle_gate_is_rate_limited`, `tests/test_holder_release_wait.py::test_no_idle_gate_while_anything_else_owns_the_device` |
 | I72 (each fault class is named, with its start and per-tray presence by bus group) | `tests/test_health_hold_report.py::test_class_a_whole_tray_reports_its_tray_by_bus_and_the_ceiling_window`, `tests/test_health_hold_report.py::test_class_b1_isolated_chips_report_the_off_bus_one_shot`, `tests/test_health_hold_report.py::test_class_b2_part_of_one_tray`, `tests/test_health_hold_report.py::test_class_c_all_off_lists_every_tray_empty`, `tests/test_health_hold_report.py::test_class_d_present_mesh_with_a_dead_arc`, `tests/test_health_hold_report.py::test_class_d_arc_not_ready_chip_is_present_but_not_alive`, `tests/test_health_hold_report.py::test_ac_needed_reports_the_recheck`, `tests/test_health_hold_report.py::test_classify_hold`, `tests/test_health_hold_report.py::test_classify_hold_with_no_baseline`, `tests/test_health_hold_report.py::test_trays_group_by_bus_never_by_index` |
 | I72 (a chip off the bus, missing or all-ones with its node present, is in no tray's `chips_present`) | `tests/test_health_hold_report.py::test_an_all_ones_chip_is_in_no_tray_row`, `tests/test_health_hold_report.py::test_class_d_present_mesh_with_a_dead_arc` |
 | I72 (`hold_class` reads the ladder's presence: with no tray map a dead but enumerated tray, all-ones or link down, is `A`) | `tests/test_health_hold_report.py::test_a_dead_enumerated_tray_with_no_map_is_a_whole_tray` |
@@ -3015,11 +2852,7 @@ refuses.
 | I75 (a re-adopted job serves only up to its stated end, whose grace covers the broker's whole stop: past it the hold opens from the restart, the bound pages the job named, the watchdog flags the hold, and the ladder runs once it leaves; while it serves, no stuck-hold event or alert, one deadline after its end if the hold stands) | `tests/test_device_safety.py::test_a_readopted_job_serves_the_startup_hold_only_up_to_its_stated_end`, `tests/test_device_safety.py::test_the_stuck_hold_watchdog_counts_a_readopted_job_from_its_end`, `tests/test_device_safety.py::test_a_readopted_job_the_broker_is_stopping_serves_until_the_stop_s_bound` |
 | I75 (no hold, bound or page while a re-adopted job serves; the gate's full check first at its end; a failed, hung or never-run check gets one ladder within 10 min of the job's end, then one power cycle; a scope outliving its job is bounded from its `finished_at`; a pre-restart fault hold keeps its clock) | `tests/test_device_safety.py::test_replay_a_20_min_readopted_job_then_the_startup_check`, `tests/test_device_safety.py::test_a_hung_startup_check_gets_the_ladder_by_its_bound_after_the_readopted_jobs_end`, `tests/test_device_safety.py::test_replay_a_1_min_readopted_job_whose_startup_check_fails_or_never_runs`, `tests/test_device_safety.py::test_a_fault_hold_from_before_the_restart_keeps_its_clock_behind_a_readopted_job` |
 | I76 | `tests/test_device_safety.py::test_health_names_a_startup_hold_behind_a_live_readopted_job_as_no_fault`, `tests/test_device_safety.py::test_the_startup_check_still_runs_and_gates_the_queue_after_the_readopted_job_ends`, `tests/test_device_safety.py::test_a_startup_check_that_passes_after_the_readopted_job_releases_the_queue`, `tests/test_device_safety.py::test_the_startup_check_reports_when_it_began_and_its_deadline`, `tests/test_device_safety.py::test_killing_the_readopted_job_drops_the_startup_verify_state_and_still_owes_the_reset`, `tests/test_device_safety.py::test_a_fault_during_the_startup_verify_state_reads_as_a_fault`, `tests/test_device_safety.py::test_the_startup_verify_state_hides_no_hold_bound`, `tests/test_device_safety.py::test_the_startup_verify_report_never_hides_or_delays_the_10min_hold_bound`, `tests/test_device_safety.py::test_fsm_json_names_the_readopted_job_while_it_runs_and_clears_when_it_ends`, `tests/test_device_safety.py::test_fsm_json_readopted_jobs_clear_on_release`, `tests/test_device_safety.py::test_a_same_boot_restart_that_readopts_no_job_empties_a_stale_fsm_json_list`, `tests/test_device_safety.py::test_fsm_json_readopted_jobs_empty_when_the_job_is_gone_or_a_fault_shows`, `tests/test_fsm.py::test_readopted_jobs_persist_and_survive_a_same_boot_restart`, `tests/test_fsm.py::test_readopted_jobs_clear_on_release_and_on_down`, `tests/test_fsm.py::test_readopted_jobs_clear_when_the_job_ends`, `tests/test_fsm.py::test_an_fsm_file_without_readopted_jobs_still_loads`, `tests/test_fsm.py::test_startup_check_in_progress_is_set_while_the_check_runs_and_cleared_by_its_end` |
-| I71 (descriptor ports missing after a passing rerun fail the check by port name, whatever the extras; a moved tray fails too) | `tests/test_fabric_links_missing.py::test_topology_ports_names_each_missing_and_extra_connection`, `tests/test_fabric_links_missing.py::test_the_marker_carries_the_names_and_they_parse_back`, `tests/test_fabric_links_missing.py::test_a_long_port_list_is_capped_with_a_count`, `tests/test_fabric_links_missing.py::test_a_wrapper_marker_without_names_takes_them_from_the_validator_output`, `tests/test_fabric_links_missing.py::test_a_lost_link_is_links_missing`, `tests/test_fabric_links_missing.py::test_a_lost_link_whose_rerun_passes_fails_the_check_and_names_the_port`, `tests/test_fabric_links_missing.py::test_an_override_wrapper_that_exits_0_on_a_lost_link_still_fails`, `tests/test_fabric_links_missing.py::test_health_names_the_ports`, `tests/test_fabric_cable_fault.py::test_a_missing_cable_whose_rerun_passes_fails_the_check_by_port_name`, `tests/test_fabric_links_missing.py::test_missing_links_fail_even_with_extra_links_to_spare`, `tests/test_fabric_links_missing.py::test_extra_links_alone_pass`, `tests/test_fabric_topology_mismatch.py::test_a_moved_tray_fails` |
-| I71 (the eth mark is never lowered to the links that are left) | `tests/test_fabric_links_missing.py::test_a_lift_never_lowers_the_mark`, `tests/test_fabric_links_missing.py::test_a_mark_lowered_before_this_fix_is_restored` |
-| I71 (a measured fault: the reset runs, the full check after it decides the release; no heal stays held and climbs) | `tests/test_fabric_links_missing.py::test_a_links_missing_hold_is_not_a_no_reset_topology_hold`, `tests/test_fabric_links_missing.py::test_a_lost_link_resets_and_only_a_full_post_reset_pass_releases`, `tests/test_fabric_links_missing.py::test_a_lost_link_that_a_reset_does_not_heal_stays_held`, `tests/test_fabric_links_missing.py::test_a_lost_link_at_the_startup_gate_fails_and_keeps_the_carried_hold` |
-| I71 (end to end with the real probe pass: a post-reset eth link-count-drop skip plus one missing port fails the full check, keeps the hold and the eth mark, and the next gate fails the same way; the healed control releases) | `tests/test_eth_link_drop_post_reset.py::test_a_post_reset_link_drop_skip_with_a_missing_port_stays_held`, `tests/test_eth_link_drop_post_reset.py::test_the_same_sequence_with_no_missing_port_releases` |
-| I78 | `tests/test_hold_lift_full_check.py::test_the_release_funnel_lifts_only_on_a_fresh_passing_fabric_verdict`, `tests/test_hold_lift_full_check.py::test_the_startup_and_post_reset_releases_refuse_a_missing_link`, `tests/test_hold_lift_full_check.py::test_a_pass_from_before_the_fault_or_too_long_ago_is_refused`, `tests/test_hold_lift_full_check.py::test_a_rung_recovered_outcome_lifts_only_on_a_passing_fabric_verdict`, `tests/test_hold_lift_full_check.py::test_an_eth_frozen_hold_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_an_off_bus_floor_hold_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_a_down_off_bus_recheck_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_a_handed_off_hold_with_no_power_cycle_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_a_foreign_holder_hold_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_an_operator_reset_releases_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_an_operator_reset_whose_release_the_funnel_refuses_reports_unverified`, `tests/test_hold_lift_full_check.py::test_replay_a_missing_link_hold_survives_every_lift_attempt_until_a_full_pass`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released`, `tests/test_fabric_links_missing.py::test_replay_a_held_77_whose_bound_ladder_leaves_a_port_missing_power_cycles_once`, `tests/test_hold_lift_gate.py::test_a_dirty_hold_with_no_fresh_pass_runs_the_full_check_pre_job`, `tests/test_hold_lift_gate.py::test_a_gate_whose_check_passed_still_lifts_only_through_the_funnel`, `tests/test_hold_lift_gate.py::test_the_post_job_gate_lifts_a_dirty_hold_only_on_a_passing_full_check`, `tests/test_hold_lift_gate.py::test_the_kill_reset_gate_lifts_only_on_a_passing_full_check_after_the_reset`, `tests/test_hold_lift_full_check.py::test_a_post_job_wrapper_pass_with_a_port_missing_holds_and_admits_no_job`, `tests/test_hold_lift_full_check.py::test_a_kill_reset_whose_full_check_still_finds_the_port_missing_never_releases`, `tests/test_hold_lift_full_check.py::test_a_latched_topology_hold_whose_bound_ladder_leaves_the_port_missing_power_cycles_once`, `tests/test_hold_lift_full_check.py::test_a_shortfall_reads_short`, `tests/test_hold_lift_full_check.py::test_every_release_event_carries_the_passing_fabric_verdict_and_a_short_link_releases_nothing`, `tests/test_hold_lift_full_check.py::test_a_reset_that_brings_the_port_back_releases_on_a_passing_verdict` |
+| I78 | `tests/test_hold_lift_full_check.py::test_the_release_funnel_lifts_only_on_a_fresh_passing_fabric_verdict`, `tests/test_hold_lift_full_check.py::test_the_startup_and_post_reset_releases_refuse_a_missing_link`, `tests/test_hold_lift_full_check.py::test_a_pass_from_before_the_fault_or_too_long_ago_is_refused`, `tests/test_hold_lift_full_check.py::test_a_rung_recovered_outcome_lifts_only_on_a_passing_fabric_verdict`, `tests/test_hold_lift_full_check.py::test_an_eth_frozen_hold_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_an_off_bus_floor_hold_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_a_down_off_bus_recheck_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_a_handed_off_hold_with_no_power_cycle_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_a_foreign_holder_hold_lifts_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_an_operator_reset_releases_only_on_a_passing_full_check`, `tests/test_hold_lift_full_check.py::test_an_operator_reset_whose_release_the_funnel_refuses_reports_unverified`, `tests/test_hold_lift_full_check.py::test_replay_a_missing_link_hold_survives_every_lift_attempt_until_a_full_pass`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released``tests/test_hold_lift_gate.py::test_a_dirty_hold_with_no_fresh_pass_runs_the_full_check_pre_job`, `tests/test_hold_lift_gate.py::test_a_gate_whose_check_passed_still_lifts_only_through_the_funnel`, `tests/test_hold_lift_gate.py::test_the_post_job_gate_lifts_a_dirty_hold_only_on_a_passing_full_check`, `tests/test_hold_lift_gate.py::test_the_kill_reset_gate_lifts_only_on_a_passing_full_check_after_the_reset`, `tests/test_hold_lift_full_check.py::test_a_post_job_wrapper_pass_with_a_port_missing_holds_and_admits_no_job`, `tests/test_hold_lift_full_check.py::test_a_kill_reset_whose_full_check_still_finds_the_port_missing_never_releases`, `tests/test_hold_lift_full_check.py::test_every_release_event_carries_the_passing_fabric_verdict_and_a_short_link_releases_nothing`, `tests/test_hold_lift_full_check.py::test_a_reset_that_brings_the_port_back_releases_on_a_passing_verdict` |
 | I79 (early off-bus watch: kernel AER/node signal samples sooner; confirm bounds 4 s whole-mesh, 1.5 s lone chip; lift path unchanged) | `tests/test_offbus_early_watch.py` (all: signal source, arming, early confirmation for A and B1, transient-AER and sub-bound blip debounce, housekeeping/relift cadence, no lift) |
 | I79 (no sample gap under `FAST_SAMPLE_SEC`; a storm keeps the fast cadence at most `FAST_MAX_SEC`, re-arms after a quiet window; a reset arms nothing) | `tests/test_offbus_early_watch.py::test_a_sustained_aer_storm_keeps_every_gap_and_is_capped`, `test_a_capped_storm_rearms_only_after_a_quiet_window`, `test_the_arming_edge_never_samples_sooner_than_the_fast_interval`, `test_a_reset_moves_the_baseline_without_arming` |
 | I79 (each AER class is counted apart; the signal's reason names the class that rose, and no class when none is counted) | `tests/test_offbus_early_watch.py::test_link_signals_counts_each_aer_class_apart`, `tests/test_offbus_early_watch.py::test_the_aer_reason_names_the_class_that_rose`, `tests/test_offbus_early_watch.py::test_an_aer_rise_with_no_class_count_names_no_class` |
@@ -3028,7 +2861,7 @@ refuses.
 | I79 (the confirm bound holds across the window end and the storm cap, for the per-chip, blackout, all-gone and short-count paths; a later reading keeps the regular proof; an isolated chip's node arms nothing) | `tests/test_offbus_early_watch.py::test_the_confirm_bound_holds_across_the_end_of_a_fast_window`, `test_a_pending_chip_past_the_window_still_gets_its_real_read`, `test_a_reading_that_began_after_the_window_keeps_the_regular_proof`, `test_a_chip_the_sampler_isolated_arms_nothing_when_its_node_leaves` |
 | I80 | `tests/test_health_held_during_op.py::test_health_stays_held_while_a_forced_rung_runs`, `tests/test_health_held_during_op.py::test_health_lifts_the_hold_only_when_the_gate_passes_inside_the_op`, `tests/test_health_held_during_op.py::test_a_routine_op_on_a_device_that_was_not_held_does_not_read_held`, `tests/test_health_held_during_op.py::test_a_hold_opened_inside_an_op_keeps_its_held_since_after_the_op`, `tests/test_health_held_during_op.py::test_a_closed_episodes_held_since_never_carries_into_the_next_hold`, `tests/test_health_held_during_op.py::test_a_rehold_inside_the_carry_window_reports_the_carried_start_in_and_after_the_op`, `tests/test_health_held_during_op.py::test_an_in_window_rehold_inside_an_op_with_no_read_keeps_the_carried_start_after_it`, `tests/test_health_held_during_op.py::test_an_in_window_rehold_outside_an_op_reports_the_carried_start`, `tests/test_health_held_during_op.py::test_a_read_before_an_in_window_reholds_verdict_yields_to_the_carried_start` |
 | I81 | `tests/test_validator_not_built.py::test_the_not_built_read_speaks_only_for_the_pinned_validator`, `tests/test_validator_not_built.py::test_a_post_reset_77_with_the_validator_not_built_takes_no_eth_training_wait`, `tests/test_validator_not_built.py::test_the_post_reset_log_names_the_missing_validator_not_a_trained_link`, `tests/test_validator_not_built.py::test_an_operators_own_fabric_check_keeps_the_eth_training_wait`, `tests/test_validator_not_built.py::test_health_shows_whether_the_validator_is_built`, `tests/test_validator_not_built.py::test_the_build_is_requested_once_per_hold_episode_without_blocking`, `tests/test_validator_not_built.py::test_no_build_request_without_systemd_or_root`, `tests/test_validator_not_built.py::test_a_hung_build_request_is_bounded`, `tests/test_validator_not_built.py::test_the_watch_requests_the_build_then_lifts_only_on_a_passing_full_check`, `tests/test_validator_not_built.py::test_an_idle_relift_on_a_not_built_validator_never_resets_or_lifts`, `tests/test_validator_not_built.py::test_the_10_min_bound_still_forces_a_not_built_hold` |
-| I82 | `tests/test_fabric_killed_by_dead_chip.py::test_a_fabric_check_killed_by_dead_chip_isolation_is_no_verdict`, `tests/test_fabric_killed_by_dead_chip.py::test_the_kill_mark_is_read_once_and_a_later_pass_settles_the_debt`, `tests/test_fabric_killed_by_dead_chip.py::test_a_minus_9_the_isolation_did_not_cause_keeps_its_old_verdict`, `tests/test_fabric_killed_by_dead_chip.py::test_a_kill_during_the_traffic_only_rerun_is_no_verdict_either`, `tests/test_fabric_killed_by_dead_chip.py::test_a_kill_during_the_descriptor_run_starts_no_rerun`, `tests/test_fabric_killed_by_dead_chip.py::test_dead_chip_isolation_marks_the_fabric_check_killed_and_no_lift_follows`, `tests/test_fabric_killed_by_dead_chip.py::test_isolation_with_no_fabric_check_in_flight_marks_nothing`, `tests/test_fabric_killed_by_dead_chip.py::test_the_gate_never_logs_healthy_nor_clears_dirty_while_a_chip_is_isolated`, `tests/test_fabric_killed_by_dead_chip.py::test_a_killed_pass_with_no_chip_still_isolated_keeps_the_hold_dirty`, `tests/test_fabric_killed_by_dead_chip.py::test_a_clean_record_with_a_chip_isolated_is_marked_dirty_not_held_clean` |
+| I82 | `tests/test_fabric_killed_by_dead_chip.py::test_a_fabric_check_killed_by_dead_chip_isolation_is_no_verdict`, `tests/test_fabric_killed_by_dead_chip.py::test_the_kill_mark_is_read_once_and_a_later_pass_settles_the_debt`, `tests/test_fabric_killed_by_dead_chip.py::test_a_minus_9_the_isolation_did_not_cause_keeps_its_old_verdict`, `tests/test_fabric_killed_by_dead_chip.py::test_dead_chip_isolation_marks_the_fabric_check_killed_and_no_lift_follows`, `tests/test_fabric_killed_by_dead_chip.py::test_isolation_with_no_fabric_check_in_flight_marks_nothing`, `tests/test_fabric_killed_by_dead_chip.py::test_the_gate_never_logs_healthy_nor_clears_dirty_while_a_chip_is_isolated`, `tests/test_fabric_killed_by_dead_chip.py::test_a_killed_pass_with_no_chip_still_isolated_keeps_the_hold_dirty`, `tests/test_fabric_killed_by_dead_chip.py::test_a_clean_record_with_a_chip_isolated_is_marked_dirty_not_held_clean` |
 | I83 (detach before kill; no kill without a detach; a blocked remove refuses in time, latches PCI-wedged and skips the rescan) | `tests/test_pci_wedged_latch.py::test_b_a_later_rescan_behind_a_blocked_write_fails_fast_and_starts_no_thread`, `tests/test_inflight_reader_cut.py::test_a_failed_post_reset_chip_reading_all_ones_is_detached_before_its_readers_are_killed`, `tests/test_inflight_reader_cut.py::test_a_chip_that_cannot_be_detached_keeps_every_reader_alive`, `tests/test_inflight_reader_cut.py::test_one_failed_detach_of_two_kills_no_reader`, `tests/test_inflight_reader_cut.py::test_with_no_detach_wired_nothing_is_killed`, `tests/test_inflight_reader_cut.py::test_no_reader_means_no_detach_and_no_kill`, `tests/test_inflight_reader_cut.py::test_a_chip_the_cut_removes_is_readded_by_the_closing_rescan_when_it_answers`, `tests/test_inflight_reader_cut.py::test_a_remove_that_blocks_refuses_the_cut_in_time`, `tests/test_inflight_reader_cut.py::test_a_kill_that_overruns_its_bound_is_journaled`, `tests/test_inflight_reader_cut.py::test_a_blocked_remove_skips_the_closing_rescan`, `tests/test_below_floor_offbus_ladder.py::test_a_remove_blocked_in_the_kernel_still_lets_the_bound_reach_the_power_cycle`, `tests/test_device_safety.py::test_an_isolated_chip_rung_blocked_in_the_kernel_fails_in_bounded_time` |
 | I83 (trigger: the POST_RESET failure line, cleared per reset; one confirming read of the failed chips only; ENODATA in the driver wait reads as absent and cuts nothing) | `tests/test_inflight_reader_cut.py::test_the_watch_records_post_reset_failures_split_across_reads`, `tests/test_inflight_reader_cut.py::test_a_reset_that_is_not_a_mesh_reset_records_nothing`, `tests/test_inflight_reader_cut.py::test_post_reset_failures_are_cleared_at_each_reset_start`, `tests/test_inflight_reader_cut.py::test_an_unreadable_failed_chip_is_not_cut`, `tests/test_inflight_reader_cut.py::test_only_the_failed_chips_are_read`, `tests/test_inflight_reader_cut.py::test_enodata_in_the_driver_wait_reads_as_absent_and_cuts_nothing` |
 | I83 (cut after tt-smi exits, before the bounded closing rescan, which re-adds a removed chip that answers; the broker and the reset are never cut) | `tests/test_inflight_reader_cut.py::test_the_mechanism_is_wired_to_the_samplers_cut`, `tests/test_inflight_reader_cut.py::test_a_post_reset_failure_is_cut_after_tt_smi_exits_and_before_the_closing_rescan`, `tests/test_inflight_reader_cut.py::test_a_chip_the_cut_removes_is_readded_by_the_closing_rescan_when_it_answers`, `tests/test_inflight_reader_cut.py::test_a_closing_rescan_that_blocks_is_bounded`, `tests/test_inflight_reader_cut.py::test_the_cut_never_selects_the_broker_the_reset_or_their_children`, `tests/test_inflight_reader_cut.py::test_reclaim_select_replaces_the_tenant_rule`, `tests/test_inflight_reader_cut.py::test_a_cancel_during_the_cut_still_settles_the_pollers` |
@@ -3052,16 +2885,13 @@ refuses.
 | I101 | `tests/test_pcie_quiet.py` (all), `tests/test_health_hold_report.py::test_health_during_a_device_op_reads_no_chip_link_whoever_calls` |
 | I101 the host-PCI stage of a check right after a reset step reads the links live (a link that retrained degraded fails it) while another task's reader is still served the cache | `tests/test_pcie_quiet.py::test_the_post_reset_check_reads_the_links_live_inside_the_settle_window`, `tests/test_pcie_quiet.py::test_a_check_pass_owns_the_window_from_its_start_host_pci_stage_included` |
 | I114 | `tests/test_fabric_nonroot_scratch.py::test_nonroot_writes_only_under_its_own_state_dir`, `tests/test_fabric_nonroot_scratch.py::test_nonroot_unwritable_state_fails_closed_without_starting`, `tests/test_fabric_nonroot_scratch.py::test_root_path_unchanged`, `tests/test_fabric_nonroot_scratch.py::test_host_side_throw_is_unavailable_not_a_device_fault`, `tests/test_fabric_nonroot_scratch.py::test_host_side_words_never_mask_a_device_fault`, `tests/test_fabric_nonroot_scratch.py::test_check_child_gets_no_core_dump` |
-| I115 | `tests/test_device_safety.py::test_a_clean_post_job_gate_runs_the_fabric_check_light`, `tests/test_device_safety.py::test_a_post_job_gate_after_a_job_that_did_not_exit_0_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_dirty_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_clean_hold_post_job_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_device_fault_reported_during_the_job_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_an_unhealthy_last_fabric_verdict_keeps_the_traffic_pass`, `tests/test_preemptable.py::test_the_runner_marks_only_an_exit_0_job_for_the_light_fabric_check`, `tests/test_device_safety.py::test_the_startup_gate_keeps_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_drops_the_traffic_pass`, `tests/test_device_safety.py::test_a_light_fabric_run_signals_the_operator_override_env`, `tests/test_device_safety.py::test_a_light_fabric_run_fails_on_fewer_links_than_the_cabling_expects`, `tests/test_fabric_check_reason.py::test_a_light_wrapper_run_still_reaches_the_dispatch_probe`, `tests/test_fabric_check_reason.py::test_a_light_run_with_a_descriptor_sends_no_traffic_and_says_so`, `tests/test_fabric_check_reason.py::test_a_light_run_with_no_descriptor_keeps_traffic_and_does_not_claim_light`, `tests/test_fabric_check_reason.py::test_a_light_topology_mismatch_reruns_with_traffic_and_does_not_claim_light` |
 | I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped`, `tests/test_job_kill_reset.py::test_a_plain_exit_resets_for_job_aer_unless_every_row_is_correctable` |
-| I117 | `tests/test_fabric_tray_dispatch.py::test_a_galaxy_gives_every_chip_a_program_one_bridge_at_a_time`, `tests/test_fabric_tray_dispatch.py::test_one_trays_dispatch_failure_fails_the_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_trays_cap_is_cannot_check_and_names_the_tray`, `tests/test_fabric_tray_dispatch.py::test_a_machine_that_does_not_split_into_8_chip_bridges_dispatches_to_the_whole_mesh`, `tests/test_fabric_tray_dispatch.py::test_the_trays_share_one_cap`, `tests/test_fabric_dispatch_ramp.py` (all) |
-| I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_dispatch_ramp.py::test_the_dispatch_probe_stays_in_the_checks_process_group`, `tests/test_fabric_dispatch_ramp.py::test_a_paused_dispatch_resumes_and_passes`, `tests/test_fabric_dispatch_ramp.py::test_an_uncorrectable_record_during_the_dispatch_stops_it_and_fails_the_check`, `tests/test_fabric_dispatch_ramp.py::test_a_few_corrected_records_on_a_chip_do_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_routine_link_noise_on_a_root_port_does_not_fail_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_corrected_records_on_a_chip_at_the_stop_count_stop_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_one_corrected_record_the_broker_counts_on_a_root_port_stops_the_dispatch`, `tests/test_fabric_dispatch_ramp.py::test_the_root_port_behind_a_pcie_switch_is_the_one_watched_and_named`, `tests/test_fabric_dispatch_ramp.py::test_errors_on_a_tray_not_yet_dispatched_are_not_forgotten`, `tests/test_fabric_dispatch_ramp.py::test_counters_that_do_not_move_during_the_dispatch_pass`, `tests/test_fabric_dispatch_ramp.py::test_the_watch_polls_once_per_ramp_gap`, `tests/test_fabric_dispatch_ramp.py::test_an_abort_kills_the_dispatch_probe_and_the_check` |
+| I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
-| I120 | `tests/test_fabric_settle_gaps.py` (all) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
-| I124 | `tests/test_fabric_partial_run.py` (all) |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
+| I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_build_command_takes_no_parameters`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers`, `tests/test_fabric_open_tool.py::test_no_option_or_setting_for_traffic_programs_or_tray_dispatch_remains` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
