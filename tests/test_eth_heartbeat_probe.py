@@ -34,6 +34,7 @@ def _load_probe():
             raise AssertionError("read_word_from_device must be monkeypatched per test")
 
         tt.read_word_from_device = _unpatched
+        tt.read_words_from_device = _unpatched
         init_mod = types.ModuleType("ttexalens.tt_exalens_init")
         init_mod.init_ttexalens = lambda *_a, **_k: None
         tt.tt_exalens_init = init_mod

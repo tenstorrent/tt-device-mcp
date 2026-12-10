@@ -84,7 +84,7 @@ def mesh(monkeypatch, tmp_path, clear_job_state, galaxy_trays):
     async def snapshot(expected):
         return st["snapshot"]
 
-    async def eth_read(timeout_sec=None):
+    async def eth_read(timeout_sec=None, *, core_job=None):
         st["eth_reads"] += 1
         st["pollers"].append("read")
         if st["eth_raises"]:

@@ -31,7 +31,7 @@ from tests.conftest import (
 )
 from tt_device_mcp import device_holders, privileges
 from tt_device_mcp import server as srv
-from tt_device_mcp.constants import ETH_POST_JOB_TIMEOUT_SEC, FABRIC_CHECK_CANNOT_CHECK_RC
+from tt_device_mcp.constants import ETH_POST_JOB_CORE_TIMEOUT_SEC, FABRIC_CHECK_CANNOT_CHECK_RC
 from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.fsm import ServerFsm, ServerState
 from tt_device_mcp.health import chip_state
@@ -4011,7 +4011,7 @@ def _clean_post_job_gate(monkeypatch, tmp_path, *, eth, fabric=(True, "links hea
     async def snapshot(expected):
         return True, f"{expected} chip(s)"
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         calls["eth_timeout"] = timeout_sec
         return eth
@@ -4040,7 +4040,7 @@ async def test_a_clean_job_on_an_armed_host_reads_eth_but_pays_no_fabric_pass(mo
     await srv._device_health_gate(None, phase="post-job", run_fabric=True)
 
     assert calls["eth"] == 1, "a clean exit on an armed host skipped the eth read"
-    assert calls["eth_timeout"] == ETH_POST_JOB_TIMEOUT_SEC
+    assert calls["eth_timeout"] == ETH_POST_JOB_CORE_TIMEOUT_SEC
     assert calls["fabric"] == 0, "a clean job with ticking eth cores was charged for a fabric pass"
     assert srv.fsm.state is ServerState.HEALTHY
 
@@ -4103,7 +4103,7 @@ async def test_a_link_drop_after_clean_jobs_pays_at_most_one_fabric_pass_per_int
     monkeypatch.setattr(srv.health_monitor, "verify_fabric_health", fabric_pass)
     monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", True if fresh else None)
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return await real_eth_read(timeout_sec=timeout_sec)
 
@@ -4156,7 +4156,7 @@ async def test_a_clean_software_exit_skips_the_forced_fabric_pass_and_journals_i
     skipped = [f for kind, f in events if kind == "post_job_fabric_skipped"]
     assert skipped == [{"phase": "post-job", "reason": "clean_software_exit", "exit_code": 1}], events
     assert calls["eth"] == 1, "the skipped pass was not replaced by the eth read"
-    assert calls["eth_timeout"] == ETH_POST_JOB_TIMEOUT_SEC
+    assert calls["eth_timeout"] == ETH_POST_JOB_CORE_TIMEOUT_SEC
     assert calls["fabric"] == 0, "a clean software exit with every quick check OK forced a traffic pass"
     assert calls["resets"] == 0
     assert srv.fsm.state is ServerState.HEALTHY
@@ -8578,7 +8578,7 @@ async def test_a_frozen_eth_core_skips_the_traffic_probe(monkeypatch):
     _eth_gate_stubs(monkeypatch)
     traffic_ran = {"n": 0}
 
-    async def frozen_eth(timeout_sec=60.0):
+    async def frozen_eth(timeout_sec=60.0, *, core_job=None):
         return False, "a frozen active-eth core: core 27-25"
 
     async def traffic(timeout_sec=None):
@@ -8602,7 +8602,7 @@ async def test_live_eth_cores_still_run_the_traffic_probe(monkeypatch):
     _eth_gate_stubs(monkeypatch)
     traffic_ran = {"n": 0}
 
-    async def live_eth(timeout_sec=60.0):
+    async def live_eth(timeout_sec=60.0, *, core_job=None):
         return True, "all active-eth cores advancing"
 
     async def traffic(timeout_sec=None):
@@ -9168,7 +9168,7 @@ async def test_idle_relift_lifts_a_self_healed_hold(monkeypatch, tmp_path, clear
         seen["run_fabric"].append(run_fabric)
         return True, {"snapshot": {"ok": True}, **({"fabric": {"ok": True}} if run_fabric else {})}
 
-    async def eth_advancing(timeout_sec=60.0):
+    async def eth_advancing(timeout_sec=60.0, *, core_job=None):
         return True, "every active-eth-core heartbeat advancing"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9198,7 +9198,7 @@ async def test_idle_relift_lifts_an_off_bus_floor_hold_without_the_eth_reader(mo
         calls.append(run_fabric)
         return True, {"snapshot": {"ok": True}, "fabric": {"ok": True} if run_fabric else {}}
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped (TT_DEVICE_MCP_ETH_HEARTBEAT_CMD not set)"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9227,7 +9227,7 @@ async def test_idle_relift_holds_an_off_bus_hold_until_the_fabric_passes(
         calls.append(run_fabric)
         return True, {"snapshot": {"ok": True}, "fabric": {"ok": fabric_ok} if run_fabric else {}}
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9372,7 +9372,7 @@ async def test_a_per_user_daemon_neither_arms_the_down_offbus_recheck_nor_gates_
     fsm_dirty(srv, "startup: probe unhealthy — held until it reads healthy", why="off_bus")
     calls = _recording_verify(monkeypatch, None)
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_unconfigured)
@@ -9398,7 +9398,7 @@ def _relift_verify(monkeypatch, fabric_ok):
         calls.append(run_fabric)
         return True, {"snapshot": {"ok": True}, **({"fabric": {"ok": fabric_ok}} if run_fabric else {})}
 
-    async def eth_advancing(timeout_sec=60.0):
+    async def eth_advancing(timeout_sec=60.0, *, core_job=None):
         return True, "advancing"
 
     patch_recovery(monkeypatch, "_verify_device", verify)
@@ -9567,7 +9567,7 @@ async def test_idle_relift_holds_an_off_bus_hold_while_the_fabric_is_unhealthy(m
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped (TT_DEVICE_MCP_ETH_HEARTBEAT_CMD not set)"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9596,7 +9596,7 @@ async def test_idle_relift_never_lifts_an_eth_hold_onto_a_failed_fabric_verdict(
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_advancing(timeout_sec=60.0):
+    async def eth_advancing(timeout_sec=60.0, *, core_job=None):
         return True, "every active-eth-core heartbeat advancing"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9625,7 +9625,7 @@ async def test_idle_relift_escalates_an_eth_hold_with_a_failed_fabric_to_the_pre
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_advancing(timeout_sec=60.0):
+    async def eth_advancing(timeout_sec=60.0, *, core_job=None):
         return True, "every active-eth-core heartbeat advancing"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9650,7 +9650,7 @@ async def test_idle_relift_resets_a_measured_fabric_failure_without_the_grace(
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         return eth, "eth read"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9675,7 +9675,7 @@ async def test_idle_relift_keeps_the_grace_without_a_measured_fabric_failure(
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         return eth, "eth read"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9744,7 +9744,7 @@ async def test_idle_relift_holds_when_eth_read_is_inconclusive(monkeypatch, tmp_
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_inconclusive(timeout_sec=60.0):
+    async def eth_inconclusive(timeout_sec=60.0, *, core_job=None):
         return None, "read timed out after 60s (ARC unresponsive)"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -9818,7 +9818,7 @@ async def test_idle_relift_holds_a_still_off_bus_chip_without_resetting(monkeypa
         resets["n"] += 1
         return True
 
-    async def eth(timeout_sec=60.0):
+    async def eth(timeout_sec=60.0, *, core_job=None):
         eth_called["n"] += 1
         return None, "skipped"
 
@@ -9846,7 +9846,7 @@ async def test_idle_relift_bails_if_a_chip_drops_during_the_verify(monkeypatch, 
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_advancing_but_a_chip_dropped(timeout_sec=60.0):
+    async def eth_advancing_but_a_chip_dropped(timeout_sec=60.0, *, core_job=None):
         # models the lock-free sampler isolating a chip that dropped mid-read: dirty flips True
         # during this await, after the under-lock guard already saw it clear.
         fsm_dirty(srv, "test")
@@ -10607,7 +10607,7 @@ async def test_idle_relift_escalates_the_box_d_strand_to_a_reset(monkeypatch, tm
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped (TT_DEVICE_MCP_ETH_HEARTBEAT_CMD not set)"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -10629,7 +10629,7 @@ async def test_idle_relift_still_strands_the_box_d_case_when_kill_switched(monke
     async def healthy(expected, log, run_fabric=True, **_):
         return True, {"snapshot": {"ok": True}}
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped"
 
     patch_recovery(monkeypatch, "_verify_device", healthy)
@@ -16815,7 +16815,7 @@ def _light_gate_stubs(monkeypatch, tmp_path, *, dirty_hold=False, clean_hold=Fal
         fsm_healthy(srv)
     calls = {"light": None, "eth": 0}
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return True, "all active-eth cores advancing"
 
@@ -16835,7 +16835,7 @@ async def test_a_clean_post_job_gate_runs_the_fabric_check_light(monkeypatch, tm
     the cabling — whenever the check cannot decide a hold lift."""
     calls = _light_gate_stubs(monkeypatch, tmp_path)
 
-    async def stuck_eth(timeout_sec=60.0):
+    async def stuck_eth(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return None, "the read reached no verdict"
 
@@ -16851,7 +16851,7 @@ async def test_a_post_job_gate_after_a_job_that_did_not_exit_0_keeps_the_traffic
     behind it did not end with exit 0."""
     calls = _light_gate_stubs(monkeypatch, tmp_path)
 
-    async def stuck_eth(timeout_sec=60.0):
+    async def stuck_eth(timeout_sec=60.0, *, core_job=None):
         return None, "the read reached no verdict"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", stuck_eth)
@@ -16876,7 +16876,7 @@ async def test_a_clean_hold_post_job_gate_keeps_the_traffic_pass(monkeypatch, tm
     calls = _light_gate_stubs(monkeypatch, tmp_path, clean_hold=True)
     assert srv.fsm.record.dirty is False
 
-    async def stuck_eth(timeout_sec=60.0):
+    async def stuck_eth(timeout_sec=60.0, *, core_job=None):
         return None, "the read reached no verdict"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", stuck_eth)
@@ -16894,7 +16894,7 @@ async def test_a_device_fault_reported_during_the_job_keeps_the_traffic_pass(mon
     async def escalate(*args, **kwargs):
         return srv.OUTCOME_WAITING
 
-    async def stuck_eth(timeout_sec=60.0):
+    async def stuck_eth(timeout_sec=60.0, *, core_job=None):
         return None, "the read reached no verdict"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", stuck_eth)
@@ -16911,7 +16911,7 @@ async def test_an_unhealthy_last_fabric_verdict_keeps_the_traffic_pass(monkeypat
     calls = _light_gate_stubs(monkeypatch, tmp_path)
     monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", False)
 
-    async def stuck_eth(timeout_sec=60.0):
+    async def stuck_eth(timeout_sec=60.0, *, core_job=None):
         return None, "the read reached no verdict"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", stuck_eth)
@@ -16977,7 +16977,7 @@ async def test_a_light_fabric_run_fails_on_fewer_links_than_the_cabling_expects(
     async def escalate(*args, **kwargs):
         return srv.OUTCOME_WAITING
 
-    async def stuck_eth(timeout_sec=60.0):
+    async def stuck_eth(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return None, "the read reached no verdict"
 
