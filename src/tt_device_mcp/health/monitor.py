@@ -898,7 +898,7 @@ class HealthMonitor:
 
     def _fabric_check_cmd(self) -> str:
         """The configured operator override for the fabric traffic check (e.g. a custom wrapper
-        around run_cluster_validation, or deploy/tt-device-fabric-check.sh). Empty => no
+        around the open tool, or deploy/tt-device-fabric-check.sh). Empty => no
         override; verify_fabric_health falls to the built-in validator path instead (see
         health.monitors.fabric.build_command). Set via TT_DEVICE_MCP_FABRIC_CHECK_CMD. The
         command must exit 0 when the fabric is healthy, 77 when it could not check at all (no
@@ -1597,7 +1597,7 @@ class HealthMonitor:
             return None, "skipped (TT_DEVICE_MCP_FABRIC_CHECK_CMD not set, and no built-in validator installed)"
         argv, env = built
         cmd = override or " ".join(argv)
-        # The runtime-root cwd is a built-in-path concern only: run_cluster_validation resolves
+        # The runtime-root cwd is a built-in-path concern only: the open tool resolves
         # its kernels from it, but an operator's override runs wherever the broker itself runs,
         # exactly as before this module existed — env for that path is just os.environ, and
         # deriving cwd from whatever TT_METAL_RUNTIME_ROOT happens to be ambient there would
