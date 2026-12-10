@@ -33,6 +33,7 @@ from typing import Optional
 
 from tt_device_mcp import privileges
 from tt_device_mcp.constants import user_state_dir
+from tt_device_mcp.health.monitors.pci import _ROOT_COMPLEX_RE
 from tt_device_mcp.health.monitors.subproc import Abort, Terminate, Track, run_probe
 
 # The validator's own throw when generate_link_metrics finds a bad link under --hard-fail. This
@@ -245,7 +246,7 @@ def last_step(text: str) -> str:
 
 
 _STEP_STAGE = re.compile(r"^(validator|dispatch) stage: ")
-_STEP_TRAY = re.compile(r"\bon tray (pci[0-9a-f]{4}:[0-9a-f]{2})")
+_STEP_TRAY = re.compile(rf"\bon tray ({_ROOT_COMPLEX_RE.pattern})")
 
 
 def step_stage_tray(step: str) -> tuple[str, str]:

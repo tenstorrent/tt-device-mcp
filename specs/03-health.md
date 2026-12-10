@@ -2319,11 +2319,13 @@ cooldown (spec 04 I65) holds longer.
   (start-up, post-job light or full, post-reset verify, ladder rung verify, hold lift, operator reset verify, idle
   re-check) it writes one `FABRIC check <id> start` log line and one `fabric_check_context` health event carrying the
   `phase` (and whether the check is `light`), what ended last (`last`: the last job with its id and the chips
-  enumerated when it stopped, the last reset command or rung, or the broker start), the seconds since that job ended
+  enumerated when it stopped, the last reset command or rung, or the broker start; a reset with a start and no end
+  counts from its start), the seconds since that job ended
   and since that reset ended (a reset the broker did not run through its reset funnel has a start time only), the
   seconds since the chips were last closed, the chips expected and the reset the fabric debt still owes; a figure the
   broker does not know is `null`. At the end it writes one `FABRIC check <id> end` line and one `fabric_check_outcome`
-  event under the same `check` id: `pass`, `fail`, `killed` (I82), `skipped` or `cancelled`, the seconds the check took
+  event under the same `check` id: `pass`, `fail`, `killed` (I82), `skipped` (the check reached no verdict: a wedged PCI bus stopped it before the
+  traffic pass), `cancelled` or `error` (the check raised), the seconds the check took
   and, when the wrapper printed a step or a chip loss was named, the stage, the tray (root complex) and each lost
   chip with its PCI address, root complex and seconds into the check, read from the wrapper's step lines and the I125
   loss text, never a second source. Each wrapper step line names its stage (`validator stage: ...`,

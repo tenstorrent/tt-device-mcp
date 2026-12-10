@@ -30,7 +30,7 @@ def test_the_newest_end_is_the_last_one_and_unknown_figures_are_none():
     assert (snap["last"], snap["job"], snap["job_chips"], snap["since_job_end_s"]) == ("job", "j1", 32, 15.0)
     le.note_reset_started("reset 3", at=le.broker_start + 30)
     snap = le.snapshot(now=le.broker_start + 40)
-    assert snap["last"] == "job", "a reset still running has not ended"
+    assert snap["last"] == "reset", "a reset with no end stamped still ran after the job, so it counts from its start"
     assert snap["since_reset_end_s"] is None and snap["since_reset_start_s"] == 10.0
     le.note_reset_ended(at=le.broker_start + 38)
     snap = le.snapshot(now=le.broker_start + 40)
@@ -197,3 +197,58 @@ def test_a_step_names_its_stage_and_tray():
         "",
     )
     assert fabric.step_stage_tray("") == ("", "")
+
+
+def test_the_step_tray_pattern_is_the_pci_root_complex_pattern():
+    from tt_device_mcp.health.monitors import pci
+
+    assert pci._ROOT_COMPLEX_RE.pattern in fabric._STEP_TRAY.pattern
+
+
+@pytest.mark.asyncio
+async def test_the_post_reset_verify_and_the_full_gate_name_their_phase(monkeypatch):
+    """The phase each check logs is the caller's own, never the observe/verify default."""
+    from tests.conftest import patch_recovery
+    from tt_device_mcp import server as srv
+
+    seen = {}
+
+    async def verify(expected, log, **kw):
+        seen["verify"] = kw.get("phase")
+        return True, {"fabric": {"ok": True}}
+
+    patch_recovery(monkeypatch, "_verify_device", verify)
+    await srv.galaxy_recovery._verify_device_after_reset(2, lambda m: None)
+    assert seen["verify"] == "post-reset"
+
+    async def observe(expected, log, **kw):
+        seen["observe"] = kw.get("phase")
+        return True, {"fabric": {"ok": True}}
+
+    monkeypatch.setattr(FABRIC_DEBT, "runs_here", lambda expected: True)
+    monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: None)
+    monkeypatch.setattr(srv.fsm, "observe", observe)
+    await srv._full_check_gate(2, lambda m: None)
+    assert seen["observe"] == "full-gate"
+
+
+@pytest.mark.asyncio
+async def test_a_runner_error_stamps_the_job_end_but_keeps_an_earlier_stamp_with_its_chips(monkeypatch):
+    from tt_device_mcp import server as srv
+
+    calls = []
+
+    async def loop():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("disk full")
+
+    monkeypatch.setattr(srv, "_job_runner_loop", loop)
+    monkeypatch.setattr(srv, "runner_job_id", "j-err")
+    await srv.job_runner()
+    assert LAST_ENDED.job == "j-err" and LAST_ENDED.job_chips is None
+    LAST_ENDED.note_job_ended("j-err", 8)
+    monkeypatch.setattr(srv, "runner_job_id", "j-err")
+    calls.clear()
+    await srv.job_runner()
+    assert LAST_ENDED.job_chips == 8, "the normal exit's stamp is not overwritten by the error path"

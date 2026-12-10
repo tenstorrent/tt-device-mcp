@@ -221,7 +221,8 @@ class LastEnded:
 
     All times are ``time.monotonic()``. A reset's start is stamped where the debt is marked (``FabricDebt.note_reset``)
     and its end where the reset funnel returns; a reset with a start and no later end (a bridge reset, a PCI rescan)
-    reports no end, never a guessed one."""
+    reports no end, never a guessed one, and still counts as what ran last from its start. ``FABRIC_DEBT`` cannot serve
+    here: it clears ``owed`` when a pass settles it and keeps only the newest reset's start, never a job's end."""
 
     def __init__(self) -> None:
         self.broker_start: float = time.monotonic()
@@ -254,7 +255,9 @@ class LastEnded:
             return round(now - then, 1) if then > 0.0 else None
 
         reset_end = self.reset_end if self.reset_end >= self.reset_start else 0.0
-        newest = max((self.job_end, "job"), (reset_end, "reset"), (self.broker_start, "broker start"))
+        newest = max(
+            (self.job_end, "job"), (reset_end or self.reset_start, "reset"), (self.broker_start, "broker start")
+        )
         return {
             "last": newest[1],
             "job": self.job or None,

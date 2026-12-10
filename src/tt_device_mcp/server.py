@@ -6109,7 +6109,9 @@ async def _attempt_idle_relift() -> None:
             # lifted by the quick check; any other fabric-unverified hold still needs a passing pass.
             quick_lifts = fabric and not _auto_fabric_on() and _fabric_77_only_hold() and not _known_fabric_fault_hold()
             fabric_verdict = fabric and not quick_lifts
-            healthy, evidence = await fsm.observe(expected, _log, run_fabric=fabric, recovery=galaxy_recovery)
+            healthy, evidence = await fsm.observe(
+                expected, _log, run_fabric=fabric, phase="hold-lift", recovery=galaxy_recovery
+            )
             if not healthy or (fabric_verdict and (evidence.get("fabric") or {}).get("ok") is not True):
                 # Spec 04 I76: a full check after the bound's ladder that ends with no pass hands the
                 # hold to the host rung on the next sampler tick, not at the end of the check bound.
@@ -6312,7 +6314,9 @@ async def _full_check_gate(
     if short is not None:
         log(f"full gate waits: hugepages not yet allocated: {short[0]}/{short[1]} — holding")
         return False, {}
-    healthy, evidence = await fsm.observe(expected, log, run_fabric=True, recovery=recovery or galaxy_recovery)
+    healthy, evidence = await fsm.observe(
+        expected, log, run_fabric=True, phase="full-gate", recovery=recovery or galaxy_recovery
+    )
     fabric_ok = (evidence.get("fabric") or {}).get("ok")
     if not healthy or fabric_ok is not True:
         log(
@@ -14637,6 +14641,8 @@ async def job_runner():
                 current_process = None
                 current_job_id = None
                 post_job_gate_pending = True
+                if LAST_ENDED.job != (job_id or ""):  # the normal exit already stamped this job, chips included
+                    LAST_ENDED.note_job_ended(job_id or "", None)
             if failed_job is not None:
                 # FAILED is terminal: a restart must not restore the spec and run the job again.
                 _forget_queued_job(failed_job.id)
@@ -17056,9 +17062,12 @@ async def _verify_fabric_on_start() -> None:
     _await_startup_prerequisites)."""
     global _startup_prereq_task, _startup_verify_ready_at, _startup_verify_ready_wall
     try:
+        readopted = sorted(readopted_scopes)
         while readopted_scopes:
             await asyncio.sleep(_SCOPE_POLL_SEC)
         _startup_verify_ready_at = time.monotonic()
+        if readopted:
+            LAST_ENDED.note_job_ended(",".join(readopted), None, _startup_verify_ready_at)
         _startup_verify_ready_wall = time.time()
         _sync_fsm_readopted_jobs()  # spec 03 I76: fsm.json gets the check's deadline
         auto_fabric = fabric.auto_enabled()
