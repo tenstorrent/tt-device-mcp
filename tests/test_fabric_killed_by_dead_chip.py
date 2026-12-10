@@ -348,8 +348,10 @@ async def test_the_killed_line_names_each_chips_address_root_complex_seconds_and
 def test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix(tmp_path, monkeypatch, health_deps):
     _fake_sysfs(tmp_path, monkeypatch)
     m = HealthMonitor(health_deps)
-    m.note_fabric_check_killed(f"{mon.AER_BURST_REASON} 15 (12 errors)")
-    assert m._fabric_killed.startswith(f"{mon.AER_BURST_REASON} 15 (12 errors); chip 15 0000:88:00.0 (pci0000:80)")
+    m.note_fabric_check_killed(f"{mon.AER_BURST_REASON} 15, 16 (12 errors)")  # the AER reasons join ids with ", "
+    assert m._fabric_killed == (
+        f"{mon.AER_BURST_REASON} 15, 16 (12 errors); chip 15 0000:88:00.0 (pci0000:80); chip 16 0000:89:00.0 (pci0000:80)"
+    )
     assert " at " not in m._fabric_killed, "no check start recorded: no seconds"
 
 

@@ -295,8 +295,8 @@ SNAPSHOT_KILLED_BY_ISOLATION = "tt-smi snapshot STOPPED by dead-chip isolation"
 # from the chip state (spec 04 I119), never from the text.
 AER_BURST_REASON = "AER burst on chip(s)"
 AER_RISE_REASON = "AER rise on the root port of chip(s)"
-# The chip ids a dead-chip reason names ("chip(s) 13,14 left the PCIe bus", AER_BURST_REASON ...).
-_REASON_CHIPS_RE = re.compile(r"chip\(s\) (\d+(?:,\d+)*)")
+# The chip ids a dead-chip reason names ("chip(s) 13,14 left the PCIe bus", "AER burst on chip(s) 13, 14 ...").
+_REASON_CHIPS_RE = re.compile(r"chip\(s\) (\d+(?:, ?\d+)*)")
 
 
 def fabric_killed_by_aer(detail: str) -> bool:
@@ -1363,7 +1363,7 @@ class HealthMonitor:
         if not m:
             return ""
         at = f" at {time.monotonic() - self._fabric_started:.0f}s" if self._fabric_started else ""
-        return "".join(f"; chip {idx} {pci.chip_location(idx)}{at}" for idx in m.group(1).split(","))
+        return "".join(f"; chip {idx} {pci.chip_location(idx)}{at}" for idx in m.group(1).replace(" ", "").split(","))
 
     async def stop_check_readers(self, reason: str, grace_sec: float) -> list:
         """Spec 04 I97: end the full check's own readers at its deadline. SIGTERM the process group of the fabric pass
