@@ -2132,7 +2132,12 @@ cooldown (spec 04 I65) holds longer.
   or has no `go_messages` and `go_msg_t`, or a job with no tt-metal tree, has an unknown layout: the probe reads no core
   and prints `verdict=unknown`. An unknown layout owes no reset, except for a guest job on a serving box (a job with
   `yield_at_once` where `TTDEV_GUEST_IDLE_CMD` is set), which cannot be shown clean and takes the existing post-job
-  present-mesh reset below; every other job gets no core verdict and no reset. The post-job gate reads that signal for every Tensix core
+  present-mesh reset below; every other job gets no core verdict and no reset. That reset is only a backstop: the
+  submit funnel (`_queue_job`, 01 I2) refuses such a guest job before it exists, with one error line telling the
+  submitter to set `TT_METAL_HOME` in the job's `env_vars` to the tt-metal tree it runs from. It uses the same bounded
+  header read, off the event loop, with the same environment rule (a scoped job gets only its own `env_vars`, a direct
+  one the broker's too). A guest job with a readable tree is admitted and read as before. The backstop is reached by a tree that was readable at submit and gone when
+  the job ended, and by a queued job restored after a restart (`_restore_queued_jobs`). The refusal adds no check and touches no device. The post-job gate reads that signal for every Tensix core
   on every chip, in the eth-heartbeat probe's own process and device attach (no second probe process, no new place the
   fabric check runs), after the job's process tree and leftovers are gone and before the device is released. A core
   whose signal is not done on two reads `CORE_STATE_RECHECK_SEC` (1 s) apart is a hit; a core that reads done on the
@@ -2981,7 +2986,7 @@ refuses.
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
-| I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the classifier fixtures, the one-reader deadline), `tests/test_eth_heartbeat_probe.py` (the probe's stub reads) |
+| I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the guest-job refusal at submit and the admission of readable-tree and non-guest jobs, the classifier fixtures, the one-reader deadline), `tests/test_eth_heartbeat_probe.py` (the probe's stub reads) |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
 | I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_startup_check_skip.py` (the funnel-stamp and runner-error tests); `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0` |
 | I127 | `tests/test_startup_check_skip.py` (all) |

@@ -11498,6 +11498,10 @@ EX_TEMPFAIL = 75
 # job (a serving worker) has no work in flight. Unset, a non-zero exit or a timeout is busy. Its verdict is kept this
 # long, and it runs only while a yield-at-once job is queued behind such a job.
 GUEST_IDLE_CMD_ENV = "TTDEV_GUEST_IDLE_CMD"
+GUEST_LAYOUT_REFUSAL = (
+    "a yield-at-once job on this box must set TT_METAL_HOME in its env_vars to the tt-metal tree it runs from "
+    "(the broker reads that tree's tt_metal/hw/inc/hostdev/dev_msgs.h to check the device after the job and found none)"
+)
 GUEST_IDLE_TTL_SEC = 5.0
 GUEST_IDLE_CMD_TIMEOUT_SEC = 15.0
 _guest_idle_state = {"ok": False, "at": float("-inf")}
@@ -13173,23 +13177,30 @@ def _clean_software_exit_code(job: "Job") -> Optional[int]:
     return job.exit_code
 
 
-async def _core_state_job(job: "Job") -> eth.CoreStateJob:
-    """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
-    tt-metal tree it ran from (a plain read of its ``dev_msgs.h``, off the event loop; none when unknown) and whether it
-    was a guest job on a serving box (a yield-at-once job while ``TTDEV_GUEST_IDLE_CMD`` is set). The path is the
-    submitter's, so the read is bounded and refuses anything but a regular file."""
-    scoped = (
-        privsep_prefix_for(job.peer_uid) is not None
-    )  # a scoped job gets only its env_vars, a direct one the broker's too
-    home = (job.env_vars or {}).get("TT_METAL_HOME") or (None if scoped else os.environ.get("TT_METAL_HOME"))
+def _is_guest_job(yield_at_once: bool) -> bool:
+    """A guest job on a serving box: a yield-at-once job while ``TTDEV_GUEST_IDLE_CMD`` is set."""
+    return yield_at_once and bool(os.environ.get(GUEST_IDLE_CMD_ENV, "").strip())
+
+
+async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) -> Optional[str]:
+    """The go_messages layout class of the tt-metal tree a job runs from (a plain read of its ``dev_msgs.h``, off the
+    event loop; none when unknown). The path is the submitter's, so the read is bounded and refuses anything but a
+    regular file. A scoped job gets only its env_vars, a direct one the broker's too."""
+    scoped = privsep_prefix_for(peer_uid) is not None
+    home = (env_vars or {}).get("TT_METAL_HOME") or (None if scoped else os.environ.get("TT_METAL_HOME"))
     try:
-        layout = await aio.wait_for(
+        return await aio.wait_for(
             asyncio.to_thread(eth.classify_core_state_layout, home), timeout=JOB_OUTPUT_PREFLIGHT_TIMEOUT_SEC
         )
     except Exception:  # a tree that cannot be read in time is an unknown layout, never a stuck gate
-        layout = None
-    guest = job.yield_at_once and bool(os.environ.get(GUEST_IDLE_CMD_ENV, "").strip())
-    return eth.CoreStateJob(layout=layout, guest=guest)
+        return None
+
+
+async def _core_state_job(job: "Job") -> eth.CoreStateJob:
+    """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
+    tt-metal tree it ran from and whether it was a guest job on a serving box."""
+    layout = await _job_core_layout(job.peer_uid, job.env_vars)
+    return eth.CoreStateJob(layout=layout, guest=_is_guest_job(job.yield_at_once))
 
 
 async def _verify_device_after_job(
@@ -17873,6 +17884,13 @@ def create_mcp_server() -> MCPServer:
             if logger:
                 logger.warning(f"  -> ERROR: {e}")
             return {"error": str(e)}
+
+        # A guest job whose tt-metal layout the broker cannot read could not be shown clean after it ends (spec 03
+        # I123): refused here, before it touches the device, rather than reset after it.
+        if _is_guest_job(yield_at_once) and await _job_core_layout(current_peer_uid.get(), resolved_env_vars) is None:
+            if logger:
+                logger.warning("  -> GUEST JOB REFUSED: no readable tt-metal tree (TT_METAL_HOME)")
+            return {"error": GUEST_LAYOUT_REFUSAL}
 
         now = datetime.now()
         queued_at = now.isoformat()
