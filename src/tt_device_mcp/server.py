@@ -3862,8 +3862,9 @@ _DEVICE_FAULT_SIGNATURES = (
 
 
 def _read_job_log_tail(job_log_file: Optional[Path], tail_bytes: int = 262144) -> Optional[str]:
-    """The last ``tail_bytes`` of a job's log, lowercased; None when there is no log or it cannot be
-    read. Never raises."""
+    """The last ``tail_bytes`` of a job's log, lowercased, from the end of the runner's header on (the command
+    line and environment are not the job's output: a command that only mentions a signature must not match);
+    None when there is no log or it cannot be read. Never raises."""
     if not job_log_file:
         return None
     try:
@@ -3872,9 +3873,10 @@ def _read_job_log_tail(job_log_file: Optional[Path], tail_bytes: int = 262144) -
                 f.seek(-tail_bytes, os.SEEK_END)
             except OSError:
                 f.seek(0)
-            return f.read().decode("utf-8", "replace").lower()
+            blob = f.read().decode("utf-8", "replace").lower()
     except OSError:
         return None
+    return blob[blob.rfind("[waiting to start...]") + 1 :]
 
 
 def _scan_output_for_device_fault(job_log_file: Optional[Path], *, tail_bytes: int = 262144) -> Optional[str]:
@@ -3932,9 +3934,6 @@ def _scan_job_log_for_fatal_marker(job_log_file: Optional[Path]) -> Optional[str
     blob = _read_job_log_tail(job_log_file, _JOB_LOG_FATAL_TAIL_BYTES)
     if blob is None:
         return None
-    # The header (command line, environment) is not the job's output: a command that only mentions a marker
-    # must not count. The runner's header ends at this line.
-    blob = blob[blob.rfind("[waiting to start...]") + 1 :]
     for marker in _JOB_LOG_FATAL_MARKERS:
         if marker.lower() in blob:
             return f"job log: {marker}"
