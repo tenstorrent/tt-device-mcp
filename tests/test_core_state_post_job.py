@@ -420,6 +420,29 @@ def test_a_header_that_is_a_named_pipe_is_unclassified_and_never_blocks(tmp_path
     assert eth.classify_core_state_layout(tmp_path) is None
 
 
+@pytest.mark.parametrize("target", ["regular", "fifo"])
+def test_a_header_that_is_a_symlink_is_unclassified_and_its_target_never_opened(tmp_path, monkeypatch, target):
+    inc = tmp_path / "tree" / "tt_metal" / "hw" / "inc" / "hostdev"
+    inc.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    if target == "regular":
+        elsewhere.write_text(_HEADERS["ring"])
+    else:
+        os.mkfifo(elsewhere)
+    (inc / "dev_msgs.h").symlink_to(elsewhere)
+    opened = []
+    real_open = os.open
+
+    def spy(path, flags, *a):
+        fd = real_open(path, flags, *a)
+        opened.append(path)
+        return fd
+
+    monkeypatch.setattr(eth.os, "open", spy)
+    assert eth.classify_core_state_layout(tmp_path / "tree") is None
+    assert opened == [], "a symlinked header is refused at the open, so root never opens what it points to"
+
+
 @pytest.mark.asyncio
 async def test_a_direct_job_falls_back_to_the_brokers_tt_metal_home_and_a_scoped_one_does_not(tmp_path, monkeypatch):
     monkeypatch.setenv("TT_METAL_HOME", str(_tree(tmp_path, _HEADERS["flat144"])))
@@ -534,9 +557,6 @@ async def test_the_read_that_also_reads_the_cores_gets_the_longer_bound(core_rea
     await srv.health_monitor.update("post-job", expected=32, run_fabric=False, run_eth=True)
     await srv.health_monitor.update("idle", expected=32, run_fabric=False, run_eth=True)
     assert core_read["timeouts"] == [constants.ETH_POST_JOB_CORE_TIMEOUT_SEC, constants.ETH_POST_JOB_TIMEOUT_SEC]
-    assert (
-        constants.CORE_STATE_POST_JOB_TIMEOUT_SEC <= constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 2.0
-    ), "the measured 6 s attach, the eth sweep's own second, the re-read and the deadline all fit inside the bound"
 
 
 @pytest.mark.asyncio

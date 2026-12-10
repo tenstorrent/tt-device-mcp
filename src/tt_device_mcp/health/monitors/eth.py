@@ -430,8 +430,11 @@ def classify_core_state_layout(tt_metal_home) -> Optional[str]:
     if not tt_metal_home:
         return None
     try:
-        # The path is the submitter's: O_NONBLOCK so a named pipe cannot block the open, and only a regular file is read.
-        fd = os.open(Path(str(tt_metal_home)) / _DEV_MSGS_HEADER, os.O_RDONLY | os.O_NONBLOCK)
+        # The path is the submitter's and the broker may be root: O_NOFOLLOW refuses a symlinked header (ELOOP) before
+        # anything is opened, O_NONBLOCK keeps a named pipe from blocking, and only a regular file is read. A symlinked
+        # parent directory is still followed; the last component must then be a regular dev_msgs.h, never a device node.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(Path(str(tt_metal_home)) / _DEV_MSGS_HEADER, flags)
         with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return None
