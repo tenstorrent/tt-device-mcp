@@ -16786,6 +16786,29 @@ async def test_fsm_json_readopted_jobs_empty_when_the_job_is_gone_or_a_fault_sho
 # ---- spec 03 I115: the post-job fabric check runs light ---------------------------------------------
 
 
+@pytest.mark.asyncio
+async def test_a_light_pass_settles_a_debt_owed_while_it_ran_without_stamping_freshness(monkeypatch, tmp_path):
+    """Spec 03 I115: debt recorded during a light pass settles, but no full-pass freshness appears."""
+    calls = _light_gate_stubs(monkeypatch, tmp_path)
+    monkeypatch.setattr(FABRIC_DEBT, "pass_monotonic", 42.0)
+
+    async def eth_read(timeout_sec=60.0):
+        calls["eth"] += 1
+        return None, "the read reached no verdict"
+
+    async def fabric(timeout_sec=60.0, *, light=False):
+        calls["light"] = light
+        FABRIC_DEBT.note_reset("a reset while the light pass ran")
+        return True, "links healthy"
+
+    monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_read)
+    monkeypatch.setattr(srv.health_monitor, "verify_fabric_health", fabric)
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False, force_fabric=False, job_exit0=True)
+    assert calls["light"] is True and not FABRIC_DEBT.owed
+    assert srv.health_monitor.last_fabric_light is True
+    assert FABRIC_DEBT.pass_monotonic == 42.0
+
+
 def _light_gate_stubs(monkeypatch, tmp_path, *, dirty_hold=False, clean_hold=False):
     """Stub a post-job gate pass on a 32-chip mesh: all probes healthy, the fabric pass records
     its ``light`` argument, and the device is HEALTHY (default) or held dirty or clean. Returns
@@ -16826,6 +16849,22 @@ def _light_gate_stubs(monkeypatch, tmp_path, *, dirty_hold=False, clean_hold=Fal
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_read)
     monkeypatch.setattr(srv.health_monitor, "verify_fabric_health", fabric)
     return calls
+
+
+@pytest.mark.asyncio
+async def test_a_fault_during_a_light_pass_cannot_be_lifted_by_that_pass(monkeypatch):
+    async def verify(expected, log, **kwargs):
+        fsm_dirty(srv, "a chip fault while the light pass ran", why="eth_frozen")
+        return True, {"snapshot": {"ok": True}, "fabric": {"ok": True, "light": True}}
+
+    patch_recovery(monkeypatch, "_verify_device", verify)
+    monkeypatch.setattr(FABRIC_DEBT, "pass_monotonic", 0.0)
+    monkeypatch.setattr(srv, "_present_chip_indices", lambda: [str(i) for i in range(32)])
+    monkeypatch.setattr(srv.health_monitor, "expected", lambda n: 32)
+    await srv.fsm.observe(32, lambda _: None, run_fabric=True, fabric_light=True, recovery=srv.galaxy_recovery)
+    monkeypatch.setattr(FABRIC_DEBT, "runs_here", lambda expected: True)
+    assert srv.fsm.state is not ServerState.HEALTHY, srv.fsm.record
+    assert srv._hold_lift_unproven() and FABRIC_DEBT.pass_monotonic == 0.0
 
 
 @pytest.mark.asyncio
