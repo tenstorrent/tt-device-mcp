@@ -28,7 +28,7 @@ def _out(tmp_path):
 
 
 def _kept(tmp_path):
-    return sorted(_out(tmp_path).glob("fabric-fail-*.log"))
+    return sorted(_out(tmp_path).glob("fabric-fail-????????T??????Z.log"))
 
 
 def test_the_traffic_launch_is_a_step_line_between_the_validators_start_and_end(tmp_path, bus):
@@ -40,7 +40,10 @@ def test_the_traffic_launch_is_a_step_line_between_the_validators_start_and_end(
     i = steps.index(traffic)
     assert steps[i - 1] == "run_cluster_validation started" and steps[i + 1].startswith("run_cluster_validation ended")
     assert any(s.startswith("dispatch started on tray") for s in steps), "the per-tray dispatch lines stay"
-    assert f"step " in (_out(tmp_path) / "last-run.log").read_text() and traffic in (_out(tmp_path) / "last-run.log").read_text()
+    assert (
+        "step " in (_out(tmp_path) / "last-run.log").read_text()
+        and traffic in (_out(tmp_path) / "last-run.log").read_text()
+    )
 
 
 def test_a_run_whose_validator_launched_no_traffic_prints_no_traffic_step(tmp_path, bus):
@@ -81,7 +84,12 @@ def test_the_newest_20_copies_stay_and_only_older_files_of_that_pattern_go(tmp_p
     old = [out / f"fabric-fail-2026010{d}T0000{s:02d}Z.log" for d in range(1, 4) for s in range(10)]  # 30, all older
     for f in old:
         f.write_text("old\n")
-    others = [out / "fabric-fail-notes.txt", out / "other.log", out / "validator-history.log"]
+    others = [
+        out / "fabric-fail-notes.txt",
+        out / "fabric-fail-notes.log",
+        out / "other.log",
+        out / "validator-history.log",
+    ]
     for f in others:
         f.write_text("not ours\n")
     r, _, _ = _wrapper(tmp_path, bus, validator_rc=1)
@@ -96,7 +104,9 @@ def test_a_run_killed_with_no_exit_line_is_kept_by_the_next_run_with_the_output_
     out = _out(tmp_path)
     out.mkdir(parents=True)
     last = out / "last-run.log"
-    last.write_text("fabric-check: run started x\nfabric-check: step 2026-12-10T08:00:01Z run_cluster_validation started\n")
+    last.write_text(
+        "fabric-check: run started x\nfabric-check: step 2026-12-10T08:00:01Z run_cluster_validation started\n"
+    )
     os.utime(last, (1796000000, 1796000000))
     (out / "validator.out").write_text(f"{_RAMP}\nBUSY chip 29\n")  # written after its last log line
     os.utime(out / "validator.out", (1796000016, 1796000016))

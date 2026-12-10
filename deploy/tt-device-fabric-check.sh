@@ -179,11 +179,11 @@ mkdir -p "$OUT" 2>/dev/null || true
 FAIL_KEEP=20
 keep_fail_log() {  # $1: UTC stamp, $2: the log; any file not older than it was written after its last line
     local dst="$OUT/fabric-fail-$1.log" f extra=()
-    for f in "$OUT/validator.out" "$OUT/dispatch.out" ${RUNLOG:+"$RUNLOG"} ${DOUT:+"$DOUT"}; do
-        [ -s "$f" ] && ! [ "$f" -ot "$2" ] && [[ " ${extra[*]-} " != *" $f "* ]] && extra+=("$f")
+    for f in "$OUT/validator.out" "$OUT/dispatch.out"; do
+        [ -s "$f" ] && ! [ "$f" -ot "$2" ] && extra+=("$f")
     done
     cat "$2" ${extra[@]+"${extra[@]}"} >"$dst" 2>/dev/null || return 0
-    ls -1 "$OUT"/fabric-fail-*.log 2>/dev/null | sort -r | tail -n +$((FAIL_KEEP + 1)) | while IFS= read -r f; do rm -f -- "$f"; done
+    ls -1 "$OUT"/fabric-fail-????????T??????Z.log 2>/dev/null | sort -r | tail -n +$((FAIL_KEEP + 1)) | while IFS= read -r f; do rm -f -- "$f"; done
     return 0
 }
 if [ -s "$OUT/last-run.log" ] && ! grep -q '^fabric-check: run exit ' "$OUT/last-run.log" 2>/dev/null; then

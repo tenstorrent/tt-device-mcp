@@ -2050,7 +2050,6 @@ class HealthMonitor:
             self.fabric_check_proc = proc
             if proc is not None:
                 self._fabric_started = time.monotonic()
-            if proc is not None:
                 held["proc"] = proc
 
         _t0 = datetime.now()
