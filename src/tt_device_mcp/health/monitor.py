@@ -376,6 +376,8 @@ class HealthMonitor:
         # do, and lifting there admits the next tenant onto a fabric that still cannot move data.
         # A skip (None) never overwrites it: not knowing is not the same as knowing it is fit.
         self.last_fabric_ok: Optional[bool] = None
+        # Actual mode of the latest fabric result; a light success cannot stamp full-pass freshness.
+        self.last_fabric_light: bool = False
         # The last fabric check's verdict as every hold-lift and release event carries it (spec 03 I78):
         # see fabric_verdict(). Empty until a check runs.
         self._fabric_verdict: dict = {}
@@ -718,7 +720,7 @@ class HealthMonitor:
                 fok, fdetail = await self.verify_fabric_health(**({"light": True} if fabric_light else {}))
                 if log:
                     log(f"fabric: {'SKIPPED' if fok is None else ('OK' if fok else 'UNHEALTHY')} — {fdetail}")
-                _record("fabric", fok, fdetail)
+                _record("fabric", fok, fdetail, {"light": self.last_fabric_light})
 
         return _store()
 
@@ -1540,6 +1542,7 @@ class HealthMonitor:
         self, timeout_sec: float, *, light: bool = False
     ) -> tuple[Optional[bool], str]:
         self._fabric_killed = ""
+        self.last_fabric_light = False
         # Spec 04 I76: a PCI-wedged latch set while this pass runs ends it at once, no verdict. Only the
         # power cycle recovers the mesh, and it waits on the device op this check holds. A latch already
         # set at the start does not: a pass then is what may clear it.
@@ -1623,6 +1626,7 @@ class HealthMonitor:
             self._journal_skip_once("fabric_check_unavailable", "not_configured")
             return None, "skipped (TT_DEVICE_MCP_FABRIC_CHECK_CMD not set, and no built-in validator installed)"
         argv, env = built
+        light_result = light and (bool(override) or "--send-traffic" not in argv)
         cmd = override or " ".join(argv)
         # The runtime-root cwd is a built-in-path concern only: run_cluster_validation resolves
         # its kernels from it, but an operator's override runs wherever the broker itself runs,
@@ -1662,6 +1666,7 @@ class HealthMonitor:
             rc, text, ok, reason = await self._fabric_traffic_only_rerun(
                 desc, "", timeout_sec=timeout_sec, track=_track, cwd=cwd, marker=cached, abort=_abort
             )
+            light_result = False
         else:
             try:
                 rc, text = await fabric.check(
@@ -1703,12 +1708,18 @@ class HealthMonitor:
                 # The wrapper's own verdict line names the missing cable; the validator's what() does not.
                 lines = [line.strip() for line in text.splitlines() if line.strip()]
                 reason = f"{fabric.CABLE_FAULT} (fabric check exit {rc}): {lines[-1] if lines else '(no output)'}"
+            elif ok is True:
+                # A wrapper that ignores the light request still runs traffic. Only the shipped
+                # wrapper's traffic line proves that (a descriptor-less run falls back to traffic);
+                # any other output stays light, so it never stamps the full-pass clock.
+                light_result = light and "running run_cluster_validation --num-iterations" not in text
         elif not cached:
             ok, reason = fabric.classify(rc, text)
             if ok is None and desc and fabric.is_topology_mismatch(text):
                 rc, text, ok, reason = await self._fabric_traffic_only_rerun(
                     desc, text, timeout_sec=timeout_sec, track=_track, cwd=cwd, abort=_abort
                 )
+                light_result = False
                 self.last_fabric_output = text
                 self.last_fabric_output_at = _t0
         if wedged["why"]:
@@ -1751,12 +1762,13 @@ class HealthMonitor:
             self._write_action_log("[broker]fabric-check", cmd, dt, status, rc, output=_action_log_output(text))
 
         self.last_fabric_skipped = ok is None
+        self.last_fabric_light = light_result
         if ok is True:
             if marker:
-                self._note_fabric_ok()
+                self._note_fabric_ok(light=False)
                 self._on_topology_mismatch(marker)
                 return True, f"fabric links healthy on discovered links ({dt:.0f}s); {marker}"
-            unseen = self.adopt_fabric_pass(text)
+            unseen = self.adopt_fabric_pass(text, light=light_result)
             if unseen:
                 return self._fail_links_unseen(unseen, dt)
             return True, f"fabric links healthy ({dt:.0f}s)"
@@ -1922,15 +1934,16 @@ class HealthMonitor:
             reason = no_verdict(f"traffic-only rerun: {reason}")
         return rc, combined, ok, reason
 
-    def _note_fabric_ok(self) -> None:
+    def _note_fabric_ok(self, *, light: bool = False) -> None:
         """What every healthy fabric verdict settles: the post-reset debt (04 I32) and a known fabric fault (I46)."""
         self.last_fabric_ok = True
-        FABRIC_DEBT.note_fabric(True)  # the one verdict that settles a post-reset debt (04 I32)
+        self.last_fabric_light = light
+        FABRIC_DEBT.note_fabric(True, light=light)  # settles the post-reset debt (04 I32)
         if self.fabric_known_fault:
             health_event("fabric_known_fault_cleared", detail=self.fabric_known_fault)
         self.fabric_known_fault, self._fabric_route_fault_streak = "", 0
 
-    def adopt_fabric_pass(self, output: str) -> str:
+    def adopt_fabric_pass(self, output: str, *, light: bool = False) -> str:
         """Fold in a healthy fabric pass on the full topology, as a clean pass of the monitor's own does, also one run
         outside the monitor (an operator verification job, spec 01 I21). A pass whose output carries a topology marker
         ran on the discovered links only: it is adopted for nothing and its marker returned, so the caller leaves the
@@ -1942,7 +1955,7 @@ class HealthMonitor:
         unseen = self.links_unseen_by_traffic()
         if unseen:
             return unseen
-        self._note_fabric_ok()
+        self._note_fabric_ok(light=light)
         self._note_fabric_verdict(True, "a clean fabric pass on the full cabling")
         self.topology_lift_pending = False
         self.clear_topology_hw_fault("a clean fabric pass")
@@ -1955,6 +1968,7 @@ class HealthMonitor:
         """Fail the fabric check on a link drop no traffic pass could see (spec 03 I28): a measured
         fault, so the ladder runs, then the 10-min ceiling and the host rung; never a release."""
         self.last_fabric_ok = False
+        self.last_fabric_light = False
         health_event("fabric_links_unseen", detail=unseen[:400])
         log = self._logger()
         if log:

@@ -36,6 +36,23 @@ def _fresh_settle():
 # ---- the debt keeps its reset's time ----
 
 
+def test_a_light_pass_settles_debt_without_stamping_full_pass_freshness():
+    d = FabricDebt()
+    d.note_reset("a reset", lambda *a, **k: None, at=100.0)
+    d.pass_monotonic = 42.0
+    d.note_evidence({"fabric": {"ok": True, "light": True}})
+    assert d.pass_monotonic == 42.0
+    assert d.owed == ""
+    assert d.passed_since_start is True
+
+
+def test_a_failed_light_pass_zeroes_full_pass_freshness():
+    d = FabricDebt()
+    d.pass_monotonic = 42.0
+    d.note_evidence({"fabric": {"ok": False, "light": True}})
+    assert d.pass_monotonic == 0.0
+
+
 def test_the_debt_stores_the_reset_time_and_keeps_the_latest():
     d = FabricDebt()
     d.note_reset("tenant job a", lambda *a, **k: None, at=100.0)

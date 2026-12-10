@@ -13,6 +13,7 @@ from tt_device_mcp import server as srv
 from tt_device_mcp.health import monitor as monitor_mod
 from tt_device_mcp.health.monitor import HealthMonitor, moved_trays
 from tt_device_mcp.health.monitors import fabric
+from tt_device_mcp.health.post_reset import FABRIC_DEBT
 
 # The default mismatch lifts: extra port connections with nothing missing (I42).
 _MISMATCH = (
@@ -58,8 +59,10 @@ def topo(monkeypatch, health_deps, tmp_path):
     m = HealthMonitor(health_deps)
     state = {"first": _MISMATCH, "rerun": (0, "all links ok\n"), "calls": [], "alerts": [], "events": []}
 
-    def build_command(descriptor=True):
-        argv = ["run_cluster_validation"] + (["--cabling-descriptor-path", _DESC] if descriptor else [])
+    def build_command(descriptor=True, traffic=True):
+        desc = fabric._validator_paths()[2] if descriptor else None
+        argv = ["run_cluster_validation"] + (["--cabling-descriptor-path", desc] if desc else [])
+        argv += ["--send-traffic"] if traffic or not desc else []
         return argv, {}
 
     async def check(argv, env, **kw):
@@ -121,6 +124,72 @@ async def test_the_hold_bound_keeps_the_latch_so_a_discovered_links_pass_is_not_
     assert not srv._names_topology_mismatch(detail), "a measured fault, not a no-reset topology hold"
     m.adopt_fabric_pass("all links ok\n")
     assert m.topology_hw_fault == "", "a clean pass on the full topology ends it"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output", "light"),
+    [
+        ("fabric OK (light: links counted, no traffic pass)\n", True),
+        ("an operator wrapper's own light text\nall links ok\n", True),
+        ("running run_cluster_validation --num-iterations 1\nall links ok\n", False),
+    ],
+)
+async def test_an_override_stamps_freshness_unless_it_reports_a_light_pass(topo, monkeypatch, output, light):
+    """Only an override whose output shows the traffic run is a full pass; any other light-requested success stays light."""
+    m, _ = topo
+    monkeypatch.setattr(m, "_fabric_check_cmd", lambda: "an operator wrapper")
+
+    async def check(argv, env, **kw):
+        return 0, output
+
+    monkeypatch.setattr(fabric, "check", check)
+    FABRIC_DEBT.pass_monotonic = 0.0
+    ok, _ = await m._verify_fabric_health_body(60, light=True)
+    assert ok is True and m.last_fabric_light is light
+    assert (FABRIC_DEBT.pass_monotonic == 0.0) is light
+
+
+@pytest.mark.asyncio
+async def test_a_light_pass_does_not_stamp_full_pass_freshness(topo, monkeypatch):
+    m, state = topo
+    state["first"] = state["rerun"] = (0, "all links ok\n")
+
+    async def check(argv, env, **kw):
+        state["calls"].append(argv)
+        return 0, "all links ok\n"
+
+    monkeypatch.setattr(fabric, "check", check)
+    monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root", _DESC))
+    await m._verify_fabric_health_body(60, light=True)
+    assert m.last_fabric_light and FABRIC_DEBT.pass_monotonic == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_light_request_without_a_descriptor_runs_traffic_and_stamps_freshness(topo, monkeypatch):
+    m, state = topo
+    state["first"] = state["rerun"] = (0, "all links ok\n")
+
+    async def check(argv, env, **kw):
+        state["calls"].append(argv)
+        return 0, "all links ok\n"
+
+    monkeypatch.setattr(fabric, "check", check)
+    monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root", None))
+    FABRIC_DEBT.pass_monotonic = 0.0
+    ok, _ = await m._verify_fabric_health_body(60, light=True)
+    assert ok is True and not m.last_fabric_light
+    assert FABRIC_DEBT.pass_monotonic > 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_light_mismatch_reruns_with_traffic_and_stamps_freshness(topo):
+    """Spec 03 I115: the traffic rerun is a full pass, so it stamps the freshness a light pass cannot."""
+    m, _ = topo
+    before = FABRIC_DEBT.pass_monotonic
+    ok, _ = await m._verify_fabric_health_body(60, light=True)
+    assert ok is True and not m.last_fabric_light
+    assert FABRIC_DEBT.pass_monotonic > before
 
 
 @pytest.mark.asyncio
