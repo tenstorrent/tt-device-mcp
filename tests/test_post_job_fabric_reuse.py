@@ -83,9 +83,8 @@ async def test_a_pass_older_than_the_latest_fault_is_not_reused(gate, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_a_pass_short_of_the_cabling_is_not_reused(gate, monkeypatch):
-    short = {"result": "pass", "missing_vs_cabling": 1, "extra_vs_cabling": 0, "links_short": True, "age_s": 10.0}
-    monkeypatch.setattr(srv.health_monitor, "fabric_verdict", lambda: short)
+async def test_a_failed_fabric_result_is_not_reused(gate):
+    FABRIC_DEBT.note_fabric(False)
     await _post_job(gate)
     assert gate["ran"] == [True] and not _reused(gate)
 

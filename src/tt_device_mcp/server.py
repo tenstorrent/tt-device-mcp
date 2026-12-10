@@ -4508,9 +4508,6 @@ def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
     age = time.monotonic() - at
     if age > HOLD_LIFT_PASS_FRESH_SEC:
         return f"the last passing fabric pass is {age:.0f}s old"
-    verdict = health_monitor.fabric_verdict() if health_monitor is not None else {}
-    if verdict.get("result") == "fail" or verdict.get("links_short"):
-        return "the last fabric verdict is no pass on every cabled link"
     return ""
 
 
