@@ -2402,7 +2402,8 @@ cooldown (spec 04 I65) holds longer.
   unparseable line is doubt) shows a startup-phase gate pass with a clean fabric result, or an I126 `pass` outcome of
   a full check, from this boot and under 24 h old. (d) Every row since that pass is on a short allow-list of rows
   that open no chip (job begin/end markers, clean software exits, a post-job reset not run, an AER delta with no
-  chips, green gate rows, this broker's start rows); a reset of any kind, a power cycle, a hold, a job that failed,
+  chips, green gate rows, the device-poller stop and start a job end writes, a job's wait behind the updater's
+  dispatch hold, this broker's start rows); a reset of any kind, a power cycle, a hold, a job that failed,
   was killed, timed out or owes a post-job reset, a chip fault or an unknown row kind is doubt. A job that the
   previous broker still held on re-adoption is doubt too, and so is an in-flight fabric-check mark the last
   broker left (it was stopped or killed mid check). (e) The chips present equal the chips expected. On a skip

@@ -83,6 +83,47 @@ def test_skip_on_a_clean_update_restart():
     assert "skipped" in d.line()
 
 
+def _job_end_update_cycle(job_exit=0, extra=()):
+    """The journal a clean job end writes when the updater's hold follows it, as a running host shows it."""
+    return [
+        {"kind": "pcie_aer_delta", "phase": "job", "chips": []},
+        {"kind": "device_op_begin"},
+        {"kind": "pollers_quiesced", "services": []},
+        {"kind": "pcie_aer_delta", "phase": "job_end_to_check", "chips": []},
+        {"kind": "pcie_aer_delta", "phase": "check", "chips": []},
+        {"kind": "gate", "phase": "post-job", "healthy": True, "unverified": "", "fabric": {"result": "none"}},
+        {"kind": "device_op_end"},
+        {"kind": "post_job_pre_pass_reset", "ran": False, "job_exit": job_exit},
+        *extra,
+        {"kind": "update_job_end_hold_start", "job_id": "801", "pending": 1},
+        {"kind": "update_job_end_hold_end"},
+        {"kind": "dispatch_hold_wait", "job_id": "802", "holder": "autoupdate"},
+        {"kind": "broker_start", "pid": PID},
+    ]
+
+
+def test_a_start_after_a_job_end_update_lap_skips():
+    assert _decide(_rows(*_job_end_update_cycle())).skip
+    # with device pollers configured the same job end also restarts them
+    restarted = [{"kind": "pollers_restarted", "services": ["tt-telemetry"]}]
+    assert _decide(_rows(*_job_end_update_cycle(extra=restarted))).skip
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"job_exit": 1},
+        {"extra": [{"kind": "pollers_left_quiesced", "after": "a check", "scope": "x"}]},
+        {"extra": [{"kind": "pollers_kept_quiesced", "reason": "r", "services": []}]},
+        {"extra": [{"kind": "pollers_quiesced_detach_failed", "chips": [3]}]},
+        {"extra": [{"kind": "tenant_reset_detected", "chips": ["0"]}]},
+        {"extra": [{"kind": "chip_contained", "chips": [3]}]},
+    ],
+)
+def test_a_job_end_update_lap_with_a_fault_row_runs_the_full_check(bad):
+    assert not _decide(_rows(*_job_end_update_cycle(**bad))).skip
+
+
 def test_a_non_update_start_skips_nothing():
     # crash, hand restart or unit restart: the updater's mark is absent, old, or already spent.
     assert not _decide(_rows(), stamp=None).skip

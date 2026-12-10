@@ -54,6 +54,12 @@ _BENIGN = frozenset(
         "post_job_pre_pass_reset",
         "update_job_end_hold_start",
         "update_job_end_hold_end",
+        # A job end quiesces the host's device pollers for the post-job gate and starts them again, and a
+        # job queued behind the updater's dispatch hold says it waits. Neither opens a chip. The fault
+        # paths that also stop pollers (a dead or hung chip, a cut in-flight reader) write their own rows.
+        "pollers_quiesced",
+        "pollers_restarted",
+        "dispatch_hold_wait",
         "gate",
         "startup_health",
         "fabric_check_outcome",
