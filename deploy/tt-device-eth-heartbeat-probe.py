@@ -34,12 +34,16 @@ counts cores whose read raised or came back off-bus. The line changes no exit co
 With ``TTDEV_CORE_STATE_CHECK=1`` (set by the broker's post-job read only) the same attach also reads each
 Tensix core's go_msg run signal once the eth sweep found no frozen core, and prints one line:
     core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<ok|hit|error|unknown>
+Where the signal sits depends on the tt-metal build the finished job ran, so the broker names the layout class it read
+from that job's ``dev_msgs.h`` in ``TTDEV_CORE_STATE_LAYOUT`` (``ring``, ``flat144`` or ``flat112``, the table below).
+A missing, empty or other value is ``unknown``: nothing is read and the line says so.
 A core whose signal is not RUN_MSG_DONE on two reads one second apart is a ``hit``; ``error`` is a core that could not
 be read (a failed or off-bus read, a crash) or a pass that ran out of its time (``TTDEV_CORE_STATE_DEADLINE_SEC``, kept
-inside ``TTDEV_CORE_STATE_BUDGET_SEC``, the whole probe's own bound) with no hit; ``unknown`` is a layout or architecture
-this probe does not read, or no Blackhole chip to read. A chip whose eth reads came back off-bus in this run is never
-read, and a chip's cores are no longer read after its first off-bus word. The line changes no exit code: the broker
-reads it and owes the mesh its existing post-job reset on a hit or an error. Every read is a plain L1 word read.
+inside ``TTDEV_CORE_STATE_BUDGET_SEC``, the whole probe's own bound) with no hit; ``unknown`` is a layout or
+architecture this probe does not read, or no Blackhole chip to read. A chip whose eth reads came back off-bus in this
+run is never read, and a chip's cores are no longer read after its first off-bus word. The line changes no exit code:
+the broker reads it and owes the mesh its existing post-job reset on a hit or an error. Every read is a plain L1 read,
+one per core.
 ``TTDEV_CORE_STATE_WORKERS`` chips are read at once (default 1), each chip by one thread only.
 """
 
@@ -50,7 +54,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
-from ttexalens import read_word_from_device
+from ttexalens import read_word_from_device, read_words_from_device
 from ttexalens.tt_exalens_init import init_ttexalens
 
 # FROZEN is a sentinel distinct from 1 because a Python process that dies on an unhandled exception
@@ -85,12 +89,28 @@ BLACKHOLE = EthRegs(port_status=0x7CC04, rx_link_up=0x7CE04, heartbeat=0x7CC70)
 WORMHOLE = EthRegs(port_status=None, rx_link_up=0x1EC0 + 0x20, heartbeat=0x1C)
 
 
-# go_msg_t run signal of a Blackhole Tensix core, from the tt-metal tree the broker validates against
-# (tt_metal/hw/inc/hostdev/dev_msgs.h, tt_metal/hw/inc/internal/tt-1xx/blackhole/dev_mem_map.h): the first
-# go_messages entry sits at MEM_MAILBOX_BASE (96) + offsetof(mailboxes_t, go_messages) (912), a packed 4-byte
-# union whose byte 3 is the signal (tt-metal 09a878e5419b4c2c8d1465381f04ff6b91300dfc). A different tree may move it,
-# so any other architecture reads no verdict.
-GO_MSG_ADDR_BLACKHOLE = 96 + 912
+# go_msg_t run signal of a Blackhole Tensix core. Where it sits depends on the tt-metal build (the broker names the
+# class from the job's tt_metal/hw/inc/hostdev/dev_msgs.h); MEM_MAILBOX_BASE is 96, the signal is byte 3 of
+# a 4-byte word:
+#   ring     go_messages at mailboxes_t +1168: 9 rows of go_ring_t, 8 slots of 4 bytes each (288 bytes, 72 words)
+#   flat144  go_messages at +1168, one go_msg_t (launch_msg_t is 144 bytes)
+#   flat112  go_messages at +912, one go_msg_t (launch_msg_t is 112 bytes)
+# On a ring build the +912 word is inside launch[6]'s kernel config, not a signal, so the class decides the address.
+# Ring slot rule (tt-metal tt_metal/hw/inc/internal/firmware_common.h:230-232): the live word is
+# go_messages[go_message_index].slot[launch_msg_rd_ptr % GO_RING_DEPTH] (GO_RING_DEPTH 8, hostdev/dev_msgs.h:87-89).
+# clear_go_messages (firmware_common.h:236-242, called from tt-1xx/brisc.cc:537) writes RUN_MSG_DONE to every row and
+# slot at init, brisc.cc:754-755 writes it to the live slot when a program ends (before brisc.cc:771 advances the
+# read pointer), and the RESET_READ_PTR it may hold in between is put back to DONE (brisc.cc:566-581). Every slot that
+# is not live therefore holds DONE, so one block read of the 72 words, which needs neither pointer, sees the live
+# signal without a false hit. Only byte 3 of a word is a signal: the other bytes (dispatch offset, master x/y) are
+# ignored.
+# Cited from tt-metal 54bc1bd94258 (48f9f6a47a13 has the same ring).
+RING_SLOTS = 9 * 8
+CORE_STATE_LAYOUTS = {
+    "ring": (96 + 1168, RING_SLOTS),
+    "flat144": (96 + 1168, 1),
+    "flat112": (96 + 912, 1),
+}
 RUN_MSG_DONE = 0
 GO_SIGNAL_SHIFT = 24
 CORE_STATE_RECHECK_SEC = 1.0
@@ -104,16 +124,27 @@ def go_signal(word: int) -> int:
     return (word >> GO_SIGNAL_SHIFT) & 0xFF
 
 
-def _go_word(loc, context) -> Optional[int]:
-    """The core's go_msg word, or ``None`` when the read failed or came back off-bus."""
+def _go_word(loc, context, layout: str) -> Optional[list]:
+    """The core's go_msg words for ``layout`` (one read), or ``None`` when the read failed or came back off-bus."""
+    addr, count = CORE_STATE_LAYOUTS[layout]
     try:
-        word = _read(loc, GO_MSG_ADDR_BLACKHOLE, context)
+        words = read_words_from_device(loc, addr, word_count=count, context=context)
     except Exception:  # noqa: BLE001 - an unreadable core gives no verdict
         return None
-    return None if word == OFF_BUS else word
+    if len(words) != count or OFF_BUS in words:
+        return None
+    return list(words)
 
 
-def _chip_cores(device, context, deadline: float) -> tuple:
+def _not_done(words: list) -> Optional[int]:
+    """The first signal in ``words`` that is not RUN_MSG_DONE, or ``None`` when all are done."""
+    for w in words:
+        if go_signal(w) != RUN_MSG_DONE:
+            return go_signal(w)
+    return None
+
+
+def _chip_cores(device, context, deadline: float, layout: str) -> tuple:
     """``(cores read, not-done (device, loc) suspects, incomplete)`` for one chip: its cores in order, left at the
     deadline or at its first failed or off-bus word. One thread reads a chip at a time, never two."""
     cores = 0
@@ -121,17 +152,23 @@ def _chip_cores(device, context, deadline: float) -> tuple:
     for loc in device.get_block_locations(block_type="functional_workers"):
         if time.monotonic() > deadline:
             return cores, suspects, True
-        word = _go_word(loc, context)
-        if word is None:
+        words = _go_word(loc, context, layout)
+        if words is None:
             return cores, suspects, True
         cores += 1
-        if go_signal(word) != RUN_MSG_DONE:
+        if _not_done(words) is not None:
             suspects.append((device, loc))
     return cores, suspects, False
 
 
 def core_state_sweep(
-    devices, context, deadline_sec: float, recheck_sec: float = CORE_STATE_RECHECK_SEC, skip=frozenset(), workers=1
+    devices,
+    context,
+    deadline_sec: float,
+    recheck_sec: float = CORE_STATE_RECHECK_SEC,
+    skip=frozenset(),
+    workers=1,
+    layout: Optional[str] = None,
 ) -> str:
     """The ``core_state ...`` line for the post-job read of every Blackhole Tensix core's run signal.
 
@@ -139,17 +176,21 @@ def core_state_sweep(
     only if it is still not done. A chip whose id is in ``skip`` (its eth reads came back off-bus) is never read, and a
     chip is left at its first failed or off-bus read (and not read again), so nothing keeps reading a chip that left
     the bus. A core that cannot be read, a skipped Blackhole chip and a read that runs past ``deadline_sec`` are an
-    ``error`` unless another core is a hit; the caller never releases on either. ``workers`` chips are read at once, each by one thread only. Nothing is written to the
-    chip."""
+    ``error`` unless another core is a hit; the caller never releases on either. ``workers`` chips are read at once,
+    each by one thread only. Nothing is written to the chip. A ``layout`` that is not a known class reads nothing and is
+    ``unknown``."""
     t0 = time.monotonic()
     deadline = t0 + deadline_sec
     todo = [d for d in devices if d.is_blackhole() and d.id not in skip]
     chips = len(todo)
+    if layout not in CORE_STATE_LAYOUTS:
+        print(f"core-state-probe: layout {layout!r} is not one this probe reads; no core was read")
+        return f"core_state chips={chips} cores=0 not_done=0 ms=0 verdict=unknown"
     if workers > 1 and chips > 1:
         with ThreadPoolExecutor(max_workers=min(workers, chips)) as pool:
-            reads = list(pool.map(lambda d: _chip_cores(d, context, deadline), todo))
+            reads = list(pool.map(lambda d: _chip_cores(d, context, deadline, layout), todo))
     else:
-        reads = [_chip_cores(d, context, deadline) for d in todo]
+        reads = [_chip_cores(d, context, deadline, layout) for d in todo]
     cores = sum(r[0] for r in reads)
     # A chip left unfinished is an error already: its not-done cores are not read again, so a chip that dropped off the
     # bus mid-pass is not read a second time.
@@ -166,13 +207,13 @@ def core_state_sweep(
                 break
             if device.id in failed:
                 continue
-            word = _go_word(loc, context)
-            if word is None:
+            words = _go_word(loc, context, layout)
+            if words is None:
                 incomplete = True
                 failed.add(device.id)
-            elif go_signal(word) != RUN_MSG_DONE:
+            elif (signal := _not_done(words)) is not None:
                 not_done += 1
-                print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(go_signal(word))})")
+                print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(signal)})")
     if incomplete:
         print(f"core-state-probe: {cores} core(s) read; the rest could not be read in {deadline_sec:g}s")
     verdict = "hit" if not_done else "error" if incomplete else "unknown" if cores == 0 else "ok"
@@ -293,7 +334,8 @@ def main() -> int:
             left = budget - (time.monotonic() - started) - CORE_STATE_RECHECK_SEC - 1.0
             deadline = min(float(os.environ.get("TTDEV_CORE_STATE_DEADLINE_SEC", "4.0")), left)
             workers = max(1, int(os.environ.get("TTDEV_CORE_STATE_WORKERS", "1")))
-            print(core_state_sweep(devices, context, deadline, skip=lost, workers=workers))
+            layout = os.environ.get("TTDEV_CORE_STATE_LAYOUT", "").strip()
+            print(core_state_sweep(devices, context, deadline, skip=lost, workers=workers, layout=layout))
         except Exception as e:  # noqa: BLE001 - the core pass never changes the eth verdict
             print(f"core-state-probe: crashed, could not read the cores: {e!r}")
             print("core_state chips=0 cores=0 not_done=0 ms=0 verdict=error")

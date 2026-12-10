@@ -4,7 +4,9 @@
 
 The probe's core pass reads every core's run signal in the eth-heartbeat attach and prints one line; the monitor
 records a hit, or an error (cores it could not read), as no verdict; the gate pays either with the existing
-present-mesh reset, and only the full check with fabric after it releases the device. The real probe pass and the real gate run here; only the device reads are scripted.
+present-mesh reset, and only the full check with fabric after it releases the device. The real probe pass and the real
+gate run here; only the device reads are scripted. The address a core is read at follows the finished job's tt-metal
+layout class (``ring``, ``flat144``, ``flat112``), so every class is read here at its own address.
 """
 
 import pytest
@@ -35,22 +37,30 @@ class _Cores(FakeDevice):
         return self._workers
 
 
-def _words(monkeypatch, per_core):
-    """read_word_from_device for the go_msg address: ``per_core[loc]`` is a word, or a list read one per call (the last
-    one repeats), or an exception to raise."""
-    seen = {"reads": 0}
+def _block(layout, v):
+    """The words one core's go_msg read returns: ``v`` is the live word (the one a flat layout has, slot 0 of a ring);
+    every other slot of a ring holds DONE."""
+    return [v] + [DONE] * (probe.CORE_STATE_LAYOUTS[layout][1] - 1)
 
-    def read(loc, addr, context=None):
-        assert addr == probe.GO_MSG_ADDR_BLACKHOLE == 1008, "the go_msg word of the pinned layout, read only"
+
+def _words(monkeypatch, per_core, layout="flat112"):
+    """read_words_from_device for the layout's go_msg address: ``per_core[loc]`` is a word, or a list read one per call
+    (the last one repeats), or an exception to raise. ``seen["reads"]`` counts reads, ``seen["spans"]`` their
+    ``(address, word count)``."""
+    seen = {"reads": 0, "spans": []}
+
+    def read(loc, addr, word_count=1, context=None):
+        assert (addr, word_count) == probe.CORE_STATE_LAYOUTS[layout], "the go_msg block of the class, read only"
         seen["reads"] += 1
+        seen["spans"].append((addr, word_count))
         v = per_core[loc]
         if isinstance(v, list):
             v = v.pop(0) if len(v) > 1 else v[0]
         if isinstance(v, Exception):
             raise v
-        return v
+        return _block(layout, v)
 
-    monkeypatch.setattr(probe, "read_word_from_device", read)
+    monkeypatch.setattr(probe, "read_words_from_device", read)
     return seen
 
 
@@ -61,8 +71,8 @@ def slept(monkeypatch):
     return calls
 
 
-def _sweep(devices, deadline=4.0, skip=frozenset(), workers=1):
-    return probe.core_state_sweep(devices, CTX, deadline, skip=skip, workers=workers)
+def _sweep(devices, deadline=4.0, skip=frozenset(), workers=1, layout="flat112"):
+    return probe.core_state_sweep(devices, CTX, deadline, skip=skip, workers=workers, layout=layout)
 
 
 def _fields(line):
@@ -148,14 +158,18 @@ def test_chips_are_read_at_once_and_each_by_one_thread_only(monkeypatch, slept):
     owner: dict = {}
     clash: list = []
 
-    def read(loc, addr, context=None):
-        chip, _ = loc
+    together = threading.Barrier(4)
+
+    def read(loc, addr, word_count=1, context=None):
+        chip, core = loc
+        if chip < 4 and core == 0:
+            together.wait(timeout=10)  # the first four chips are in flight at once
         me = threading.get_ident()
         if owner.setdefault(chip, me) != me:
             clash.append(loc)
-        return DONE
+        return [DONE] * word_count
 
-    monkeypatch.setattr(probe, "read_word_from_device", read)
+    monkeypatch.setattr(probe, "read_words_from_device", read)
     chips = [_Cores(i, [(i, c) for c in range(20)]) for i in range(8)]
     f = _fields(_sweep(chips, workers=4))
     assert (f["chips"], f["cores"], f["verdict"]) == ("8", "160", "ok")
@@ -165,6 +179,7 @@ def test_chips_are_read_at_once_and_each_by_one_thread_only(monkeypatch, slept):
 def test_main_reads_with_the_workers_the_broker_names(monkeypatch, slept, capsys):
     monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
     monkeypatch.setenv("TTDEV_CORE_STATE_WORKERS", "3")
+    monkeypatch.setenv("TTDEV_CORE_STATE_LAYOUT", "flat112")
     seen = {}
     real = probe.core_state_sweep
     monkeypatch.setattr(probe, "core_state_sweep", lambda *a, **k: seen.update(k) or real(*a, **k))
@@ -186,8 +201,12 @@ def test_no_blackhole_core_to_read_gives_no_verdict(monkeypatch, slept):
 _ETH = {probe.BLACKHOLE.port_status: 1, probe.BLACKHOLE.rx_link_up: 0x1, probe.BLACKHOLE.heartbeat: lambda n: 100 + n}
 
 
-def _main(monkeypatch, per_core_go, devices_cores=("a",)):
-    """probe.main() on one chip with one up eth core and the given Tensix cores."""
+def _main(monkeypatch, per_core_go, devices_cores=("a",), layout="flat112"):
+    """probe.main() on one chip with one up eth core and the given Tensix cores, whose job's layout is ``layout``."""
+    if layout is None:
+        monkeypatch.delenv("TTDEV_CORE_STATE_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("TTDEV_CORE_STATE_LAYOUT", layout)
 
     dev = _Cores(0, list(devices_cores))
     dev.active_eth_block_locations = [LOC]
@@ -196,12 +215,16 @@ def _main(monkeypatch, per_core_go, devices_cores=("a",)):
 
     def read(loc, addr, context=None):
         n["i"] += 1
-        if addr == probe.GO_MSG_ADDR_BLACKHOLE:
-            return per_core_go[loc]
         v = _ETH[addr]
         return v(n["i"]) if callable(v) else v
 
+    def read_go(loc, addr, word_count=1, context=None):
+        assert layout in probe.CORE_STATE_LAYOUTS, "an unknown layout reads no core"
+        assert (addr, word_count) == probe.CORE_STATE_LAYOUTS[layout]
+        return _block(layout, per_core_go[loc])
+
     monkeypatch.setattr(probe, "read_word_from_device", read)
+    monkeypatch.setattr(probe, "read_words_from_device", read_go)
     _fast_window(monkeypatch)
     return probe.main()
 
@@ -236,22 +259,198 @@ def test_a_crashing_core_pass_is_an_error_and_keeps_the_eth_verdict(monkeypatch,
 
 def test_main_never_reads_the_cores_of_a_chip_whose_eth_reads_came_back_off_bus(monkeypatch, slept, capsys):
     monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
+    monkeypatch.setenv("TTDEV_CORE_STATE_LAYOUT", "ring")
     dev = _Cores(0, ["a", "b"])
     dev.active_eth_block_locations = [LOC]
     monkeypatch.setattr(probe, "init_ttexalens", lambda *_a, **_k: FakeContext([dev]))
     go_reads = []
 
     def read(loc, addr, context=None):
-        if addr == probe.GO_MSG_ADDR_BLACKHOLE:
-            go_reads.append(loc)
-            return DONE
         return probe.OFF_BUS
 
+    def read_go(loc, addr, word_count=1, context=None):
+        go_reads.append(loc)
+        return [DONE] * word_count
+
     monkeypatch.setattr(probe, "read_word_from_device", read)
+    monkeypatch.setattr(probe, "read_words_from_device", read_go)
     _fast_window(monkeypatch)
     probe.main()
     assert go_reads == [], "a chip that left the bus is never read for its cores"
     assert eth.parse_core_state(capsys.readouterr().out)["state"] == "error"
+
+
+# ---------------------------------------------------------------- the layout classes
+
+
+@pytest.mark.parametrize(
+    "layout,addr,words",
+    [("ring", 1264, 72), ("flat144", 1264, 1), ("flat112", 1008, 1)],
+)
+def test_every_class_is_read_at_its_own_address_with_one_read_per_core(monkeypatch, slept, layout, addr, words):
+    """MEM_MAILBOX_BASE 96 plus the go_messages offset of the class: +1168 (ring, flat 144-byte) or +912 (flat
+    112-byte); a ring is read as one 72-word block (9 rows of 8 slots), a flat layout as its one word."""
+    seen = _words(monkeypatch, {"a": DONE, "b": DONE}, layout)
+    f = _fields(_sweep([_Cores(0, ["a", "b"])], layout=layout))
+    assert (f["cores"], f["verdict"]) == ("2", "ok")
+    assert seen["spans"] == [(addr, words)] * 2, "one read per core, nothing else"
+
+
+@pytest.mark.parametrize("layout", ["ring", "flat144", "flat112"])
+def test_a_core_not_done_is_a_hit_in_every_class_with_two_reads_only(monkeypatch, slept, layout):
+    seen = _words(monkeypatch, {"a": GO, "b": DONE}, layout)
+    f = _fields(_sweep([_Cores(0, ["a", "b"])], layout=layout))
+    assert (f["not_done"], f["verdict"]) == ("1", "hit")
+    assert seen["reads"] == 3, "a and b once, then the suspect a once more: at most two reads of any core"
+
+
+def _ring(live=None, **slots):
+    """The 72 words of a ring: every slot DONE, with the live signal in row ``live[0]`` slot ``live[1]``, and
+    ``slots`` (``r<row>s<slot>``) as words that are DONE in their signal byte but carry other bytes."""
+    block = [DONE] * probe.RING_SLOTS
+    for name, word in slots.items():
+        row, slot = name[1:].split("s")
+        block[int(row) * 8 + int(slot)] = word
+    if live is not None:
+        block[live[0] * 8 + live[1]] = GO
+    return block
+
+
+@pytest.mark.parametrize("live", [(0, 0), (0, 7), (4, 3), (8, 7)], ids=["first", "row0-last", "middle", "last"])
+def test_the_live_slot_of_a_ring_is_seen_wherever_the_firmware_put_it(monkeypatch, slept, live):
+    """The live word is go_messages[go_message_index].slot[launch_msg_rd_ptr % 8] (firmware_common.h:230-232): the
+    block read needs neither pointer, so it sees the live signal in any row and slot."""
+    monkeypatch.setattr(probe, "read_words_from_device", lambda loc, addr, word_count=1, context=None: _ring(live))
+    assert _fields(_sweep([_Cores(0, ["a"])], layout="ring"))["verdict"] == "hit"
+
+
+def test_the_unused_slots_of_a_ring_never_false_hit(monkeypatch, slept):
+    """Slots the firmware never made live hold RUN_MSG_DONE with whatever dispatch offset or master x/y sits in the
+    low bytes; only byte 3 of a word is a signal."""
+    block = _ring(r0s0=0x00FFFFFF, r3s5=0x0001_0203, r8s7=0x00_7F_7F_7F)
+    seen = {"reads": 0}
+
+    def read(loc, addr, word_count=1, context=None):
+        seen["reads"] += 1
+        return block
+
+    monkeypatch.setattr(probe, "read_words_from_device", read)
+    f = _fields(_sweep([_Cores(0, ["a", "b"])], layout="ring"))
+    assert (f["not_done"], f["verdict"]) == ("0", "ok")
+    assert seen["reads"] == 2 and slept == [], "no suspect, so no second read and no wait"
+
+
+def test_a_ring_whose_live_slot_is_done_on_the_second_read_is_not_a_hit(monkeypatch, slept):
+    blocks = [_ring((2, 1)), _ring()]
+    monkeypatch.setattr(probe, "read_words_from_device", lambda *a, **k: blocks.pop(0))
+    assert _fields(_sweep([_Cores(0, ["a"])], layout="ring"))["verdict"] == "ok"
+    assert slept == [1.0]
+
+
+@pytest.mark.parametrize("bad", ["short", "offbus", "error"])
+def test_a_ring_block_that_is_short_off_bus_or_fails_is_an_error_never_ok(monkeypatch, slept, bad):
+    def read(loc, addr, word_count=1, context=None):
+        if bad == "error":
+            raise OSError("gone")
+        return [DONE] * 71 if bad == "short" else [DONE] * 71 + [probe.OFF_BUS]
+
+    monkeypatch.setattr(probe, "read_words_from_device", read)
+    assert _fields(_sweep([_Cores(0, ["a"])], layout="ring"))["verdict"] == "error"
+
+
+@pytest.mark.parametrize("layout", [None, "", "ring2", "RING"])
+def test_an_unknown_layout_reads_no_core_and_is_unknown(monkeypatch, slept, capsys, layout):
+    seen = _words(monkeypatch, {"a": GO})
+    f = _fields(_sweep([_Cores(0, ["a"]), _Cores(1, ["a"])], layout=layout))
+    assert (f["chips"], f["cores"], f["not_done"], f["verdict"]) == ("2", "0", "0", "unknown")
+    assert seen["reads"] == 0 and slept == []
+    assert "no core was read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("env", [None, ""], ids=["unset", "empty"])
+def test_main_with_no_layout_from_the_broker_reads_no_core(monkeypatch, slept, capsys, env):
+    monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
+    assert _main(monkeypatch, {"a": GO}, layout=env) == probe.EXIT_OK
+    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "unknown"
+
+
+@pytest.mark.parametrize("layout", ["ring", "flat144", "flat112"])
+def test_main_reads_the_class_the_broker_names(monkeypatch, slept, capsys, layout):
+    monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
+    assert _main(monkeypatch, {"a": GO}, layout=layout) == probe.EXIT_OK
+    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "hit"
+
+
+# ---------------------------------------------------------------- the broker's classification of a job's tt-metal tree
+
+_HEADERS = {
+    "ring": "constexpr uint32_t GO_RING_DEPTH = 8;\nstruct go_ring_t { go_msg_t slot[GO_RING_DEPTH]; };\n"
+    "struct mailboxes_t { go_ring_t go_messages[9]; uint32_t go_message_index; };\n",
+    "flat144": "struct launch_msg_t { uint32_t cross_node_dfb_offset; };\nstruct mailboxes_t { go_msg_t go_messages[1]; };\n",
+    "flat112": "struct launch_msg_t { uint32_t kernel_config_base; };\nstruct mailboxes_t { go_msg_t go_messages[1]; };\n",
+}
+
+
+def _tree(tmp_path, text):
+    inc = tmp_path / "tt_metal" / "hw" / "inc" / "hostdev"
+    inc.mkdir(parents=True)
+    (inc / "dev_msgs.h").write_text(text)
+    return tmp_path
+
+
+@pytest.mark.parametrize("layout", ["ring", "flat144", "flat112"])
+def test_the_broker_classifies_a_tt_metal_tree_by_its_dev_msgs_header(tmp_path, layout):
+    assert eth.classify_core_state_layout(_tree(tmp_path, _HEADERS[layout])) == layout
+    assert eth.classify_core_state_layout(str(tmp_path)) == layout, "a string path as an env value is"
+
+
+@pytest.mark.parametrize(
+    "text", ["", "struct mailboxes_t { int x; };\n", "go_messages only\n", "go_msg_t only\n"], ids=str
+)
+def test_a_header_with_no_go_messages_is_unclassified(tmp_path, text):
+    assert eth.classify_core_state_layout(_tree(tmp_path, text)) is None
+
+
+def test_no_tree_or_no_header_is_unclassified(tmp_path):
+    assert eth.classify_core_state_layout(None) is None
+    assert eth.classify_core_state_layout("") is None
+    assert eth.classify_core_state_layout(tmp_path) is None, "a tree with no dev_msgs.h"
+    assert eth.classify_core_state_layout(tmp_path / "nowhere") is None
+
+
+@pytest.mark.parametrize(
+    "state,layout,guest,owes",
+    [
+        ("hit", "ring", False, True),
+        ("error", None, False, True),
+        ("ok", "ring", True, False),
+        ("unknown", None, True, True),
+        ("unknown", None, False, False),
+        ("unknown", "ring", True, False),
+        ("unknown", "ring", False, False),
+    ],
+)
+def test_only_a_hit_an_error_or_an_unclassified_guest_job_owes_the_reset(state, layout, guest, owes):
+    job = eth.CoreStateJob(layout=layout, guest=guest)
+    assert eth.core_owes_reset({"state": state}, job) is owes
+    assert eth.core_owes_reset({"state": state}, None) is (state in ("hit", "error"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "idle_cmd,yield_at_once,guest", [("/x/idle", True, True), ("", True, False), ("/x", False, False)]
+)
+async def test_the_runner_hands_the_gate_the_jobs_layout_and_guest_flag(
+    tmp_path, monkeypatch, idle_cmd, yield_at_once, guest
+):
+    monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", idle_cmd)
+    job = srv.Job(
+        id="j", owner="u", workspace="/tmp", command="x", queued_at="t", timeout_sec=10, yield_at_once=yield_at_once
+    )
+    job.env_vars = {"TT_METAL_HOME": str(_tree(tmp_path, _HEADERS["ring"]))}
+    assert await srv._core_state_job(job) == eth.CoreStateJob(layout="ring", guest=guest)
+    job.env_vars = {}
+    assert await srv._core_state_job(job) == eth.CoreStateJob(layout=None, guest=guest)
 
 
 # ---------------------------------------------------------------- the parser and the monitor
@@ -273,12 +472,14 @@ def core_read(mesh, monkeypatch):  # noqa: F811
     monkeypatch.setattr(mon, "last_core_state", None)  # restored after the test; the fake assigns it
     mesh["core"] = {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900}
     mesh["asked"] = []
+    mesh["jobs"] = []
     mesh["timeouts"] = []
 
-    async def eth_read(timeout_sec=None, *, core_state=False):
-        mesh["asked"].append(core_state)
+    async def eth_read(timeout_sec=None, *, core_job=None):
+        mesh["asked"].append(core_job is not None)
+        mesh["jobs"].append(core_job)
         mesh["timeouts"].append(timeout_sec)
-        mon.last_core_state = mesh["core"] if core_state else None
+        mon.last_core_state = mesh["core"] if core_job is not None else None
         mesh["eth_reads"] += 1
         return mesh["eth"]
 
@@ -314,8 +515,8 @@ async def test_the_read_that_also_reads_the_cores_gets_the_longer_bound(core_rea
     await srv.health_monitor.update("idle", expected=32, run_fabric=False, run_eth=True)
     assert core_read["timeouts"] == [constants.ETH_POST_JOB_CORE_TIMEOUT_SEC, constants.ETH_POST_JOB_TIMEOUT_SEC]
     assert (
-        constants.CORE_STATE_POST_JOB_TIMEOUT_SEC < constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 1.0 - 1.0
-    ), "the measured 6 s attach, the eth sweep's own second, the re-read and the cap all fit inside the probe's bound"
+        constants.CORE_STATE_POST_JOB_TIMEOUT_SEC <= constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 2.0
+    ), "the measured 6 s attach, the eth sweep's own second, the re-read and the deadline all fit inside the bound"
 
 
 @pytest.mark.asyncio
@@ -346,8 +547,9 @@ def probe_env(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_asked_read_hands_the_built_in_probe_its_switch_and_deadline(probe_env, monkeypatch):
     mon, seen = probe_env
-    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_state=True)
+    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring"))
     assert seen[0]["TTDEV_CORE_STATE_CHECK"] == "1"
+    assert seen[0]["TTDEV_CORE_STATE_LAYOUT"] == "ring"
     assert float(seen[0]["TTDEV_CORE_STATE_DEADLINE_SEC"]) == constants.CORE_STATE_POST_JOB_TIMEOUT_SEC
     assert 0 < float(seen[0]["TTDEV_CORE_STATE_BUDGET_SEC"]) <= 10.0, "the probe's own bound, under the caller's"
     assert int(seen[0]["TTDEV_CORE_STATE_WORKERS"]) == constants.CORE_STATE_WORKERS
@@ -363,7 +565,7 @@ async def test_a_probe_that_printed_no_core_line_is_an_error(probe_env, monkeypa
         return rc, text
 
     monkeypatch.setattr(monitor_mod.eth, "check", check)
-    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_state=True)
+    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring"))
     assert mon.last_core_state["state"] == "error"
 
 
@@ -380,7 +582,7 @@ async def test_an_unasked_read_sets_no_switch_and_keeps_no_core_line(probe_env, 
 async def test_an_operators_own_reader_is_never_asked_for_the_core_pass(probe_env, monkeypatch):
     mon, seen = probe_env
     monkeypatch.setattr(mon, "_eth_heartbeat_cmd", lambda: "my-reader")
-    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_state=True)
+    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring"))
     assert "TTDEV_CORE_STATE_CHECK" not in seen[0]
     assert mon.last_core_state is None
 
@@ -476,3 +678,39 @@ async def test_a_hit_with_the_reset_unavailable_is_not_healthy_and_not_released_
     assert "core_state_unhealthy" in core_read["events"]
     assert "kill_mesh_reset" not in core_read["events"]
     assert srv.fsm.state is not ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "job,resets",
+    [(eth.CoreStateJob(guest=True), 1), (eth.CoreStateJob(), 0), (None, 0)],
+    ids=["guest", "other-job", "no-job-given"],
+)
+async def test_an_unclassified_guest_job_takes_the_existing_reset_and_no_other_job_does(core_read, job, resets):
+    """Spec 03 I123: a guest job on a serving box whose tt-metal layout is unknown cannot be proven clean, so it takes
+    the post-job present-mesh reset; any other job with an unknown layout gets no core verdict and no reset."""
+    core_read["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+    kw = {} if job is None else {"core_job": job}
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False, **kw)
+    assert len(core_read["resets"]) == resets
+    assert core_read["events"].count("kill_mesh_reset") == resets
+    assert core_read["fabric"] == ([1] if resets else []), "only the one full check after the reset ran the fabric pass"
+    assert srv.fsm.state is ServerState.HEALTHY
+    if resets:
+        assert "layout is unknown" in core_read["log"].text()
+
+
+@pytest.mark.asyncio
+async def test_the_gate_hands_the_probe_the_jobs_layout(core_read):
+    job = eth.CoreStateJob(layout="ring")
+    core_read["core"] = {"state": "ok", "chips": 32, "cores": 4480, "not_done": 0, "ms": 120}
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False, core_job=job)
+    assert core_read["jobs"][0] == job and core_read["resets"] == []
+
+
+def test_the_deadline_is_serial_safe_for_a_full_galaxy():
+    """One reader, so the whole pass is the serial time: 12.4 s measured for 32 chips. The deadline holds it with a
+    margin of half again, and the probe's bound holds the deadline after the attach, the eth sweep and the re-read."""
+    assert constants.CORE_STATE_WORKERS == 1
+    assert constants.CORE_STATE_POST_JOB_TIMEOUT_SEC >= 1.5 * 12.4
+    assert constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 2.0 >= constants.CORE_STATE_POST_JOB_TIMEOUT_SEC

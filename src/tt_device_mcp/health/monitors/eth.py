@@ -36,6 +36,7 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -412,6 +413,48 @@ def parse_core_state(text: str) -> Optional[dict]:
         return None
     chips, cores, not_done, ms = (int(g) for g in m.groups()[:4])
     return {"state": m.group(5), "chips": chips, "cores": cores, "not_done": not_done, "ms": ms}
+
+
+# The three go_messages layouts a finished job's tt-metal tree can have (``ring``, ``flat144``, ``flat112``), told apart
+# by plain text in its ``tt_metal/hw/inc/hostdev/dev_msgs.h``: a ring of launch slots (``struct go_ring_t``), a flat
+# 144-byte launch message (it adds ``cross_node_dfb_offset``) or the older flat 112-byte one. The probe turns the class
+# into an address (deploy/tt-device-eth-heartbeat-probe.py).
+_DEV_MSGS_HEADER = Path("tt_metal/hw/inc/hostdev/dev_msgs.h")
+_DEV_MSGS_MAX_BYTES = 1 << 20
+
+
+def classify_core_state_layout(tt_metal_home) -> Optional[str]:
+    """The go_messages layout class of the tt-metal tree at ``tt_metal_home`` (``ring``, ``flat144`` or ``flat112``),
+    or ``None`` when there is no tree, no readable header or it has no go_messages: a plain file read, nothing else."""
+    if not tt_metal_home:
+        return None
+    try:
+        with open(Path(str(tt_metal_home)) / _DEV_MSGS_HEADER, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(_DEV_MSGS_MAX_BYTES)
+    except OSError:
+        return None
+    if "go_messages" not in text or "go_msg_t" not in text:
+        return None
+    if "struct go_ring_t" in text:
+        return "ring"
+    return "flat144" if "cross_node_dfb_offset" in text else "flat112"
+
+
+@dataclass(frozen=True)
+class CoreStateJob:
+    """What the post-job core read needs of the finished job: its go_messages layout class (``None`` when unknown) and
+    whether it was a guest job on a serving box, which owes the post-job mesh reset when the layout is unknown."""
+
+    layout: Optional[str] = None
+    guest: bool = False
+
+
+def core_owes_reset(core: dict, job: Optional[CoreStateJob]) -> bool:
+    """Whether a post-job ``core_state`` verdict (``parse_core_state``) owes the mesh its present-mesh reset: a hit, an
+    error, or a layout the broker could not classify after a guest job on a serving box. Any other job with an unknown
+    layout owes none."""
+    unclassified_guest = core["state"] == "unknown" and job is not None and job.guest and job.layout is None
+    return core["state"] in ("hit", "error") or unclassified_guest
 
 
 _FROZEN_CORES = re.compile(r"^No heartbeat detected on .*$", re.MULTILINE)

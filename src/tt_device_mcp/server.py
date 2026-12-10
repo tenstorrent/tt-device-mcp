@@ -8056,6 +8056,7 @@ async def device_health_gate(
     clean_exit_code: Optional[int] = None,
     job_exit0: bool = False,
     fabric_ok_job: str = "",
+    core_job: Optional[eth.CoreStateJob] = None,
 ) -> None:
     """Unified health gate run while the device is IDLE around a job.
 
@@ -8388,6 +8389,7 @@ async def device_health_gate(
             fabric_stale=stale or skip_forced,
             eth_no_verdict_reset=plain_reset_first,
             core_reset_ok=core_reset_ok,
+            core_job=core_job,
             fabric_light=fabric_light,
             phase=phase,
             recovery=recovery,
@@ -8438,7 +8440,13 @@ async def device_health_gate(
         # them failing the device is not healthy and the ordinary failed-check ladder runs. Neither is released as it
         # stands.
         core_state_ev = evidence.get("core_state") or {}
-        core_hit = run_eth and healthy and not owed_reset and core_state_ev.get("state") in ("hit", "error")
+        core_hit = (
+            run_eth
+            and healthy
+            and not owed_reset
+            and bool(core_state_ev)
+            and eth.core_owes_reset(core_state_ev, core_job)
+        )
         core_reset = core_hit and core_reset_ok
         if deferral is not None:
             kill_reset_due = not kill_check_passed and _fast_checks_ok(state)
@@ -8450,7 +8458,11 @@ async def device_health_gate(
                     f"core-state: {core_state_ev.get('not_done')} of {core_state_ev.get('cores')} Tensix core(s) still "
                     f"not done after the job"
                     if core_state_ev.get("state") == "hit"
-                    else "core-state: the Tensix cores could not all be read after the job"
+                    else (
+                        "core-state: the job's tt-metal layout is unknown, so a guest job's Tensix cores were not read"
+                        if core_state_ev.get("state") == "unknown"
+                        else "core-state: the Tensix cores could not all be read after the job"
+                    )
                 )
                 + (
                     ""
@@ -8463,7 +8475,11 @@ async def device_health_gate(
                 kill_debt = (
                     "a Tensix core still running after the job"
                     if core_state_ev.get("state") == "hit"
-                    else "Tensix cores that could not be read after the job"
+                    else (
+                        "Tensix cores of a guest job that could not be read after the job"
+                        if core_state_ev.get("state") == "unknown"
+                        else "Tensix cores that could not be read after the job"
+                    )
                 )
             else:
                 healthy = False
@@ -13364,6 +13380,15 @@ def _clean_software_exit_code(job: "Job") -> Optional[int]:
     return job.exit_code
 
 
+async def _core_state_job(job: "Job") -> eth.CoreStateJob:
+    """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
+    tt-metal tree it ran from (a plain read of its ``dev_msgs.h``, off the event loop; none when unknown) and whether it
+    was a guest job on a serving box (a yield-at-once job while ``TTDEV_GUEST_IDLE_CMD`` is set)."""
+    layout = await asyncio.to_thread(eth.classify_core_state_layout, (job.env_vars or {}).get("TT_METAL_HOME"))
+    guest = job.yield_at_once and bool(os.environ.get(GUEST_IDLE_CMD_ENV, "").strip())
+    return eth.CoreStateJob(layout=layout, guest=guest)
+
+
 async def _verify_device_after_job(
     job_log_file: Optional[Path],
     job_failed: bool = False,
@@ -13371,6 +13396,7 @@ async def _verify_device_after_job(
     job_exit0: bool = False,
     fabric_ok_job: str = "",
     job_exit: Optional[int] = None,
+    core_job: Optional[eth.CoreStateJob] = None,
 ) -> None:
     """Post-job gate — runs at the END of every run (the finished job's caller has already been released, so this never
     delays their terminal/result): the enum/ARC snapshot always runs, so a chip that left the bus is flagged here — as
@@ -13402,6 +13428,7 @@ async def _verify_device_after_job(
             clean_exit_code=clean_exit_code,
             job_exit0=job_exit0,
             fabric_ok_job=fabric_ok_job,
+            **({"core_job": core_job} if core_job is not None else {}),
         )
     except Exception as e:  # noqa: BLE001 - must never crash the runner
         # The gate threw before it could clear the device, so its state is unknown. Leaving it
@@ -15981,6 +16008,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                             job_exit0=job.status == JobStatus.COMPLETED and job.exit_code == 0 and not log_fatal,
                             job_exit=job.exit_code if isinstance(job.exit_code, int) else None,
                             fabric_ok_job=_trust_fabric_ok(job),
+                            core_job=await _core_state_job(job),
                         )
                 except Exception as e:  # noqa: BLE001 - never crash the runner
                     if logger:

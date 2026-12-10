@@ -77,7 +77,7 @@ def rig(monkeypatch, tmp_path, clear_job_state):
         r.order.append("snapshot")
         return True, f"{expected} chip(s)"
 
-    async def eth(timeout_sec=60.0, *, core_state=False):
+    async def eth(timeout_sec=60.0, *, core_job=None):
         r.order.append("eth")
         return None, "not configured"
 

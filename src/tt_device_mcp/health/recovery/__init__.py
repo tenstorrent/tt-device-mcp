@@ -29,7 +29,7 @@ from tt_device_mcp import constants, metrics
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION, fabric_killed_by_aer
-from tt_device_mcp.health.monitors import fabric, pci
+from tt_device_mcp.health.monitors import eth, fabric, pci
 from tt_device_mcp.health.monitors.heartbeat import (
     arc_live_chips,
     arc_not_ready_chips,
@@ -523,6 +523,7 @@ class Recovery(ABC):
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
         core_reset_ok: bool = False,
+        core_job: Optional[eth.CoreStateJob] = None,
         fabric_light: bool = False,
     ) -> tuple[bool, dict]:
         """Is the mesh usable? A thin adapter over :meth:`HealthMonitor.update` — the ONE probe
@@ -546,6 +547,7 @@ class Recovery(ABC):
             fabric_stale=fabric_stale,
             eth_no_verdict_reset=eth_no_verdict_reset,
             core_reset_ok=core_reset_ok,
+            core_job=core_job,
             fabric_light=fabric_light,
             expected=expected,
             log=log,

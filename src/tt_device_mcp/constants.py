@@ -184,19 +184,20 @@ ETH_POST_JOB_RETRY_SETTLE_SEC = 2.0
 # milliseconds, and until it is, a holder scan still sees its pid through the driver.
 ETH_REAP_SEC = 2.0
 # The core-state pass the built-in probe runs after the eth sweep on a post-job read (spec 03 I123). Measured on a
-# 32-chip galaxy with the same ttexalens read path: 130 cores per chip, 0.2 s per chip typical and up to 1.2 s, so
-# 12.4 s one chip after another; attach plus the pass 18 s. Reading CORE_STATE_WORKERS chips at once (one thread per
-# chip, never two on one chip) brings the pass to about a quarter of that, ~3.1 s typical and under 5 s for a tray of
-# slow chips. CORE_STATE_POST_JOB_TIMEOUT_SEC caps the first read of the pass at 8 s, so a healthy pass does not reach
-# it; the 1 s re-read of a core that looked not done comes on top. What the pass really gets is the smaller of this and
-# what is left of the probe's own bound (ETH_POST_JOB_CORE_TIMEOUT_SEC x 0.9 less the attach, the eth sweep and the
-# re-read). A pass that runs past it is an error, never a release and never a hit: the gate treats it like a hit
-# (reset when allowed, else not healthy).
-CORE_STATE_POST_JOB_TIMEOUT_SEC = 8.0
-CORE_STATE_WORKERS = 4
+# 32-chip galaxy with the same ttexalens read path, one word per core: 130 cores per chip, 0.2 s per chip typical and
+# up to 1.2 s, so 12.4 s one chip after another; attach plus the pass 18 s. Whether reading several chips at once is
+# faster is not measured, so the pass reads one chip after another (CORE_STATE_WORKERS 1) and the deadline is sized for
+# that: CORE_STATE_POST_JOB_TIMEOUT_SEC is 20 s, 1.6x the serial 32-chip pass, so a healthy pass never reaches it. The
+# 1 s re-read of a core that looked not done comes on top. What the pass really gets is the smaller of this and what is
+# left of the probe's own bound (ETH_POST_JOB_CORE_TIMEOUT_SEC x 0.9 less the attach, the eth sweep and the re-read). A
+# pass that runs past it is an error, never a release and never a hit: the gate treats it like a hit (reset when
+# allowed, else not healthy).
+CORE_STATE_POST_JOB_TIMEOUT_SEC = 20.0
+CORE_STATE_WORKERS = 1
 # The post-job read that also reads the cores gets this bound instead of ETH_POST_JOB_TIMEOUT_SEC: the attach (~6 s on
-# 32 chips) and the core pass do not fit in 10 s; the probe still ends itself inside 90% of it.
-ETH_POST_JOB_CORE_TIMEOUT_SEC = 24.0
+# 32 chips) and the core pass do not fit in 10 s; the probe still ends itself inside 90% of it. 0.9 x 32 less the
+# attach (~6 s) and the re-read wait plus margin (2 s) leaves 20.8 s, which holds CORE_STATE_POST_JOB_TIMEOUT_SEC.
+ETH_POST_JOB_CORE_TIMEOUT_SEC = 32.0
 
 # The fabric check exits with this when it could not run at all (validator or
 # descriptor absent). It means "nothing was learned about the fabric" and must stay

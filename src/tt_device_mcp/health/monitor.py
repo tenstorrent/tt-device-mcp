@@ -444,6 +444,7 @@ class HealthMonitor:
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
         core_reset_ok: bool = False,
+        core_job: Optional[eth.CoreStateJob] = None,
         fabric_light: bool = False,
         indices: Optional[list] = None,
         expected: Optional[int] = None,
@@ -511,6 +512,7 @@ class HealthMonitor:
                 fabric_stale=fabric_stale,
                 eth_no_verdict_reset=eth_no_verdict_reset,
                 core_reset_ok=core_reset_ok,
+                core_job=core_job,
                 fabric_light=fabric_light,
                 indices=indices,
                 expected=expected,
@@ -538,6 +540,7 @@ class HealthMonitor:
         fabric_stale: bool,
         eth_no_verdict_reset: bool,
         core_reset_ok: bool,
+        core_job: Optional[eth.CoreStateJob],
         fabric_light: bool,
         indices: Optional[list],
         expected: Optional[int],
@@ -627,7 +630,9 @@ class HealthMonitor:
             elif fabric_asked:
                 eok, edetail = await self.verify_eth_heartbeat()
             else:
-                eok, edetail = await self._post_job_eth_read(hp_ok, log, core_state=phase == "post-job")
+                eok, edetail = await self._post_job_eth_read(
+                    hp_ok, log, core_job=(core_job or eth.CoreStateJob()) if phase == "post-job" else None
+                )
             if log:
                 log(f"eth-heartbeat: {'SKIPPED' if eok is None else ('OK' if eok else 'FROZEN')} — {edetail}")
             _record("eth_heartbeat", eok, edetail)
@@ -635,7 +640,7 @@ class HealthMonitor:
             # recorded as no verdict (never UNHEALTHY): the gate owes the mesh its present-mesh reset and the full check
             # after it decides, so the device is not failed here and not released either.
             core = None if fabric_asked else self.last_core_state
-            core_hit = core is not None and core["state"] in ("hit", "error")
+            core_hit = core is not None and eth.core_owes_reset(core, core_job)
             if core is not None:
                 cdetail = f"{core['cores']} Tensix core(s) on {core['chips']} chip(s), {core['not_done']} not done"
                 if log:
@@ -705,7 +710,11 @@ class HealthMonitor:
         return _store()
 
     async def _post_job_eth_read(
-        self, hp_ok: Optional[bool], log: Optional[Callable[[str], None]], *, core_state: bool = False
+        self,
+        hp_ok: Optional[bool],
+        log: Optional[Callable[[str], None]],
+        *,
+        core_job: Optional[eth.CoreStateJob] = None,
     ) -> tuple[Optional[bool], str]:
         """The clean post-job eth read (spec 03 I61), with the device's readers stopped as for the fabric check.
 
@@ -713,15 +722,16 @@ class HealthMonitor:
         ``ETH_POST_JOB_RETRY_SETTLE_SEC``: the timeouts cluster on the first job after a mesh reset, on a mesh
         the later read finds healthy. The retry's verdict, measured or not, stands; an unmeasured one runs the
         fabric pass. Any other first result, and a read whose host-pci is not OK, is returned as it came.
-        ``core_state`` asks the built-in probe to read every Tensix core's go_msg run signal in the same attach (spec 03
-        I123); the verdict is ``last_core_state``. The readers are restored on every exit."""
+        ``core_job`` asks the built-in probe to read every Tensix core's go_msg run signal in the same attach, at the
+        address the finished job's tt-metal layout puts it (spec 03 I123); the verdict is ``last_core_state``.
+        The readers are restored on every exit."""
         quiesce = getattr(self._deps, "quiesce_readers", None)
         scope = (
             quiesce("the eth-heartbeat read", self._readers_log) if quiesce is not None else contextlib.nullcontext()
         )
         async with scope:
-            timeout = ETH_POST_JOB_CORE_TIMEOUT_SEC if core_state else ETH_POST_JOB_TIMEOUT_SEC
-            eok, edetail = await self.verify_eth_heartbeat(timeout_sec=timeout, core_state=core_state)
+            timeout = ETH_POST_JOB_CORE_TIMEOUT_SEC if core_job else ETH_POST_JOB_TIMEOUT_SEC
+            eok, edetail = await self.verify_eth_heartbeat(timeout_sec=timeout, core_job=core_job)
             if eok is None and eth_read_timed_out(edetail) and hp_ok is True:
                 if log:
                     log(
@@ -729,7 +739,7 @@ class HealthMonitor:
                         f"after {ETH_POST_JOB_RETRY_SETTLE_SEC:g}s"
                     )
                 await asyncio.sleep(ETH_POST_JOB_RETRY_SETTLE_SEC)
-                eok, edetail = await self.verify_eth_heartbeat(timeout_sec=timeout, core_state=core_state)
+                eok, edetail = await self.verify_eth_heartbeat(timeout_sec=timeout, core_job=core_job)
             return eok, edetail
 
     async def _verify_device(self, expected: int) -> tuple[bool, str]:
@@ -1964,7 +1974,7 @@ class HealthMonitor:
         return self.fabric_known_fault
 
     async def verify_eth_heartbeat(
-        self, timeout_sec: float = 60.0, *, core_state: bool = False
+        self, timeout_sec: float = 60.0, *, core_job: Optional[eth.CoreStateJob] = None
     ) -> tuple[Optional[bool], str]:
         """Read the active-ethernet-core firmware heartbeats — a passive check that never pushes
         traffic — and say whether any core is frozen. Same override/built-in split as
@@ -1990,9 +2000,9 @@ class HealthMonitor:
         Wrapped by a thin timer that reports the "eth_heartbeat" probe metric — the label
         HealthMonitor.update() already uses for this Observation (see ``_record`` calls below).
 
-        With ``core_state`` (the post-job read) the built-in probe also reads each Tensix core's run
-        signal in the same attach and leaves its line in ``last_core_state`` (spec 03 I123); it changes none of the
-        verdict above."""
+        With ``core_job`` (the post-job read) the built-in probe also reads each Tensix core's run signal in the
+        same attach, at the address that job's layout class names (none: no core is read) and leaves its line in
+        ``last_core_state`` (spec 03 I123); it changes none of the verdict above."""
         _t0 = time.monotonic()
         self.last_core_state = None
         # The drop belongs to the read that measured it: a read that counted no links (a crash,
@@ -2000,7 +2010,7 @@ class HealthMonitor:
         # old drop would fail a pass on a mesh the reset since healed (I28).
         self._eth_drop_measured = False
         try:
-            ok, detail = await self._verify_eth_heartbeat_body(timeout_sec, core_state)
+            ok, detail = await self._verify_eth_heartbeat_body(timeout_sec, core_job)
         finally:
             DEVICE_CLOSE_CLOCK.note_close()
             if not self._eth_drop_measured:
@@ -2009,7 +2019,7 @@ class HealthMonitor:
         return ok, detail
 
     async def _verify_eth_heartbeat_body(
-        self, timeout_sec: float, core_state: bool = False
+        self, timeout_sec: float, core_job: Optional[eth.CoreStateJob] = None
     ) -> tuple[Optional[bool], str]:
         # Spec 03 I66: the reader maps every chip, so a chip lost and still attached keeps it from
         # running at all (outside this broker's own reset step). Learned nothing, never a pass: the
@@ -2047,13 +2057,14 @@ class HealthMonitor:
         # two distinct timeout outcomes (a merely-slow read skipping vs. the caller's own hang
         # evidence) into one.
         probe_timeout = timeout_sec if override else min(eth.probe_timeout_sec(), timeout_sec * 0.9)
-        if core_state and not override:
+        if core_job and not override:
             env = {
                 **env,
                 "TTDEV_CORE_STATE_CHECK": "1",
                 "TTDEV_CORE_STATE_DEADLINE_SEC": f"{CORE_STATE_POST_JOB_TIMEOUT_SEC:g}",
                 "TTDEV_CORE_STATE_BUDGET_SEC": f"{probe_timeout:g}",
                 "TTDEV_CORE_STATE_WORKERS": str(CORE_STATE_WORKERS),
+                "TTDEV_CORE_STATE_LAYOUT": core_job.layout or "",
             }
         # A reader killed on its own timeout is waited on until it has exited (bounded), so the
         # holder scan the idle relift's escalation runs next does not find its pid still listed by
@@ -2116,7 +2127,7 @@ class HealthMonitor:
         else:
             ok, reason = eth.classify_exit(rc)
             links = eth.parse_link_count(text)
-            if core_state:
+            if core_job:
                 self.last_core_state = eth.parse_core_state(text)
                 if self.last_core_state is None and ok is not False:
                     # The probe was killed on its own bound or crashed before it printed the line: the cores were not
