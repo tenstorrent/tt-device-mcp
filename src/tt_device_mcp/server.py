@@ -8206,9 +8206,9 @@ async def device_health_gate(
         # broker does to the mesh, and every chip drop on a box with weak trays started inside one, one of them forced by
         # a job that failed on a Python PermissionError. Only a clean HEALTHY device with a green last verdict skips it,
         # only on an armed host, and only when nothing touched the device's health during the job: no nonfatal or fatal
-        # AER, link or bus change (correctable AER on chips that read present does not count), no contained chip, no
-        # reported fault, no reset owed. The eth read still runs below (run_eth), a
-        # frozen core still holds, and a read with no verdict, a link-drop skip included, runs the full pass (fabric_stale
+        # AER, link or bus change (correctable AER on chips that read present does not count), no
+        # contained chip, no reported fault, no reset owed. The eth read still runs below (run_eth), a frozen core
+        # still holds, and a read with no verdict, a link-drop skip included, runs the full pass (fabric_stale
         # is forced for it), after the present-mesh reset when a plain nonzero-exit debt is open (I116).
         skip_forced = (
             force_fabric
