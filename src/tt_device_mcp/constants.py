@@ -183,10 +183,20 @@ ETH_POST_JOB_RETRY_SETTLE_SEC = 2.0
 # a timeout (see monitor._verify_eth_heartbeat_body): a SIGKILLed reader is normally gone in
 # milliseconds, and until it is, a holder scan still sees its pid through the driver.
 ETH_REAP_SEC = 2.0
-# The built-in probe's own bound on the first read of the core-state pass it runs after the eth sweep on a post-job read
-# (spec 03 I123); the 1 s re-read of a core that looked not done comes on top. A pass that runs past it gives no verdict
-# (never a hit): the caller's ETH_POST_JOB_TIMEOUT_SEC still bounds the whole process.
-CORE_STATE_POST_JOB_TIMEOUT_SEC = 4.0
+# The core-state pass the built-in probe runs after the eth sweep on a post-job read (spec 03 I123). Measured on a
+# 32-chip galaxy with the same ttexalens read path: 130 cores per chip, 0.2 s per chip typical and up to 1.2 s, so
+# 12.4 s one chip after another; attach plus the pass 18 s. Reading CORE_STATE_WORKERS chips at once (one thread per
+# chip, never two on one chip) brings the pass to about a quarter of that, ~3.1 s typical and under 5 s for a tray of
+# slow chips. CORE_STATE_POST_JOB_TIMEOUT_SEC caps the first read of the pass at 8 s, so a healthy pass does not reach
+# it; the 1 s re-read of a core that looked not done comes on top. What the pass really gets is the smaller of this and
+# what is left of the probe's own bound (ETH_POST_JOB_CORE_TIMEOUT_SEC x 0.9 less the attach, the eth sweep and the
+# re-read). A pass that runs past it is an error, never a release and never a hit: the gate treats it like a hit
+# (reset when allowed, else not healthy).
+CORE_STATE_POST_JOB_TIMEOUT_SEC = 8.0
+CORE_STATE_WORKERS = 4
+# The post-job read that also reads the cores gets this bound instead of ETH_POST_JOB_TIMEOUT_SEC: the attach (~6 s on
+# 32 chips) and the core pass do not fit in 10 s; the probe still ends itself inside 90% of it.
+ETH_POST_JOB_CORE_TIMEOUT_SEC = 24.0
 
 # The fabric check exits with this when it could not run at all (validator or
 # descriptor absent). It means "nothing was learned about the fabric" and must stay

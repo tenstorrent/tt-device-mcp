@@ -400,7 +400,7 @@ def parse_link_count(text: str) -> Optional[int]:
 
 
 _CORE_STATE = re.compile(
-    r"^core_state chips=(\d+) cores=(\d+) not_done=(\d+) ms=(\d+) verdict=(ok|hit|unknown)\s*$", re.MULTILINE
+    r"^core_state chips=(\d+) cores=(\d+) not_done=(\d+) ms=(\d+) verdict=(ok|hit|error|unknown)\s*$", re.MULTILINE
 )
 
 

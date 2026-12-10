@@ -3,8 +3,9 @@
 """Spec 03 I123: a Tensix core a job left running owes the post-job reset.
 
 The probe's core pass reads every core's run signal in the eth-heartbeat attach and prints one line; the monitor
-records a hit as no verdict; the gate pays it with the existing present-mesh reset, and only the full check with fabric
-after it releases the device. The real probe pass and the real gate run here; only the device reads are scripted."""
+records a hit, or an error (cores it could not read), as no verdict; the gate pays either with the existing
+present-mesh reset, and only the full check with fabric after it releases the device. The real probe pass and the real gate run here; only the device reads are scripted.
+"""
 
 import pytest
 
@@ -60,8 +61,8 @@ def slept(monkeypatch):
     return calls
 
 
-def _sweep(devices, deadline=4.0):
-    return probe.core_state_sweep(devices, CTX, deadline)
+def _sweep(devices, deadline=4.0, skip=frozenset(), workers=1):
+    return probe.core_state_sweep(devices, CTX, deadline, skip=skip, workers=workers)
 
 
 def _fields(line):
@@ -99,25 +100,74 @@ def test_a_core_not_done_on_two_reads_one_second_apart_is_a_hit(monkeypatch, sle
     assert "go_msg signal not done" in capsys.readouterr().out
 
 
-def test_unreadable_cores_give_no_verdict_never_a_hit(monkeypatch, slept):
-    _words(monkeypatch, {"a": OSError("gone"), "b": probe.OFF_BUS, "c": DONE})
-    f = _fields(_sweep([_Cores(0, ["a", "b", "c"])]))
-    assert (f["cores"], f["not_done"], f["verdict"]) == ("1", "0", "unknown")
+@pytest.mark.parametrize("bad", [OSError("gone"), probe.OFF_BUS], ids=["error", "offbus"])
+def test_unreadable_cores_are_an_error_never_a_hit_and_never_ok(monkeypatch, slept, bad):
+    _words(monkeypatch, {"a": bad, "b": DONE, "c": DONE})
+    f = _fields(_sweep([_Cores(0, ["a", "b"]), _Cores(1, ["c"])]))
+    assert (f["cores"], f["not_done"], f["verdict"]) == ("1", "0", "error")
 
 
-def test_a_core_not_done_whose_second_read_fails_is_no_verdict_never_ok(monkeypatch, slept):
+def test_a_core_not_done_whose_second_read_fails_is_an_error_never_ok(monkeypatch, slept):
     _words(monkeypatch, {"a": [GO, OSError("gone")], "b": DONE})
-    assert _fields(_sweep([_Cores(0, ["a", "b"])]))["verdict"] == "unknown"
+    assert _fields(_sweep([_Cores(0, ["a", "b"])]))["verdict"] == "error"
 
 
 def test_a_hit_elsewhere_stands_beside_unreadable_cores(monkeypatch, slept):
     _words(monkeypatch, {"a": OSError("gone"), "b": GO})
-    assert _fields(_sweep([_Cores(0, ["a", "b"])]))["verdict"] == "hit"
+    assert _fields(_sweep([_Cores(0, ["a"]), _Cores(1, ["b"])]))["verdict"] == "hit"
 
 
-def test_a_pass_past_its_deadline_gives_no_verdict(monkeypatch, slept):
+def test_a_pass_past_its_deadline_is_an_error_never_ok(monkeypatch, slept):
     _words(monkeypatch, {"a": DONE})
-    assert _fields(_sweep([_Cores(0, ["a"])], deadline=-1.0))["verdict"] == "unknown"
+    assert _fields(_sweep([_Cores(0, ["a"])], deadline=-1.0))["verdict"] == "error"
+
+
+def test_a_chip_absent_from_pci_is_not_read(monkeypatch, slept):
+    """A chip the eth sweep found off-bus is never read; a chip whose first go word comes back off-bus gets no more."""
+    seen = _words(monkeypatch, {"a": DONE, "b": DONE, "c": probe.OFF_BUS, "d": DONE, "e": DONE})
+    line = _sweep(
+        [_Cores(0, ["a", "b"]), _Cores(1, ["c", "d"]), _Cores(2, ["e"])],
+        skip={0},
+    )
+    f = _fields(line)
+    assert (f["chips"], f["cores"], f["verdict"]) == ("2", "1", "error")
+    assert seen["reads"] == 2, "chip 0 skipped (zero reads); chip 1 stopped at its first off-bus word; chip 2 read"
+
+
+def test_chips_are_read_at_once_and_each_by_one_thread_only(monkeypatch, slept):
+    import threading
+
+    owner: dict = {}
+    clash: list = []
+
+    def read(loc, addr, context=None):
+        chip, _ = loc
+        me = threading.get_ident()
+        if owner.setdefault(chip, me) != me:
+            clash.append(loc)
+        return DONE
+
+    monkeypatch.setattr(probe, "read_word_from_device", read)
+    chips = [_Cores(i, [(i, c) for c in range(20)]) for i in range(8)]
+    f = _fields(_sweep(chips, workers=4))
+    assert (f["chips"], f["cores"], f["verdict"]) == ("8", "160", "ok")
+    assert clash == [] and len(set(owner.values())) > 1, "chips spread over threads, a chip never shared by two"
+
+
+def test_main_reads_with_the_workers_the_broker_names(monkeypatch, slept, capsys):
+    monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
+    monkeypatch.setenv("TTDEV_CORE_STATE_WORKERS", "3")
+    seen = {}
+    real = probe.core_state_sweep
+    monkeypatch.setattr(probe, "core_state_sweep", lambda *a, **k: seen.update(k) or real(*a, **k))
+    _main(monkeypatch, {"a": DONE})
+    assert seen["workers"] == 3
+
+
+def test_every_chip_skipped_reads_nothing(monkeypatch, slept):
+    seen = _words(monkeypatch, {"a": DONE})
+    assert _fields(_sweep([_Cores(0, ["a"])], skip={0}))["verdict"] == "unknown"
+    assert seen["reads"] == 0
 
 
 def test_no_blackhole_core_to_read_gives_no_verdict(monkeypatch, slept):
@@ -162,17 +212,37 @@ def test_a_hit_prints_its_line_and_leaves_the_eth_exit_code_alone(monkeypatch, s
     assert out.splitlines()[-1] == "all 1 active-eth core heartbeat(s) advancing", "the eth verdict stays last"
 
 
-def test_a_core_pass_with_no_time_left_in_the_probes_bound_gives_no_verdict(monkeypatch, slept, capsys):
+def test_a_core_pass_with_no_time_left_in_the_probes_bound_is_an_error(monkeypatch, slept, capsys):
     monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
     monkeypatch.setenv("TTDEV_CORE_STATE_BUDGET_SEC", "1.5")
     assert _main(monkeypatch, {"a": GO}) == probe.EXIT_OK
-    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "unknown", "1 s re-read wait + margin leave none"
+    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "error", "1 s re-read wait + margin leave none"
 
 
-def test_a_crashing_core_pass_gives_no_verdict_and_keeps_the_eth_verdict(monkeypatch, slept, capsys):
+def test_a_crashing_core_pass_is_an_error_and_keeps_the_eth_verdict(monkeypatch, slept, capsys):
     monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
     monkeypatch.setattr(probe, "core_state_sweep", lambda *a, **k: 1 / 0)
     assert _main(monkeypatch, {"a": GO}) == probe.EXIT_OK
+    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "error"
+
+
+def test_main_never_reads_the_cores_of_a_chip_whose_eth_reads_came_back_off_bus(monkeypatch, slept, capsys):
+    monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
+    dev = _Cores(0, ["a", "b"])
+    dev.active_eth_block_locations = [LOC]
+    monkeypatch.setattr(probe, "init_ttexalens", lambda *_a, **_k: FakeContext([dev]))
+    go_reads = []
+
+    def read(loc, addr, context=None):
+        if addr == probe.GO_MSG_ADDR_BLACKHOLE:
+            go_reads.append(loc)
+            return DONE
+        return probe.OFF_BUS
+
+    monkeypatch.setattr(probe, "read_word_from_device", read)
+    _fast_window(monkeypatch)
+    probe.main()
+    assert go_reads == [], "a chip that left the bus is never read for its cores"
     assert eth.parse_core_state(capsys.readouterr().out)["state"] == "unknown"
 
 
@@ -182,6 +252,8 @@ def test_a_crashing_core_pass_gives_no_verdict_and_keeps_the_eth_verdict(monkeyp
 def test_the_parser_reads_the_line_and_none_for_no_line():
     line = "eth-links: measured=3 down=0 unreadable=0\ncore_state chips=32 cores=4480 not_done=2 ms=950 verdict=hit\n"
     assert eth.parse_core_state(line) == {"state": "hit", "chips": 32, "cores": 4480, "not_done": 2, "ms": 950}
+    err = "core_state chips=1 cores=0 not_done=0 ms=4 verdict=error\n"
+    assert eth.parse_core_state(err)["state"] == "error"
     assert eth.parse_core_state("eth-links: measured=3 down=0 unreadable=0\n") is None
     assert eth.parse_core_state("core_state chips=x") is None
 
@@ -193,10 +265,12 @@ def core_read(mesh, monkeypatch):  # noqa: F811
     monkeypatch.setattr(mon, "last_core_state", None)  # restored after the test; the fake assigns it
     mesh["core"] = {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900}
     mesh["asked"] = []
+    mesh["timeouts"] = []
 
-    async def eth_read(timeout_sec=None):
-        mesh["asked"].append(mon._core_state_ask)
-        mon.last_core_state = mesh["core"] if mon._core_state_ask else None
+    async def eth_read(timeout_sec=None, *, core_state=False):
+        mesh["asked"].append(core_state)
+        mesh["timeouts"].append(timeout_sec)
+        mon.last_core_state = mesh["core"] if core_state else None
         mesh["eth_reads"] += 1
         return mesh["eth"]
 
@@ -227,6 +301,16 @@ async def test_only_the_post_job_read_asks_for_the_core_pass(core_read, phase):
 
 
 @pytest.mark.asyncio
+async def test_the_read_that_also_reads_the_cores_gets_the_longer_bound(core_read):
+    await srv.health_monitor.update("post-job", expected=32, run_fabric=False, run_eth=True)
+    await srv.health_monitor.update("idle", expected=32, run_fabric=False, run_eth=True)
+    assert core_read["timeouts"] == [constants.ETH_POST_JOB_CORE_TIMEOUT_SEC, constants.ETH_POST_JOB_TIMEOUT_SEC]
+    assert (
+        constants.CORE_STATE_POST_JOB_TIMEOUT_SEC < constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 1.0 - 1.0
+    ), "the measured 6 s attach, the eth sweep's own second, the re-read and the cap all fit inside the probe's bound"
+
+
+@pytest.mark.asyncio
 async def test_a_clean_core_pass_is_a_healthy_observation(core_read):
     core_read["core"] = {"state": "ok", "chips": 32, "cores": 4480, "not_done": 0, "ms": 120}
     state = await srv.health_monitor.update("post-job", expected=32, run_fabric=False, run_eth=True)
@@ -253,11 +337,11 @@ def probe_env(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_asked_read_hands_the_built_in_probe_its_switch_and_deadline(probe_env, monkeypatch):
     mon, seen = probe_env
-    monkeypatch.setattr(mon, "_core_state_ask", True)
-    await mon.verify_eth_heartbeat(timeout_sec=10.0)
+    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_state=True)
     assert seen[0]["TTDEV_CORE_STATE_CHECK"] == "1"
     assert float(seen[0]["TTDEV_CORE_STATE_DEADLINE_SEC"]) == constants.CORE_STATE_POST_JOB_TIMEOUT_SEC
     assert 0 < float(seen[0]["TTDEV_CORE_STATE_BUDGET_SEC"]) <= 10.0, "the probe's own bound, under the caller's"
+    assert int(seen[0]["TTDEV_CORE_STATE_WORKERS"]) == constants.CORE_STATE_WORKERS
     assert mon.last_core_state["state"] == "ok"
 
 
@@ -274,8 +358,7 @@ async def test_an_unasked_read_sets_no_switch_and_keeps_no_core_line(probe_env, 
 async def test_an_operators_own_reader_is_never_asked_for_the_core_pass(probe_env, monkeypatch):
     mon, seen = probe_env
     monkeypatch.setattr(mon, "_eth_heartbeat_cmd", lambda: "my-reader")
-    monkeypatch.setattr(mon, "_core_state_ask", True)
-    await mon.verify_eth_heartbeat(timeout_sec=10.0)
+    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_state=True)
     assert "TTDEV_CORE_STATE_CHECK" not in seen[0]
     assert mon.last_core_state is None
 
@@ -318,6 +401,37 @@ async def test_a_failed_check_after_the_core_reset_never_releases(core_read):
     assert core_read["fabric"] and min(core_read["fabric"]) >= 1, "no fabric pass ran before the reset"
     assert srv.fsm.state is ServerState.RECOVERING
     assert srv._device_unavailable_for_tenant()
+
+
+@pytest.mark.asyncio
+async def test_an_error_is_paid_like_a_hit_never_released_as_it_stands(core_read):
+    core_read["core"] = {"state": "error", "chips": 32, "cores": 4000, "not_done": 0, "ms": 4100}
+    await _gate()
+    assert core_read["resets"] == [["tt-smi", "-glx_reset"]]
+    assert core_read["events"].count("kill_mesh_reset") == 1
+    assert "could not all be read" in core_read["log"].text()
+
+
+@pytest.mark.asyncio
+async def test_an_error_with_the_reset_unavailable_is_not_healthy(core_read, monkeypatch):
+    monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
+    core_read["core"] = {"state": "error", "chips": 32, "cores": 0, "not_done": 0, "ms": 9}
+    core_read["reset_heals"] = False
+    await _gate()
+    assert "core_state_unhealthy" in core_read["events"]
+    assert srv.fsm.state is not ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_bare_hit_skips_the_pre_reset_pass_only_when_the_reset_guards_hold(core_read):
+    """The monitor is told whether the gate's reset guards hold; without them a bare hit keeps the pass it would
+    otherwise skip."""
+    mon = srv.health_monitor
+    core_read["eth"] = (None, "eth-heartbeat reader gave no verdict")
+    bare = await mon.update("post-job", expected=32, run_fabric=False, run_eth=True)
+    assert bare.of("core_state") is not None and bare.of("fabric") is not None
+    guarded = await mon.update("post-job", expected=32, run_fabric=False, run_eth=True, core_reset_ok=True)
+    assert guarded.of("core_state") is not None and guarded.of("fabric") is None
 
 
 @pytest.mark.asyncio

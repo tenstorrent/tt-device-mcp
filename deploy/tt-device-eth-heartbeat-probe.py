@@ -33,16 +33,20 @@ counts cores whose read raised or came back off-bus. The line changes no exit co
 
 With ``TTDEV_CORE_STATE_CHECK=1`` (set by the broker's post-job read only) the same attach also reads each
 Tensix core's go_msg run signal once the eth sweep found no frozen core, and prints one line:
-    core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<ok|hit|unknown>
-A core whose signal is not RUN_MSG_DONE on two reads one second apart is a ``hit``; ``unknown`` is a layout this
-probe does not know, a core that could not be read, or a pass that ran out of its time (``TTDEV_CORE_STATE_DEADLINE_SEC``,
-kept inside ``TTDEV_CORE_STATE_BUDGET_SEC``, the whole probe's own bound). The line changes no exit code: the
-broker reads it and owes the mesh its existing post-job reset on a hit. Every read is a plain L1 word read.
+    core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<ok|hit|error|unknown>
+A core whose signal is not RUN_MSG_DONE on two reads one second apart is a ``hit``; ``error`` is a core that could not
+be read (a failed or off-bus read, a crash) or a pass that ran out of its time (``TTDEV_CORE_STATE_DEADLINE_SEC``, kept
+inside ``TTDEV_CORE_STATE_BUDGET_SEC``, the whole probe's own bound) with no hit; ``unknown`` is a layout or architecture
+this probe does not read, or no Blackhole chip to read. A chip whose eth reads came back off-bus in this run is never
+read, and a chip's cores are no longer read after its first off-bus word. The line changes no exit code: the broker
+reads it and owes the mesh its existing post-job reset on a hit or an error. Every read is a plain L1 word read.
+``TTDEV_CORE_STATE_WORKERS`` chips are read at once (default 1), each chip by one thread only.
 """
 
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
@@ -109,33 +113,46 @@ def _go_word(loc, context) -> Optional[int]:
     return None if word == OFF_BUS else word
 
 
-def core_state_sweep(devices, context, deadline_sec: float, recheck_sec: float = CORE_STATE_RECHECK_SEC) -> str:
+def _chip_cores(device, context, deadline: float) -> tuple:
+    """``(cores read, not-done (device, loc) suspects, incomplete)`` for one chip: its cores in order, left at the
+    deadline or at its first failed or off-bus word. One thread reads a chip at a time, never two."""
+    cores = 0
+    suspects: list = []
+    for loc in device.get_block_locations(block_type="functional_workers"):
+        if time.monotonic() > deadline:
+            return cores, suspects, True
+        word = _go_word(loc, context)
+        if word is None:
+            return cores, suspects, True
+        cores += 1
+        if go_signal(word) != RUN_MSG_DONE:
+            suspects.append((device, loc))
+    return cores, suspects, False
+
+
+def core_state_sweep(
+    devices, context, deadline_sec: float, recheck_sec: float = CORE_STATE_RECHECK_SEC, skip=frozenset(), workers=1
+) -> str:
     """The ``core_state ...`` line for the post-job read of every Blackhole Tensix core's run signal.
 
     Reads every core once; each one whose signal is not RUN_MSG_DONE is read again after ``recheck_sec`` and is a hit
-    only if it is still not done. A core that cannot be read (a dropped chip is the eth read's verdict, not this one's)
-    and a read that runs past ``deadline_sec`` give no verdict: ``unknown`` unless another core is a hit. Nothing is
-    written to the chip."""
+    only if it is still not done. A chip whose id is in ``skip`` (its eth reads came back off-bus) is never read, and a
+    chip is left at its first failed or off-bus read, so nothing keeps reading a chip that left the bus. A core that
+    cannot be read and a read that runs past ``deadline_sec`` are an ``error`` unless another core is a hit; the caller
+    never releases on either. ``workers`` chips are read at once, each by one thread only. Nothing is written to the
+    chip."""
     t0 = time.monotonic()
     deadline = t0 + deadline_sec
-    chips = cores = 0
-    suspects: list = []
-    incomplete = False
-    for device in devices:
-        if not device.is_blackhole():
-            continue
-        chips += 1
-        for loc in device.get_block_locations(block_type="functional_workers"):
-            if time.monotonic() > deadline:
-                incomplete = True
-                break
-            word = _go_word(loc, context)
-            if word is None:
-                incomplete = True
-                continue
-            cores += 1
-            if go_signal(word) != RUN_MSG_DONE:
-                suspects.append((device, loc))
+    todo = [d for d in devices if d.is_blackhole() and d.id not in skip]
+    chips = len(todo)
+    if workers > 1 and chips > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, chips)) as pool:
+            reads = list(pool.map(lambda d: _chip_cores(d, context, deadline), todo))
+    else:
+        reads = [_chip_cores(d, context, deadline) for d in todo]
+    cores = sum(r[0] for r in reads)
+    suspects = [s for r in reads for s in r[1]]
+    incomplete = any(r[2] for r in reads)
     not_done = 0
     if suspects:
         time.sleep(recheck_sec)
@@ -151,19 +168,25 @@ def core_state_sweep(devices, context, deadline_sec: float, recheck_sec: float =
                 print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(go_signal(word))})")
     if incomplete:
         print(f"core-state-probe: {cores} core(s) read; the rest could not be read in {deadline_sec:g}s")
-    verdict = "hit" if not_done else "unknown" if incomplete or cores == 0 else "ok"
+    verdict = "hit" if not_done else "error" if incomplete else "unknown" if cores == 0 else "ok"
     ms = round((time.monotonic() - t0) * 1000)
     return f"core_state chips={chips} cores={cores} not_done={not_done} ms={ms} verdict={verdict}"
 
 
-def core_is_measurable(loc, regs: EthRegs, context) -> bool:
+def core_is_measurable(loc, regs: EthRegs, context, off_bus: Optional[list] = None) -> bool:
     """Whether the core's link is up, so a stalled heartbeat means "frozen" and not "unused". An
     off-bus chip reads 0xFFFFFFFF on these registers too, so this same gate rejects a dropped chip
-    — its death is not this probe's verdict to render."""
+    — its death is not this probe's verdict to render. A read that came back off-bus is appended to
+    ``off_bus`` when given, so the caller can tell a dropped chip from a link that is merely down."""
     if regs.port_status is not None:
-        if PORT_STATUS_MAP.get(_read(loc, regs.port_status, context)) != "Up":
+        status = _read(loc, regs.port_status, context)
+        if status == OFF_BUS and off_bus is not None:
+            off_bus.append(loc)
+        if PORT_STATUS_MAP.get(status) != "Up":
             return False
     rx = _read(loc, regs.rx_link_up, context)
+    if rx == OFF_BUS and off_bus is not None:
+        off_bus.append(loc)
     return rx not in (0, OFF_BUS)
 
 
@@ -223,6 +246,7 @@ def main() -> int:
     down = 0
     unreadable = 0
     frozen: list[str] = []
+    lost: set = set()  # ids of the chips whose eth reads came back off-bus or failed: their cores are never read
     for device in devices:
         if device.is_blackhole():
             regs = BLACKHOLE
@@ -232,17 +256,22 @@ def main() -> int:
             print(f"eth-heartbeat-probe: dev {device.id}: unsupported arch, skipping")
             continue
         for loc in device.active_eth_block_locations:
+            gone: list = []
             try:
-                if not core_is_measurable(loc, regs, context):
+                if not core_is_measurable(loc, regs, context, gone):
                     down += 1
+                    if gone:
+                        lost.add(device.id)
                     continue
                 verdict = heartbeat_verdict(loc, regs.heartbeat, context, window, poll)
             except Exception as e:  # one unreadable core must not abort the sweep or fake a verdict
                 print(f"eth-heartbeat-probe: dev {device.id} {loc}: read error, skipping: {e}")
                 unreadable += 1
+                lost.add(device.id)
                 continue
             if verdict == "offbus":
                 unreadable += 1
+                lost.add(device.id)
                 continue
             measured += 1
             if verdict == "frozen":
@@ -256,10 +285,11 @@ def main() -> int:
             budget = float(os.environ.get("TTDEV_CORE_STATE_BUDGET_SEC", "0")) or float("inf")
             left = budget - (time.monotonic() - started) - CORE_STATE_RECHECK_SEC - 1.0
             deadline = min(float(os.environ.get("TTDEV_CORE_STATE_DEADLINE_SEC", "4.0")), left)
-            print(core_state_sweep(devices, context, deadline))
+            workers = max(1, int(os.environ.get("TTDEV_CORE_STATE_WORKERS", "1")))
+            print(core_state_sweep(devices, context, deadline, skip=lost, workers=workers))
         except Exception as e:  # noqa: BLE001 - the core pass never changes the eth verdict
-            print(f"core-state-probe: crashed, no verdict: {e!r}")
-            print("core_state chips=0 cores=0 not_done=0 ms=0 verdict=unknown")
+            print(f"core-state-probe: crashed, could not read the cores: {e!r}")
+            print("core_state chips=0 cores=0 not_done=0 ms=0 verdict=error")
     if measured == 0:
         print("eth-heartbeat-probe: no active-eth core with its link up was measurable")
         return EXIT_CANNOT_CHECK

@@ -360,6 +360,7 @@ class ServerFsm:
         run_eth: bool = False,
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
+        core_reset_ok: bool = False,
         fabric_light: bool = False,
         recovery: "Optional[Recovery]" = None,
     ) -> tuple[bool, dict]:
@@ -374,12 +375,13 @@ class ServerFsm:
         choice; omitted, the platform is selected fresh. ``run_eth`` asks for the passive eth read without the traffic
         pass (spec 03 I30); it and ``fabric_stale`` (may a link-drop skip of that read buy the traffic pass) are passed
         on only when ``run_eth`` is set, so a ``_verify_device`` test fake that predates them keeps its signature.
-        ``eth_no_verdict_reset`` (spec 03 I116) and ``fabric_light`` (I115) are passed on only when set, for the same
-        reason."""
+        ``eth_no_verdict_reset`` (spec 03 I116), ``core_reset_ok`` (I123) and ``fabric_light`` (I115) are passed on only
+        when set, for the same reason."""
         r = recovery if recovery is not None else self.select_recovery()
         light = {"fabric_light": True} if fabric_light else {}
         if run_eth:
             extra = {"eth_no_verdict_reset": True} if eth_no_verdict_reset else {}
+            extra |= {"core_reset_ok": True} if core_reset_ok else {}
             healthy, evidence = await r._verify_device(
                 expected,
                 log,

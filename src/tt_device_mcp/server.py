@@ -8387,6 +8387,7 @@ async def device_health_gate(
             run_eth=run_eth,
             fabric_stale=stale or skip_forced,
             eth_no_verdict_reset=plain_reset_first,
+            core_reset_ok=core_reset_ok,
             fabric_light=fabric_light,
             phase=phase,
             recovery=recovery,
@@ -8430,12 +8431,14 @@ async def device_health_gate(
         # A deferred debt is paid by its full check passing, fabric included with a verdict; a failed one with every
         # chip present and ARC healthy gets the reset, then the full check again; any other fault takes its own rung.
         kill_check_passed = deferral is not None and healthy and fabric_ok is True
-        # Spec 03 I123: the post-job read found a Tensix core whose run signal was not done on two reads. The probe
-        # records it as no verdict, so the pass above is still healthy and this gate decides: the guards that allow the
-        # present-mesh reset take it (the full check, fabric included, then decides the release); with any of them
-        # failing the device is not healthy and the ordinary failed-check ladder runs. It is never released as it stands.
+        # Spec 03 I123: the post-job read found a Tensix core whose run signal was not done on two reads (a hit), or
+        # could not read the cores at all (an error: a failed or off-bus read, a crash, a pass past its deadline). The
+        # probe records either as no verdict, so the pass above is still healthy and this gate decides: the guards that
+        # allow the present-mesh reset take it (the full check, fabric included, then decides the release); with any of
+        # them failing the device is not healthy and the ordinary failed-check ladder runs. Neither is released as it
+        # stands.
         core_state_ev = evidence.get("core_state") or {}
-        core_hit = run_eth and healthy and not owed_reset and core_state_ev.get("state") == "hit"
+        core_hit = run_eth and healthy and not owed_reset and core_state_ev.get("state") in ("hit", "error")
         core_reset = core_hit and core_reset_ok
         if deferral is not None:
             kill_reset_due = not kill_check_passed and _fast_checks_ok(state)
@@ -8443,8 +8446,12 @@ async def device_health_gate(
             kill_reset_due = (kill_reset and healthy) or owed_reset or core_reset
         if core_hit:
             _log(
-                f"core-state: {core_state_ev.get('not_done')} of {core_state_ev.get('cores')} Tensix core(s) still not "
-                f"done after the job"
+                (
+                    f"core-state: {core_state_ev.get('not_done')} of {core_state_ev.get('cores')} Tensix core(s) still "
+                    f"not done after the job"
+                    if core_state_ev.get("state") == "hit"
+                    else "core-state: the Tensix cores could not all be read after the job"
+                )
                 + (
                     ""
                     if core_reset
@@ -8453,7 +8460,11 @@ async def device_health_gate(
                 )
             )
             if core_reset:
-                kill_debt = "a Tensix core still running after the job"
+                kill_debt = (
+                    "a Tensix core still running after the job"
+                    if core_state_ev.get("state") == "hit"
+                    else "Tensix cores that could not be read after the job"
+                )
             else:
                 healthy = False
                 health_event("core_state_unhealthy", phase=phase, expected=expected, state=dict(core_state_ev))
@@ -8827,7 +8838,11 @@ async def device_health_gate(
 
         reasons = ["failed health check"] if not healthy and not kill_reset_due and not core_hit else []
         if core_hit and not core_reset:
-            reasons.append("a Tensix core still running after the job")
+            reasons.append(
+                "a Tensix core still running after the job"
+                if core_state_ev.get("state") == "hit"
+                else "Tensix cores that could not be read after the job"
+            )
         if kill_reset_due:
             reasons.append(f"{kill_debt}: reset before release")
         if device_fault_reported:

@@ -522,6 +522,7 @@ class Recovery(ABC):
         run_eth: bool = False,
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
+        core_reset_ok: bool = False,
         fabric_light: bool = False,
     ) -> tuple[bool, dict]:
         """Is the mesh usable? A thin adapter over :meth:`HealthMonitor.update` — the ONE probe
@@ -544,6 +545,7 @@ class Recovery(ABC):
             run_eth=run_eth,
             fabric_stale=fabric_stale,
             eth_no_verdict_reset=eth_no_verdict_reset,
+            core_reset_ok=core_reset_ok,
             fabric_light=fabric_light,
             expected=expected,
             log=log,

@@ -2299,23 +2299,33 @@ cooldown (spec 04 I65) holds longer.
   fabric check runs), after the job's process tree and leftovers are gone and before the device is released. A core
   whose signal is not done on two reads `CORE_STATE_RECHECK_SEC` (1 s) apart is a hit; a core that reads done on the
   second read is not. The probe prints one line, `core_state chips=<n> cores=<m> not_done=<k> ms=<t>
-  verdict=<ok|hit|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. A core that cannot be read
-  (on either read), a read that cannot finish inside `CORE_STATE_POST_JOB_TIMEOUT_SEC` (4 s, and always inside what is
-  left of the probe's own bound after the re-read wait) or a crash is `unknown`: it adds no verdict, never delays the eth
-  read's own, and never marks the device unhealthy (a miss costs only the check, as before). The read runs only in the
+  verdict=<ok|hit|error|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. A chip whose eth reads
+  in the same run came back off-bus (or failed) is never read, and a chip's cores are no longer read after its first
+  failed or off-bus read: nothing reads a chip that left the bus. A core that cannot be read (on either read), a read
+  that cannot finish inside `CORE_STATE_POST_JOB_TIMEOUT_SEC` (a cap of 8 s, and always inside what is left of the
+  probe's own bound after the attach, the eth sweep and the re-read wait) or a crash is an `error` unless another core
+  is a hit; it never delays the eth read's own. The read that also reads the cores has its own bound,
+  `ETH_POST_JOB_CORE_TIMEOUT_SEC` (24 s, the probe ending itself inside 90% of it), because the attach and the pass of a
+  32-chip galaxy (measured: 130 cores and 0.2-1.2 s per chip, 12.4 s one chip after another, 18 s with the attach) do
+  not fit the 10 s of a read that reads none. The probe reads `CORE_STATE_WORKERS` (4) chips at once, each chip by one
+  thread only, which brings a 32-chip pass to about a quarter of the serial time (not yet measured on hardware).
+  `unknown` is only a layout or architecture the probe does not read, or no Blackhole chip to read. An error owes what a hit owes (below): a read that could not look at the cores proves nothing about
+  them, so it never releases the device. A slow pass is an error, never a pass. The read runs only in the
   post-job phase, only when the gate also runs the eth read (a clean exit's shortcut and the idle, pre-job and startup
   gates are untouched), and is off unless the broker's own probe wrapper asks for it (`TTDEV_CORE_STATE_CHECK=1`).
-  A hit is recorded as a `core_state` observation with no verdict (`state`, `chips`, `cores`, `not_done`, `ms` in its
-  evidence), so the pass stays healthy and the gate decides. When the guards that allow the present-mesh reset hold
+  A hit or an error is recorded as a `core_state` observation with no verdict (`state`, `chips`, `cores`, `not_done`,
+  `ms` in its evidence), so the pass stays healthy and the gate decides. When the guards that allow the present-mesh reset hold
   (post-job, more than one chip, not dirty, no device fault or isolated chip, no spent reset latch, no cooldown; the
   reset path itself refuses a tenant),
   the gate takes the existing post-job reset path:
   `kill_mesh_reset` with `cause="core_state"`, one reset on the shared I55/I69 latch, then the full check with
   fabric, which alone decides release (I11, I78); the reset also skips the fabric pass a hit would otherwise run
-  before it. When any guard fails the device is not healthy (`core_state_unhealthy`) and the failed-check ladder
-  (I69, goal-10 timing) runs. A hit is never released as it stands, and nothing lifts a hold on it. Added cost per
-  job: one read of every core inside the existing eth attach, plus the 1 s wait and re-read only when some core read
-  not done the first time.
+  before it (only when those guards hold; the monitor is told them, so a bare hit never skips the pass on its own).
+  When any guard fails the device is not healthy (`core_state_unhealthy`) and the failed-check ladder
+  (I69, goal-10 timing) runs. A hit or an error is never released as it stands, and nothing lifts a hold on it.
+  Added cost per job: one read of every core inside the existing eth attach (measured per chip 0.2-1.2 s, so about 0.3 s
+  on 1 chip, 3 s on 8 and 12 s on 32 read one after another, about a quarter of that with the 4 readers), plus the 1 s
+  wait and re-read only when some core read not done the first time.
 
 ## Interfaces
 
