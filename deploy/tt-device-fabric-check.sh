@@ -248,7 +248,7 @@ aer_rise() {
         read -r bu ba <<<"${aer_base[$d]:-0 0}"
         read -r nu na <<<"${aer_now[$d]:-0 0}"
         if [ "$nu" -gt "$bu" ] || { [ "$((na - ba))" -ge 1 ] && [ -n "${aer_root[$d]:-}" ]; } || [ "$((na - ba))" -ge "$AER_STOP_COUNT" ]; then
-            aer_hit="chip ${aer_owner[$d]} (root port ${port_of[${aer_owner[$d]}]:-unknown}): AER errors on ${d##*/} rose (uncorrectable $bu to $nu, advisory non-fatal $ba to $na)"
+            aer_hit="chip ${aer_owner[$d]} (tray ${tray_of[${aer_owner[$d]}]:-unknown}, root port ${port_of[${aer_owner[$d]}]:-unknown}): AER errors on ${d##*/} rose (uncorrectable $bu to $nu, advisory non-fatal $ba to $na)"
             return 0
         fi
     done
@@ -310,9 +310,11 @@ case "$rc" in
     124|137) save_to_last "$RUNLOG"
          log "fabric open last output: $(grep -vE '^\s*$' "$RUNLOG" | sed -n '$p' | cut -c1-160)"
          cannot_check "the fabric open hit its ${OPEN_TMO}s cap without a verdict" ;;
+    125|126|127) save_to_last "$RUNLOG"
+         cannot_check "the open tool could not be started (exit $rc)" ;;
     *)   # what() carries the cause; "terminate called" sits above it and names only the type.
          reason=""
-         for pat in 'fabric-open:.*' 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*'; do
+         for pat in 'fabric-open: FAILED.*' 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*'; do
              reason="$(grep -m1 -oE "$pat" "$RUNLOG")"
              [ -n "$reason" ] && break
          done

@@ -94,6 +94,17 @@ def test_the_wrapper_fails_a_tool_that_reports_failure(tmp_path):
     assert "fabric-open: FAILED: 31 devices, expected 32" in r.stderr
 
 
+def test_the_failure_line_names_the_cause_not_the_device_count_line(tmp_path):
+    r, _ = run_wrapper(tmp_path, "echo 'fabric-open: devices 32'\necho 'fabric-open: FAILED: link down'\nexit 1")
+    assert r.returncode == 1
+    assert "(rc=1): fabric-open: FAILED: link down ->" in r.stderr
+
+
+def test_the_wrapper_cannot_check_when_the_tool_cannot_be_started(tmp_path):
+    r, _ = run_wrapper(tmp_path, "exit 126")
+    assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC
+
+
 def test_the_wrapper_cannot_check_when_the_tool_is_missing(tmp_path):
     r, argv_log = run_wrapper(tmp_path, None)
     assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC
