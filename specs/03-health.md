@@ -2194,6 +2194,7 @@ cooldown (spec 04 I65) holds longer.
   loss text, never a second source. Each wrapper step line names its stage (`open stage: ...`); the open is of the whole mesh, so no step names one tray. Log lines and events only: when, where and how often
   a check runs, its pass rule, timeouts and every recovery are unchanged, and a failure to write them never fails
   the check. The reset funnel stamps a reset's start where the reset starts (after its refusals), and a job end is
+  stamped only for a real job id.
 
 
 - **I127 — The startup check may be skipped after the broker's own auto-update restart, and only then.** The broker

@@ -105,10 +105,16 @@ def _gate_green(row: dict) -> bool:
 
 def _last_full_pass(rows: list[dict]) -> Optional[tuple[float, float]]:
     """``(passed_at, row_ts)`` of the newest full fabric pass the journal shows: a startup-phase gate
-    row (always the forced full check) or a ``fabric_check_outcome`` pass."""
+    row (always the forced full check) or a ``fabric_check_outcome`` pass. A check whose ``fabric_check_context``
+    says ``light`` (journals of an earlier build that ran a reduced pass) is no full pass."""
     best: Optional[tuple[float, float]] = None
+    light: set[str] = set()
     for r in rows:
         k = r.get("kind")
+        if k == "fabric_check_context":
+            if r.get("light") is True:
+                light.add(str(r.get("check")))
+            continue
         ts = r.get("ts")
         if not isinstance(ts, (int, float)):
             continue
@@ -116,7 +122,7 @@ def _last_full_pass(rows: list[dict]) -> Optional[tuple[float, float]]:
         if k == "gate" and r.get("phase") == "startup" and _gate_green(r) and _fabric_pass(r):
             age = (r.get("fabric") or {}).get("age_s")
             at = ts - (age if isinstance(age, (int, float)) and age >= 0 else 0.0)
-        elif k == "fabric_check_outcome" and r.get("outcome") == "pass":
+        elif k == "fabric_check_outcome" and r.get("outcome") == "pass" and str(r.get("check")) not in light:
             at = ts
         if at is not None and (best is None or at >= best[0]):
             best = (at, ts)

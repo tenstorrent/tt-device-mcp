@@ -136,6 +136,18 @@ def test_a_post_job_gate_without_a_fabric_pass_is_no_doubt_but_a_startup_one_is(
     assert not _decide(_rows(dict(none, phase="startup"))).skip
 
 
+def test_a_legacy_light_check_is_no_full_pass():
+    """Journals of an earlier build mark a reduced check ``light`` in its context row; this build writes none."""
+    rows = [
+        {"ts": PASS_AT - 60, "kind": "broker_start", "pid": 1},
+        {"ts": PASS_AT, "kind": "fabric_check_context", "check": "a", "light": True},
+        {"ts": PASS_AT + 1, "kind": "fabric_check_outcome", "check": "a", "outcome": "pass"},
+    ]
+    assert "no full check pass" in _decide(rows).reason
+    rows[1] = {"ts": PASS_AT, "kind": "fabric_check_context", "check": "a"}
+    assert _decide(rows).skip
+
+
 @pytest.mark.parametrize(
     "row",
     [
