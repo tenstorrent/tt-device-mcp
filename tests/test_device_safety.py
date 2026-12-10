@@ -16792,7 +16792,7 @@ async def test_a_light_pass_settles_a_debt_owed_while_it_ran_without_stamping_fr
     calls = _light_gate_stubs(monkeypatch, tmp_path)
     monkeypatch.setattr(FABRIC_DEBT, "pass_monotonic", 42.0)
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return None, "the read reached no verdict"
 
