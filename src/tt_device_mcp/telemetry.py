@@ -91,7 +91,7 @@ AER_RAMP_PAUSE_COUNT = 2
 # nothing; this many in AER_STOP_WINDOW_SEC is the burst size I92 already stops an endpoint on, here read as a
 # link retraining under the open's traffic. Counts on the port above a chip while the broker's check runs.
 AER_RAMP_PAUSE_ROOT_NOISE_COUNT = AER_STOP_COUNT
-# The ramp pause budget: how long the open may stay SIGSTOPped waiting for the endpoint to go
+# The AER pause guard's budget: how long the open may stay SIGSTOPped waiting for the endpoint to go
 # quiet. A pause past it aborts the check as a FAIL (the hold stays), so the added check time stays
 # bounded and small — the normal case (one pause, endpoint settles) costs about 5 s: the rise stays in the
 # AER_STOP_WINDOW_SEC watch window, then AER_RAMP_PAUSE_QUIET_SEC without one resumes the open.
@@ -1837,7 +1837,7 @@ class CheckAerWatch:
             need = AER_CHECK_ROOT_STOP_COUNT if bdf in roots else AER_STOP_COUNT
             if v - base < need:
                 # Spec 03 I118: an endpoint's corrected-only rise below the stop count is the only
-                # counted rise the ramp pause acts on; every rise I92 stopped on before still stops.
+                # counted rise the AER pause guard acts on; every rise I92 stopped on before still stops.
                 now_k = kinds.get(bdf)
                 if (
                     checking
@@ -1867,7 +1867,7 @@ class CheckAerWatch:
         self._reads.append((now, aer, kinds, noise))
         if not hits:
             if not pause_hits:
-                # Spec 03 I118: the rise stopped — the ramp pause latch clears with it.
+                # Spec 03 I118: the rise stopped — the AER pause latch clears with it.
                 self.ramp_pause = None
             elif self.ramp_pause is None:
                 # The latch keeps its first "at" while the same burst continues: the check's

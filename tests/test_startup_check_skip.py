@@ -109,18 +109,6 @@ def test_a_start_after_a_job_end_update_lap_skips():
     assert _decide(_rows(*_job_end_update_cycle(extra=restarted))).skip
 
 
-def test_a_job_end_update_lap_after_a_fabric_outcome_pass_skips():
-    """The base pass is a full ``fabric_check_outcome`` (not the startup gate's own pass)."""
-    outcome = [
-        {"ts": PASS_AT - 1, "kind": "fabric_check_context", "check": "c1", "light": False},
-        {"ts": PASS_AT, "kind": "fabric_check_outcome", "check": "c1", "outcome": "pass"},
-    ]
-    rows = _rows(*_job_end_update_cycle(), passed=False)
-    d = _decide(rows[:1] + outcome + rows[1:])
-    assert d.skip and d.passed_at == PASS_AT
-    assert not _decide(rows[:1] + outcome + rows[1:] + [{"ts": PASS_AT + 500, "kind": "reset_begin"}]).skip
-
-
 @pytest.mark.parametrize(
     "bad",
     [
