@@ -21,9 +21,6 @@ from tests.test_device_safety import _arm_fabric_only_deadline_hold
 from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.fsm import ServerState
-from tt_device_mcp.health import monitor as monitor_mod
-from tt_device_mcp.health.core import HealthState
-from tt_device_mcp.health.monitors import fabric
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.health.recovery import OUTCOME_RECOVERED, OUTCOME_TERMINAL, galaxy
 from tt_device_mcp.health.recovery.stages import power_cycle
@@ -31,12 +28,8 @@ from tt_device_mcp.job_reap import ReapedLeftover
 from tt_device_mcp.pre_reset_scan import PreResetScan
 
 BOUND = 600
-# Class D (moved tray, latched I42 hold): its time-to-recover budget, and the measured worst of the full
-# ladder plus the full check with fabric after it, from the ladder's start to the host rung's request.
-_CLASS_D_BUDGET_SEC = 900
-_LADDER_AND_CHECK_WORST_SEC = 630
+FABRIC_FAIL_OUTPUT = "fabric open failed: a device did not respond"
 _REAL_HOST_RUNG = srv._hold_bound_host_rung  # captured at import, before any test stubs it
-MISMATCH = "what(): Connection mismatch detected: 1 missing port"
 
 
 def _since(age_sec: float) -> str:
@@ -66,7 +59,6 @@ def _watchdog(monkeypatch):
 # Each hold kind the bound covers: (fsm why, hold detail, fabric output, heartbeats, the forced ladder).
 _KINDS = {
     "77-only": (srv.FABRIC_RELIFT_WHY, "post-job: fabric check COULD NOT RUN (77)", "", None, "present-forced"),
-    "topology mismatch": (srv.FABRIC_RELIFT_WHY, "post-job: fabric unverified", MISMATCH, None, "present-forced"),
     "known fabric fault": (
         srv.FABRIC_RELIFT_WHY,
         "job 9: known fabric fault: 2 jobs in a row",
@@ -157,31 +149,12 @@ async def test_a_failed_resets_cooldown_never_delays_the_ladder_at_the_bound(mon
 
 @pytest.mark.asyncio
 async def test_below_the_bound_a_no_reset_hold_keeps_its_fast_path(monkeypatch, clear_job_state):
-    """I30 still holds a topology mismatch without a reset below the bound; I76 changes nothing there."""
+    """I30 still holds an unverified fabric without a reset below the bound; I76 changes nothing there."""
     escalations, alerts, events = _arm_fabric_only_deadline_hold(
-        monkeypatch, why=srv.FABRIC_RELIFT_WHY, detail="post-job: fabric unverified", fabric_output=MISMATCH, age_min=9
+        monkeypatch, why=srv.FABRIC_RELIFT_WHY, detail="post-job: fabric unverified", age_min=9
     )
     await srv._force_escalate_stuck_hold()
     assert escalations == [] and "host_rung" not in events
-
-
-@pytest.mark.asyncio
-async def test_a_latched_i42_hold_still_escalates_and_its_latch_stands(monkeypatch, clear_job_state):
-    """The I42 latch withholds no check: it makes a mismatch FAIL, so the bound keeps it and the check
-    after the ladder cannot pass on the links the lift's first job failed on."""
-    escalations, _alerts, events = _arm_fabric_only_deadline_hold(
-        monkeypatch,
-        why=srv.FABRIC_RELIFT_WHY,
-        detail="post-job: fabric unverified",
-        fabric_output=MISMATCH,
-        age_min=10.1,
-    )
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "hardware fault: a mismatch now fails")
-    monkeypatch.setattr(srv.health_monitor, "fabric_known_fault", "", raising=False)
-    await srv._force_escalate_stuck_hold()
-    assert escalations == ["present-forced"]
-    assert "hold_bound_latch_cleared" not in events
-    assert srv.health_monitor.topology_hw_fault, "the latch stands, so a mismatch after the ladder fails"
 
 
 @pytest.mark.asyncio
@@ -280,7 +253,7 @@ async def test_another_run_inside_the_check_bound_does_not_cut_the_full_check_sh
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hold", ["77-only", "topology mismatch", "known fabric fault", "generic"])
+@pytest.mark.parametrize("hold", ["77-only", "known fabric fault", "generic"])
 async def test_a_failed_check_after_the_bound_ladder_asks_for_the_host_rung_at_once(monkeypatch, clear_job_state, hold):
     """The ladder brings the mesh back but its full check (fabric included) ends with no pass: the
     host rung is asked in the same run, not 300 s later, so the hold ends well inside 15 min."""
@@ -293,8 +266,6 @@ async def test_a_failed_check_after_the_bound_ladder_asks_for_the_host_rung_at_o
     if hold == "known fabric fault":
         monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "known fabric fault: 2 jobs in a row")
         monkeypatch.setattr(srv.health_monitor, "fabric_known_fault", "known fabric fault", raising=False)
-    if hold == "topology mismatch":
-        monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "hardware fault: needs an operator")
     ages = []
 
     async def host_rung(age, log, *a, **k):
@@ -506,78 +477,6 @@ def test_env_shortens_the_bound_never_lengthens_it(monkeypatch, env, ceiling):
     assert srv._stuck_hold_ceiling_sec() == ceiling
 
 
-# ---- broker-level replay: a latched topology-mismatch hold on a Galaxy host -------------------
-#
-# A Galaxy host, 2026-10-16: a chip dropped during the startup fabric check; two mesh resets brought
-# it back, but the fabric then showed a topology mismatch (one missing tray-to-tray port). The first
-# job failed on the fabric and latched the I42 topology hardware fault, which made the hold 77-only:
-# at 10 min nothing ran, and the stuck-hold event logged escalated=false at 20 and 40 min. The hold
-# stood about 70 min until an operator power cycle healed it in about 5 min.
-
-
-@pytest.mark.asyncio
-async def test_replay_a_latched_topology_mismatch_hold_gets_the_ladder_then_the_power_cycle(
-    rig, monkeypatch, clear_job_state  # noqa: F811
-):
-    order, g = rig["order"], rig["g"]
-    rig["beats"] = {str(i): 100 for i in range(EXPECTED)}  # every chip present with a live ARC
-    fsm_dirty(srv, "post-job: fabric check COULD NOT RUN (77)", why=srv.FABRIC_RELIFT_WHY)
-    monkeypatch.setattr(srv, "device_fault_reported", "")
-    monkeypatch.setattr(srv, "isolated_chips", set())
-    monkeypatch.setattr(srv, "_present_chip_indices", lambda: [str(i) for i in range(EXPECTED)])
-    monkeypatch.setattr(srv.health_monitor, "expected", lambda n: EXPECTED)
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_output", MISMATCH)
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", None)
-    monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(
-        srv.health_monitor,
-        "topology_hw_fault",
-        "hardware fault: the first job after a topology-mismatch lift failed on the fabric; needs an operator",
-    )
-    monkeypatch.setattr(srv, "device_hold_episode_since", _since(BOUND + 1))
-    monkeypatch.setattr(srv, "device_hold_episode_reason", "post-job: fabric check COULD NOT RUN (77)")
-    monkeypatch.setattr(srv, "_fabric_no_reset_paged_since", None)
-    _watchdog(monkeypatch)
-    assert srv._fabric_77_only_hold(), "the latch made the hold 77-only: on the old code nothing runs"
-    checks = []
-
-    async def reset_then_full_check(indices, log):
-        # The mesh reset exits 0; the full health check after it, fabric included, finds the same mismatch.
-        order.append("glx_reset")
-        ok, _ = await g._verify_device(EXPECTED, log, run_fabric=True)
-        checks.append(("full", ok))
-        return False
-
-    async def full_check(expected, log, run_fabric=True, **k):
-        assert run_fabric, "the post-reset check includes the fabric"
-        return False, {"fabric": {"ok": False, "detail": MISMATCH}}
-
-    monkeypatch.setattr(g, "_reset_and_verify_device", reset_then_full_check)
-    monkeypatch.setattr(g, "_verify_device", full_check)
-    rig_cycle = srv._auto_power_cycle_host
-
-    async def cycle_and_mark(log, reason):
-        # As the real one: a launched request is marked pending, so nothing asks for a second cycle.
-        await rig_cycle(log, reason)
-        srv.recovery_mechanism.host_action_requested = ("power-cycle", time.monotonic())
-
-    monkeypatch.setattr(srv, "_auto_power_cycle_host", cycle_and_mark)
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-
-    assert "glx_reset" in order, "the full ladder ran at the 10-min mark"
-    assert checks and all(not ok for _, ok in checks), "the full check after the ladder still failed"
-    assert order.count("power_cycle") == 1, "the broker's own code asked for the power cycle"
-    assert order.index("glx_reset") < order.index("power_cycle")
-    assert "released" not in order, "nothing released on a failed check"
-    kinds = [k for k, _ in rig["events"]]
-    assert "hold_bound_latch_cleared" not in kinds, "the I42 latch stands: a mismatch after the ladder fails"
-    assert srv.health_monitor.topology_hw_fault
-    assert srv._hold_escalated_report(), "a stuck-hold event past the bound reports the escalation"
-
-
 # ---- spec 04 I92: a reset the pre-reset holder scan refuses is no reset; the bound still runs -----
 
 _READER_ROW = {"pid": 4303, "uid": 1002, "user": "alice", "comm": "python3", "scoped": False, "state": "S"}
@@ -744,331 +643,9 @@ async def test_a_tenant_the_holder_scan_finds_bounds_the_hold_and_the_ladder_run
     assert srv._hold_bound_health()["next_step"] != "tenant_blocked"
 
 
-# ---- broker-level replay: the latch set by the first job after a topology-mismatch lift ----------
-#
-# A Galaxy host, 2026-10-16: after an off-bus recovery the startup fabric check passed with a topology
-# mismatch (1 port missing) and the broker released the device. The next job failed on the fabric,
-# which set the I42 latch ("needs an operator (cabling) and a broker restart"); every later fabric
-# check was withheld. The tenant-hold bound logged "forced recovery escalation started" at 20 and 40
-# min, but the forced run returned at its 77-only early exit: no rung and no power cycle ran until an
-# operator reset at about 50 min.
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("post_check", ["fails", "discovered_links_pass"])
-@pytest.mark.parametrize("driver", ["watchdog", "tenant_hold_bound"])
-async def test_replay_the_lift_then_job_fabric_failure_latch_gets_the_ladder_check_and_power_cycle(
-    rig, monkeypatch, clear_job_state, driver, post_check, tmp_path  # noqa: F811
-):
-    """``discovered_links_pass``: the moved tray's check after the bound ladder passes on the discovered links again,
-    through the monitor's real fabric verdict."""
-    order, g = rig["order"], rig["g"]
-    mon = srv.health_monitor
-    rig["beats"] = {str(i): 100 for i in range(EXPECTED)}
-    monkeypatch.setattr(srv, "device_fault_reported", "")
-    monkeypatch.setattr(srv, "isolated_chips", set())
-    monkeypatch.setattr(srv, "_present_chip_indices", lambda: [str(i) for i in range(EXPECTED)])
-    monkeypatch.setattr(mon, "expected", lambda n: EXPECTED)
-    monkeypatch.setattr(mon, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(mon, "last_fabric_output", MISMATCH)
-    monkeypatch.setattr(mon, "last_fabric_ok", None)
-    monkeypatch.setattr(mon, "topology_hw_fault", "")
-    monkeypatch.setattr(srv, "_fabric_no_reset_paged_since", None)
-    # The mismatch lift arms the one-job watch; that job dies on the fabric and sets the latch.
-    monkeypatch.setattr(mon, "topology_lift_pending", True)
-    why = mon.note_job_after_topology_lift(True, "... could not find any forwarding direction ...")
-    assert why and "a reset and then a power cycle run" in why
-    srv._hold_device_fabric_unverified(f"job 922: {why}")
-    assert srv._fabric_no_reset_hold() == "", "a latched hold is measured (03 I42): never a no-reset hold"
-    age = BOUND + 1 if driver == "watchdog" else 2 * BOUND + 1
-    monkeypatch.setattr(srv, "device_hold_episode_since", _since(age))
-    monkeypatch.setattr(srv, "device_hold_episode_reason", f"job 922: {why}")
-    _watchdog(monkeypatch)
-    monkeypatch.setattr(srv, "device_hold_job_bound_escalated", False)
-    checks = []
-
-    async def reset_then_full_check(indices, log):
-        order.append("glx_reset")
-        ok, _ = await g._verify_device(EXPECTED, log, run_fabric=True)
-        checks.append(ok)
-        return ok
-
-    async def full_check(expected, log, run_fabric=True, **k):
-        assert run_fabric, "the post-reset check includes the fabric"
-        assert mon.topology_hw_fault, "the latch stands through the bound: a mismatch here fails"
-        if post_check == "fails":
-            return False, {"fabric": {"ok": False, "detail": MISMATCH}}
-        ok, detail = await mon._verify_fabric_health_body(60)
-        return ok is True, {"fabric": {"ok": ok, "detail": detail}}
-
-    if post_check == "discovered_links_pass":
-        # The descriptor run mismatches; the traffic-only rerun passes on the links it found.
-        desc = "/desc.textproto"
-
-        async def fabric_run(argv, env, **kw):
-            return (134, MISMATCH) if "--cabling-descriptor-path" in argv else (0, "all links ok\n")
-
-        def build_command(descriptor=True):
-            return ["run_cluster_validation"] + (["--cabling-descriptor-path", desc] if descriptor else []), {}
-
-        monkeypatch.setattr(mon, "_fabric_check_cmd", lambda: "")
-        monkeypatch.setattr(mon, "_begin_action_row", lambda *a, **k: None)
-        monkeypatch.setattr(mon, "_write_action_log", lambda *a, **k: None)
-        monkeypatch.setattr(fabric, "build_command", build_command)
-        monkeypatch.setattr(fabric, "check", fabric_run)
-        monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root", desc))
-        monkeypatch.setattr(monitor_mod, "health_dir", lambda: tmp_path)
-        monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {"a": 0xC1})
-    monkeypatch.setattr(g, "_reset_and_verify_device", reset_then_full_check)
-    monkeypatch.setattr(g, "_verify_device", full_check)
-    rig_cycle = srv._auto_power_cycle_host
-
-    async def cycle_and_mark(log, reason):
-        await rig_cycle(log, reason)
-        srv.recovery_mechanism.host_action_requested = ("power-cycle", time.monotonic())
-
-    monkeypatch.setattr(srv, "_auto_power_cycle_host", cycle_and_mark)
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-
-    if driver == "watchdog":
-        srv._check_hold_deadline(now=datetime.now())
-    else:
-
-        class _Job:
-            id, owner = "923", "tenant"
-
-        said = srv._escalate_held_job_past_bound(_Job(), age, 2 * BOUND, "device held")
-        assert said == "forced recovery escalation started"
-    await _drain()
-
-    assert "glx_reset" in order, "the full ladder ran"
-    assert checks == [False], "the full check after the ladder, fabric included, still failed"
-    assert order.count("power_cycle") == 1, "the broker's own code asked for the power cycle"
-    assert order.index("glx_reset") < order.index("power_cycle")
-    assert "released" not in order, "nothing released on a failed check"
-    assert ("hold_bound_latch_cleared", "topology_hw_fault") not in [(k, e.get("latch")) for k, e in rig["events"]]
-
-
-@pytest.mark.asyncio
-async def test_replay_a_disproven_lift_hold_gets_the_ladder_and_power_cycle_within_the_class_d_budget(
-    rig, monkeypatch, clear_job_state  # noqa: F811
-):
-    """A Galaxy host's post-job hold: a job's fabric failure after a topology lift sets the I42 latch, the hold takes
-    the ladder, and no idle relift reset ran first (the watchdog path)."""
-    order, g = rig["order"], rig["g"]
-    mon = srv.health_monitor
-    rig["beats"] = {str(i): 100 for i in range(EXPECTED)}
-    monkeypatch.setattr(srv, "device_fault_reported", "")
-    monkeypatch.setattr(srv, "isolated_chips", set())
-    monkeypatch.setattr(srv, "_present_chip_indices", lambda: [str(i) for i in range(EXPECTED)])
-    monkeypatch.setattr(mon, "expected", lambda n: EXPECTED)
-    monkeypatch.setattr(mon, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(mon, "last_fabric_output", MISMATCH)
-    monkeypatch.setattr(mon, "last_fabric_ok", None)
-    monkeypatch.setattr(mon, "topology_hw_fault", "")
-    monkeypatch.setattr(srv, "_fabric_no_reset_paged_since", None)
-    monkeypatch.setattr(mon, "topology_lift_pending", True)
-    why = mon.note_job_after_topology_lift(True, "... could not find any forwarding direction ...")
-    assert why, "the job's fabric failure after the lift sets the latch"
-    srv._hold_device_fabric_unverified(f"job 930: {why}")
-    assert srv._fabric_no_reset_hold() == "", "a latched hold is measured (03 I42): never a no-reset hold"
-    monkeypatch.setattr(srv, "device_hold_episode_reason", f"job 930: {why}")
-    _watchdog(monkeypatch)
-    srv.fsm.set_latch("escalated", False)
-    seen = []
-    patch_health_event(monkeypatch, lambda kind, **k: seen.append((kind, k)))
-    checks = []
-
-    async def reset_then_full_check(indices, log):
-        order.append("glx_reset")
-        ok, _ = await g._verify_device(EXPECTED, log, run_fabric=True)
-        checks.append(ok)
-        return False
-
-    async def full_check(expected, log, run_fabric=True, **k):
-        assert run_fabric, "the post-reset check includes the fabric"
-        assert mon.topology_hw_fault, "the latch stands through the bound: a mismatch here fails"
-        return False, {"fabric": {"ok": False, "detail": MISMATCH}}
-
-    monkeypatch.setattr(g, "_reset_and_verify_device", reset_then_full_check)
-    monkeypatch.setattr(g, "_verify_device", full_check)
-    rig_cycle = srv._auto_power_cycle_host
-
-    cycle_ages = []
-
-    async def cycle_and_mark(log, reason):
-        cycle_ages.append(hold_age[0])
-        await rig_cycle(log, reason)
-        srv.recovery_mechanism.host_action_requested = ("power-cycle", time.monotonic())
-
-    monkeypatch.setattr(srv, "_auto_power_cycle_host", cycle_and_mark)
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-
-    tick = float(srv.SAMPLE_INTERVAL_SEC)
-    hold_age = [0.0]
-    assert srv._hold_bound_sec() == tick < BOUND, "a latched hold's bound is one sampler tick"
-    # Spec 04 I83: a latched hold is a fabric link-short hold: its one ladder runs on the first tick.
-    hold_age[0] = 1
-    monkeypatch.setattr(srv, "device_hold_episode_since", _since(1))
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    assert "glx_reset" in order, "the full ladder ran at hold start, not at one tick or 600 s"
-    assert checks == [False], "the full check after the ladder, fabric included, failed"
-    assert order.count("power_cycle") == 1, "then the broker's own code asked for the power cycle"
-    assert order.index("glx_reset") < order.index("power_cycle")
-    assert "released" not in order, "nothing released on a failed check"
-    # TTR: the rung is asked at the hold age the ladder started, plus the ladder and its full check
-    # (measured worst ~630 s: glx_reset 62-263 s, last-chance sweep, fabric check 85-420 s).
-    assert cycle_ages == [1], "the power cycle was asked in the run the first tick started"
-    for age in (tick / 2, tick):  # the one-tick bound adds no second ladder or cycle
-        hold_age[0] = age
-        monkeypatch.setattr(srv, "device_hold_episode_since", _since(age))
-        srv._check_hold_deadline(now=datetime.now())
-        await _drain()
-    assert order.count("glx_reset") == 1 and order.count("power_cycle") == 1
-    rung_age = cycle_ages[0]
-    assert rung_age + _LADDER_AND_CHECK_WORST_SEC <= _CLASS_D_BUDGET_SEC, "within the class D budget"
-    assert BOUND + _LADDER_AND_CHECK_WORST_SEC > _CLASS_D_BUDGET_SEC, "the old 600 s wait was over it"
-
-    # The 10-min mark: the requested cycle is pending, so no second ladder and no second cycle.
-    hold_age[0] = BOUND + 1
-    monkeypatch.setattr(srv, "device_hold_episode_since", _since(BOUND + 1))
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    assert order.count("glx_reset") == 1 and order.count("power_cycle") == 1
-
-    monkeypatch.setattr(srv, "device_hold_episode_since", _since(srv._hold_deadline_sec() + 1))
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    stuck = [k for kind, k in seen if kind == "hold_stuck_past_deadline"]
-    assert stuck and all(k["escalated"] for k in stuck), stuck
-    assert order.count("power_cycle") == 1, "the requested cycle is not asked for twice"
-
-
-@pytest.mark.asyncio
-async def test_replay_post_reset_lift_latch_with_gated_queued_job_runs_the_ladder_at_the_bound(
-    rig, monkeypatch, clear_job_state  # noqa: F811
-):
-    """The same latch reached from an off-bus hold, with a tenant job parked at the door behind it."""
-    order, g = rig["order"], rig["g"]
-    mon = srv.health_monitor
-    rig["beats"] = {str(i): 100 for i in range(EXPECTED)}
-    monkeypatch.setattr(srv, "device_fault_reported", "")
-    monkeypatch.setattr(srv, "isolated_chips", set())
-    monkeypatch.setattr(srv, "_present_chip_indices", lambda: [str(i) for i in range(EXPECTED)])
-    monkeypatch.setattr(mon, "expected", lambda n: EXPECTED)
-    monkeypatch.setattr(mon, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(mon, "last_fabric_ok", None)
-    monkeypatch.setattr(mon, "topology_hw_fault", "")
-    monkeypatch.setattr(mon, "topology_lift_pending", False)
-    monkeypatch.setattr(mon, "_topology_alerted", set())
-    monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {})  # no chip-to-bus map off the host
-    monkeypatch.setattr(srv, "_fabric_no_reset_paged_since", None)
-    monkeypatch.setattr(srv, "device_hold_logged", False)
-    monkeypatch.setattr(srv, "device_hold_episode_since", "")
-    monkeypatch.setattr(srv, "_hold_episode_restorable", False)
-    real_datetime, offset = srv.datetime, [0.0]
-
-    class _Clock(real_datetime):  # the broker's wall clock, moved on by ``offset`` seconds
-        @classmethod
-        def now(cls, tz=None):
-            return real_datetime.now(tz) + timedelta(seconds=offset[0])
-
-    monkeypatch.setattr(srv, "datetime", _Clock)
-
-    # 1-2. The off-bus hold heals on a mesh reset; the post-reset check passes with a topology mismatch.
-    fsm_dirty(srv, "chip 29 off the bus", why="gate_error")
-    order.append("glx_reset")
-    monkeypatch.setattr(mon, "last_fabric_output", MISMATCH)
-    mon._on_topology_mismatch(MISMATCH)
-    srv.fsm.on_readings(HealthState(phase="test", at=datetime.now(), expected=0))
-    assert srv.fsm.state is ServerState.HEALTHY and mon.topology_lift_pending, "a lift onto the mismatch"
-
-    # 3. The first job fails on the fabric and sets the I42 latch.
-    why = mon.note_job_after_topology_lift(True, "... could not find any forwarding direction ...")
-    assert why and mon.topology_hw_fault
-    srv._hold_device_fabric_unverified(f"job 922: {why}")
-    assert not srv._fabric_77_only_hold() and mon.last_fabric_ok is False, "the latch measured the fabric bad"
-    assert srv._fabric_no_reset_hold() == "", "a latched hold is measured (03 I42): never a no-reset hold"
-    _watchdog(monkeypatch)
-    monkeypatch.setattr(srv, "device_hold_job_bound_escalated", False)
-
-    # 4. The next tenant job is dequeued and parked at the CLEAN-GATE (its refusal opens the new hold
-    # episode, at job 922's end); it holds no device fd.
-    assert not srv.galaxy_recovery.tenant_holds(), "the gated job opens no /dev/tenstorrent"
-    monkeypatch.setattr(srv, "TENANT_HOLD_POLL_SEC", 60.0)
-    monkeypatch.setattr(srv, "TENANT_HOLD_WAKE_MIN_GAP_SEC", 0.0)
-    gate_passes = []
-
-    async def gate(job, job_log_file):
-        gate_passes.append(srv.fsm.state)
-        return "" if srv.fsm.state is ServerState.HEALTHY else f"device held: job 922: {why}"
-
-    monkeypatch.setattr(srv, "_admission_verdict", gate)
-    job = srv.Job(id="923", owner="tenant", workspace="/tmp", command="true", queued_at="t")
-    srv.jobs[job.id] = job
-    hold = asyncio.create_task(srv._hold_job_until_device_fit(job, None, f"device held: job 922: {why}"))
-    await asyncio.sleep(0.05)
-    assert not hold.done(), "inside its own bound the gated job waits at the door"
-    assert srv.device_hold_episode_since, "the gated job's refusal opened the hold episode"
-
-    checks = []
-
-    async def reset_then_full_check(indices, log):
-        order.append("glx_reset")
-        ok, _ = await g._verify_device(EXPECTED, log, run_fabric=True)
-        checks.append(ok)
-        return False
-
-    async def full_check(expected, log, run_fabric=True, **k):
-        checks.append(("run_fabric", run_fabric))
-        assert mon.topology_hw_fault, "the latch stands through the bound: a mismatch here fails"
-        return False, {"fabric": {"ok": False, "detail": MISMATCH}}
-
-    monkeypatch.setattr(g, "_reset_and_verify_device", reset_then_full_check)
-    monkeypatch.setattr(g, "_verify_device", full_check)
-    rig_cycle = srv._auto_power_cycle_host
-
-    async def cycle_and_mark(log, reason):
-        await rig_cycle(log, reason)
-        srv.recovery_mechanism.host_action_requested = ("power-cycle", time.monotonic())
-
-    monkeypatch.setattr(srv, "_auto_power_cycle_host", cycle_and_mark)
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-
-    # BOUND+1: the watchdog runs the ladder with the latch standing; the full check fails; one power cycle.
-    before = len(order)
-    offset[0] = BOUND + 1
-    srv._check_hold_deadline()
-    await _drain()
-    bound_run = order[before:]
-    assert mon.topology_hw_fault, "the I42 latch stands through the bound"
-    assert ("hold_bound_latch_cleared", "topology_hw_fault") not in [(k, e.get("latch")) for k, e in rig["events"]]
-    assert "glx_reset" in bound_run, "the full ladder ran at the 10-min mark"
-    assert ("run_fabric", True) in checks and False in checks, "the full check, fabric included, failed"
-    assert bound_run.count("power_cycle") == 1, "the broker's own code asked for the power cycle"
-    assert bound_run.index("glx_reset") < bound_run.index("power_cycle")
-    assert "released" not in order and srv.fsm.state is not ServerState.HEALTHY
-    assert not hold.done() and job.status is srv.JobStatus.QUEUED, "the gated job is never dispatched"
-
-    # 2*BOUND: the gated job's own bound refuses it at the door, and asks for no second cycle.
-    offset[0] = 2 * BOUND + 1
-    srv._wake_held_jobs()
-    refused = await asyncio.wait_for(hold, timeout=5.0)
-    await _drain()
-    assert refused and f"past the {2 * BOUND}s hold bound" in refused, refused
-    assert job.status is srv.JobStatus.QUEUED, "refused at the door: the caller fails it, never dispatches it"
-    assert ServerState.HEALTHY not in gate_passes, "no gate pass ever found the device fit"
-    held = [e for k, e in rig["events"] if k == "tenant_hold_bound_exceeded"]
-    assert len(held) == 1 and held[0]["job_id"] == "923" and held[0]["held_sec"] >= 2 * BOUND
-    assert order.count("power_cycle") == 1, "the tenant-hold bound asks for no second power cycle"
-    assert "released" not in order
-
-
 @pytest.mark.asyncio
 async def test_a_stuck_hold_event_past_the_bound_never_reads_escalated_false(monkeypatch, clear_job_state):
-    """The deadline event reports the bound's ladder: on the old code it said escalated=false while the
-    I42 latch kept every rung off."""
+    """The deadline event reports the bound's ladder, never escalated=false."""
     escalations, _alerts, _events = _arm_fabric_only_deadline_hold(
         monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=10.1
     )
@@ -1457,158 +1034,6 @@ def test_a_held_job_past_its_bound_under_the_kill_switch_says_the_bound_still_ru
         assert said == "forced recovery escalation started" and spawned == [1]
     else:
         assert spawned == [] and "10-min hold bound" in said
-
-
-def _arm_disproven_lift_hold(monkeypatch, *, age_sec):
-    """A present-mesh hold whose topology-mismatch lift its first job disproved (spec 03 I42): the latch
-    is set and stands until a clean pass on the full topology."""
-    escalations, alerts, events = _arm_fabric_only_deadline_hold(
-        monkeypatch, why=srv.FABRIC_RELIFT_WHY, detail="post-job: fabric check COULD NOT RUN (77)", age_min=age_sec / 60
-    )
-    monkeypatch.setattr(srv, "_fabric_77_only_hold", lambda: True)
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", MISMATCH)
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-    _watchdog(monkeypatch)
-    return escalations, alerts, events
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kill_switch", [False, True])
-async def test_a_disproven_lift_runs_the_bound_ladder_after_one_tick_whatever_the_kill_switch(
-    monkeypatch, clear_job_state, kill_switch
-):
-    """Spec 03 I42 / 04 I76: a disproven lift's bound is one sampler tick, and like the 10-min bound it
-    is not switchable off (TT_DEVICE_MCP_FORCE_ESCALATE=0 governs only the forced runs below it)."""
-    if kill_switch:
-        monkeypatch.setenv("TT_DEVICE_MCP_FORCE_ESCALATE", "0")
-    tick = float(srv.SAMPLE_INTERVAL_SEC)
-    escalations, _alerts, events = _arm_disproven_lift_hold(monkeypatch, age_sec=tick + 2)
-    assert srv._hold_bound_sec() == tick
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    assert escalations == ["present-forced"], "the full ladder ran one tick into the hold"
-    assert "hold_bound_latch_cleared" not in events, "the latch stands: a mismatch after the ladder fails"
-    assert srv.health_monitor.topology_hw_fault, "a discovered-links pass still cannot release it"
-    assert srv.hold_bound_deadline() is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "detail, output, at_start",
-    [("post-job: fabric unverified", MISMATCH, True), ("post-job: fabric check COULD NOT RUN (77)", "", False)],
-)
-async def test_a_hold_with_no_disproven_lift_keeps_the_600s_bound_and_its_fast_path(
-    monkeypatch, clear_job_state, detail, output, at_start
-):
-    """Only the I42 latch moves the bound: a plain topology-mismatch or 77 hold keeps the ceiling as its bound."""
-    escalations, _alerts, events = _arm_fabric_only_deadline_hold(
-        monkeypatch, why=srv.FABRIC_RELIFT_WHY, detail=detail, fabric_output=output, age_min=0.2
-    )
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-    _watchdog(monkeypatch)
-    assert srv._hold_bound_sec() == srv._stuck_hold_ceiling_sec() == BOUND
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    if at_start:
-        assert srv.device_hold_escalation_kind == "fabric_link_short"
-        assert escalations == ["present-forced"], "I83: one full ladder at hold start"
-        assert srv._hold_bound_sec() == BOUND, "the at-start ladder does not move the bound"
-    else:
-        assert escalations == [] and "host_rung" not in events
-
-
-@pytest.mark.asyncio
-async def test_the_10_min_mark_reruns_the_full_ladder_after_an_early_disproven_lift_run(monkeypatch, clear_job_state):
-    """10-min ladder: the early ladder one tick in does not count as the 10-min one. With no host action
-    pending, a hold still standing at 600 s gets the full ladder again (not only the host rung)."""
-    escalations, _alerts, _events = _arm_disproven_lift_hold(monkeypatch, age_sec=BOUND + 6)
-    monkeypatch.setattr(srv, "_hold_bound_episode", srv.device_hold_episode_since)
-    monkeypatch.setattr(srv, "_hold_bound_ladder_age", 10.0)
-    monkeypatch.setattr(srv, "_hold_bound_cycle_age", 10.0)
-    monkeypatch.setattr(srv, "_hold_bound_check_failed_age", 10.0)
-    monkeypatch.setattr(srv, "_hold_bound_rung_pending", False)
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    assert escalations == ["present-forced"], "the 10-min mark ran the full ladder again"
-    assert srv.device_hold_escalation_kind == "ceiling_window"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("rung_pending", [False, True])
-async def test_the_host_rung_after_an_early_disproven_lift_ladder_runs_no_second_ladder(
-    monkeypatch, clear_job_state, rung_pending
-):
-    """Spec 04 I76 with 03 I42: once the early bound ladder of a disproven lift ran, the host rung it
-    owes (its full check ran out at ladder + 300 s, or a denied rung is still pending) is asked below
-    600 s with no second full ladder first: the bound route keys on the hold's own bound."""
-    escalations, _alerts, events = _arm_disproven_lift_hold(monkeypatch, age_sec=560)
-    monkeypatch.setattr(srv, "_hold_bound_episode", srv.device_hold_episode_since)
-    monkeypatch.setattr(srv, "_hold_bound_ladder_age", 250.0)
-    monkeypatch.setattr(srv, "_hold_bound_ladder_recovered", True)
-    monkeypatch.setattr(srv, "_hold_bound_cycle_age", None)
-    monkeypatch.setattr(srv, "_hold_bound_check_failed_age", None)
-    monkeypatch.setattr(srv, "_hold_bound_rung_pending", rung_pending)
-    srv._check_hold_deadline(now=datetime.now())
-    await _drain()
-    assert srv.device_hold_escalation_kind == "hold_bound_cycle"
-    assert escalations == [], "no second full ladder before the host rung"
-    assert events.count("host_rung") == 1, "the host rung was asked"
-
-
-@pytest.mark.parametrize("kill_switch", [False, True])
-def test_health_names_a_disproven_lifts_early_ladder_then_its_host_rung(monkeypatch, clear_job_state, kill_switch):
-    """Spec 04 I75/I76 with 03 I42: /health's next rung reads the run's own bound."""
-    if kill_switch:
-        monkeypatch.setenv("TT_DEVICE_MCP_FORCE_ESCALATE", "0")
-    monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: True)
-    tick = float(srv.SAMPLE_INTERVAL_SEC)
-    _arm_disproven_lift_hold(monkeypatch, age_sec=2)
-    started = datetime.fromisoformat(srv.device_hold_episode_since).timestamp()
-    rung = srv._hold_next_rung(time.time())
-    # Spec 04 I83: a latched hold is a fabric link-short hold — its one ladder is due at hold start; the
-    # kill switch defers it to the latch's one-tick bound, which it never governs.
-    assert (rung.rung, rung.source) == ("forced ladder", "fabric link-short at-start ladder")
-    assert rung.at == pytest.approx(started + (tick if kill_switch else 2), abs=1)
-
-    since = _since(300)
-    monkeypatch.setattr(srv, "device_hold_episode_since", since)
-    monkeypatch.setattr(srv, "_hold_bound_episode", since)
-    monkeypatch.setattr(srv, "_hold_bound_ladder_age", 250.0)
-    monkeypatch.setattr(srv, "_hold_bound_ladder_recovered", True)
-    monkeypatch.setattr(srv, "_hold_bound_cycle_age", None)
-    monkeypatch.setattr(srv, "_hold_bound_check_failed_age", None)
-    monkeypatch.setattr(srv, "_hold_bound_rung_pending", False)
-    started = datetime.fromisoformat(since).timestamp()
-    rung = srv._hold_next_rung(time.time())
-    assert rung.rung == "power cycle", "the host rung follows the early ladder's check bound"
-    assert rung.at == pytest.approx(started + 250 + srv._HOLD_BOUND_CHECK_SEC, abs=1)
-
-
-def test_a_disproven_lifts_deadline_moves_to_the_10_min_mark_once_its_early_ladder_ran(monkeypatch, clear_job_state):
-    """Spec 04 I76 with 03 I42: /health's bound_sec and deadline, and the stuck-hold event's
-    escalation_deadline, name the mark the broker acts on next: one sampler tick in until the early
-    ladder runs, then the 600 s mark, whose full ladder still runs (never a past one-tick deadline)."""
-    tick = float(srv.SAMPLE_INTERVAL_SEC)
-    _arm_disproven_lift_hold(monkeypatch, age_sec=2)
-    started = datetime.fromisoformat(srv.device_hold_episode_since)
-    health = srv._hold_bound_health()
-    assert health["bound_sec"] == int(tick)
-    assert srv.hold_bound_deadline() == started + timedelta(seconds=tick)
-
-    since = _since(300)
-    monkeypatch.setattr(srv, "device_hold_episode_since", since)
-    monkeypatch.setattr(srv, "_hold_bound_episode", since)
-    monkeypatch.setattr(srv, "_hold_bound_ladder_age", 250.0)
-    monkeypatch.setattr(srv, "_hold_bound_cycle_age", None)
-    monkeypatch.setattr(srv, "_hold_bound_check_failed_age", None)
-    monkeypatch.setattr(srv, "_hold_bound_rung_pending", False)
-    assert srv._hold_bound_sec() == tick, "the latch still stands: the broker's own bound is unchanged"
-    started = datetime.fromisoformat(since)
-    deadline = started + timedelta(seconds=BOUND)
-    assert srv.hold_bound_deadline() == deadline
-    health = srv._hold_bound_health()
-    assert health["bound_sec"] == BOUND and health["deadline"] == deadline.isoformat(timespec="seconds")
 
 
 # Spec 04 I79 (the class D 77 climb) against I76 (the 10-min bound): one ladder and one power-cycle

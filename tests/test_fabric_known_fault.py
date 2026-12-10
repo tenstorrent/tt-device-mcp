@@ -34,7 +34,6 @@ def mon(monkeypatch, health_deps):
     monkeypatch.setattr(fabric, "build_command", lambda: (["fabric_open_probe"], {}))
     monkeypatch.setattr(fabric, "check", check)
     monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root"))
-    monkeypatch.setattr(monitor_mod, "_save_asic_bus_map", lambda: None)
     monkeypatch.setattr(monitor_mod, "health_event", lambda ev, **f: state["events"].append(ev))
     return m, state
 

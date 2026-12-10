@@ -67,15 +67,6 @@ def test_build_command_runs_the_tool_with_no_arguments(tmp_path, monkeypatch):
     assert argv == [str(tool)]
 
 
-def test_build_command_takes_no_parameters():
-    import inspect
-
-    assert list(inspect.signature(fabric.build_command).parameters) == []
-
-
-# --- (b) the wrapper ------------------------------------------------------------------------------
-
-
 def test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0(tmp_path):
     r, argv_log = run_wrapper(tmp_path, "echo 'fabric-open: OK'\nexit 0")
     assert r.returncode == 0, r.stderr
@@ -119,30 +110,3 @@ def test_the_wrappers_aer_stop_count_is_the_brokers():
     m = re.search(r"^AER_STOP_COUNT=(\d+)$", _WRAPPER.read_text(), re.M)
     assert m is not None, "the wrapper no longer sets AER_STOP_COUNT"
     assert int(m.group(1)) == telemetry.AER_STOP_COUNT
-
-
-# --- (d) nothing but the open remains --------------------------------------------------------------
-
-_GONE = (
-    "--stages",
-    "--dispatch-trays",
-    "TTDEV_FABRIC_ITERS",
-    "TTDEV_FABRIC_DESCRIPTOR",
-    "TT_DEVICE_MCP_FABRIC_LIGHT",
-    "run_cluster_validation",
-    "distributed_program_dispatch",
-)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        _WRAPPER,
-        _ROOT / "src" / "tt_device_mcp" / "health" / "monitors" / "fabric.py",
-        _ROOT / "src" / "tt_device_mcp" / "constants.py",
-    ],
-    ids=lambda p: p.name,
-)
-def test_no_option_or_setting_for_traffic_programs_or_tray_dispatch_remains(path):
-    text = path.read_text()
-    assert [s for s in _GONE if s in text] == []

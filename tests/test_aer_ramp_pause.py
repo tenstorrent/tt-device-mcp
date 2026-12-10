@@ -411,7 +411,7 @@ async def test_an_abort_never_lifts_a_hold(check_env, tmp_path, clear_job_state)
     m, build, monkeypatch, signals = check_env
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    _open_hold(monkeypatch, "missing port (topology mismatch)", 200)
+    _open_hold(monkeypatch, "missing cable (known fabric fault)", 200)
     since = srv.device_hold_episode_since
     assert srv.device_hold_logged and since, "the device is held"
     _gate_passes(monkeypatch, tmp_path)  # the broker the gate runs on, its other probes healthy

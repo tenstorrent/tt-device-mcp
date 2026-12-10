@@ -35,7 +35,6 @@ def cable(monkeypatch, health_deps, tmp_path):
     monkeypatch.setattr(fabric, "check", check)
     monkeypatch.setattr(monitor_mod, "health_dir", lambda: tmp_path)
     monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {"a": 0xC1})
-    monkeypatch.setattr(monitor_mod, "_save_asic_bus_map", lambda: None)
     monkeypatch.setattr(monitor_mod, "capture_incident", lambda *a, **k: None)
     monkeypatch.setattr(monitor_mod, "health_event", lambda ev, **f: state["events"].append((ev, f)))
     return m, state

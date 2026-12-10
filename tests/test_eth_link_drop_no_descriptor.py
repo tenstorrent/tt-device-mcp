@@ -54,7 +54,6 @@ def _wire(monkeypatch, tmp_path, st):
         return 0, "all links ok\n"
 
     for attr, value in (
-        ("topology_hw_fault", ""),
         ("_fabric_check_cmd", lambda: ""),
         ("_begin_action_row", lambda *a, **k: None),
         ("_write_action_log", lambda *a, **k: None),
@@ -103,7 +102,7 @@ def test_an_operator_verification_pass_is_not_adopted_over_a_drop(monkeypatch, t
     m = _wire(monkeypatch, tmp_path, {})
     monkeypatch.setattr(m, "last_eth_link_drop", f"{LINKS - 1} of {LINKS} eth link(s) up")
     monkeypatch.setattr(m, "last_fabric_ok", None)
-    assert FABRIC_LINKS_UNSEEN in m.adopt_fabric_pass("all links ok")
+    assert FABRIC_LINKS_UNSEEN in m.adopt_fabric_pass()
     assert m.last_fabric_ok is None, "nothing settled"
 
 

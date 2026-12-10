@@ -41,67 +41,9 @@ from tt_device_mcp.health.monitors.subproc import Abort, Terminate, Track, run_p
 # resettable, and the check that would trigger recovery is exactly the one the wedge blocks.
 _WEDGED_ETH_INIT = re.compile(r"waiting for active ethernet core|Try resetting the board")
 
-# The line an operator's wrapper may print when the links it found fall short of its cabling.
-_TOPOLOGY_MARKER = re.compile(r"TOPOLOGY MISMATCH vs \S+: \d+ missing, \d+ extra port connections[^\n]*")
-
-# The detail prefix of a topology-mismatch skip, so a hold can tell it from any other.
-TOPOLOGY_MISMATCH = "topology mismatch"
 # The detail prefix of a missing-cable verdict (spec 03 I47): the same prefix a known fabric fault
 # (I46) carries, because it is held the same way.
 CABLE_FAULT = "known fabric fault"
-_MARKER_COUNTS = re.compile(r"(\d+) missing, (\d+) extra port connections")
-
-
-_MAX_PORT_NAMES = 16
-
-
-def _names(names: list[str]) -> str:
-    shown = ", ".join(names[:_MAX_PORT_NAMES])
-    more = len(names) - _MAX_PORT_NAMES
-    return shown + (f" (+{more} more)" if more > 0 else "")
-
-
-def marker_ports(marker: str) -> tuple[list[str], list[str]]:
-    """The port names a :func:`topology_marker` line carries (none for the wrapper's own line)."""
-    out = []
-    for kind in ("missing", "extra"):
-        m = re.search(rf"; {kind} ports: ([^;]*)", marker or "")
-        names = re.sub(r" \(\+\d+ more\)$", "", m.group(1).strip()) if m else ""
-        out.append([n.strip() for n in names.split(",") if n.strip()])
-    return out[0], out[1]
-
-
-# The detail prefix of a pass whose traffic crossed every discovered link while ports of the
-# descriptor were missing (spec 03 I71). A FAILED check, not a lift: the links a job routes over
-# the whole mesh are not all there ("Could not find any forwarding direction").
-LINKS_MISSING = "fabric links missing"
-
-
-def names_links_missing(text: str) -> bool:
-    """Whether ``text`` carries the I71 verdict."""
-    return LINKS_MISSING in (text or "")
-
-
-def links_missing(marker: str) -> str:
-    """The FAILED detail when the marker names any missing descriptor port (I71), else ""."""
-    m = _MARKER_COUNTS.search(marker or "")
-    if not m or int(m.group(1)) <= 0:
-        return ""
-    missing, extra = int(m.group(1)), int(m.group(2))
-    names = marker_ports(marker)[0]
-    named = f": {_names(names)}" if names else " (names not listed by the check)"
-    return (
-        f"{LINKS_MISSING}: {missing} port connection(s) of the cabling descriptor missing, {extra} extra, "
-        f"after traffic passed on the discovered links{named}; a job routing over the whole mesh fails"
-    )
-
-
-def marker_counts(text: str) -> tuple[int, int]:
-    """(missing, extra) port connections against the cabling descriptor that the topology marker in
-    ``text`` names, or (0, 0) when it carries none: the validator prints no link totals, only how far
-    the links it found fall short of (or beyond) the cabling."""
-    m = _MARKER_COUNTS.search(find_topology_marker(text or "") or "")
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 # The wrapper's timestamped step lines (spec 03 I120): `fabric-check: step <UTC time> <what>`.
@@ -127,13 +69,7 @@ def step_stage_tray(step: str) -> tuple[str, str]:
     return (stage.group(1) if stage else "", tray.group(1) if tray else "")
 
 
-def find_topology_marker(output: str) -> Optional[str]:
-    m = _TOPOLOGY_MARKER.search(output or "")
-    return m.group(0).strip() if m else None
-
-
-# A job that fails on the fabric right after a topology-mismatch lift: the links the traffic-only
-# pass skipped are exactly the ones a workload that routes across the whole mesh needs.
+# What a job's log says when it dies on the fabric's routing or a wedged eth core.
 _JOB_FABRIC_ERRORS = re.compile(
     r"could not find any forwarding direction|fabric router sync: timeout|waiting for active ethernet core",
     re.IGNORECASE,

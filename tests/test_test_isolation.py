@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parent.parent
 LEAKING_PAIRS = [
     # The I76 bound's host-rung latch and the escalation kind ('hold_bound_cycle').
     "tests/test_hold_bound.py::test_a_stuck_hold_event_past_the_bound_never_reads_escalated_false",
-    "tests/test_hold_bound.py::test_a_latched_i42_hold_still_escalates_and_its_latch_stands",
+    "tests/test_hold_bound.py::test_below_the_bound_a_no_reset_hold_keeps_its_fast_path",
     # The shared recovery mechanism's class-A 10-min ladder anchor.
     "tests/test_power_cycle_ac_needed.py::test_the_hold_bound_is_the_one_trigger_of_the_class_a_ladder",
     "tests/test_power_cycle_ac_needed.py::test_the_full_ladder_runs_at_the_10_min_hold_bound_then_the_cycle",

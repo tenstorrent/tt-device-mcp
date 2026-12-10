@@ -37,7 +37,6 @@ def replay(monkeypatch, tmp_path, mesh):  # noqa: F811
     hdir.mkdir()
     mesh.update(links=LEFT, lost=False, calls=[], fabric_out=[], mon_events=[])
     (hdir / HealthMonitor.ETH_LINK_BASELINE_FILE).write_text(json.dumps({"links": HIGH_WATER}))
-    (hdir / monitor_mod.ASIC_BUS_FILE).write_text('{"a": 1}')
     monkeypatch.setattr(monitor_mod, "health_dir", lambda: hdir)
     monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {"a": 0xC1})
     monkeypatch.setattr(monitor_mod, "health_event", lambda ev, **f: mesh["mon_events"].append((ev, f)))
@@ -49,10 +48,6 @@ def replay(monkeypatch, tmp_path, mesh):  # noqa: F811
         ("verify_fabric_health", HealthMonitor.verify_fabric_health.__get__(mon)),
         ("_eth_heartbeat_cmd", lambda: ""),
         ("_fabric_check_cmd", lambda: ""),
-        ("topology_hw_fault", ""),
-        ("topology_lift_pending", False),
-        ("fabric_topology", {}),
-        ("_topology_alerted", set()),
         ("_begin_action_row", lambda *a, **k: None),
         ("_write_action_log", lambda *a, **k: None),
     ):
@@ -125,7 +120,7 @@ async def test_a_post_reset_link_drop_stays_held_though_the_open_passes(replay, 
     assert f"eth-heartbeat: SKIPPED — {ETH_LINK_DROP_SKIP}: {LEFT} of {HIGH_WATER}" in said, "the real skip verdict"
     assert not any(lost for _, lost in replay["fabric_out"]), "every open that ran passed"
     assert f"fabric: UNHEALTHY — fabric check FAILED (0s): {FABRIC_LINKS_UNSEEN}: {LEFT} of {HIGH_WATER}" in said
-    assert srv.health_monitor.last_fabric_ok is False and srv.health_monitor.topology_lift_pending is False
+    assert srv.health_monitor.last_fabric_ok is False
     assert srv.fsm.state is not ServerState.HEALTHY, "a failed post-reset check never releases"
     assert srv._device_unavailable_for_tenant(), "the hold is kept: no tenant reaches the mesh"
     assert srv.device_hold_episode_since, "the episode stays open for the next rung"

@@ -471,7 +471,6 @@ async def test_a_startup_hugepages_hold_with_links_measured_down_stays_77_only(m
     monkeypatch.setattr(srv, "STARTUP_HUGEPAGES_WAIT_SEC", 0.05)
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "228 of 256 eth link(s) up")
     monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
     monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
 
     await srv._verify_fabric_on_start()
@@ -824,7 +823,6 @@ def _hold_77_eth(monkeypatch, tmp_path, *, drop=_DROP, due=True):
     _hold_77(monkeypatch, tmp_path, due=due)
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", drop)
     monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
     monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
     monkeypatch.delenv("TT_DEVICE_MCP_FABRIC_RELIFT", raising=False)
 
@@ -1148,7 +1146,7 @@ async def test_a_validator_crash_77_gets_no_second_reset_after_an_unverified_one
 
 @pytest.mark.parametrize(
     "exclusion",
-    ["cable", "topology_mismatch", "hugepages", "validator_missing", "no_episode", "not_skipped"],
+    ["cable", "hugepages", "validator_missing", "no_episode", "not_skipped"],
 )
 def test_a_validator_crash_77_keeps_its_no_reset_exclusions(monkeypatch, tmp_path, clear_job_state, exclusion):
     _hold_77_crash(monkeypatch, tmp_path)
@@ -1157,8 +1155,6 @@ def test_a_validator_crash_77_keeps_its_no_reset_exclusions(monkeypatch, tmp_pat
         monkeypatch.setattr(
             srv.health_monitor, "known_fabric_fault", lambda: "fabric cable fault (fabric check exit 78)"
         )
-    elif exclusion == "topology_mismatch":
-        monkeypatch.setattr(srv.health_monitor, "last_fabric_output", _CRASH + "\n" + srv._TOPOLOGY_VALIDATOR_LINE)
     elif exclusion == "hugepages":
         monkeypatch.setattr(srv.health_monitor, "last_fabric_output", _CRASH + "\nhugepage pool not ready")
     elif exclusion == "validator_missing":
@@ -1455,78 +1451,6 @@ async def test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released(mo
 
 
 @pytest.mark.asyncio
-async def test_the_first_job_hardware_fault_takes_the_ladder_without_the_grace(monkeypatch, tmp_path, clear_job_state):
-    """I42: the first job after a topology lift measured the fabric bad. That hold is no 77-only or no-reset hold: the
-    idle relift runs the present-mesh rung now (measured, no grace, I56) and its full post-reset check decides."""
-    _bound(monkeypatch, tmp_path, (True, "all active-eth cores advancing"))
-    fault = "hardware fault: the first job after a topology-mismatch lift failed on the fabric (x)"
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", fault)
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", False)
-    fsm_dirty(srv, f"job 7: {fault}", why="fabric_unverified")
-    calls = []
-
-    async def escalate(rung, *a, measured_fault=False, **k):
-        calls.append((rung, measured_fault))
-        return srv.OUTCOME_WAITING
-
-    monkeypatch.setattr(srv.galaxy_recovery, "escalate", escalate)
-    assert srv._fabric_no_reset_hold() == "" and not srv._fabric_77_only_hold()
-    await srv._attempt_idle_relift()
-    assert calls == [("present", True)]
-
-
-def test_the_first_job_hardware_fault_is_no_77_no_reset_cause(monkeypatch, tmp_path, clear_job_state):
-    """I42 with spec 04 I29: the latch is a measured fault, so a 77 after its reset still climbs to the host rung once
-    (every hold ends in the power-cycle rung)."""
-    _hold_77(monkeypatch, tmp_path, last_fabric_ok=False)
-    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: False)
-    monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "eth links 60 < 64")
-    fault = "hardware fault: the first job after a topology-mismatch lift failed on the fabric (x)"
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", fault)
-    fsm_dirty(srv, f"job 7: {fault}", why="fabric_unverified")
-    assert not srv._fabric_77_no_reset_cause()
-    assert srv._fabric_77_eth_drop() == "eth links 60 < 64"
-
-
-# The latched hold's post-reset 77: the descriptor run's mismatch line, the marker, then the
-# traffic-only rerun that could not measure.
-_LATCHED_77_OUTPUT = (
-    "  what():  Connection mismatch detected. Check console output for details.\n"
-    "fabric-check: topology mismatch (descriptor 4x8, found 4x8 with 2 ports moved)\n"
-    "traffic-only rerun: exit 77, no link tested\n"
-)
-
-
-@pytest.mark.parametrize("named_in", ["output", "detail", "episode_reason"])
-@pytest.mark.parametrize("latched", [True, False])
-def test_a_latched_hold_whose_77_names_the_mismatch_is_no_77_no_reset_cause(
-    monkeypatch, tmp_path, clear_job_state, named_in, latched
-):
-    """I42 with spec 04 I29: the latch is read before the mismatch checks."""
-    _hold_77(monkeypatch, tmp_path, last_fabric_ok=False)
-    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: False)
-    monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "eth links 60 < 64")
-    fault = "hardware fault: the first job after a topology-mismatch lift failed on the fabric (x)"
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", fault if latched else "")
-    output, detail, reason = "no link tested (77)", "gate/relift: fabric unverified (could not run)", ""
-    if named_in == "output":
-        output = _LATCHED_77_OUTPUT
-    elif named_in == "detail":
-        detail = "topology mismatch: descriptor 4x8, 2 ports moved"
-    else:
-        reason = "topology mismatch: descriptor 4x8, 2 ports moved"
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_output", output)
-    monkeypatch.setattr(srv, "device_hold_episode_reason", reason)
-    fsm_dirty(srv, detail, why="fabric_unverified")
-    assert srv._fabric_77_no_reset_cause() is not latched
-    assert srv._fabric_77_eth_drop() == ("eth links 60 < 64" if latched else "")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("reset_passes, bounded", [(2, True), (0, False)])
 async def test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound(
     monkeypatch, tmp_path, clear_job_state, reset_passes, bounded
@@ -1543,32 +1467,6 @@ async def test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound(
     await srv._attempt_idle_relift()
     assert rungs == (["present"] if bounded else [])
     assert srv.fsm.state is ServerState.RECOVERING
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "eth",
-    [(True, "all active-eth cores advancing"), (None, "252 of 256 eth link(s) up")],
-)
-async def test_a_topology_mismatch_whose_rerun_77s_takes_the_bounded_fallback(
-    monkeypatch, tmp_path, clear_job_state, eth
-):
-    """I45: a topology-mismatch 77 is no longer an open-ended hold. Past the bound it climbs the
-    ladder whatever the eth read says: a mismatch is never released on the startup checks (03 I78)."""
-    rungs = _bound(monkeypatch, tmp_path, eth)
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
-    monkeypatch.setattr(srv.health_monitor, "topology_lift_pending", False)
-    fsm_dirty(srv, "gate/startup: fabric unverified (could not run)", why="fabric_unverified")
-
-    async def verify(expected, log, run_fabric=True, **_):
-        detail = "fabric check COULD NOT RUN (19s): topology mismatch; traffic-only rerun: hugepages"
-        return True, {"snapshot": {"ok": True}, "fabric": {"ok": None, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    await srv._attempt_idle_relift()
-    assert rungs == ["present"]
-    assert srv.fsm.state is ServerState.RECOVERING
-    assert srv.health_monitor.topology_lift_pending is False, "nothing was lifted"
 
 
 @pytest.mark.asyncio

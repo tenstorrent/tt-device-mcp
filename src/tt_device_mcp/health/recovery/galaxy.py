@@ -482,7 +482,6 @@ def _route(
     host_escalation: Optional[str],
     reboot_blocked: bool,
     holding_fabric_unverified: bool = False,
-    dispatch_reset_due: bool = False,
     kill_reset_due: bool = False,
     arc_not_ready: int = 0,
     fabric_auto: bool = True,
@@ -542,11 +541,9 @@ def _route(
     * ``sbr_candidates > 0`` (and a bridge reset did not JUST fail) -> ``STAGE_BRIDGE_RESET``: chips
       eligible for a per-chip bridge reset (all-ones-isolated, or a below-floor gone chip when
       opted in) get that surgical rung first.
-    * ``dispatch_reset_due`` with every chip present and none frozen -> ``STAGE_SMI_RESET``: the
-      fabric passed traffic but mesh dispatch failed, which no self-heal clears; the caller grants
-      this once per hold episode, and the full check, fabric included, decides the release
-      (spec 03 I55). ``kill_reset_due`` takes the same rung: a job the broker stopped mid-run, by
-      its timeout or a requested kill (spec 03 I69).
+    * ``kill_reset_due`` with every chip present and none frozen -> ``STAGE_SMI_RESET``: a job the
+      broker stopped mid-run, by its timeout or a requested kill (spec 03 I69); the caller grants
+      this once per hold episode, and the full check, fabric included, decides the release.
     * ``arc_not_ready > 0`` with nothing off the bus -> ``STAGE_SMI_RESET`` (spec 04 I105): every
       chip is on the bus and at least one reads ENODATA on a bound, link-up endpoint (I24), so the
       driver is waiting for the post-reset init only the mesh reset (POST_RESET, board re-init)
@@ -602,7 +599,7 @@ def _route(
         return DEFER
     if sbr_candidates > 0 and last_action != STAGE_BRIDGE_RESET:
         return STAGE_BRIDGE_RESET
-    if (dispatch_reset_due or kill_reset_due) and off_bus == 0 and frozen_chips == 0:
+    if kill_reset_due and off_bus == 0 and frozen_chips == 0:
         return STAGE_SMI_RESET
     if arc_not_ready > 0 and off_bus == 0:
         return STAGE_SMI_RESET
@@ -1101,7 +1098,6 @@ class GalaxyRecovery(Recovery):
             host_escalation=host_escalation,
             reboot_blocked=reboot_blocked,
             holding_fabric_unverified=ev.holding_fabric_unverified,
-            dispatch_reset_due=ev.dispatch_reset_due,
             kill_reset_due=ev.kill_reset_due,
             arc_not_ready=ev.arc_not_ready,
             fabric_auto=fabric.auto_enabled(),
@@ -4100,7 +4096,7 @@ class GalaxyRecovery(Recovery):
         The sweep runs here, not behind the host-rung permission: the climb asks the host-action ledger first, and on
         one Galaxy host its boot-loop guard kept the sweep waiting an hour. A sweep whose verify is still a 77 is not a
         recovery (the fallback that refused it measured more than a 77 can). With a known no-reset cause (a cable fault,
-        a topology mismatch, hugepages not yet allocated, the validator missing) it holds and pages once; the idle
+        hugepages not yet allocated, the validator missing) it holds and pages once; the idle
         relift keeps re-running the fabric pass on its backoff (spec 03 I48). Otherwise the one rung left that rebuilds
         what a 77 lacks is the host rung (a power cycle refills the 1G hugepages, reloads the driver and retrains every
         link): it climbs there once per episode, through every guard of the climb. A 77 that rung did not end is handed
@@ -4292,7 +4288,7 @@ class GalaxyRecovery(Recovery):
 
     def _hold_77_without_host_rung(self, hold_since: str, expected: int, log) -> None:
         """Every lower rung ran on a 77-only episode (one reset, the sweep) and the fabric pass still could not run for
-        a cause no reboot fixes (a cable fault, a topology mismatch, hugepages not yet allocated, the validator
+        a cause no reboot fixes (a cable fault, hugepages not yet allocated, the validator
         missing): hold without a reboot or power cycle and page once per episode (spec 04 I29)."""
         if self._host_rung_77_paged_since == hold_since:
             log("fabric still unverified (77) after the reset and the sweep, for a known no-reset cause — holding")

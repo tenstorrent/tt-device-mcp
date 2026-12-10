@@ -119,7 +119,7 @@ and job exit statuses never hit disk.
 | Power-cycle fallback pid (the I88 fallback records it; the hook stops that pid after checking its cmdline) | `/run/tt-device-mcp-power-cycle.fallback.pid` | same (needs root) | beside the request |
 | Pending power-cycle marker for other users of the box (spec 04 I88: `possible` while a step that can end in a cycle runs, `requested` once the cycle is asked for, removed when the hold lifts; in the unit's `RuntimeDirectory=`, so gone when the broker stops) | `/run/tt-device-broker/power-cycle-pending.json` (0644, atomic rename) | same (needs root; a daemon that cannot write it logs and goes on) | fixed |
 | Remembered Tenstorrent root ports and chip archs (`tt_pci_topology.json`, spec 04 I23) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
-| Chip-to-PCI-bus map at the last clean fabric pass (`fabric_ok_asic_bus.json`, spec 03 I42) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
+| Chip-to-PCI-bus map at the last clean fabric pass (`fabric_ok_asic_bus.json`, spec 03 I28) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Killed holders stuck on a dead chip, with the boot id and the episode start (`dead_chip_stuck.json`, spec 04 I77) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Server log + job logs | `/var/log/tt-device-broker/` (the unit passes `--log-dir`; the bare server defaults to CWD) | `<state>/` | `--log-dir` |
 | Stats | `<log-dir>/stats/` → `/var/log/tt-device-broker/stats/` | `<state>/stats/` | follows `--log-dir` |
