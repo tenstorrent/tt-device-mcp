@@ -2315,11 +2315,11 @@ cooldown (spec 04 I65) holds longer.
   and prints `verdict=unknown`. An unknown layout owes no reset, except for a guest job on a serving box (a job with
   `yield_at_once` where `TTDEV_GUEST_IDLE_CMD` is set), which cannot be shown clean and takes the existing post-job
   present-mesh reset below; every other job gets no core verdict and no reset. That reset is only a backstop: the
-  submit funnel (`_queue_job`, 01 I1) refuses such a guest job before it exists, with one error line telling the
+  submit funnel (`_queue_job`, 01 I2) refuses such a guest job before it exists, with one error line telling the
   submitter to set `TT_METAL_HOME` in the job's `env_vars` to the tt-metal tree it runs from. It uses the same bounded
   header read, off the event loop, with the same environment rule (a scoped job gets only its own `env_vars`, a direct
   one the broker's too). A guest job with a readable tree is admitted and read as before. The backstop is reached by a tree that was readable at submit and gone when
-  the job ended, and by a job that did not come through submit (re-adopted after a restart). The refusal adds no check and touches no device. The post-job gate reads that signal for every Tensix core
+  the job ended, and by a queued job restored after a restart (`_restore_queued_jobs`). The refusal adds no check and touches no device. The post-job gate reads that signal for every Tensix core
   on every chip, in the eth-heartbeat probe's own process and device attach (no second probe process, no new place the
   fabric check runs), after the job's process tree and leftovers are gone and before the device is released. A core
   whose signal is not done on two reads `CORE_STATE_RECHECK_SEC` (1 s) apart is a hit; a core that reads done on the
