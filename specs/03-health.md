@@ -2348,7 +2348,8 @@ cooldown (spec 04 I65) holds longer.
   that open no chip (job begin/end markers, clean software exits, a post-job reset not run, an AER delta with no
   chips, green gate rows, this broker's start rows); a reset of any kind, a power cycle, a hold, a job that failed,
   was killed, timed out or owes a post-job reset, a chip fault or an unknown row kind is doubt. A job that the
-  previous broker still held on re-adoption is doubt too. (e) The chips present equal the chips expected. On a skip
+  previous broker still held on re-adoption is doubt too, and so is an in-flight fabric-check mark the last
+  broker left (it was stopped or killed mid check). (e) The chips present equal the chips expected. On a skip
   the broker still reads host PCI (every expected chip present) and the ARC heartbeats (every expected chip
   advancing) inside the device op, with no chip opened and no fabric run; a read not green runs the full check.
   Only then does the broker lift the startup hold, through the same verified clear every hold lift uses, carrying
@@ -2358,7 +2359,10 @@ cooldown (spec 04 I65) holds longer.
   <why>; last full pass at <t> (<n>s ago), events since: ...`, and a skip writes a `startup_check_skipped` row; a
   start that ran the check for a doubt writes `startup_check_ran` with the reason. The decision is the pure
   function `health/start_skip.decide`; it reads rows every build already writes, so the install that ships it can
-  skip. The previous process's clean exit is not on record in older builds; the fresh stamp stands in for it. No
+  skip. The previous process's clean exit is not on record in any build before this one: the evidence that it
+  stopped between jobs is the fresh unspent stamp (only the updater's path writes it), no in-flight check mark, a healthy clean
+  record and no re-adopted job. A host whose last pass is a startup gate older than 24 h, or whose journal shows
+  resets or failed jobs since, runs the full check; a busy test host mostly does. No
   setting turns it on or off, and it adds no place where a fabric check runs.
 
 ## Interfaces

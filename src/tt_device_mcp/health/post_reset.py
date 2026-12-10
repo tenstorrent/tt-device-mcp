@@ -253,8 +253,8 @@ class LastEnded:
     """What ended last before a fabric check, for the context every check logs (spec 03 I126): the newest job and the
     newest reset with the moment each ended, and when this broker started. Read-only bookkeeping: nothing decides on it.
 
-    All times are ``time.monotonic()``. A reset's start is stamped where the debt is marked (``FabricDebt.note_reset``)
-    and its end where the reset funnel returns; a reset with a start and no later end (a bridge reset, a PCI rescan)
+    All times are ``time.monotonic()``. A reset's start is stamped where the reset funnel starts it (``note_reset`` with
+    ``stamp=False`` only marks the debt) and its end where the funnel returns; a reset with a start and no later end (a bridge reset, a PCI rescan)
     reports no end, never a guessed one, and still counts as what ran last from its start. ``FABRIC_DEBT`` cannot serve
     here: it clears ``owed`` when a pass settles it and keeps only the newest reset's start, never a job's end."""
 

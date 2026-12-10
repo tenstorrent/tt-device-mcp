@@ -52,6 +52,7 @@ _BENIGN = frozenset(
         "autoupdate_applied_no_restart",
         "post_reset_fabric_settled",
         "device_dirty_cleared",
+        "device_released",
         "pcie_aer_delta",
         "post_job_pre_pass_reset",
         "update_job_end_hold_start",
@@ -133,7 +134,7 @@ def _fabric_pass(row: dict) -> bool:
 def _gate_green(row: dict) -> bool:
     """A healthy gate row. A non-startup gate that ran no fabric check says so (`result` "none") and is no doubt."""
     f = row.get("fabric")
-    ran_none = row.get("phase") != "startup" and isinstance(f, dict) and f.get("result") == "none"
+    ran_none = row.get("phase") != "startup" and isinstance(f, dict) and f.get("result") in ("none", "skipped")
     return row.get("healthy") is True and not row.get("unverified") and (f is None or ran_none or _fabric_pass(row))
 
 
@@ -178,7 +179,12 @@ def _row_is_benign(r: dict) -> bool:
     if k == "fabric_check_aer":
         return not r.get("chips") and not r.get("interrupted")
     if k == "post_reset_fabric_owed":
-        return "broker start" in str(r.get("reset", r.get("why", "broker start")))
+        # Only a start's own debt; a row that names no reset is doubt, not a start.
+        return "broker start" in str(r.get("reset", ""))
+    if k == "device_released":
+        # The release that closes a carried-over hold after the startup gate's own passing check; any other
+        # release closes a hold that opened since the pass.
+        return str(r.get("why", "")).startswith("carried-over hold released after the startup gate")
     return True
 
 

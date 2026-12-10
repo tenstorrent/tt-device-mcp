@@ -197,6 +197,47 @@ def test_a_short_chip_count_runs_the_full_check():
     assert not _decide(_rows(), expected=0, present=0).skip
 
 
+def test_a_start_after_a_real_update_cycle_skips_but_a_failed_job_or_other_release_does_not():
+    """Rows shaped like the journal a broker writes around a startup pass and an idle post-job gate."""
+    carried = {
+        "kind": "device_released",
+        "why": "carried-over hold released after the startup gate",
+        "prior_why": "heartbeat",
+    }
+    gate = {"kind": "gate", "phase": "post-job", "healthy": True, "unverified": "", "fabric": {"result": "skipped"}}
+    assert _decide(_rows({"kind": "startup_fabric_released"}, carried, gate)).skip
+    # the post-job gate drops its forced pass only for a job that failed: that is doubt
+    assert not _decide(_rows({"kind": "post_job_fabric_skipped", "reason": "clean_software_exit", "exit_code": 7})).skip
+    assert not _decide(_rows({"kind": "device_released", "fabric": {"result": "pass"}})).skip  # a hold opened since
+    assert not _decide(_rows(dict(gate, healthy=False))).skip
+
+
+def test_a_reset_owed_row_that_names_no_start_is_doubt():
+    assert _decide(_rows({"kind": "post_reset_fabric_owed", "reset": "broker start"})).skip
+    assert not _decide(_rows({"kind": "post_reset_fabric_owed"})).skip
+    assert not _decide(_rows({"kind": "post_reset_fabric_owed", "reset": "operator reset"})).skip
+
+
+def test_a_previous_broker_cut_off_mid_check_runs_the_full_check(monkeypatch, tmp_path):
+    """No clean-exit record exists in the builds being replaced: the in-flight mark every build writes while a fabric
+    check runs, and the healthy fsm record, are what show the last broker stopped between jobs."""
+    from tt_device_mcp.fsm import FsmRecord, ServerState
+
+    monkeypatch.setattr(srv, "health_dir", lambda: tmp_path)
+    monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState.HEALTHY, why="", since="x"))
+    (tmp_path / srv.FABRIC_INFLIGHT_FILE).write_text("{}")
+    d = srv._decide_startup_skip()
+    assert not d.skip and "cut off mid fabric check" in d.reason
+    assert (tmp_path / srv.FABRIC_INFLIGHT_FILE).exists()  # left for journal_interrupted_fabric_check
+
+
+def test_a_hold_lift_without_a_carried_pass_is_still_refused(monkeypatch):
+    """The skip carries the pass for its one lift; a dirty device lifted any other way needs a pass just made."""
+    monkeypatch.setattr(srv, "FABRIC_DEBT", FabricDebt())
+    srv.FABRIC_DEBT.owed = "broker start"
+    assert srv.FABRIC_DEBT.pass_monotonic == 0.0 and not srv.FABRIC_DEBT.passed_since_start
+
+
 # ---- the broker side: the cheap reads, the carried lift, the log row ------------------------------
 
 

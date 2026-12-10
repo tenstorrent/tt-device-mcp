@@ -142,6 +142,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     DEVICE_CLOSE_CLOCK,
     EVENTS_FILE,
     FABRIC_DEBT,
+    FABRIC_INFLIGHT_FILE,
     FABRIC_KILLED_BY_ISOLATION,
     FAULT_CLASS_ALL_OFF,
     HOLD_ESCALATION_REARM_SEC,
@@ -16617,8 +16618,8 @@ VALIDATOR_BUILD_REQUEST_TIMEOUT_SEC = 30.0
 # Spec 03 I75: the startup gate task, and when it stopped waiting on re-adopted jobs (monotonic).
 _startup_verify_task: Optional[asyncio.Task] = None
 _startup_verify_ready_at: Optional[float] = None
-# Spec 03 I127: the start-skip decision made at the top of run_startup_tasks (None until then, and on
-# a per-user daemon, which has no startup fabric check to skip).
+# Spec 03 I127: the start-skip decision made at the top of run_startup_tasks (None until then). Only the
+# privsep start has a startup fabric check to skip.
 _startup_skip_decision: Optional[start_skip.Decision] = None
 # Spec 03 I76, report only: wall-clock times of the gate task's start and of its stop waiting on
 # re-adopted jobs (the check's start), for the /health view's since/check_started_at/deadline.
@@ -17060,6 +17061,10 @@ def _decide_startup_skip() -> start_skip.Decision:
             # An episode the last broker left open is adopted as it was (boot_merge): a hold the journal may not
             # show lifts only on a full check.
             return start_skip.Decision(False, f"the last broker left the record at {rec.state.value}, not healthy")
+        if (health_dir() / FABRIC_INFLIGHT_FILE).exists():
+            # The last broker was stopped, killed or lost mid fabric check: it did not exit cleanly, and the check
+            # it cut off may have left the mesh anywhere.
+            return start_skip.Decision(False, "the last broker was cut off mid fabric check")
         present = len(_present_chip_indices())
         rows, bad = start_skip.load_rows([health_dir() / (EVENTS_FILE + ".1"), health_dir() / EVENTS_FILE])
         return start_skip.decide(
