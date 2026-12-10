@@ -26,6 +26,9 @@ rig = _goal8.rig  # the goal-8 rig fixture, shared
 _REAL_SLEEP = asyncio.sleep
 
 
+pytestmark = pytest.mark.usefixtures("wall_settle_sleep")
+
+
 @pytest.fixture(autouse=True)
 def _fresh_settle():
     FABRIC_DEBT.reset_monotonic = FABRIC_DEBT.settle_served = 0.0
