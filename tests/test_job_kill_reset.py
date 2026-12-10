@@ -204,6 +204,17 @@ async def test_a_failed_check_after_the_fw_init_reset_stays_held(fw_init_failed)
     assert srv._device_unavailable_for_tenant()
 
 
+@pytest.mark.asyncio
+async def test_an_exit_0_job_with_a_log_marker_gets_the_reset_then_the_full_check(fw_init_failed):
+    """The post-job gate for an exit-0 job whose log shows a fatal marker runs as for a failed job: one reset, then
+    the full check with fabric, released only on that pass (03 I69)."""
+    srv._owe_kill_reset("job 7 completed: job log: failed to initialize FW")
+    await srv._verify_device_after_job(None, job_failed=True, job_exit0=False, job_exit=0)
+    assert fw_init_failed["resets"] == [["tt-smi", "-glx_reset"]], "one present-mesh reset"
+    assert fw_init_failed["fabric"] == [1], "the full check after the reset ran the fabric pass"
+    assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
+
+
 # ---------------------------------------------------------------- spec 03 I116: a job that did not exit 0
 
 _PLAIN_DEBT = "job 7 failed (exit 8)"
@@ -541,13 +552,13 @@ def _runner_done(job) -> bool:
     return job.finished_at is not None and srv.current_job_id != job.id
 
 
-async def _start(job_id: str, command: str, timeout_sec: int = 600, log_file: str = ""):
+async def _start(job_id: str, command: str, timeout_sec: int = 600, log_file: str = "", queued_at: str = "t"):
     job = srv.Job(
         id=job_id,
         owner=srv.submitting_owner(),
         workspace="/tmp",
         command=command,
-        queued_at="t",
+        queued_at=queued_at,
         timeout_sec=timeout_sec,
     )
     if log_file:
@@ -1054,6 +1065,102 @@ async def test_a_job_that_could_not_initialize_the_device_owes_the_reset(runner_
     assert srv._kill_reset_debt() == want
     assert srv._kill_reset_plain == (want == "job 940 failed (exit 1)")
     assert "kill_reset_owed" in runner_env["events"]
+
+
+def _record_post_job_gate(monkeypatch) -> list[dict]:
+    """Replace the post-job gate with a recorder of how the runner called it."""
+    calls: list[dict] = []
+
+    async def gate(job_log_file, **kw):
+        calls.append(kw)
+
+    monkeypatch.setattr(srv, "_verify_device_after_job", gate)
+    return calls
+
+
+async def _run_job(job_id: str, command: str, tmp, gate_calls: list):
+    job, runner = await _start(
+        job_id, command, log_file=str(tmp / f"{job_id}.log"), queued_at=srv.datetime.now().isoformat()
+    )
+    try:
+        assert await _until(lambda: _runner_done(job) and gate_calls)
+    finally:
+        await _stop(runner)
+    return job
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", srv._JOB_LOG_FATAL_MARKERS, ids=["fw-init", "unrecoverable"])
+async def test_an_exit_0_job_whose_log_shows_a_fatal_device_marker_owes_the_reset(runner_env, monkeypatch, marker):
+    """A job that exits 0 but whose log tail holds a fatal device marker takes the failed-job path: the non-plain
+    reset debt with the reason `job log: <marker>`, and the gate told it failed (never the light exit-0 pass)."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    carry = []
+    monkeypatch.setattr(srv, "_note_hold_carry_job", lambda edge, **kw: carry.append((edge, kw)))
+    job = await _run_job("941", f"echo 'warn: {marker.upper()}!'; exit 0", runner_env["tmp"], calls)
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == f"job 941 completed: job log: {marker}"
+    assert not srv._kill_reset_plain
+    assert "kill_reset_owed" in runner_env["events"]
+    assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
+    # The release before this job was not proven right by it (spec 04 I82).
+    assert ("end", {"ok": True}) not in carry
+
+
+def test_a_marker_only_in_the_log_header_does_not_count(tmp_path):
+    """The command line sits in the header; only output after it is the job's own."""
+    marker = srv._JOB_LOG_FATAL_MARKERS[0]
+    log = tmp_path / "job.log"
+    log.write_text(
+        f"JOB ID: 1\nCOMMAND:     grep '{marker}' old.log\n{'=' * 70}\n\n[Waiting to start...]\n\nall done\n"
+    )
+    assert srv._scan_job_log_for_fatal_marker(log) is None
+    log.write_text(log.read_text() + f"{marker}\n")
+    assert srv._scan_job_log_for_fatal_marker(log) == f"job log: {marker}"
+
+
+@pytest.mark.asyncio
+async def test_an_exit_0_job_with_a_clean_log_keeps_the_quick_gate(runner_env, monkeypatch):
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    job = await _run_job(
+        "942", "echo 'warn: retrying the read'; echo 'all 12 tests passed'; exit 0", runner_env["tmp"], calls
+    )
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == ""
+    assert "kill_reset_owed" not in runner_env["events"]
+    assert len(calls) == 1 and calls[0]["job_failed"] is False and calls[0]["job_exit0"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_fatal_marker_outside_the_log_tail_does_not_count(runner_env, monkeypatch):
+    """The marker sits in output older than the 64 KB tail window the scan reads."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    marker = srv._JOB_LOG_FATAL_MARKERS[0]
+    job = await _run_job(
+        "943",
+        f"echo '{marker}'; yes 'padding line of ordinary output' | head -n 4000; exit 0",
+        runner_env["tmp"],
+        calls,
+    )
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == ""
+    assert len(calls) == 1 and calls[0]["job_failed"] is False and calls[0]["job_exit0"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_nonzero_job_with_the_exit_0_marker_keeps_its_own_path(runner_env, monkeypatch):
+    """A job that exits 1 keeps the runtime-init debt text it always had, not the `job log:` one."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    job = await _run_job("944", "echo 'failed to initialize FW'; exit 1", runner_env["tmp"], calls)
+    assert job.status is srv.JobStatus.FAILED and job.exit_code == 1
+    assert (
+        srv._kill_reset_debt() == "job 944 failed: runtime could not initialize the device ('failed to initialize fw')"
+    )
+    assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
 
 
 @pytest.mark.asyncio

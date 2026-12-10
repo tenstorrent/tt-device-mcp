@@ -3911,6 +3911,32 @@ def _scan_output_for_runtime_init_fault(job_log_file: Optional[Path], *, tail_by
     return None
 
 
+# A job that exits 0 can still carry a fatal device error in its own log: the runtime printed it and the test
+# went on, or a wrapper swallowed the failure. Exact strings only, never a generic word, matched against the lowercased
+# tail of the log the broker already keeps (no device read). A hit makes the job count as failed at the post-job
+# gate (03 I69). Case kept here for the reason text; the match ignores it.
+_JOB_LOG_FATAL_MARKERS = (
+    "failed to initialize FW",
+    "potential hang detected, the device is unrecoverable",
+)
+_JOB_LOG_FATAL_TAIL_BYTES = 65536
+
+
+def _scan_job_log_for_fatal_marker(job_log_file: Optional[Path]) -> Optional[str]:
+    """The reason ``job log: <marker>`` if the last ``_JOB_LOG_FATAL_TAIL_BYTES`` of a finished job's log hold one of
+    ``_JOB_LOG_FATAL_MARKERS``, else None. Read-only, bounded, never raises."""
+    blob = _read_job_log_tail(job_log_file, _JOB_LOG_FATAL_TAIL_BYTES)
+    if blob is None:
+        return None
+    # The header (command line, environment) is not the job's output: a command that only mentions a marker
+    # must not count. The runner's header ends at this line.
+    blob = blob[blob.rfind("[waiting to start...]") + 1 :]
+    for marker in _JOB_LOG_FATAL_MARKERS:
+        if marker.lower() in blob:
+            return f"job log: {marker}"
+    return None
+
+
 def _healthy_reading() -> HealthState:
     """A minimal, vacuously-healthy :class:`HealthState` (no observations, so none is UNHEALTHY) —
     for the many callers that already know the device just verified fit (an operator's own tt-smi
@@ -15631,7 +15657,21 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                     if known:
                         _hold_device_fabric_unverified(f"job {job_id}: {known}")
                 fault = _scan_output_for_device_fault(job_log_file)
-                if job.status == JobStatus.COMPLETED and job.exit_code == 0 and not (fault or topo or known):
+                # An exit-0 job whose own log shows a fatal device error did not prove the release right (03 I69).
+                log_fatal_reason = None
+                if (
+                    not killed_by_reset
+                    and not known
+                    and not topo
+                    and job.status == JobStatus.COMPLETED
+                    and job.exit_code == 0
+                ):
+                    log_fatal_reason = _scan_job_log_for_fatal_marker(job_log_file)
+                if (
+                    job.status == JobStatus.COMPLETED
+                    and job.exit_code == 0
+                    and not (fault or topo or known or log_fatal_reason)
+                ):
                     _note_hold_carry_job("end", ok=True)  # spec 04 I82: the release was right
                 elif (
                     (
@@ -15704,6 +15744,11 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                     init_fault = _scan_output_for_runtime_init_fault(job_log_file)
                     if init_fault is None and job.doomed_monotonic is not None:
                         init_fault = "runtime reported the device unrecoverable"
+                # A job that exited 0 but whose own log shows a fatal device error is a failed job from here on:
+                # same debt, and the gate below forces the full check (03 I69).
+                log_fatal = bool(log_fatal_reason)
+                if log_fatal:
+                    init_fault = log_fatal_reason
                 # Spec 03 I116: a job that ended without exit 0 on its own (a plain nonzero exit, or a signal death
                 # that left no other trace) owes the same one reset before the full traffic pass.
                 nonzero_end = (
@@ -15824,7 +15869,9 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                     # event (03 I36). A preemption the kernel saw end cleanly on SIGTERM is a normal
                     # end, not a failure: the fast check, which escalates on its own if it fails.
                     clean_preempt = job.status == JobStatus.PREEMPTED and job.preempt_clean
-                    job_failed = (job.status != JobStatus.COMPLETED or job.exit_code != 0) and not clean_preempt
+                    job_failed = (
+                        job.status != JobStatus.COMPLETED or job.exit_code != 0 or log_fatal
+                    ) and not clean_preempt
                     if _preempted_exit0_needs_no_check(job):
                         # Spec 01 I20: a preemption that returned 0 gets no check at all.
                         if logger:
@@ -15839,7 +15886,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                             clean_exit_code=(
                                 _clean_software_exit_code(job) if job_failed and not runner_error else None
                             ),
-                            job_exit0=job.status == JobStatus.COMPLETED and job.exit_code == 0,
+                            job_exit0=job.status == JobStatus.COMPLETED and job.exit_code == 0 and not log_fatal,
                             job_exit=job.exit_code if isinstance(job.exit_code, int) else None,
                             fabric_ok_job=_trust_fabric_ok(job),
                         )
