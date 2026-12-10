@@ -31,7 +31,7 @@ from tests.conftest import (
 )
 from tt_device_mcp import device_holders, privileges
 from tt_device_mcp import server as srv
-from tt_device_mcp.constants import ETH_POST_JOB_TIMEOUT_SEC, FABRIC_CHECK_CANNOT_CHECK_RC
+from tt_device_mcp.constants import ETH_POST_JOB_CORE_TIMEOUT_SEC, FABRIC_CHECK_CANNOT_CHECK_RC
 from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.fsm import ServerFsm, ServerState
 from tt_device_mcp.health import chip_state
@@ -4040,7 +4040,7 @@ async def test_a_clean_job_on_an_armed_host_reads_eth_but_pays_no_fabric_pass(mo
     await srv._device_health_gate(None, phase="post-job", run_fabric=True)
 
     assert calls["eth"] == 1, "a clean exit on an armed host skipped the eth read"
-    assert calls["eth_timeout"] == ETH_POST_JOB_TIMEOUT_SEC
+    assert calls["eth_timeout"] == ETH_POST_JOB_CORE_TIMEOUT_SEC
     assert calls["fabric"] == 0, "a clean job with ticking eth cores was charged for a fabric pass"
     assert srv.fsm.state is ServerState.HEALTHY
 
@@ -4156,7 +4156,7 @@ async def test_a_clean_software_exit_skips_the_forced_fabric_pass_and_journals_i
     skipped = [f for kind, f in events if kind == "post_job_fabric_skipped"]
     assert skipped == [{"phase": "post-job", "reason": "clean_software_exit", "exit_code": 1}], events
     assert calls["eth"] == 1, "the skipped pass was not replaced by the eth read"
-    assert calls["eth_timeout"] == ETH_POST_JOB_TIMEOUT_SEC
+    assert calls["eth_timeout"] == ETH_POST_JOB_CORE_TIMEOUT_SEC
     assert calls["fabric"] == 0, "a clean software exit with every quick check OK forced a traffic pass"
     assert calls["resets"] == 0
     assert srv.fsm.state is ServerState.HEALTHY

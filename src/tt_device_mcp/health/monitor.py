@@ -2008,7 +2008,9 @@ class HealthMonitor:
         metrics.probe_observed("eth_heartbeat", _verdict_label(ok), time.monotonic() - _t0)
         return ok, detail
 
-    async def _verify_eth_heartbeat_body(self, timeout_sec: float, core_state: bool) -> tuple[Optional[bool], str]:
+    async def _verify_eth_heartbeat_body(
+        self, timeout_sec: float, core_state: bool = False
+    ) -> tuple[Optional[bool], str]:
         # Spec 03 I66: the reader maps every chip, so a chip lost and still attached keeps it from
         # running at all (outside this broker's own reset step). Learned nothing, never a pass: the
         # heartbeat check already fails on that chip.

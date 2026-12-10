@@ -6,7 +6,7 @@ into a HealthState and stores it as the readings blackboard."""
 
 import pytest
 
-from tt_device_mcp.constants import ETH_POST_JOB_TIMEOUT_SEC
+from tt_device_mcp.constants import ETH_POST_JOB_CORE_TIMEOUT_SEC
 from tt_device_mcp.health.core import Verdict
 from tt_device_mcp.health.monitor import HealthMonitor
 
@@ -250,13 +250,14 @@ def _run_eth_monitor(monkeypatch, health_deps, eth):
 @pytest.mark.asyncio
 async def test_update_run_eth_reads_eth_with_the_post_job_bound_and_skips_fabric(monkeypatch, health_deps):
     """run_eth alone is the clean post-job read: the passive eth read, bounded to
-    ETH_POST_JOB_TIMEOUT_SEC rather than the fabric path's 60s, and no traffic pass after it."""
+    ETH_POST_JOB_CORE_TIMEOUT_SEC (it also reads the cores) rather than the fabric path's 60s, and no traffic pass after it.
+    """
     m, calls = _run_eth_monitor(monkeypatch, health_deps, (True, "all advancing"))
 
     st = await m.update("post-job", run_fabric=False, run_eth=True)
 
     assert calls["eth"] == 1
-    assert calls["eth_timeout"] == ETH_POST_JOB_TIMEOUT_SEC
+    assert calls["eth_timeout"] == ETH_POST_JOB_CORE_TIMEOUT_SEC
     assert calls["fabric"] == 0, "a clean exit whose eth cores all advance paid for a traffic pass"
     assert st.fabric_ran is False
     assert st.healthy is True
