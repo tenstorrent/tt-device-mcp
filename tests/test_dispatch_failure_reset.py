@@ -1,27 +1,19 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Spec 03 I55, 04 I28/I30: a dispatch failure on a green fabric over a present mesh earns one
-present-mesh reset per hold episode, and only the full check after it releases the device."""
+"""Shared Galaxy gate fixture (``mesh``) for the reset-ladder tests, plus the honest-floor-message check
+(spec 03 I55)."""
 
 import pytest
 
 from tests.conftest import fsm_dirty, patch_health_event
-from tt_device_mcp import device_holders as dh
 from tt_device_mcp import server as srv
-from tt_device_mcp.device_holders import DeviceHolder, HolderScan
-from tt_device_mcp.fsm import ServerState
-from tt_device_mcp.health.monitors import fabric
+from tt_device_mcp.device_holders import HolderScan
 from tt_device_mcp.health.recovery import pcie_guard
 
 CHIPS = 32
-DISPATCH_LINE = "dispatch FAILED on a green fabric (rc=1): Timed out while waiting for active ethernet core 27-25"
-# The wrapper's output on the measured case: the descriptor run's mismatch, the marker for the rerun
-# on the discovered graph, then the dispatch probe that failed over links that passed.
-FABRIC_OUT = (
-    "                 what(): Connection mismatch detected\n"
-    "TOPOLOGY MISMATCH vs galaxy_8x4: 2 missing, 0 extra port connections — rerunning on the discovered graph\n"
-    f"{DISPATCH_LINE}\n"
-)
+FAILED_LINE = "fabric-open: FAILED: Timed out while waiting for active ethernet core 27-25"
+# The built-in open tool's output on a failed open.
+FABRIC_OUT = f"{FAILED_LINE}\n"
 
 
 class _Logger:
@@ -43,8 +35,8 @@ class _Logger:
 
 @pytest.fixture
 def mesh(monkeypatch, tmp_path, clear_job_state, galaxy_trays):
-    """A 32-chip Galaxy, every chip on the bus, whose fabric pass moves traffic but cannot dispatch. ``bad`` keeps the
-    dispatch failing; the reset records its argv and the verify records whether it ran the fabric pass."""
+    """A 32-chip Galaxy, every chip on the bus, whose fabric open fails. ``bad`` keeps the
+    open failing; the reset records its argv and the verify records whether it ran the fabric pass."""
     st = {"bad": True, "resets": [], "verifies": [], "events": [], "alerts": []}
     for i in range(CHIPS):
         (tmp_path / str(i)).write_text("")
@@ -73,7 +65,7 @@ def mesh(monkeypatch, tmp_path, clear_job_state, galaxy_trays):
             srv.health_monitor.last_fabric_ok = False
             return False, {
                 "snapshot": {"ok": True, "detail": "32/32"},
-                "fabric": {"ok": False, "detail": DISPATCH_LINE},
+                "fabric": {"ok": False, "detail": FAILED_LINE},
             }
         srv.health_monitor.last_fabric_output = "all links healthy; dispatch OK"
         srv.health_monitor.last_fabric_ok = True
@@ -103,70 +95,6 @@ def mesh(monkeypatch, tmp_path, clear_job_state, galaxy_trays):
 
 async def _gate():
     await srv._device_health_gate(None, phase="post-job", run_fabric=False)
-
-
-@pytest.mark.asyncio
-async def test_dispatch_failure_on_a_present_mesh_resets_once_then_runs_the_full_check(mesh):
-    """Base held this mesh for a self-heal that never comes (a 100-min eth_frozen hold measured): below the galaxy-reset
-    floor with every chip present, no rung fired."""
-    await _gate()
-    assert mesh["resets"] == [["tt-smi", "-glx_reset"]], "one present-mesh reset"
-    assert "dispatch_failure_mesh_reset" in mesh["events"]
-    assert mesh["verifies"][-1] is True, "the post-reset check runs the fabric pass (dispatch included)"
-    assert srv.fsm.state is ServerState.HEALTHY, "a passing full check releases the device"
-    # The next admission ends the hold episode (device_released); the next episode earns its own reset.
-    srv._note_tenant_gate_verdict("")
-    assert srv._dispatch_reset_spent is False, "a released episode re-arms the next one's reset"
-
-
-@pytest.mark.asyncio
-async def test_a_second_dispatch_failure_in_the_episode_holds_instead_of_resetting_again(mesh):
-    mesh["reset_heals"] = False
-    await _gate()
-    assert len(mesh["resets"]) == 1 and srv._dispatch_reset_spent is True
-    # The cooldown elapsed; the same hold episode fails dispatch again.
-    srv.recovery_mechanism.last_reset_monotonic = srv.time.monotonic() - 100_000.0
-    srv.recovery_mechanism.last_reset_failed = False
-    await _gate()
-    assert len(mesh["resets"]) == 1, "a second dispatch failure in the episode never resets again"
-    assert srv.fsm.state is ServerState.RECOVERING, "it holds"
-    assert "this episode's present-mesh reset already ran" in srv.fsm.record.detail
-
-
-@pytest.mark.asyncio
-async def test_a_failed_post_reset_check_stays_held_and_climbs(mesh, armed_power_cycle):
-    """A prior cycle already failed (was_failing): the dispatch reset fires, its post-reset check
-    fails, the device stays held and the ladder climbs: the last-chance sweep once (its mesh reset is
-    the one repeat the episode allows, spec 04 I87), then the power cycle."""
-    mesh["reset_heals"] = False
-    srv.recovery_mechanism.last_reset_failed = True
-    await _gate()
-    assert mesh["events"].count("dispatch_failure_mesh_reset") == 1
-    assert mesh["events"].count("last_chance_reset_sweep") == 1
-    assert mesh["resets"] == [["tt-smi", "-glx_reset"]] * 2, "the dispatch reset, then the sweep's"
-    assert mesh["verifies"][-1] is True, "the post-reset check ran the fabric pass"
-    assert srv.fsm.state is ServerState.RECOVERING, "a failed post-reset check never releases"
-    assert armed_power_cycle == ["power-cycle"], "it climbs to the power cycle"
-    # Spec 04 I93: the sweep's mesh reset first waited out the gap after the dispatch reset.
-    assert "mesh_reset_spaced" in mesh["events"]
-
-
-def test_first_reason_names_the_dispatch_failure_over_a_downgraded_mismatch():
-    assert fabric.first_reason(FABRIC_OUT) == DISPATCH_LINE
-    # Without the marker the descriptor run's line is still read.
-    assert fabric.first_reason("what(): Connection mismatch detected\n") == "what(): Connection mismatch detected"
-
-
-def test_a_dispatch_failure_hold_is_not_a_topology_mismatch(monkeypatch):
-    assert srv._names_topology_mismatch(f"gate/post-job: fabric failed: {DISPATCH_LINE}") is False
-    assert srv._names_topology_mismatch("what(): Connection mismatch detected") is True
-    assert srv._validator_line_names_topology(FABRIC_OUT) is False
-    assert srv._validator_line_names_topology("Connection mismatch detected") is True
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_output", FABRIC_OUT)
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", False)
-    fsm_dirty(srv, "gate/post-job: enum+ARC healthy, fabric unverified", why=srv.FABRIC_RELIFT_WHY)
-    monkeypatch.setattr(srv, "device_hold_episode_reason", f"fabric failed: {DISPATCH_LINE}")
-    assert srv._fabric_no_reset_hold() != "topology mismatch"
 
 
 def test_floor_message_promises_escalation_only_when_armed(monkeypatch):
@@ -202,44 +130,3 @@ def test_floor_message_promises_escalation_only_when_armed(monkeypatch):
     note = srv._hold_escalation_note(1)
     assert "relift" not in note and "NO automatic exit" not in note and "operator must act" not in note
     assert "the ladder still runs at the 10-min hold bound" in note
-
-
-@pytest.mark.asyncio
-async def test_a_uid0_telemetry_holder_does_not_block_the_reset(monkeypatch, mesh):
-    """tt_telemetry_server runs as uid 0 in system.slice and holds the device for good: it is
-    infrastructure, so it never blocks the reset a dispatch failure earns."""
-    poller = DeviceHolder(pid=4242, uid=0)
-    assert dh.is_tenant(poller) is False
-    scan = HolderScan(holders=[poller], complete=True)
-    assert srv.galaxy_recovery._tenant_active(scan) is False
-    monkeypatch.setattr(srv, "enumerate_device_holders", lambda: scan)
-    monkeypatch.setattr(dh, "enumerate_device_holders", lambda: scan)
-    await _gate()
-    assert mesh["resets"] == [["tt-smi", "-glx_reset"]]
-    assert srv.fsm.state is ServerState.HEALTHY
-
-
-@pytest.mark.asyncio
-async def test_gate_refused_reset_leaves_the_latch_unspent(monkeypatch, mesh):
-    """The per-host gate refuses the reset: nothing started, so the episode's reset is not used up
-    and the device stays held (never released without a passing check)."""
-    monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda off_bus: (False, "gate says no"))
-    await _gate()
-    assert mesh["resets"] == []
-    assert srv._dispatch_reset_spent is False, "a gate-refused reset is not spent"
-    assert srv.fsm.state is ServerState.RECOVERING
-    assert "already ran" not in srv.fsm.record.detail
-
-
-@pytest.mark.asyncio
-async def test_a_clean_exit_dispatch_failure_whose_reset_fails_stays_held(mesh):
-    """The same reset from a clean exit (no episode open yet): the gate opens one before it fires,
-    so a failed post-reset check holds the door instead of leaving the FSM HEALTHY."""
-    srv.fsm.on_readings(srv._healthy_reading())
-    assert srv.fsm.state is ServerState.HEALTHY
-    mesh["reset_heals"] = False
-    await _gate()
-    assert mesh["resets"] == [["tt-smi", "-glx_reset"]]
-    assert mesh["verifies"][-1] is True, "the post-reset check ran the fabric pass"
-    assert srv.fsm.state is ServerState.RECOVERING, "a failed post-reset check never releases"
-    assert srv._device_unavailable_for_tenant()

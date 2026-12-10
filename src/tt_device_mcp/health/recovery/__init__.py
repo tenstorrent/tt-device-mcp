@@ -185,11 +185,8 @@ class Evidence:
     reset_exit_nonzero: bool
     holding_fabric_unverified: bool = False
     # Spec 03 I69: a job the broker stopped mid-run (its timeout, or a requested kill) owes the mesh
-    # one reset before release, on the same unspent latch. Routed like dispatch_reset_due.
+    # one reset before release, on the same unspent latch.
     kill_reset_due: bool = False
-    # Spec 03 I55: the fabric passed traffic but mesh dispatch failed over a present mesh, and this
-    # hold episode has not had its one present-mesh reset yet.
-    dispatch_reset_due: bool = False
     # Chips on the bus whose ARC is not ready (ENODATA on a bound, link-up endpoint, spec 04 I24): counted neither off
     # the bus nor frozen. On a present mesh they take the mesh reset at once (spec 04 I105), never the below-floor hold.
     arc_not_ready: int = 0
@@ -397,12 +394,11 @@ class RecoveryDeps:
     # (server._post_reset_settle: expected chips, the recovery, the log; returns the seconds waited).
     post_reset_settle: Optional[Callable[[int, Any, Callable[[str], None]], Awaitable[float]]] = None
     # The open hold's fabric link-short cause (server._fabric_link_short_hold; "" when none): a lost
-    # link, a latched topology mismatch or missing descriptor ports. Spec 04 I79/I83 send those holds
+    # link or a known cable fault. Spec 04 I79/I83 send those holds
     # to the power cycle after one ladder pass, so the sweep never waits to space its mesh reset (I93).
     fabric_link_short_hold: Optional[Callable[[], str]] = None
-    # Whether the open hold's fabric 77 has a cause no reset or reboot fixes — a known cable fault (a 78), a topology
-    # mismatch, hugepages not yet allocated, the validator missing (server._fabric_77_no_reset_cause; never the I42
-    # latch, which takes the ladder). Such a 77 never climbs to a host rung (spec 04 I29).
+    # Whether the open hold's fabric 77 has a cause no reset or reboot fixes — a known cable fault (a 78),
+    # hugepages not yet allocated, the validator missing (server._fabric_77_no_reset_cause). Such a 77 never climbs to a host rung (spec 04 I29).
     fabric_77_no_reset_cause: Optional[Callable[[], bool]] = None
     refresh_idle_hold_ledger: Optional[Callable[[], None]] = None
     spawn_idle_relift: Optional[Callable[[], None]] = None
@@ -524,7 +520,6 @@ class Recovery(ABC):
         eth_no_verdict_reset: bool = False,
         core_reset_ok: bool = False,
         core_job: Optional[eth.CoreStateJob] = None,
-        fabric_light: bool = False,
     ) -> tuple[bool, dict]:
         """Is the mesh usable? A thin adapter over :meth:`HealthMonitor.update` — the ONE probe
         pass implementation (see monitor.py); this method exists only as the seam
@@ -548,7 +543,6 @@ class Recovery(ABC):
             eth_no_verdict_reset=eth_no_verdict_reset,
             core_reset_ok=core_reset_ok,
             core_job=core_job,
-            fabric_light=fabric_light,
             expected=expected,
             log=log,
         )
@@ -1047,19 +1041,11 @@ class Recovery(ABC):
                 )
                 break
             retries += 1
-            if fabric.names_dispatch_cap(evidence["fabric"].get("detail", "")):
-                # I84: the validator already moved traffic across every link, so they were trained;
-                # only the dispatch probe ran out its cap. The eth-training wait buys nothing here.
-                log(
-                    f"post-reset fabric passed its links but the dispatch probe hit its cap (77) — "
-                    f"re-checking now, no eth-training wait (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
-                )
-            else:
-                log(
-                    f"post-reset fabric found no trained link (77) — waiting {POST_RESET_FABRIC_RETRY_SLEEP_SEC:.0f}s "
-                    f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
-                )
-                await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
+            log(
+                f"post-reset fabric found no trained link (77) — waiting {POST_RESET_FABRIC_RETRY_SLEEP_SEC:.0f}s "
+                f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
+            )
+            await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
             healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         if healthy and expected > 1 and self._fabric_ran_but_unverified(evidence):

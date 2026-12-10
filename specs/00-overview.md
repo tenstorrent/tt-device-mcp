@@ -153,7 +153,7 @@ One job, end to end (details: 01 Behavior, 03 Behavior):
 4. **Execution** — the job runs in its own session (and, under privsep, in a systemd scope as
    its submitter), streamed to its log, bounded by the hard timeout ceiling (01, 05).
 5. **Completion** — the process group is killed unconditionally, the exit classified for device
-   evidence, the footer written; the post-job gate runs (fabric traffic pass forced on any
+   evidence, the footer written; the post-job gate runs (fabric open forced on any
    failure but a clean software exit with no device event, 03 I36) before the next dispatch
    (01, 03).
 6. **Recovery** — a gate that finds a fault escalates through the gentlest-first ladder; every
@@ -182,9 +182,9 @@ and the startup gate re-proves the mesh before anything dispatches (01 I6, 03 I4
 - **Holder** — a process with `/dev/tenstorrent/*` open, found by the /proc scan (04, 05).
 - **Privsep** — run-as-submitter: each job in a systemd scope under its submitter's uid (05).
 - **The wedge** — the eth/fabric fault signature: ARC heartbeat healthy on every chip while
-  `tt-smi -s` and the fabric traffic pass both time out; the contradiction is the signature
+  `tt-smi -s` and the fabric open both time out; the contradiction is the signature
   (03 Behavior).
-- **Fabric traffic pass** — the only check that proves the fabric moves data; the heaviest
+- **Fabric open** — the one device open of the whole mesh (FABRIC_1D, synchronize, close; 03 I128); the heaviest
   perturbation the broker aims at the mesh; billed to nobody (03 I12).
 - **Re-adoption** — a new broker instance taking over the scopes and queue of a dead one (01).
 - **Step** — an external scheduler's unit of work around the device (a Slurm job step); the

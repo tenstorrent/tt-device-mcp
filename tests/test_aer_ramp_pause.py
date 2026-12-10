@@ -312,7 +312,7 @@ def _wire(monkeypatch, m, check, ramp_events):
     monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
     import tt_device_mcp.health.monitors.fabric as fabric_mod
 
-    monkeypatch.setattr(fabric_mod, "build_command", lambda descriptor=True: (["rcv"], {}))
+    monkeypatch.setattr(fabric_mod, "build_command", lambda: (["rcv"], {}))
     monkeypatch.setattr(fabric_mod, "check", check)
     patch_health_event(monkeypatch, lambda kind, **f: ramp_events.append((kind, f)))
     # monitor.py's own health_event binding (spec 03 I118 events fire from the abort closure)
@@ -411,7 +411,7 @@ async def test_an_abort_never_lifts_a_hold(check_env, tmp_path, clear_job_state)
     m, build, monkeypatch, signals = check_env
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    _open_hold(monkeypatch, "missing port (topology mismatch)", 200)
+    _open_hold(monkeypatch, "missing cable (known fabric fault)", 200)
     since = srv.device_hold_episode_since
     assert srv.device_hold_logged and since, "the device is held"
     _gate_passes(monkeypatch, tmp_path)  # the broker the gate runs on, its other probes healthy

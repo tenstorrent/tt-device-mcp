@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Spec 03 I78 at the gate: the pre-job, post-job and kill-reset gates lift a hold only through the
-release funnel, so only on a full check, fabric included, that has just passed. A pass that finds a
-port of the cabling missing (I71) or a funnel that refuses keeps the hold, its episode and its clock.
+release funnel, so only on a full check, fabric included, that has just passed. A failed check (a missing
+link included) or a funnel that refuses keeps the hold, its episode and its clock.
 
 Pre-job, a dirty hold with no fresh pass on record runs the full check itself (once the 1G hugepages
 exist): without it the funnel refuses the gate's release on every job and nothing runs a fabric pass
@@ -15,7 +15,6 @@ from tests.conftest import fsm_dirty
 from tests.test_eth_timeout_retry import ADVANCING, mesh  # noqa: F401 (fixture)
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
-from tt_device_mcp.health.monitors import fabric
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
 
 VERDICTS = ["pass", "fail", "missing"]
@@ -39,7 +38,7 @@ def held(mesh, monkeypatch):  # noqa: F811
             return True, "all links healthy; dispatch OK"
         mon.last_fabric_ok = False
         if v == "missing":
-            return False, f"{fabric.LINKS_MISSING}: 1 port(s) missing vs the cabling descriptor"
+            return False, "fabric check FAILED (exit 1): a cabled link is missing"
         return False, "fabric failed: link 3-4 moved no traffic"
 
     monkeypatch.setattr(mon, "verify_fabric_health", fabric_pass)

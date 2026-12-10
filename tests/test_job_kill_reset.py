@@ -724,16 +724,11 @@ async def test_a_recovery_killed_job_that_exited_0_is_no_clean_job(runner_env, m
     """Spec 01 I70 decision: a recovery kill is not a preemption (user rule for a preempted exit 0: I20 only)."""
     seen = {}
 
-    def lift(failed, tail):
-        seen["lift"] = failed
-        return None
-
     def route(failed, tail):
         seen["route"] = failed
         return None
 
     carry = []
-    monkeypatch.setattr(srv.health_monitor, "note_job_after_topology_lift", lift)
     monkeypatch.setattr(srv.health_monitor, "note_job_fabric_route_fault", route)
     monkeypatch.setattr(srv, "_note_hold_carry_job", lambda edge, ok=False: carry.append((edge, ok)))
     srv._mark_job_device_fault_failed("952", "device recovery kill: chip 3 left the PCIe bus")
@@ -744,7 +739,7 @@ async def test_a_recovery_killed_job_that_exited_0_is_no_clean_job(runner_env, m
     finally:
         await _stop(runner)
     assert job.status is srv.JobStatus.KILLED and job.exit_code == 0
-    assert seen == {"lift": True, "route": True}, "read as failed by both fabric notes"
+    assert seen == {"route": True}, "read as failed by the fabric note"
     assert ("end", True) not in carry and ("end", False) in carry, "the carry window stays open"
     assert srv._kill_reset_debt() == "", "recovery's own reset stands; no second one"
     assert "952" not in srv.reset_killed_job_ids and "952" not in srv.reset_killed_causes
@@ -1119,7 +1114,7 @@ async def _run_job(job_id: str, command: str, tmp, gate_calls: list):
 @pytest.mark.parametrize("marker", srv._JOB_LOG_FATAL_MARKERS, ids=["fw-init", "unrecoverable"])
 async def test_an_exit_0_job_whose_log_shows_a_fatal_device_marker_owes_the_reset(runner_env, monkeypatch, marker):
     """A job that exits 0 but whose log tail holds a fatal device marker takes the failed-job path: the non-plain
-    reset debt with the reason `job log: <marker>`, and the gate told it failed (never the light exit-0 pass)."""
+    reset debt with the reason `job log: <marker>`, and the gate told it failed (never the exit-0 path)."""
     monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
     calls = _record_post_job_gate(monkeypatch)
     carry = []

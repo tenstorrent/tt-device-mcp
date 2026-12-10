@@ -13,7 +13,7 @@ import pytest
 
 from tests.test_aer_check_stop import _answer, _burst, rig  # noqa: F401 - the shared fixture
 from tests.test_dispatch_failure_reset import CHIPS, _gate, mesh  # noqa: F401 - the shared fixture
-from tests.test_mesh_reset_repeat import GAP, _arm_power_cycle, clock  # noqa: F401 - the shared fixture
+from tests.test_mesh_reset_repeat import GAP, _arm_power_cycle, _owe_reset, clock  # noqa: F401 - the shared fixture
 from tests.test_startup_fabric_hugepages import _hold_77, _opened_ago
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
@@ -130,7 +130,8 @@ async def test_the_sweep_skips_the_gap_after_an_aer_killed_check_that_lost_no_ch
     mesh reset at once, and only its full check with fabric lifts the hold."""
     first_check["reset_heals"] = False
     _second_reset_heals(first_check, clock)
-    srv.recovery_mechanism.last_reset_failed = True
+    srv.recovery_mechanism.last_reset_failed = True  # a prior cycle failed: the gate climbs this pass
+    _owe_reset(first_check)
     fired = _arm_power_cycle(monkeypatch)
     await _gate()
     assert first_check["resets"] == [["tt-smi", "-glx_reset"]] * 2, "the gate's reset, then the sweep's"
@@ -149,7 +150,8 @@ async def test_the_gap_stays_for_every_other_first_reset_outcome(first_check, cl
     first_check["first"] = first
     first_check["reset_heals"] = False
     _second_reset_heals(first_check, clock)
-    srv.recovery_mechanism.last_reset_failed = True
+    srv.recovery_mechanism.last_reset_failed = True  # a prior cycle failed: the gate climbs this pass
+    _owe_reset(first_check)
     _arm_power_cycle(monkeypatch)
     await _gate()
     assert clock["waits"] == [pytest.approx(GAP - 60, abs=1)], "the spacing still runs"

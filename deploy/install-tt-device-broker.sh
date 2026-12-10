@@ -81,17 +81,14 @@ print(hugepages_install_warning() or "")')" \
     || HP_WARN="the 1G hugepage preflight could not run; check the pool by hand"
 [ -n "$HP_WARN" ] && echo "warn: $HP_WARN" >&2
 
-# Post-job fabric traffic check (run_cluster_validation) — EVERY machine. Chip liveness cannot see an
+# Post-job fabric check (one fabric open of the whole mesh) — EVERY machine. Chip liveness cannot see an
 # ethernet core that never retrained, and with no fabric evidence the health gate falls back to a full
-# board reset after every abnormal exit. The traffic pass needs no cabling descriptor (it drives the
-# links discovery found), so it is not galaxy-specific; only the golden-topology comparison is, and
-# that is what the descriptor below opts into. A host that cannot run the check reports CANNOT CHECK
+# board reset after every abnormal exit. A host that cannot run the check reports CANNOT CHECK
 # and the gate leaves the device alone.
 # Required validator: a failed stage is fatal under `set -e`, not swallowed — a broker
 # with no fabric-check falls back to a full board reset after every abnormal exit.
 install -m 0755 "$REPO/deploy/tt-device-fabric-check.sh" "$R/fabric-check.sh"
 FABRIC_CHECK_CMD="$R/fabric-check.sh"
-FABRIC_DESCRIPTOR=""
 
 # Passive eth-heartbeat pre-read (runs before the traffic pass; frozen core -> hold, not reset).
 # The resolution/classification logic that used to be a staged wrapper script now lives
@@ -109,8 +106,6 @@ install -m 0755 "$REPO/deploy/tt-device-eth-heartbeat-probe.py" "$R/eth-heartbea
 # (apply-host-config.sh, run on every auto-update, also scrubs this and any /etc/default value
 # still pointing at it — this covers the manual re-install path too).
 rm -f "$R/eth-heartbeat-check.sh"
-[ "$RESET_MODE" = galaxy ] && \
-    FABRIC_DESCRIPTOR="$R/validator/current/tools/tests/scaleout/cabling_descriptors/bh_galaxy_xy_torus.textproto"
 
 # Slurm hooks: staged so deploy/README.md's Prolog=/Epilog= paths actually exist on the host.
 # Required (like fabric-check.sh above): a site pointing slurm.conf at a path the installer
@@ -155,7 +150,6 @@ TTDEV_ROOT=$R
 TTDEV_VENV=$R/venv
 TTDEV_RESET_MODE=$RESET_MODE
 TTDEV_FABRIC_CHECK_CMD=$FABRIC_CHECK_CMD
-TTDEV_FABRIC_DESCRIPTOR=$FABRIC_DESCRIPTOR
 TTDEV_AUTOUPDATE=$AUTOUPDATE
 TTDEV_BRANCH=$(printf %q "$TTDEV_BRANCH")
 CONF
@@ -183,10 +177,8 @@ bash "$REPO/deploy/apply-host-config.sh" "$REPO"
 # the broker is not (re)started on a host whose fabric it cannot check.
 validator_built() {
     local cur="$R/validator/current"
-    [ -x "$cur/build/tools/scaleout/run_cluster_validation" ] \
-        && [ -x "$cur/build/programming_examples/distributed/distributed_program_dispatch" ] \
-        && [ -x "$cur/build/programming_examples/metal_example_add_2_integers_in_compute" ] \
-        && { [ -z "$FABRIC_DESCRIPTOR" ] || [ -f "$FABRIC_DESCRIPTOR" ]; }
+    [ -x "$cur/build/programming_examples/distributed/fabric_open_probe" ] \
+        && [ -x "$cur/build/programming_examples/metal_example_add_2_integers_in_compute" ]
 }
 if ! validator_built; then
     echo "==> build the pinned fabric validator before the broker starts (first install: can take tens of minutes)"

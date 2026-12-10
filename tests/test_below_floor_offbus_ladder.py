@@ -32,7 +32,6 @@ import pytest
 
 from tests.conftest import patch_health_event, patch_recovery
 from tests.test_device_safety import _arm_offbus_stuck_hold, _rung
-from tests.test_fabric_topology_mismatch import _LOST, topo  # noqa: F401 - the fixture
 from tests.test_inflight_reader_cut import _World
 from tt_device_mcp import server as srv
 from tt_device_mcp import telemetry
@@ -515,28 +514,6 @@ async def test_the_gate_waits_and_retries_when_a_tenant_holds_the_device(monkeyp
     assert await _gate() == OUTCOME_RECOVERED, "nothing ran, so no latch: the next pass runs the rungs"
 
 
-@pytest.mark.asyncio
-async def test_a_fabric_check_short_of_the_cabled_links_keeps_the_hold(
-    monkeypatch, tmp_path, clear_job_state, topo  # noqa: F811
-):
-    """Every chip is back, but the validator finds one port connection the cabling descriptor expects
-    missing: the check fails and the hold stands."""
-    m, state = topo
-    state["first"] = _LOST
-    order, events, counters = _rig(monkeypatch, tmp_path, rescan_heals=True)
-
-    async def verify(expected, log, run_fabric=True, **k):
-        order.append("full check")
-        ok, detail = await m._verify_fabric_health_body(60)
-        return ok, {"snapshot": {"ok": True}, "fabric": {"ok": ok, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    assert await _gate() == OUTCOME_WAITING
-    assert order == ["rescan", "full check"]
-    assert "below_floor_kept_rungs_unverified" in events
-    assert counters["dirty_cleared"] == 0, "fewer links than the cabling expects is a failed check"
-
-
 # --- a chip off the bus with its PCIe node still present ---------------------------------------
 
 
@@ -783,27 +760,6 @@ async def test_a_whole_tray_or_all_off_skips_the_sbr_and_power_cycles(
     assert "readers stopped" not in order and not any(o.startswith(("isolate", "sbr", "rescan")) for o in order)
     assert order == ["power cycle"]
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
-
-
-@pytest.mark.asyncio
-async def test_after_the_sweep_sbr_a_fabric_check_short_of_the_cabled_links_power_cycles(
-    monkeypatch, tmp_path, clear_job_state, topo  # noqa: F811
-):
-    """The SBR brings chip 31 back, but the validator finds a port connection the cabling expects
-    missing: the check fails, the hold stands and the climb goes on to the power cycle."""
-    m, state = topo
-    state["first"] = _LOST
-    order, events, counters, _killed = _regressed(monkeypatch, tmp_path, heals=True)
-
-    async def verify(expected, log, run_fabric=True, **k):
-        order.append("full check")
-        ok, detail = await m._verify_fabric_health_body(60)
-        return ok, {"snapshot": {"ok": True}, "fabric": {"ok": ok, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
-    assert f"sbr ['{GONE}']" in order and order[-1] == "power cycle"
-    assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0, "short of the cabling is a fail"
 
 
 # --- spec 04 I97: one mesh reset of the whole mesh before the power cycle ----------------------
@@ -1288,34 +1244,6 @@ async def test_a_full_check_still_running_at_the_deadline_fails_and_power_cycles
     cut = [k for n, k in events if n == "whole_mesh_reset_before_host_rung_unverified"]
     assert len(cut) == 1 and cut[0]["reason"] == "deadline" and cut[0]["stopped_pids"] == [readers[0].pid]
     assert not pcie_guard._INTENT_OPEN, "the reset's off-bus intent ends before the power cycle"
-
-
-@pytest.mark.asyncio
-async def test_a_fabric_check_short_of_the_cabled_links_after_the_mesh_reset_before_the_host_rung_power_cycles(
-    monkeypatch, tmp_path, clear_job_state, topo  # noqa: F811
-):
-    """The mesh reset heals the chips, but the full check's fabric pass finds a port connection the cabling expects
-    missing: fewer links than cabled is a fail, never a pass on the links it saw."""
-    m, state = topo
-    state["first"] = _LOST
-    order, events, counters, reasons = _b1_sweep(monkeypatch, tmp_path, verdicts=[False, True], mesh_heals=True)
-    fabric = []
-
-    async def verify(expected, log, run_fabric=True, **k):
-        order.append("full check")
-        if "mesh reset" not in order:
-            return False, {"snapshot": {"ok": False}, "fabric": {"ok": False}}
-        ok, detail = await m._verify_fabric_health_body(60)
-        fabric.append(ok)
-        return ok, {"snapshot": {"ok": True}, "fabric": {"ok": ok, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
-    sbr = f"sbr ['{GONE}']"
-    assert order[order.index(sbr) :] == [sbr, "full check", "mesh reset", "full check", "power cycle"]
-    assert fabric == [False], "the fabric pass short of the cabling failed"
-    assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0, "short of the cabling lifts nothing"
-    assert "whole_mesh_reset_before_host_rung_unverified" in [n for n, _ in events] and len(reasons) == 1
 
 
 @pytest.mark.asyncio

@@ -123,11 +123,11 @@ async def test_a_passing_check_logs_its_context_and_its_outcome_under_one_id(fab
 @pytest.mark.asyncio
 async def test_a_failed_check_names_its_stage_and_tray(fab, events):
     m, state = fab
-    state["rc"], state["text"] = 1, _STEP + "dispatch stage: dispatch started on tray pci0000:80\nboom"
+    state["rc"], state["text"] = 1, _STEP + "open stage: fabric open started (FABRIC_1D, 4x8 mesh)\nboom"
     ok, _ = await m.verify_fabric_health(60)
     assert ok is False
     (out,) = _kinds(events, "fabric_check_outcome")
-    assert (out["outcome"], out["stage"], out["tray"]) == ("fail", "dispatch", "pci0000:80")
+    assert (out["outcome"], out["stage"], out["tray"]) == ("fail", "open", None)
 
 
 @pytest.mark.asyncio
@@ -135,12 +135,12 @@ async def test_a_killed_check_names_each_lost_chip_from_the_loss_text(fab, event
     m, state = fab
     monkeypatch.setattr(mon.pci, "chip_location", lambda idx: "0000:86:00.0 (pci0000:80)")
     state["rc"], state["kill"] = -signal.SIGKILL, True
-    state["text"] = _STEP + "validator stage: run_cluster_validation started on every tray"
+    state["text"] = _STEP + "open stage: fabric open started (FABRIC_1D, 4x8 mesh)"
     m._fabric_started = mon.time.monotonic() - 16
     ok, _ = await m.verify_fabric_health(60)
     assert ok is None
     (out,) = _kinds(events, "fabric_check_outcome")
-    assert out["outcome"] == "killed" and out["stage"] == "validator" and out["tray"] == "pci0000:80"
+    assert out["outcome"] == "killed" and out["stage"] == "open" and out["tray"] == "pci0000:80"
     assert out["lost"] == [
         {"chip": 15, "bdf": "0000:86:00.0", "root_complex": "pci0000:80", "at_s": out["lost"][0]["at_s"]}
     ]
@@ -185,15 +185,9 @@ async def test_a_failure_to_log_never_fails_the_check(fab, monkeypatch):
     assert ok is True
 
 
-def test_a_step_names_its_stage_and_tray():
-    assert fabric.step_stage_tray(
-        "dispatch stage: dispatch ended on tray pci0000:40 (exit 0) at 2026-01-02T03:04:09Z"
-    ) == (
-        "dispatch",
-        "pci0000:40",
-    )
-    assert fabric.step_stage_tray("validator stage: run_cluster_validation started on every tray at x") == (
-        "validator",
+def test_a_step_names_its_stage():
+    assert fabric.step_stage_tray("open stage: fabric open ended (exit 0, 12 s) at 2026-01-02T03:04:09Z") == (
+        "open",
         "",
     )
     assert fabric.step_stage_tray("") == ("", "")

@@ -36,7 +36,6 @@ from tt_device_mcp.constants import (
     ETH_REAP_SEC,
     FABRIC_CHECK_CANNOT_CHECK_RC,
     FABRIC_CHECK_HARDWARE_FAULT_RC,
-    FABRIC_CHECK_PARTIAL_RC,
     FABRIC_CHECK_TIMEOUT_SEC,
 )
 from tt_device_mcp.device_holders import note_broker_internal
@@ -77,11 +76,6 @@ def _output_tail(text: str, max_bytes: int) -> str:
     return f"[... {len(raw) - max_bytes} bytes cut ...]\n" + raw[-max_bytes:].decode("utf-8", "replace")
 
 
-ASIC_BUS_FILE = "fabric_ok_asic_bus.json"
-# The validator's tray id is the PCI bus's top two bits (its UBB_TRAY_BUS_IDS).
-_TRAY_BY_BUS_GROUP = {0x00: 1, 0x40: 2, 0xC0: 3, 0x80: 4}
-
-
 def _asic_bus_map() -> dict[str, int]:
     """``{tt_asic_id: PCI bus}`` for every chip sysfs names both for. A file read per chip."""
     out: dict[str, int] = {}
@@ -92,34 +86,6 @@ def _asic_bus_map() -> dict[str, int]:
     return out
 
 
-def _save_asic_bus_map() -> None:
-    """Remember which bus each chip sat on at the last clean fabric pass; kept across reboots so a
-    later mismatch can name the trays that moved."""
-    m = _asic_bus_map()
-    if not m:
-        return
-    try:
-        p = health_dir() / ASIC_BUS_FILE
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(m))
-        os.replace(tmp, p)
-    except OSError:
-        pass
-
-
-def _load_asic_bus_map() -> dict[str, int]:
-    try:
-        data = json.loads((health_dir() / ASIC_BUS_FILE).read_text())
-        return {str(k): int(v) for k, v in data.items()}
-    except (OSError, ValueError, AttributeError):
-        return {}
-
-
-# A topology mismatch remembered per chip-to-bus map: while the map is unchanged, the descriptor run that would only
-# throw the same mismatch again (~19 s) is skipped and the gate goes straight to the traffic-only rerun. Spec 03 I45.
-TOPOLOGY_CACHE_FILE = "fabric_topology_mismatch.json"
-
-
 def _write_json(name: str, data: dict) -> None:
     try:
         p = health_dir() / name
@@ -128,19 +94,6 @@ def _write_json(name: str, data: dict) -> None:
         os.replace(tmp, p)
     except OSError:
         pass  # state we cannot persist must not break the gate
-
-
-def _remember_topology_mismatch(desc: str, marker: str) -> None:
-    m = _asic_bus_map()
-    if m:
-        _write_json(TOPOLOGY_CACHE_FILE, {"desc": desc, "asic_bus": m, "marker": marker})
-
-
-def _forget_topology_mismatch() -> None:
-    try:
-        (health_dir() / TOPOLOGY_CACHE_FILE).unlink()
-    except OSError:
-        pass
 
 
 # Written when a fabric check starts and removed when it returns, so a broker that is stopped or
@@ -197,33 +150,6 @@ def journal_interrupted_fabric_check() -> Optional[dict]:
         rec = {}
     _fabric_inflight_end()
     return _journal_fabric_interrupted(rec if isinstance(rec, dict) else {}, "broker_stopped")
-
-
-def _cached_topology_mismatch(desc: str) -> Optional[str]:
-    """The cached mismatch marker when it was seen with this descriptor on this chip-to-bus map."""
-    try:
-        data = json.loads((health_dir() / TOPOLOGY_CACHE_FILE).read_text())
-        cached = {str(k): int(v) for k, v in data["asic_bus"].items()}
-        marker = str(data["marker"])
-        same_desc = data.get("desc") == desc
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return None
-    return marker if same_desc and cached and cached == _asic_bus_map() else None
-
-
-def _tray_name(bus: int) -> str:
-    tray = _TRAY_BY_BUS_GROUP.get(bus & 0xC0)
-    return f"tray {tray}" if tray else f"bus 0x{bus:02x}"
-
-
-def moved_trays(before: dict[str, int], now: dict[str, int]) -> list[str]:
-    """``['tray 1 -> tray 3 (8 chips)', ...]``: the chips whose tray changed since ``before``."""
-    moves: dict[tuple[str, str], int] = {}
-    for asic, bus in now.items():
-        if asic in before and _tray_name(before[asic]) != _tray_name(bus):
-            k = (_tray_name(before[asic]), _tray_name(bus))
-            moves[k] = moves.get(k, 0) + 1
-    return [f"{a} -> {b} ({n} chips)" for (a, b), n in sorted(moves.items())]
 
 
 def _override_reason(text: str) -> str:
@@ -376,8 +302,6 @@ class HealthMonitor:
         # do, and lifting there admits the next tenant onto a fabric that still cannot move data.
         # A skip (None) never overwrites it: not knowing is not the same as knowing it is fit.
         self.last_fabric_ok: Optional[bool] = None
-        # Actual mode of the latest fabric result; a light success cannot stamp full-pass freshness.
-        self.last_fabric_light: bool = False
         # The last fabric check's verdict as every hold-lift and release event carries it (spec 03 I78):
         # see fabric_verdict(). Empty until a check runs.
         self._fabric_verdict: dict = {}
@@ -389,19 +313,6 @@ class HealthMonitor:
         self.last_fabric_output_at: Optional[datetime] = None
         # (reason, monotonic, bundle path) of the last no-verdict fabric run kept in an incident bundle.
         self._fabric_skip_incident: Optional[tuple[str, float, str]] = None
-        # A topology mismatch (the discovered links are not the descriptor's) passed on a
-        # traffic-only rerun: the first job after it is watched, because the links that pass
-        # skipped are the ones a mesh-wide workload routes over (see note_job_after_topology_lift).
-        self.topology_lift_pending: bool = False
-        # Set once that first job failed on the fabric. The check still runs, but a mismatch now
-        # FAILS it, so the hold takes the ladder (a reset, then a power cycle); cleared only by a
-        # clean fabric pass on the full topology, never by an operator reset or the 10-min bound (I42).
-        self.topology_hw_fault: str = ""
-        self._topology_alerted: set[str] = set()
-        # The last pass's port connections against the cabling descriptor, by name, for /health
-        # (spec 03 I71): ``{"verdict": "failed"|"lift", "missing_ports", "extra_ports", "marker"}``;
-        # empty after a clean pass on the full topology.
-        self.fabric_topology: dict = {}
         # Whether the last fabric pass that ran reached no verdict (a 77). A job that then dies on the
         # fabric's routing ran on a mesh no pass cleared; consecutive ones are a known fabric fault
         # that no reset ends (see note_job_fabric_route_fault, spec 03 I46).
@@ -459,7 +370,6 @@ class HealthMonitor:
         eth_no_verdict_reset: bool = False,
         core_reset_ok: bool = False,
         core_job: Optional[eth.CoreStateJob] = None,
-        fabric_light: bool = False,
         indices: Optional[list] = None,
         expected: Optional[int] = None,
         log: Optional[Callable[[str], None]] = None,
@@ -484,12 +394,6 @@ class HealthMonitor:
         ``eth_no_verdict_reset`` (spec 03 I116) says the gate owes a failed job's present-mesh reset: a read that still
         reaches no verdict (a link-drop skip included), on a pass whose host-pci read is OK, skips the fabric pass,
         the gate resets next, and the full check after the reset runs the pass.
-
-        ``fabric_light`` drops the all-link Ethernet traffic pass from the fabric check this pass runs:
-        the validator still opens the fabric and counts every inter-chip link against the cabling
-        descriptor, so fewer links than expected still fails; with no descriptor the run keeps the
-        traffic pass. Only the gate's post-job phase on a healthy device sets it (spec 03
-        I115); every caller that can release a hold runs the traffic pass.
 
         Mirrors ``Recovery._verify_device``'s gentlest-first short-circuiting (a frozen heartbeat or a failed snapshot
         skips every heavier, more perturbing check below it — the traffic pass is only safe to run once nothing is known
@@ -527,7 +431,6 @@ class HealthMonitor:
                 eth_no_verdict_reset=eth_no_verdict_reset,
                 core_reset_ok=core_reset_ok,
                 core_job=core_job,
-                fabric_light=fabric_light,
                 indices=indices,
                 expected=expected,
                 log=log,
@@ -555,7 +458,6 @@ class HealthMonitor:
         eth_no_verdict_reset: bool,
         core_reset_ok: bool,
         core_job: Optional[eth.CoreStateJob],
-        fabric_light: bool,
         indices: Optional[list],
         expected: Optional[int],
         log: Optional[Callable[[str], None]],
@@ -710,17 +612,11 @@ class HealthMonitor:
                     log(f"fabric: UNHEALTHY — {fdetail}")
                 _record("fabric", fok, fdetail)
             elif eok is not False and (fabric_asked or eok is None) and not link_drop_held and not reset_due:
-                # Spec 03 I115: the gate asks for light only on a post-job pass that cannot decide a
-                # hold lift; every other pass keeps the traffic.
-                self._deps.set_device_op_detail(
-                    "health check: fabric traffic pass across all links (~45s)"
-                    if not fabric_light
-                    else "health check: light fabric open (links counted against the cabling)"
-                )
-                fok, fdetail = await self.verify_fabric_health(**({"light": True} if fabric_light else {}))
+                self._deps.set_device_op_detail("health check: fabric open of the whole mesh (~30s)")
+                fok, fdetail = await self.verify_fabric_health()
                 if log:
                     log(f"fabric: {'SKIPPED' if fok is None else ('OK' if fok else 'UNHEALTHY')} — {fdetail}")
-                _record("fabric", fok, fdetail, {"light": self.last_fabric_light})
+                _record("fabric", fok, fdetail)
 
         return _store()
 
@@ -821,7 +717,7 @@ class HealthMonitor:
             data, baseline, corrupt = {}, 0, True
         topo = self._topology_baseline(data)
         if topo is not None:
-            # A topology-mismatch lift re-baselined this host (I45): the mark belongs to the
+            # A re-baseline of this host (I45): the mark belongs to the
             # chip-to-bus map it was taken on, and the pre-lift mark is kept as ``high_water``.
             high, keyed, pending = topo
             if keyed != _asic_bus_map():
@@ -842,9 +738,6 @@ class HealthMonitor:
                 # A mark an earlier broker lowered reads at the high-water mark again.
                 data, baseline = {**data, "links": high}, high
                 _write_json(self.ETH_LINK_BASELINE_FILE, data)
-            elif measured != baseline:
-                # The cabling changed under the re-baseline: the next pass runs the descriptor again.
-                _forget_topology_mismatch()
         if measured > baseline or corrupt:
             data = {"links": measured} if corrupt else {**data, "links": measured}
             if "high_water" in data:
@@ -875,8 +768,8 @@ class HealthMonitor:
         return high, keyed, bool(data.get("rebaseline"))
 
     def _arm_eth_rebaseline(self) -> None:
-        """A topology-mismatch lift: key the link mark to this chip-to-bus map and let the next read
-        set it at the links the traffic-only pass found, never below the high-water mark (I71). A map already
+        """A known cable fault: key the link mark to this chip-to-bus map and let the next read
+        set it at the links the pass found, never below the high-water mark (I71). A map already
         re-baselined the same way keeps its mark, so a link lost since then still reads as a drop."""
         now = _asic_bus_map()
         if not now:
@@ -896,9 +789,7 @@ class HealthMonitor:
         )
 
     def _restore_eth_high_water(self) -> None:
-        """A clean pass without the mismatch marker: the descriptor's links are all there again, so
-        the pre-lift high-water mark is the bar again, and the cached mismatch is gone."""
-        _forget_topology_mismatch()
+        """A clean pass: the cabled links are all there again, so the pre-re-baseline high-water mark is the bar again."""
         try:
             data = json.loads((health_dir() / self.ETH_LINK_BASELINE_FILE).read_text())
             topo = self._topology_baseline(data)
@@ -916,7 +807,7 @@ class HealthMonitor:
 
     def _fabric_check_cmd(self) -> str:
         """The configured operator override for the fabric traffic check (e.g. a custom wrapper
-        around run_cluster_validation, or deploy/tt-device-fabric-check.sh). Empty => no
+        around the open tool, or deploy/tt-device-fabric-check.sh). Empty => no
         override; verify_fabric_health falls to the built-in validator path instead (see
         health.monitors.fabric.build_command). Set via TT_DEVICE_MCP_FABRIC_CHECK_CMD. The
         command must exit 0 when the fabric is healthy, 77 when it could not check at all (no
@@ -1206,19 +1097,11 @@ class HealthMonitor:
             return False, f"chip(s) [{','.join(silent)}] returned no board_id/telemetry (ARC wedged)"
         return True, f"all {len(devs)} chips enumerated with live ARC telemetry"
 
-    async def verify_fabric_health(
-        self, timeout_sec: float = FABRIC_CHECK_TIMEOUT_SEC, *, light: bool = False
-    ) -> tuple[Optional[bool], str]:
-        """Run the fabric traffic check (see ``health.monitors.fabric``), which pushes packets
-        across every inter-chip ethernet link and reports non-zero if any link is unhealthy.
-        This is the only check that proves the FABRIC actually moves data — the tt-smi snapshot
-        only proves chips enumerate + ARC is alive.
-
-        ``light=True`` drops the all-link traffic pass and keeps everything else the check owes:
-        the validator opens the fabric, every expected chip stays covered by the gate's own
-        enum+ARC probes, and every inter-chip link is still counted against the cabling
-        descriptor, so fewer links than the cabling expects still fails the check. An operator's
-        override gets ``TT_DEVICE_MCP_FABRIC_LIGHT=1`` in its env and decides itself (spec 03 I115).
+    async def verify_fabric_health(self, timeout_sec: float = FABRIC_CHECK_TIMEOUT_SEC) -> tuple[Optional[bool], str]:
+        """Run the fabric check (see ``health.monitors.fabric``): one open of the whole mesh's fabric,
+        synchronize, close. The open fails when a cabled link is down or untrained. This is the only
+        check that proves the FABRIC initialises — the tt-smi snapshot only proves chips enumerate +
+        ARC is alive. It moves no data and runs no program on the chips.
 
         Returns ``(ok, detail)``:
           * ``None`` => SKIPPED (not configured, no built-in validator installed, the command
@@ -1252,7 +1135,7 @@ class HealthMonitor:
                     return False, refusal
             # Spec 03 I101: the traffic pass starts the device; no gated chip config read until it ends.
             with pcie_quiet.window("fabric"):
-                return await self._verify_fabric_health_timed(timeout_sec, **({"light": True} if light else {}))
+                return await self._verify_fabric_health_timed(timeout_sec)
 
     def _off_bus_refusal(self) -> str:
         """The failed-check detail when a chip's config vendor ID reads all-ones (off the bus), else "": the pass is
@@ -1290,9 +1173,7 @@ class HealthMonitor:
         if log:
             log.info(f"HEALTH {line}")
 
-    async def _verify_fabric_health_timed(
-        self, timeout_sec: float, *, light: bool = False
-    ) -> tuple[Optional[bool], str]:
+    async def _verify_fabric_health_timed(self, timeout_sec: float) -> tuple[Optional[bool], str]:
         _t0 = time.monotonic()
         _fabric_inflight_begin(self._fabric_check_cmd() or "built-in")
         # Spec 03 I118: this check starts with no baseline; the body sets its own once its run
@@ -1301,9 +1182,9 @@ class HealthMonitor:
         self._aer_before_check = None
         self._temps_start = None
         check_id, _wall0 = uuid.uuid4().hex[:8], datetime.now()
-        self._fabric_check_context(check_id, light)
+        self._fabric_check_context(check_id)
         try:
-            ok, detail = await self._verify_fabric_health_body(timeout_sec, **({"light": True} if light else {}))
+            ok, detail = await self._verify_fabric_health_body(timeout_sec)
         except asyncio.CancelledError as e:
             # Cancelled under us (a shutdown that unwinds the loop), or the validator itself killed
             # by the shutdown (I63): say so now, the mark goes.
@@ -1320,14 +1201,14 @@ class HealthMonitor:
         finally:
             _fabric_inflight_end()
         # Spec 03 I118: the per-chip AER delta record for this check, after the verdict
-        # events that verdict owns — a topology-mismatch record stays first in the journal.
+        # events that verdict owns.
         await self._fabric_check_aer_record(self._aer_before_check, None)
         metrics.probe_observed("fabric", _verdict_label(ok), time.monotonic() - _t0)
         self._note_fabric_verdict(ok, detail)
         self._fabric_check_outcome(check_id, self._fabric_outcome[1], detail, time.monotonic() - _t0, _wall0)
         return ok, detail
 
-    def _fabric_check_context(self, check_id: str, light: bool) -> None:
+    def _fabric_check_context(self, check_id: str) -> None:
         """Spec 03 I126: at the start of every fabric check, one log line and one ``fabric_check_context`` event: the
         phase, what ended last before it (the last job with its chip count, the last reset, or the broker start), the
         seconds since each ended and since the chips were last closed (None where unknown), and the chips expected.
@@ -1337,7 +1218,6 @@ class HealthMonitor:
                 **LAST_ENDED.snapshot(),
                 "check": check_id,
                 "phase": self.check_phase or "unknown",
-                "light": light,
                 "expected": self._check_expected,
                 "owed": FABRIC_DEBT.owed or None,
             }
@@ -1359,7 +1239,7 @@ class HealthMonitor:
                     )
                 )
                 log.info(
-                    f"FABRIC check {check_id} start: phase={ctx['phase']}{' light' if light else ''}, last ended: {ctx['last']};"
+                    f"FABRIC check {check_id} start: phase={ctx['phase']}, last ended: {ctx['last']};"
                     f" {job}; {reset}; chips closed {ctx['since_close_s']}s ago; expected {ctx['expected']} chips"
                 )
         except Exception:  # noqa: BLE001 - logging must never fail the check
@@ -1405,19 +1285,10 @@ class HealthMonitor:
             pass
 
     def _note_fabric_verdict(self, ok: Optional[bool], detail: str) -> None:
-        """Keep what fabric_verdict() reports: pass/fail/skipped, and how far the links the check found
-        fall short of the cabling descriptor (a topology marker in its detail or kept output)."""
-        text = detail or ""
-        missing, extra = fabric.marker_counts(text)
-        if not (missing or extra) and ok is False:
-            text = self.last_fabric_output or ""
-            missing, extra = fabric.marker_counts(text)
+        """Keep what fabric_verdict() reports: pass/fail/skipped, the detail and when it was reached."""
         self._fabric_verdict = {
             "result": "pass" if ok is True else "fail" if ok is False else "skipped",
-            "missing_vs_cabling": missing,
-            "extra_vs_cabling": extra,
             "detail": (detail or "")[:200],
-            "_marker": fabric.find_topology_marker(text) or "",
             "_at": time.monotonic(),
         }
         killed = (detail or "").startswith(FABRIC_KILLED_BY_ISOLATION)
@@ -1470,15 +1341,10 @@ class HealthMonitor:
 
     def fabric_verdict(self) -> dict:
         """The last fabric verdict, for the detail of every hold-lift and release event (spec 03 I78): ``result``
-        (pass/fail/skipped/none), ``missing_vs_cabling``/``extra_vs_cabling`` (port connections the links found lack, or
-        add, against the cabling descriptor: 0/0 on a clean pass means every cabled link was found), ``links_short``
-        (True when any are missing, which FAILS the check, I71) and ``age_s``. Only the shortfall is logged:
-        the validator prints no link totals. ``result`` "none" once a reset voided it or before any check ran."""
+        (pass/fail/skipped/none) and ``age_s``. ``result`` "none" once a reset voided it or before any check ran."""
         v = dict(self._fabric_verdict)
         if not v or self.last_fabric_ok is None and v["result"] != "skipped":
             return {"result": "none"}
-        marker = v.pop("_marker", "")
-        v["links_short"] = bool(fabric.links_missing(marker))
         v["age_s"] = round(time.monotonic() - v.pop("_at"), 1)
         return v
 
@@ -1538,17 +1404,14 @@ class HealthMonitor:
         health_event("snapshot_no_verdict", cause="killed_by_dead_chip_isolation", reason=why[:400])
         return f"{SNAPSHOT_KILLED_BY_ISOLATION}: {why}; no verdict, a full pass is owed after recovery"
 
-    async def _verify_fabric_health_body(
-        self, timeout_sec: float, *, light: bool = False
-    ) -> tuple[Optional[bool], str]:
+    async def _verify_fabric_health_body(self, timeout_sec: float) -> tuple[Optional[bool], str]:
         self._fabric_killed = ""
-        self.last_fabric_light = False
         # Spec 04 I76: a PCI-wedged latch set while this pass runs ends it at once, no verdict. Only the
         # power cycle recovers the mesh, and it waits on the device op this check holds. A latch already
         # set at the start does not: a pass then is what may clear it.
         latched_at = PCI_WRITER.latched_at
         wedged = {"why": ""}
-        # Spec 03 I118: the traffic ramp guard. The watch thread (telemetry.CheckAerWatch)
+        # Spec 03 I118: the AER pause guard on the open check. The watch thread (telemetry.CheckAerWatch)
         # latches ramp_pause on a chip endpoint's corrected-AER rise or a root port's link-noise
         # rise, below the I92 stop threshold, while this check runs. The abort closure below polls
         # that latch: the first hit SIGSTOPs the traffic child (the pause), AER_RAMP_PAUSE_QUIET_SEC
@@ -1619,16 +1482,15 @@ class HealthMonitor:
             return wedged["why"]
 
         override = self._fabric_check_cmd()
-        built = fabric.build_command(**({"traffic": False} if light else {}))
+        built = fabric.build_command()
         if built is None:
             # The authoritative fabric verdict, and preflight hard-requires it — so reaching here means
             # the mesh goes entirely unvalidated on the one check that proves it moves data. Journal it.
             self._journal_skip_once("fabric_check_unavailable", "not_configured")
             return None, "skipped (TT_DEVICE_MCP_FABRIC_CHECK_CMD not set, and no built-in validator installed)"
         argv, env = built
-        light_result = light and (bool(override) or "--send-traffic" not in argv)
         cmd = override or " ".join(argv)
-        # The runtime-root cwd is a built-in-path concern only: run_cluster_validation resolves
+        # The runtime-root cwd is a built-in-path concern only: the open tool resolves
         # its kernels from it, but an operator's override runs wherever the broker itself runs,
         # exactly as before this module existed — env for that path is just os.environ, and
         # deriving cwd from whatever TT_METAL_RUNTIME_ROOT happens to be ambient there would
@@ -1649,7 +1511,6 @@ class HealthMonitor:
             if proc is not None:
                 self._fabric_started = time.monotonic()
 
-        desc = "" if override else fabric._validator_paths()[2]
         # Spec 03 I118: per-chip AER deltas and phase for this fabric check: one snapshot
         # before the run (the record, taken by the wrapper, diffs it against one after).
         from tt_device_mcp.health.monitors import (
@@ -1659,28 +1520,19 @@ class HealthMonitor:
         aer_before = await asyncio.to_thread(pcie_aer.snapshot)
         self._temps_start = await asyncio.to_thread(self._asic_temps)
         self._aer_before_check = aer_before
-        cached = _cached_topology_mismatch(desc) if desc else None
-        if cached:
-            # This chip-to-bus map already mismatched the descriptor: that run would only throw the
-            # same mismatch again, so go straight to the traffic-only rerun (I45).
-            rc, text, ok, reason = await self._fabric_traffic_only_rerun(
-                desc, "", timeout_sec=timeout_sec, track=_track, cwd=cwd, marker=cached, abort=_abort
+        try:
+            rc, text = await fabric.check(
+                argv,
+                env,
+                timeout_sec=timeout_sec,
+                track=_track,
+                terminate=self._terminate_process_group,
+                cwd=cwd,
+                abort=_abort,
             )
-            light_result = False
-        else:
-            try:
-                rc, text = await fabric.check(
-                    argv,
-                    env,
-                    timeout_sec=timeout_sec,
-                    track=_track,
-                    terminate=self._terminate_process_group,
-                    cwd=cwd,
-                    abort=_abort,
-                )
-            except Exception as e:  # noqa: BLE001 - configured but could not spawn; never raise into the gate
-                self._journal_skip_once("fabric_check_unavailable", "not_runnable", detail=str(e)[:400])
-                return None, f"skipped (fabric check not runnable: {e})"
+        except Exception as e:  # noqa: BLE001 - configured but could not spawn; never raise into the gate
+            self._journal_skip_once("fabric_check_unavailable", "not_runnable", detail=str(e)[:400])
+            return None, f"skipped (fabric check not runnable: {e})"
 
         dt = (datetime.now() - _t0).total_seconds()
         # Keep the whole thing: the validator names the failing links, and the 400-char detail
@@ -1698,53 +1550,14 @@ class HealthMonitor:
             # An operator's own wrapper has already done its own interpretation and reports it
             # purely through its exit code — its stdout is never run through classify(), which
             # means something only for the built-in validator's own output signatures.
-            ok = (
-                None
-                if rc in (FABRIC_CHECK_CANNOT_CHECK_RC, FABRIC_CHECK_HARDWARE_FAULT_RC, FABRIC_CHECK_PARTIAL_RC)
-                else rc == 0
-            )
+            ok = None if rc in (FABRIC_CHECK_CANNOT_CHECK_RC, FABRIC_CHECK_HARDWARE_FAULT_RC) else rc == 0
             reason = _override_reason(text)
             if rc == FABRIC_CHECK_HARDWARE_FAULT_RC:
                 # The wrapper's own verdict line names the missing cable; the validator's what() does not.
                 lines = [line.strip() for line in text.splitlines() if line.strip()]
                 reason = f"{fabric.CABLE_FAULT} (fabric check exit {rc}): {lines[-1] if lines else '(no output)'}"
-            elif ok is True:
-                # A wrapper that ignores the light request still runs traffic. Only the shipped
-                # wrapper's traffic line proves that (a descriptor-less run falls back to traffic);
-                # any other output stays light, so it never stamps the full-pass clock.
-                light_result = light and "running run_cluster_validation --num-iterations" not in text
-        elif not cached:
+        else:
             ok, reason = fabric.classify(rc, text)
-            if ok is None and desc and fabric.is_topology_mismatch(text):
-                rc, text, ok, reason = await self._fabric_traffic_only_rerun(
-                    desc, text, timeout_sec=timeout_sec, track=_track, cwd=cwd, abort=_abort
-                )
-                light_result = False
-                self.last_fabric_output = text
-                self.last_fabric_output_at = _t0
-        if wedged["why"]:
-            return self._fabric_no_verdict(cmd, None, text, (datetime.now() - _t0).total_seconds(), wedged["why"])
-        if self._fabric_killed:
-            # Read again after the traffic-only rerun (I45): a kill there is no verdict either (I82),
-            # never a link fault or a missing-cable verdict (I47) from whatever the killed run printed.
-            return self._fabric_no_verdict(cmd, rc, text, (datetime.now() - _t0).total_seconds())
-        if ramp["abort"]:
-            return self._fabric_ramp_aborted(cmd, rc, text, (datetime.now() - _t0).total_seconds(), ramp["abort"])
-        # Traffic crossed every discovered link but ports of the descriptor are missing: a FAILED
-        # check, never a lift (I71). The cached mismatch goes, so the next pass runs the descriptor
-        # again and a reset that brought the link back reads clean.
-        marker = fabric.find_topology_marker(text) if ok is True else None
-        marker = fabric.with_ports(marker, text) if marker else None
-        lost = fabric.links_missing(marker) if marker else ""
-        if marker and not lost and self.topology_hw_fault:
-            # The lift's first job already failed on these links (I42): a mismatch now FAILS, so the
-            # ladder (a reset, then a power cycle) runs instead of a second lift.
-            lost = f"{fabric.LINKS_MISSING} after the lift's first job failed on the fabric (I42): {marker}"
-        if lost:
-            ok, reason = False, lost
-            text = f"{text}\n{lost}"
-            self.last_fabric_output = text
-            _forget_topology_mismatch()
         # Derived from ok, not rc: on the built-in path a measured-bad verdict can exit 77 (the
         # collision guard classify() applies), and a did-not-measure run can exit some other
         # code entirely — status must agree with the verdict actually being returned below, not
@@ -1762,13 +1575,8 @@ class HealthMonitor:
             self._write_action_log("[broker]fabric-check", cmd, dt, status, rc, output=_action_log_output(text))
 
         self.last_fabric_skipped = ok is None
-        self.last_fabric_light = light_result
         if ok is True:
-            if marker:
-                self._note_fabric_ok(light=False)
-                self._on_topology_mismatch(marker)
-                return True, f"fabric links healthy on discovered links ({dt:.0f}s); {marker}"
-            unseen = self.adopt_fabric_pass(text, light=light_result)
+            unseen = self.adopt_fabric_pass()
             if unseen:
                 return self._fail_links_unseen(unseen, dt)
             return True, f"fabric links healthy ({dt:.0f}s)"
@@ -1777,7 +1585,7 @@ class HealthMonitor:
             # outside the 77 bound and never reset or climbed for (I40, 04 I30), paged once.
             self._declare_cable_fault(reason)
             if not override:
-                self._arm_eth_rebaseline()  # as a topology skip does: the mark is this mesh's (I45)
+                self._arm_eth_rebaseline()  # the mark is this mesh's (I45)
             bundle = await self._keep_skip_output(rc, text, reason, cmd) if rc is not None else None
             kept = f"; exit {rc}, output in {bundle}/fabric.log" if bundle else ""
             return None, f"fabric HARDWARE FAULT ({dt:.0f}s{kept}): {reason[:400]}"
@@ -1789,29 +1597,12 @@ class HealthMonitor:
             if log:
                 log.warning(f"FABRIC-CHECK not runnable on this host — no fabric coverage: {reason[:400]}")
             health_event("fabric_check_unavailable", detail=reason[:400], cmd=cmd)
-            if reason.startswith(fabric.TOPOLOGY_MISMATCH):
-                # The rerun could not measure: the bounded fallback (I40) judges the eth read, so it
-                # needs the mark for this mesh, not the descriptor's (I45).
-                self._arm_eth_rebaseline()
             # The run's output is the only record of why it could not check: keep its tail and exit
             # code where a rerun is not needed to read them, and name the bundle in the detail.
             bundle = await self._keep_skip_output(rc, text, reason, cmd) if rc is not None else None
             kept = f"; exit {rc}, output in {bundle}/fabric.log" if bundle else ""
             return None, f"fabric check COULD NOT RUN ({dt:.0f}s{kept}): {reason[:400]}"
         self.last_fabric_ok = False
-        if lost:
-            missing, extra = fabric.marker_ports(marker)
-            self.fabric_topology = {
-                "verdict": "failed",
-                "missing_ports": missing,
-                "extra_ports": extra,
-                "marker": marker,
-            }
-            health_event("fabric_links_missing", detail=lost[:400], missing_ports=missing, extra_ports=extra)
-            log = self._logger()
-            if log:
-                log.error(f"FABRIC {lost}")
-            return False, f"fabric check FAILED ({dt:.0f}s): {lost[:400]}"
         if rc is None:
             return False, f"fabric check timed out after {timeout_sec:.0f}s; last line: {last}"
         return False, f"fabric check exited {rc} ({dt:.0f}s): {reason[:400]}"
@@ -1881,86 +1672,23 @@ class HealthMonitor:
         self._fabric_skip_incident = (reason, now, str(bundle))
         return str(bundle)
 
-    async def _fabric_traffic_only_rerun(
-        self,
-        desc: str,
-        first: str,
-        *,
-        timeout_sec: float,
-        track,
-        cwd: Optional[str],
-        marker: Optional[str] = None,
-        abort=None,
-    ) -> tuple[Optional[int], str, Optional[bool], str]:
-        """The validator stopped on its descriptor comparison: rerun it once without the descriptor
-        so traffic still crosses every link it discovered. Same verdict table as the first run; a
-        pass carries the mismatch marker onto its OK, anything not measured stays a topology skip.
-        ``marker`` set is a mismatch cached for this chip-to-bus map: no descriptor run preceded."""
-        log = self._logger()
-        if marker is None:
-            missing, extra = fabric.topology_counts(first)
-            marker = fabric.topology_marker(desc, missing, extra, fabric.topology_ports(first))
-            _remember_topology_mismatch(desc, marker)
-            if log:
-                log.warning(f"fabric-check: {marker}; rerunning without the descriptor")
-        elif log:
-            log.warning(f"fabric-check: {marker} (cached for this chip-to-bus map); descriptor run skipped")
-        cables = fabric.missing_cables(marker)
-
-        def no_verdict(why: str) -> str:
-            # Missing cables with none extra are a hardware verdict whatever the rerun came to (I47).
-            return fabric.cable_fault(cables, desc, why) if cables else f"{fabric.TOPOLOGY_MISMATCH}; {why}"
-
-        rebuilt = fabric.build_command(descriptor=False)
-        if rebuilt is None:
-            return None, first, None, no_verdict("traffic-only rerun unavailable")
-        try:
-            rc, text = await fabric.check(
-                rebuilt[0],
-                rebuilt[1],
-                timeout_sec=timeout_sec,
-                track=track,
-                terminate=self._terminate_process_group,
-                cwd=cwd,
-                abort=abort,
-            )
-        except Exception as e:  # noqa: BLE001 - never raise into the gate
-            return None, first, None, no_verdict(f"traffic-only rerun not runnable: {e}")
-        ok, reason = fabric.classify(rc, text)
-        combined = f"{first}\n{marker}\n{text}"
-        if ok is True:
-            return rc, f"{combined}\n{marker}", True, "fabric healthy on discovered links; " + marker
-        if ok is None:
-            reason = no_verdict(f"traffic-only rerun: {reason}")
-        return rc, combined, ok, reason
-
-    def _note_fabric_ok(self, *, light: bool = False) -> None:
+    def _note_fabric_ok(self) -> None:
         """What every healthy fabric verdict settles: the post-reset debt (04 I32) and a known fabric fault (I46)."""
         self.last_fabric_ok = True
-        self.last_fabric_light = light
-        FABRIC_DEBT.note_fabric(True, light=light)  # settles the post-reset debt (04 I32)
+        FABRIC_DEBT.note_fabric(True)  # the one verdict that settles a post-reset debt (04 I32)
         if self.fabric_known_fault:
             health_event("fabric_known_fault_cleared", detail=self.fabric_known_fault)
         self.fabric_known_fault, self._fabric_route_fault_streak = "", 0
 
-    def adopt_fabric_pass(self, output: str, *, light: bool = False) -> str:
-        """Fold in a healthy fabric pass on the full topology, as a clean pass of the monitor's own does, also one run
-        outside the monitor (an operator verification job, spec 01 I21). A pass whose output carries a topology marker
-        ran on the discovered links only: it is adopted for nothing and its marker returned, so the caller leaves the
-        lift to the monitor's own pass (I45). Nor is a pass the eth read's link count says missed a link
+    def adopt_fabric_pass(self) -> str:
+        """Fold in a healthy fabric pass, as a clean pass of the monitor's own does, also one run outside the monitor
+        (an operator verification job, spec 01 I21). Not a pass the eth read's link count says missed a link
         (``links_unseen_by_traffic``): its reason is returned. Returns "" once adopted."""
-        marker = fabric.find_topology_marker(output)
-        if marker:
-            return marker
         unseen = self.links_unseen_by_traffic()
         if unseen:
             return unseen
-        self._note_fabric_ok(light=light)
+        self._note_fabric_ok()
         self._note_fabric_verdict(True, "a clean fabric pass on the full cabling")
-        self.topology_lift_pending = False
-        self.clear_topology_hw_fault("a clean fabric pass")
-        self.fabric_topology = {}
-        _save_asic_bus_map()
         self._restore_eth_high_water()
         return ""
 
@@ -1968,7 +1696,6 @@ class HealthMonitor:
         """Fail the fabric check on a link drop no traffic pass could see (spec 03 I28): a measured
         fault, so the ladder runs, then the 10-min ceiling and the host rung; never a release."""
         self.last_fabric_ok = False
-        self.last_fabric_light = False
         health_event("fabric_links_unseen", detail=unseen[:400])
         log = self._logger()
         if log:
@@ -1976,80 +1703,15 @@ class HealthMonitor:
         return False, f"fabric check FAILED ({dt:.0f}s): {unseen[:400]}"
 
     def links_unseen_by_traffic(self) -> str:
-        """The eth link drop a passing traffic pass could not have seen, or "" (spec 03 I28).
+        """The eth link drop a passing fabric open could not have seen, or "" (spec 03 I28).
 
-        With no cabling descriptor the validator builds its mesh from the links it discovers, so a
-        link that went down is simply left out and the traffic over the rest passes. The last eth
-        read's count against the high-water mark is then the only measurement of the loss, so the
-        pass cannot vouch for the fabric: it fails the check rather than release a mesh short a link.
-        With a descriptor the validator compares the links itself and names what is missing."""
-        if not self.last_eth_link_drop or fabric._validator_paths()[2]:
+        The open builds its mesh from the links it discovers, so a link that went down after the
+        last eth read's high-water mark may simply be left out. The last eth read's count against
+        that mark is then the measurement of the loss, so a pass cannot vouch for the fabric: it
+        fails the check rather than release a mesh short a link."""
+        if not self.last_eth_link_drop:
             return ""
         return f"{FABRIC_LINKS_UNSEEN}: {self.last_eth_link_drop}"
-
-    def _on_topology_mismatch(self, marker: str) -> None:
-        """An OK verdict that carries a topology mismatch: journal it, name the trays that moved
-        since the last clean pass, page the operator once per distinct mismatch, and watch the
-        next job (the lift is bounded by that one job, see note_job_after_topology_lift)."""
-        moved = moved_trays(_load_asic_bus_map(), _asic_bus_map())
-        missing, extra = fabric.marker_ports(marker)
-        self.fabric_topology = {
-            "verdict": "lift",
-            "missing_ports": missing,
-            "extra_ports": extra,
-            "marker": marker,
-        }
-        health_event(
-            "fabric_topology_mismatch",
-            marker=marker,
-            moved_trays=moved,
-            missing_ports=missing,
-            extra_ports=extra,
-        )
-        self.topology_lift_pending = True
-        self._arm_eth_rebaseline()
-        log = self._logger()
-        if log:
-            log.warning(f"FABRIC TOPOLOGY MISMATCH: {marker}" + (f"; moved: {', '.join(moved)}" if moved else ""))
-        key = marker + "|" + ",".join(moved)
-        if key not in self._topology_alerted:
-            self._topology_alerted.add(key)
-
-    def note_job_after_topology_lift(self, failed: bool, log_tail: Optional[str]) -> Optional[str]:
-        """Called once per finished job. Only the first job after a topology-mismatch lift counts: if it failed on the
-        fabric, the skipped links are a fault. The fabric reads measured-bad and the cached mismatch goes, so the next
-        pass runs the descriptor again, and while this latch stands a mismatch FAILS the check instead of lifting (I42).
-        The hold this makes takes the ladder like any measured fabric fault: a reset, then a power cycle. The operator
-        is paged by the ladder's own end, never by this latch. Returns the hold reason, or None."""
-        if not self.topology_lift_pending:
-            return None
-        self.topology_lift_pending = False
-        sig = fabric.job_fabric_error(log_tail or "") if failed else None
-        if not sig:
-            return None
-        self.topology_hw_fault = (
-            f"hardware fault: the first job after a topology-mismatch lift failed on the fabric ({sig}); "
-            "a mismatch now fails the check, so a reset and then a power cycle run"
-        )
-        self.last_fabric_ok = False
-        _forget_topology_mismatch()
-        health_event("fabric_topology_hw_fault", detail=self.topology_hw_fault)
-        log = self._logger()
-        if log:
-            log.error(f"FABRIC {self.topology_hw_fault}")
-        return self.topology_hw_fault
-
-    def clear_topology_hw_fault(self, why: str) -> None:
-        """End the I42 latch. Only a clean fabric pass on the full topology (no mismatch, no link the
-        traffic missed) calls this; an operator reset, a ladder rung or the 10-min bound keeps it, so
-        a post-reset mismatch still FAILS the check."""
-        if not self.topology_hw_fault:
-            return
-        health_event("fabric_topology_hw_fault_cleared", detail=self.topology_hw_fault, why=why)
-        log = self._logger()
-        if log:
-            log.info(f"FABRIC topology hardware-fault latch cleared ({why})")
-        self.topology_hw_fault = ""
 
     def note_job_fabric_route_fault(self, failed: bool, log_tail: Optional[str]) -> Optional[str]:
         """Called once per finished job (spec 03 I46). A job that dies on the fabric's routing right after a fabric pass

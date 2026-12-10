@@ -11,7 +11,6 @@ import pytest
 
 from tests import test_post_reset_gate as prg
 from tests.test_classac_power_cycle_direct import _beats_without, _gate, _off, rig  # noqa: F401 - the fixture
-from tests.test_fabric_link_short import LOST_DETAIL
 from tests.test_offbus_one_shot_idle import IDLE, _below_floor_hold
 from tests.test_offbus_one_shot_returned import tick
 from tests.test_offbus_one_shot_unisolated import _real_mesh_reset
@@ -25,6 +24,7 @@ from tt_device_mcp.health.recovery import BELOW_FLOOR, galaxy
 mesh = prg.mesh  # the post-reset gate's fixtures, shared
 
 GONE = "8"
+LOST_DETAIL = "fabric check FAILED (66s): the open found a cabled link missing"
 LINK_SHORT = {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": LOST_DETAIL}}
 
 

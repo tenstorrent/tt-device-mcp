@@ -1644,12 +1644,11 @@ def _save_hold_carry(
 
 def _release_verified() -> bool:
     """Whether the release happening now follows a just-passed full check, fabric included: a fresh
-    pass that found every cabled link (spec 03 I78). False on a host with no fabric verdict."""
+    pass (spec 03 I78). False on a host with no fabric verdict."""
     try:
         v = _lift_fabric()
         return (
             v.get("result") == "pass"
-            and not v.get("links_short")
             and float(v.get("age_s", HOLD_LIFT_PASS_FRESH_SEC + 1)) <= HOLD_LIFT_PASS_FRESH_SEC
         )
     except Exception:  # never let bookkeeping break the release
@@ -4293,8 +4292,7 @@ def _journal_fsm_transition(
 
 
 def _lift_fabric() -> dict:
-    """The fabric verdict every hold-lift and release event carries (spec 03 I78): pass/fail, how far
-    the links the check found fall short of the cabling (``missing_vs_cabling``/``links_short``) and
+    """The fabric verdict every hold-lift and release event carries (spec 03 I78): pass/fail, its detail and
     its age — this check's own result, never the prior hold's detail."""
     return health_monitor.fabric_verdict() if health_monitor is not None else {"result": "none"}
 
@@ -4498,8 +4496,7 @@ HOLD_LIFT_PASS_FRESH_SEC = 300.0
 
 def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
     """Why the newest full check with fabric is no proof the device is fit now, or "" when it is (spec 03 I78, I122): a
-    healthy fabric verdict on the full cabling (a pass that finds fewer links than the cabling expects FAILS, I71) no
-    older than ``HOLD_LIFT_PASS_FRESH_SEC``, newer than the hold's latest fault and newer than ``not_before``
+    healthy fabric verdict no older than ``HOLD_LIFT_PASS_FRESH_SEC``, newer than the hold's latest fault and newer than ``not_before``
     (monotonic; 0.0 for no bound). The one freshness rule the hold lift and the post-job gate's reuse share."""
     at = FABRIC_DEBT.pass_monotonic
     if not at:
@@ -5111,13 +5108,6 @@ def _selfheal_relift_enabled() -> bool:
     return os.environ.get("TT_DEVICE_MCP_SELFHEAL_RELIFT", "1").strip() != "0"
 
 
-_DISPROVEN_LIFT_NOTE = (
-    "The first job after the topology-mismatch lift failed on the fabric (spec 03 I42): a mismatch now fails "
-    "the check; the full ladder runs within one sampler tick, then the power cycle if the full check after it "
-    "fails."
-)
-
-
 def _hold_escalation_note(off_bus: int = 0) -> str:
     """What happens next to a hold, stated only as far as it is armed (spec 03 I55): a message that
     promises an escalation the host switched off sends the operator to wait for nothing."""
@@ -5141,8 +5131,6 @@ def _hold_escalation_note(off_bus: int = 0) -> str:
                 f"Its power cycle waits for the cooldown ({cooldown['cause']}) and is asked again at "
                 f"{until} — /health power_cycle_cooldown.next_deadline."
             )
-        if off_bus <= 0 and _disproven_lift_hold():
-            return _DISPROVEN_LIFT_NOTE
         if off_bus > 0 and _offbus_one_shot_chips():
             first = int(_offbus_one_shot_sec())
             return (
@@ -5167,8 +5155,6 @@ def _hold_escalation_note(off_bus: int = 0) -> str:
         f"the ladder still runs at the {max(1, round(_stuck_hold_ceiling_sec() / 60))}-min hold bound "
         f"(spec 04 I76), then the power cycle if the full check after it fails."
     )
-    if off_bus <= 0 and _disproven_lift_hold():
-        return _DISPROVEN_LIFT_NOTE
     if _selfheal_relift_enabled():
         return (
             "Forced escalation below the hold bound is OFF (TT_DEVICE_MCP_FORCE_ESCALATE=0): the idle "
@@ -5240,8 +5226,8 @@ def _fabric_77_eth_drop() -> str:
 
     The validator cannot build a mesh with links missing and exits 77 instead of failing them, so a 77 on links the eth
     read measured below the host's high-water mark is a down link, which the present-mesh rung (a galaxy reset, then the
-    full post-reset check) can fix; waiting out the 77 bound only delays it. Not for a known cable fault (a 78), a
-    topology mismatch, or a missing prerequisite (hugepages, the validator): no reset fixes those."""
+    full post-reset check) can fix; waiting out the 77 bound only delays it. Not for a known cable fault (a 78) or a
+    missing prerequisite (hugepages, the validator): no reset fixes those."""
     drop = health_monitor.last_eth_link_drop if health_monitor is not None else ""
     if not drop or _fabric_77_no_reset_cause():
         return ""
@@ -5249,18 +5235,9 @@ def _fabric_77_eth_drop() -> str:
 
 
 def _fabric_77_no_reset_cause() -> bool:
-    """Whether the 77 has a cause no reset fixes: a known cable fault (a 78), a topology mismatch, or a missing
-    prerequisite (hugepages, the validator). Not the I42 latch: its first job measured the fabric bad, so it takes the
-    ladder, and a 77 after its reset still climbs to the host rung. The latch is read before the mismatch checks, as
-    _fabric_no_reset_hold reads it: the latched hold's detail and its post-reset output (the traffic-only rerun keeps
-    the descriptor run's mismatch line) both name the mismatch, and either would park the hold with no host rung."""
+    """Whether the 77 has a cause no reset fixes: a known cable fault (a 78), or a missing prerequisite (hugepages,
+    the validator)."""
     if health_monitor.known_fabric_fault():
-        return True
-    if health_monitor.topology_hw_fault:
-        return False
-    if _names_topology_mismatch(str(fsm.record.detail or "")) or _names_topology_mismatch(device_hold_episode_reason):
-        return True
-    if _validator_line_names_topology(health_monitor.last_fabric_output or ""):
         return True
     if _last_77_was_hugepages() or fabric.validator_missing() is not None:
         return True
@@ -5415,26 +5392,6 @@ _fabric_77_streak_since: Optional[str] = None
 _fabric_77_streak: int = 0
 FABRIC_77_MAX_RETRIES = 3
 FABRIC_77_BOUND_SEC = 600
-
-
-# The hardware fault the first job after a topology-mismatch lift names (the I42 latch) is a hold no fallback release
-# may lift: that job proved the links the traffic-only pass skipped are needed, and enum+ARC and the eth read cannot see
-# them. It is a measured fault, never a no-reset topology hold: it takes the ladder, and only a full post-reset pass
-# releases it. A topology mismatch whose traffic-only rerun could not run is inside the bound (I45): its eth read is
-# judged against the link mark re-baselined for this chip-to-bus map, and a release is watched like a lift.
-_TOPOLOGY_HOLD = "topology mismatch"
-# The validator's own line for it, which reaches the broker as a 77 ("COULD NOT RUN") wherever the
-# topology-mismatch path has not relabelled it yet.
-_TOPOLOGY_VALIDATOR_LINE = "Connection mismatch detected"
-
-
-def _names_topology_mismatch(text: str) -> bool:
-    # A dispatch failure on a green fabric is a measured fault, never a topology hold (spec 04 I30),
-    # even when the descriptor run before it downgraded a "Connection mismatch detected" line. Nor
-    # is a pass that found descriptor ports missing (spec 03 I71): that is a failed check.
-    if fabric.names_dispatch_failure(text) or fabric.names_links_missing(text):
-        return False
-    return text.startswith(_TOPOLOGY_HOLD) or _TOPOLOGY_VALIDATOR_LINE in text
 
 
 def _eth_no_verdict_reset_shape(evidence: dict) -> bool:
@@ -5673,41 +5630,21 @@ def _kill_reset_debt() -> str:
     return _kill_reset_owed
 
 
-def _validator_line_names_topology(output: str) -> bool:
-    """The validator's mismatch line in the last fabric output, unless the dispatch probe after it
-    failed: then the wrapper's verdict is the dispatch failure (spec 04 I30), or the pass found
-    descriptor ports missing: then the verdict is that failure (spec 03 I71)."""
-    return (
-        _TOPOLOGY_VALIDATOR_LINE in output
-        and not fabric.names_dispatch_failure(output)
-        and not fabric.names_links_missing(output)
-    )
-
-
 def _known_fabric_fault_hold() -> bool:
-    # A known fabric fault (03 I46) is outside the I40 bound: its release is what failed. The I42
-    # first-job latch is not: its check runs and fails, so it takes the ladder.
+    # A known fabric fault (03 I46) is outside the I40 bound: its release is what failed.
     return health_monitor is not None and bool(health_monitor.known_fabric_fault())
 
 
 def _fabric_no_reset_hold() -> str:
     """Why the open hold is one no reset can end, or "" (spec 04 I30).
 
-    A topology mismatch (the hold, its reason, or a fabric-unverified hold whose last pass printed the validator's
-    mismatch line) is cabling that differs from the descriptor; a fabric pass that could not run (a 77) with no fault
-    measured or reported is a missing verdict. The caller has already read every chip present with a live ARC heartbeat,
-    so a reset has nothing to fix in either case. A measured-bad fabric or a runtime-reported fault is not this: those
-    keep the ladder. Nor is the I42 latch: its first job measured the fault, so a mismatch line the lift left in the
-    last fabric output names no cabling-only hold, and the 10-min watchdog runs the reset."""
+    A known cable fault is a fault the cabling carries; a fabric pass that could not run (a 77) with no fault measured
+    or reported is a missing verdict. The caller has already read every chip present with a live ARC heartbeat, so a
+    reset has nothing to fix in either case. A measured-bad fabric or a runtime-reported fault is not this: those keep
+    the ladder."""
     fabric_hold = fsm.record.why == FABRIC_RELIFT_WHY
     if fabric_hold and not device_fault_reported and health_monitor.known_fabric_fault():
         return "known fabric fault"
-    if health_monitor.topology_hw_fault:
-        return ""
-    if _names_topology_mismatch(str(fsm.record.detail or "")) or _names_topology_mismatch(device_hold_episode_reason):
-        return "topology mismatch"
-    if fabric_hold and _validator_line_names_topology(health_monitor.last_fabric_output or ""):
-        return "topology mismatch"
     if (
         fabric_hold
         and not device_fault_reported
@@ -5718,26 +5655,9 @@ def _fabric_no_reset_hold() -> str:
     return ""
 
 
-# Spec 04 I83: the no-reset causes that are a fabric link-short hold — every chip on the bus, but the
-# full check counts fewer links (or ports) than the cabling expects.
-_FABRIC_LINK_SHORT_CAUSES = ("topology mismatch", "known fabric fault")
-# Spec 04 I83: the measured link-short causes, which keep the reset: the spec 03 I42 latch, and a full
-# check that failed on descriptor ports missing (spec 03 I71).
-_FABRIC_LINK_SHORT_LATCHED = "topology latch"
-_FABRIC_LINK_SHORT_MISSING = "fabric links missing"
-
-
-def _fabric_links_missing_hold() -> bool:
-    """Whether the last full fabric check FAILED on descriptor ports missing (spec 03 I71)."""
-    mon = health_monitor
-    if mon is None or mon.last_fabric_ok is not False:
-        return False
-    topo = getattr(mon, "fabric_topology", None) or {}
-    return (
-        fabric.names_links_missing(mon.last_fabric_output or "")
-        or fabric.names_links_missing(str(fsm.record.detail or ""))
-        or (topo.get("verdict") == "failed" and bool(topo.get("missing_ports")))
-    )
+# Spec 04 I83: the no-reset cause that is a fabric link-short hold: every chip on the bus, but the
+# full check reports a known cable fault.
+_FABRIC_LINK_SHORT_CAUSES = ("known fabric fault",)
 
 
 def _fabric_link_short_hold() -> str:
@@ -5745,11 +5665,7 @@ def _fabric_link_short_hold() -> str:
     if isolated_chips:
         return ""
     cause = _fabric_no_reset_hold()
-    if cause in _FABRIC_LINK_SHORT_CAUSES:
-        return cause
-    if health_monitor is not None and health_monitor.topology_hw_fault:
-        return _FABRIC_LINK_SHORT_LATCHED
-    return _FABRIC_LINK_SHORT_MISSING if _fabric_links_missing_hold() else ""
+    return cause if cause in _FABRIC_LINK_SHORT_CAUSES else ""
 
 
 def _link_short_relift_reset_owned() -> bool:
@@ -6077,10 +5993,7 @@ async def _attempt_idle_relift() -> None:
                     _log(f"fabric 77 with eth links measured down ({drop}) — a fault: the present-mesh rung")
                 elif crash:
                     _log(f"fabric 77: {crash} — a fault: the present-mesh rung, once this episode")
-                # The I42 latch: the lift's first job measured the fabric bad, so the reset runs
-                # now, without the grace, and its full post-reset check decides (I56).
-                latched = fsm.record.why == FABRIC_RELIFT_WHY and bool(health_monitor.topology_hw_fault)
-                if await _escalate("present", measured_fault=latched):
+                if await _escalate("present"):
                     return
                 if galaxy_recovery.startup_verify_deferred:
                     return  # spec 03 I75: the re-adopted job ended inside the ladder; the gate runs next
@@ -6163,8 +6076,7 @@ async def _attempt_idle_relift() -> None:
                     and health_monitor.last_fabric_ok is False
                     and await _escalate("present", measured_fault=True)
                 ):
-                    # The relift's own pass MEASURED the fabric bad (the I42 latch's mismatch, I71's
-                    # missing ports): the fault is proven, so the present-mesh rung runs now and its
+                    # The relift's own pass MEASURED the fabric bad: the fault is proven, so the present-mesh rung runs now and its
                     # full post-reset check decides, as on an eth_frozen hold (I56).
                     return
                 if fabric_ok is not True:
@@ -6305,9 +6217,8 @@ async def _full_check_gate(
 ) -> tuple[bool, dict]:
     """The full health check, fabric included, that an idle hold lift runs first (spec 03 I78): a mesh whose dropped
     chips are back (I52), an eth_frozen hold, a foreign holder that left (I43). ``(True, evidence)`` only when enum+ARC
-    pass AND the fabric pass returns an explicit healthy verdict: a 77 (``ok`` None), a failure, or a pass that found
-    fewer links than the cabling expects (I71) holds. A pass before the 1G hugepages exist can only 77, so it waits for
-    the count first and holds without running (``(False, {})``). A host where no fabric pass can run (a single chip, no
+    pass AND the fabric pass returns an explicit healthy verdict: a 77 (``ok`` None) or a failure holds.
+    A pass before the 1G hugepages exist can only 77, so it waits for the count first and holds without running (``(False, {})``). A host where no fabric pass can run (a single chip, no
     fabric check configured, a per-user daemon) has nothing more to prove: ``(True, {})``, and the caller's own verify
     stands."""
     if not FABRIC_DEBT.runs_here(expected):
@@ -6561,12 +6472,8 @@ _dirty_idle_gate_logged_since: Optional[str] = None
 
 
 def _dirty_idle_gate_why(why: str) -> bool:
-    """Whether a dirty hold with this ``why`` is the idle gate's (spec 03 I68): a job's kill or its
-    leftover, or a fabric-unverified hold under the I42 latch. That one is a measured fabric fault
-    the read-only relift bails on once dirty, so with nothing queued it waited for the 10-min bound."""
-    if why in DIRTY_IDLE_GATE_WHYS:
-        return True
-    return why == FABRIC_RELIFT_WHY and health_monitor is not None and bool(health_monitor.topology_hw_fault)
+    """Whether a dirty hold with this ``why`` is the idle gate's (spec 03 I68): a job's kill or its leftover."""
+    return why in DIRTY_IDLE_GATE_WHYS
 
 
 def _dirty_idle_gate_armed() -> bool:
@@ -6588,8 +6495,7 @@ async def _attempt_dirty_idle_gate() -> None:
     """Run the post-job gate, fabric forced, on a dirty hold left with nothing queued (spec 03 I68).
 
     Once per hold episode: a pass lifts it, a failure takes the gate's own ladder and the hold stays with the bounded
-    escalation (I23). A dirty I42-latched hold takes the present-mesh rung instead (see _dirty_idle_gate_latched_reset);
-    a tick on which that rung ran no reset does not spend the episode's gate. Skipped while a reset scope cycles, a
+    escalation (I23). Skipped while a reset scope cycles, a
     tenant or a reaped job's leftover holds the device, or the episode changed. Never raises."""
     global _dirty_idle_gate_monotonic, _dirty_idle_gate_spent_since, _dirty_idle_gate_logged_since
     now = time.monotonic()
@@ -6605,57 +6511,20 @@ async def _attempt_dirty_idle_gate() -> None:
         if not _dirty_idle_gate_armed():
             return
         rec = fsm.record
-        spent_before = _dirty_idle_gate_spent_since
         _dirty_idle_gate_spent_since = rec.since
-        latched = rec.why not in DIRTY_IDLE_GATE_WHYS
         if rec.since != _dirty_idle_gate_logged_since:
             _dirty_idle_gate_logged_since = rec.since
             if logger:
-                gate = "the present-mesh rung" if latched else "the post-job gate, fabric forced"
-                logger.info(f"IDLE-GATE dirty {rec.why} hold with nothing queued — running {gate}")
+                logger.info(
+                    f"IDLE-GATE dirty {rec.why} hold with nothing queued — running the post-job gate, fabric forced"
+                )
             health_event("dirty_idle_gate", why=rec.why, since=rec.since)
-        if latched:
-            if not await _dirty_idle_gate_latched_reset():
-                # No rung ran (paced behind the last reset, or the re-check bailed): the episode keeps
-                # its gate, so the next recheck tick retries as soon as the pacing allows.
-                _dirty_idle_gate_spent_since = spent_before
-            return
         # Not under _device_op: the gate takes it itself, and the lock is not reentrant.
         await _device_health_gate(None, phase="post-job", run_fabric=True, force_fabric=True)
     except Exception as e:  # noqa: BLE001 - a detached task must never raise unretrieved
         _mark_device_dirty(f"idle post-job gate error: {e}", why="gate_error")
         if logger:
             logger.error(f"IDLE-GATE post-job gate error: {e}")
-
-
-async def _dirty_idle_gate_latched_reset() -> bool:
-    """The idle gate on a dirty I42-latched hold (spec 03 I68): the fabric was measured bad, so the
-    present-mesh rung resets now with no grace (I56) rather than the post-job gate, which holds a
-    present mesh below the galaxy-reset floor. The rung's full post-reset check (fabric, descriptor)
-    alone releases; a failure climbs to the host rung at once (04 I79).
-
-    Returns whether a rung ran. A rung that came back WAITING (its retry pacing behind a reset that
-    started under the grace ago, a reset scope, a tenant) or a re-check that bailed ran none, and the
-    caller keeps the episode's gate for the next tick."""
-
-    def _log(msg: str) -> None:
-        if logger:
-            logger.info(f"IDLE-GATE {msg}")
-
-    indices = _present_chip_indices()
-    if not indices:
-        return False
-    expected = health_monitor.expected(len(indices))
-    async with _device_op("idle-gate"):
-        if not (fsm.state is ServerState.RECOVERING and fsm.record.why == FABRIC_RELIFT_WHY):
-            return False  # a job's gate or a reset took the hold over while we waited for the lock
-        if not health_monitor.topology_hw_fault or _startup_verify_owns_hold():
-            return False
-        outcome = await galaxy_recovery.escalate(
-            "present", indices, expected, _log, measured_fault=True, stand_down=_startup_verify_owns_hold
-        )
-        _fold_rung_outcome(outcome, _log)
-        return outcome != OUTCOME_WAITING
 
 
 def _maybe_spawn_idle_relift() -> None:
@@ -8086,9 +7955,9 @@ async def device_health_gate(
     rung armed and no device event during the job, the forced pass becomes the passive eth read of a clean exit
     (spec 03 I36).
 
-    ``job_exit0`` says the job behind a post-job pass ended with exit 0; only then may its fabric check run light
-    (spec 03 I115). ``fabric_ok_job`` is the job whose trusted fabric-ok marker settles its own tenant reset's
-    check choice: that debt alone then runs the check light (spec 04 I32)."""
+    ``job_exit0`` (the job behind a post-job pass ended with exit 0) and ``fabric_ok_job`` (the job whose trusted
+    fabric-ok marker names it) are passed for the caller's record; neither changes which fabric check runs
+    (spec 03 I115, spec 04 I32)."""
     global _dispatch_reset_spent, _isolation_kill_hold, _pre_pass_reset_sec
     # Fabric output from before this pass is another pass's transcript: an incident bundle names
     # it stale instead of presenting it as this pass's (spec 03 I57).
@@ -8378,16 +8247,6 @@ async def device_health_gate(
         # or a step only. Read-only telemetry: the verdict below never reads them.
         pcie_on = phase in ("post-job", "post-step")
         pcie_before = await _pcie_snapshot() if pcie_on else {}
-        # Spec 03 I115: the post-job gate's fabric check runs light, but only after a job that
-        # ended with exit 0, on a HEALTHY device, where the pass cannot decide a hold lift.
-        fabric_light = (
-            job_exit0
-            and fsm.state is ServerState.HEALTHY
-            and not other_full
-            and (not owed_full or (bool(fabric_ok_job) and FABRIC_DEBT.tenant_job == fabric_ok_job))
-            and not device_fault_reported
-            and health_monitor.last_fabric_ok is not False
-        )
         healthy, evidence = await fsm.observe(
             expected,
             _log,
@@ -8397,7 +8256,6 @@ async def device_health_gate(
             eth_no_verdict_reset=plain_reset_first,
             core_reset_ok=core_reset_ok,
             core_job=core_job,
-            fabric_light=fabric_light,
             phase=phase,
             recovery=recovery,
         )
@@ -8934,12 +8792,6 @@ async def device_health_gate(
             sbr_candidates=len(isolated_chips),
             scope_active=bool(await asyncio.to_thread(recovery_mechanism.scope_active)),
         )
-        # Spec 03 I55: the fabric moved traffic but mesh dispatch failed. On a present mesh no self-heal clears that
-        # (measured: a 100-min eth_frozen hold with no exit), so it earns the present-mesh reset once per hold episode;
-        # the full check, fabric included, decides the release after it.
-        dispatch_failed = fabric_ok is False and fabric.names_dispatch_failure(health_monitor.last_fabric_output or "")
-        if dispatch_failed and not _dispatch_reset_spent:
-            ev = replace(ev, dispatch_reset_due=True)
         # Spec 03 I69: the same one reset, shared latch, for a job the broker stopped mid-run.
         if kill_reset_due and not _dispatch_reset_spent:
             ev = replace(ev, kill_reset_due=True)
@@ -9050,18 +8902,7 @@ async def device_health_gate(
             # Name the ACTUAL cause. off_bus==0 is a present mesh (every chip on the bus) held for
             # an eth/fabric fault — "0/32 off-bus below the reset floor" reads as nonsense to
             # anyone watching. Only a real drop (off_bus>0) is an off-bus hold.
-            if dispatch_failed and ev.off_bus == 0 and _dispatch_reset_spent:
-                why = (
-                    f"gate/{phase}: dispatch failed on a green fabric over a present mesh (all "
-                    f"{expected} chips on the bus) — held; this episode's present-mesh reset already ran"
-                )
-            elif dispatch_failed and ev.off_bus == 0:
-                why = (
-                    f"gate/{phase}: dispatch failed on a green fabric over a present mesh (all "
-                    f"{expected} chips on the bus, {ev.frozen_chips} ARC-frozen) — held; no present-mesh "
-                    f"reset has run this episode"
-                )
-            elif ev.off_bus == 0:
+            if ev.off_bus == 0:
                 why = (
                     f"gate/{phase}: eth/fabric fault on a present mesh (all {expected} chips on "
                     f"the bus) — held for self-heal, not reset"
@@ -9084,12 +8925,6 @@ async def device_health_gate(
                 f"bus — the mesh reset now (POST_RESET, board re-init), then the full check"
             )
             health_event("arc_not_ready_mesh_reset", phase=phase, chips=ev.arc_not_ready, expected=expected)
-        if ev.dispatch_reset_due and stage == STAGE_SMI_RESET:
-            _log(
-                f"dispatch failed on a green fabric with all {expected} chips present — one "
-                f"present-mesh reset this hold episode, then the full check (fabric included)"
-            )
-            health_event("dispatch_failure_mesh_reset", phase=phase, expected=expected)
         # This hold's galaxy reset already made the drop WORSE (spec 04 I31): firing it again repeats
         # the action that regressed it (one Galaxy host went 4 -> 31 -> 32 off-bus across three). Skip
         # it and go to the post-reset verdict below as if it had failed — the cold rung (whose sweep
@@ -9114,7 +8949,7 @@ async def device_health_gate(
             # The latch is spent only once a reset actually started (the clock moves at reset begin):
             # one the per-host gate refused leaves the episode's reset unspent.
             if (
-                (ev.dispatch_reset_due or ev.kill_reset_due)
+                ev.kill_reset_due
                 and stage == STAGE_SMI_RESET
                 and recovery_mechanism.last_reset_monotonic != reset_clock
             ):
@@ -9703,8 +9538,8 @@ def _hold_next_rung(now_epoch: float) -> Optional[hold_report.RungCandidate]:
     end of its window (every forced spawn declines until then). Otherwise the earliest of the off-bus forced pass (gated
     grace, IPMI, tray-walk and operator hand-off bounds), the I65 retry of a refused power cycle in this episode, the
     I73 class-A 10-min ladder, the I70 unkillable-leftover host rung (the sampler's own, never floored or routed), the
-    bound's host rung after its ladder (spec 04 I76), then the watchdog's chain: the off-bus one-shot once due, a spec
-    03 I42 disproven lift's early bound ladder (one sampler tick in) once due, the I39 progress retry once due, else the
+    bound's host rung after its ladder (spec 04 I76), then the watchdog's chain: the off-bus one-shot once due,
+    the I39 progress retry once due, else the
     next unspent ceiling window (reported at its own time even when past: a declined spawn retries it every tick). A
     branch not yet due does not hide a later one that fires first, and a run that would do nothing is no candidate (its
     latch is spent, so the chain goes on). Below the hold's bound (_hold_bound_sec) the kill-switch and a 77-only hold
@@ -9731,7 +9566,7 @@ def _hold_next_rung(now_epoch: float) -> Optional[hold_report.RungCandidate]:
     bound = [fed.pop("hold_bound")] if "hold_bound" in fed else []
     fed = list(fed.values())
     ceiling = _stuck_hold_ceiling_sec()
-    bound_sec = _hold_bound_sec()  # one sampler tick under the spec 03 I42 latch, else the ceiling
+    bound_sec = _hold_bound_sec()
     # Spec 04 I76: below the bound the kill-switch declines every forced spawn and the watchdog forces
     # no 77-only hold; from the bound on, neither holds a rung back.
     only_77 = _fabric_77_only_hold() and not _fabric_link_short_hold()  # spec 04 I83: not 77-only
@@ -9832,11 +9667,6 @@ def _hold_next_rung(now_epoch: float) -> Optional[hold_report.RungCandidate]:
         # Spec 04 I111: the watchdog's next branch, the isolation-killed hold's forced ladder at the grace.
         at_grace = hold_report.RungCandidate(started + grace, "forced ladder", "isolation-kill present-mesh grace")
         if add(candidates, at_grace, "isolation_kill_grace") and age >= grace:
-            return done(candidates)  # due: the watchdog's chain stops at it
-    if _disproven_lift_bound_due(max(age, bound_sec)):
-        # Spec 03 I42: the bound's early ladder, owed from one sampler tick in until a bound ladder ran.
-        early = hold_report.RungCandidate(started + bound_sec, "forced ladder", "disproven lift bound")
-        if add(candidates, early, "disproven_lift") and age >= bound_sec:
             return done(candidates)  # due: the watchdog's chain stops at it
     window = max(1, device_hold_escalate_bucket + 1)
     # A window whose run would do nothing is spent all the same; the next one is then the candidate.
@@ -10149,9 +9979,6 @@ def _health_payload(now: Optional[datetime] = None) -> dict:
     payload["mesh_reset_bmc_guard"] = getattr(recovery_mechanism, "bmc_guard_state", None)
     # Spec 04 I76: this server cannot power-cycle (no rights, not an opt-out); null where it can.
     payload["recovery_unavailable"] = _recovery_unavailable() or None
-    # Spec 03 I71: the descriptor's port connections the last fabric pass found missing or extra, by
-    # name; null after a clean pass on the full topology.
-    payload["fabric_topology"] = (getattr(health_monitor, "fabric_topology", None) or None) if health_monitor else None
     # Spec 03 I81: whether the pinned fabric validator is on disk (stat calls only), and what is missing.
     not_built = fabric.validator_not_built()
     payload["fabric_validator"] = {"built": not_built is None, "missing": not_built}
@@ -10631,30 +10458,9 @@ def _hold_bound_sync() -> None:
         _hold_bound_tenant_blocker = None
 
 
-def _disproven_lift_hold() -> bool:
-    """Whether the open hold follows a topology-mismatch lift whose first job failed on the fabric (spec
-    03 I42): the latch is set. It stands through the bound until a clean pass on the full topology."""
-    return health_monitor is not None and bool(health_monitor.topology_hw_fault)
-
-
 def _hold_bound_sec() -> float:
-    """The hold age at which spec 04 I76's bound applies to the open hold: the stuck-hold ceiling, or one sampler tick
-    for a hold under the I42 latch (its topology lift's first job failed on the fabric). No faster class path heals that
-    hold, so waiting out the ceiling only delays the ladder and the power cycle when no idle relift reset ran first."""
-    ceiling = _stuck_hold_ceiling_sec()
-    if _disproven_lift_hold():
-        return min(ceiling, max(1.0, float(SAMPLE_INTERVAL_SEC)))
-    return ceiling
-
-
-def _disproven_lift_bound_due(age: float) -> bool:
-    """Whether a disproven-lift hold (spec 03 I42) is due its early bound ladder: it reached
-    _hold_bound_sec() and no bound ladder of this episode has run yet. A run that ran nothing (a reset
-    scope still cycling, a tenant, a lost lock race) leaves it due, so the next tick asks again."""
-    if not _disproven_lift_hold() or age < _hold_bound_sec():
-        return False
-    _hold_bound_sync()
-    return _hold_bound_ladder_age is None and _hold_bound_cycle_age is None and not _hold_bound_rung_pending
+    """The hold age at which spec 04 I76's bound applies to the open hold: the stuck-hold ceiling."""
+    return _stuck_hold_ceiling_sec()
 
 
 def _note_hold_bound_ladder(age: float, outcome: str, *, early: bool = False) -> None:
@@ -10685,8 +10491,7 @@ def _hold_bound_ladder_counts(lad: Optional[float]) -> bool:
 def _hold_bound_check_end(lad: float) -> float:
     """The hold age by which the full check after the bound's ladder must have passed. After I83's
     at-start pass it ends at the 10-min bound at the latest, so the host rung is asked for within 10 min.
-    That is the ceiling, not _hold_bound_sec(): under the I42 latch the latter is one sampler tick, which
-    would leave a check still waiting on the hugepage pool no window at all."""
+    That is the ceiling: a check still waiting on the hugepage pool needs a window."""
     end = lad + _HOLD_BOUND_CHECK_SEC
     return min(end, max(lad, _stuck_hold_ceiling_sec())) if _hold_bound_early else end
 
@@ -10732,8 +10537,7 @@ def _hold_bound_ladder_in_last_window(age: float) -> bool:
         return False
     ceiling = _stuck_hold_ceiling_sec()
     lad = _hold_bound_ladder_age
-    # Spec 04 I83: the at-start pass (and the ladder the I42 latch's one-tick bound counted) is the first
-    # window's ladder; one that owes the 10-min rerun never gets here (_hold_bound_owes_ladder).
+    # Spec 04 I83: the at-start pass is the first window's ladder; one that owes the 10-min rerun never gets here (_hold_bound_owes_ladder).
     lad = max(lad, ceiling)
     return lad >= max(ceiling, (int(age // ceiling) - 1) * ceiling)
 
@@ -10742,8 +10546,7 @@ def _hold_bound_owes_ladder(age: float) -> bool:
     """Spec 04 I83 with I76: at the 10-min mark, a ladder that ended below it and whose host rung was
     never granted (both host rungs opted out, or a denial other than the boot / post-cycle cooldown: a
     missed request's backoff, the backstop or the per-boot cap) does not stand in for
-    the bound's ladder. That is the at-start pass, and under the I42 latch also the ladder its one-tick
-    bound counted: the latch shortens the bound, never the 10-min ladder (the latch stays)."""
+    the bound's ladder. That is the at-start pass."""
     lad = _hold_bound_ladder_age
     ceiling = _stuck_hold_ceiling_sec()
     if lad is None or age < ceiling or not (_hold_bound_early or lad < ceiling):
@@ -10814,8 +10617,8 @@ def _forced_run_route(kind: Optional[str], age: float, mono: Optional[float] = N
 def _hold_bound_route(kind: Optional[str], age: float) -> ForcedRoute:
     """_forced_run_route past the startup stand-down: from the 10-min bound on, a pending post-ladder
     check or the host rung in place of the ladder (spec 04 I76); below it, the ladder. The bound is the
-    hold's own (_hold_bound_sec: one sampler tick under the spec 03 I42 latch), so the host rung an
-    early bound ladder owes runs no second ladder first."""
+    hold's own (_hold_bound_sec), so the host rung an
+    early ladder owes runs no second ladder first."""
     if PCI_WRITER.latched:
         return ForcedRoute(ROUTE_HOST_RUNG)  # spec 04 I76: no rung can run over a blocked PCI lock
     if age < _hold_bound_sec() and not _fabric_link_short_early(kind):
@@ -10830,9 +10633,7 @@ def _hold_bound_route(kind: Optional[str], age: float) -> ForcedRoute:
 def _lift_hold_bound_latches(log) -> None:
     """At the bound, the latch that skips the fabric check (spec 03 I46's known fabric fault) is lifted,
     so the check after the ladder gets a real verdict and only a pass releases. A job that fails the
-    same way declares it again. Spec 03 I42's topology hardware fault stays: it withholds nothing, it
-    makes a mismatch FAIL the check, so lifting it would let the post-ladder check pass on the links the
-    lift's first job already failed on and release the device onto them."""
+    same way declares it again."""
     if health_monitor is None:
         return
     for name in ("fabric_known_fault",):
@@ -11084,16 +10885,8 @@ def _hold_escalated_report() -> bool:
 
 
 def _hold_bound_mark_sec() -> float:
-    """The hold age of the bound's next ladder mark: _hold_bound_sec() (one sampler tick under the spec 03
-    I42 latch) until a bound ladder or host rung of this episode ran, then the ceiling, whose full ladder
-    the broker still runs (the early ladder does not count as the 10-min one)."""
-    bound = _hold_bound_sec()
-    if bound >= _stuck_hold_ceiling_sec():
-        return bound
-    _hold_bound_sync()
-    if _hold_bound_ladder_age is None and _hold_bound_cycle_age is None and not _hold_bound_rung_pending:
-        return bound
-    return _stuck_hold_ceiling_sec()
+    """The hold age of the bound's ladder mark: _hold_bound_sec(), the stuck-hold ceiling."""
+    return _hold_bound_sec()
 
 
 def hold_bound_deadline(now: Optional[datetime] = None) -> Optional[datetime]:
@@ -11593,13 +11386,6 @@ def _check_hold_deadline(now: Optional[datetime] = None) -> None:
         )
         if _maybe_spawn_forced_escalation():
             _isolation_kill_escalated = device_hold_episode_since
-    elif _disproven_lift_bound_due(age):
-        # Spec 03 I42: the first job after a topology-mismatch lift failed on the fabric and the latch stands, so
-        # waiting out the ceiling only delays the rung. The bound's ladder, its full check and the host rung run now
-        # (spec 04 I76); the 10-min mark still runs the ladder again if the hold stands and no host action is pending.
-        device_hold_escalation_kind = "disproven_lift"
-        device_hold_escalation_trigger = "the disproven topology-mismatch lift (spec 03 I42)"
-        _maybe_spawn_forced_escalation()
     else:
         # The old risky-reset floor window (a separate forced run partway to the ceiling) is gone
         # (ladder-v2): the below-floor mesh reset no longer waits, so the general ceiling window is
@@ -13427,7 +13213,7 @@ async def _verify_device_after_job(
     wedged eth core: a frozen core holds the door, and a read that reaches no verdict runs the traffic pass in the same
     gate. ``job_failed`` forces a CHECK, not a reset — an exit 1 from a pytest assertion is not evidence of broken
     silicon, and a clean software exit (``clean_exit_code``) whose quick checks all pass drops the forced pass
-    (spec 03 I36). After a job that ended with exit 0 (``job_exit0``) that pass runs light (spec 03 I115).
+    (spec 03 I36). A job that ended with exit 0 (``job_exit0``) adds no fabric check (spec 03 I115).
 
     Spec 03 I116: one line and one journal row per gate say whether the pre-pass reset ran, with the job's exit code
     (``job_exit``, None when no job record stands behind the gate).
@@ -14851,9 +14637,9 @@ async def _settle_verification_job(job: "Job") -> bool:
         # No reset since the pass started, so it settles the post-reset fabric debt a broker start or
         # a reset left (04 I32) as the monitor's own pass would; without that the release is refused.
         if health_monitor is not None:
-            marker = health_monitor.adopt_fabric_pass(f"{job.output}\n{job.error}")
-            if marker:
-                return _not_lifted(f"the pass ran on the discovered links only ({marker})")
+            unseen = health_monitor.adopt_fabric_pass()
+            if unseen:
+                return _not_lifted(f"the pass ran on the discovered links only ({unseen})")
         if not _clear_device_dirty(verified=True, why=f"operator verification job {job.id} passed"):
             return _not_lifted("the release was refused")
     if logger:
@@ -15778,38 +15564,26 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 # Scanning only the benign exits threw the specific evidence away on exactly
                 # the jobs that died of it, leaving a generic "ended failed" the gate then
                 # cleared on the word of checks that cannot see this fault at all.
-                # The first job after a topology-mismatch lift is the bound on that lift: one that
-                # dies on the fabric latches it, held so the ladder resets it (03 I42).
                 # Jobs that keep dying on the fabric's routing after passes that could not run are a
                 # known fabric fault: held, never the dirty-flag reset that only ends in another 77 (03 I46).
                 known = None
-                topo = None
                 killed_by_reset = job_id in reset_killed_job_ids
                 # Spec 04 I82: the job's end closes the carry window, whatever the checks below raise.
                 _note_hold_carry_job("end")
                 if health_monitor is not None:
                     tail = _read_job_log_tail(job_log_file)
-                    topo = health_monitor.note_job_after_topology_lift(job.status != JobStatus.COMPLETED, tail)
-                    if topo:
-                        _hold_device_fabric_unverified(f"job {job_id}: {topo}")
                     known = health_monitor.note_job_fabric_route_fault(job.status != JobStatus.COMPLETED, tail)
                     if known:
                         _hold_device_fabric_unverified(f"job {job_id}: {known}")
                 fault = _scan_output_for_device_fault(job_log_file)
                 # An exit-0 job whose own log shows a fatal device error did not prove the release right (03 I69).
                 log_fatal_reason = None
-                if (
-                    not killed_by_reset
-                    and not known
-                    and not topo
-                    and job.status == JobStatus.COMPLETED
-                    and job.exit_code == 0
-                ):
+                if not killed_by_reset and not known and job.status == JobStatus.COMPLETED and job.exit_code == 0:
                     log_fatal_reason = _scan_job_log_for_fatal_marker(job_log_file)
                 if (
                     job.status == JobStatus.COMPLETED
                     and job.exit_code == 0
-                    and not (fault or topo or known or log_fatal_reason)
+                    and not (fault or known or log_fatal_reason)
                 ):
                     _note_hold_carry_job("end", ok=True)  # spec 04 I82: the release was right
                 elif (
@@ -15818,7 +15592,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                         or job_id in preempt_forced_job_ids
                         or job.status == JobStatus.PREEMPTED
                     )
-                    and not (fault or topo or known or killed_by_reset)
+                    and not (fault or known or killed_by_reset)
                     and _owner_stop_clean()
                 ):
                     _note_hold_carry_job("end", neutral=True)  # spec 04 I82: the owner's stop proves nothing
@@ -15856,17 +15630,14 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 # Spec 03 I69: a job the broker stopped mid-run (its timeout, the hung/doomed reaper, a requested kill,
                 # or a preemption kill) can leave the mesh wedged in a way the passive checks pass and the next job's
                 # dispatch hangs on. The next post-job gate pays one reset, then the full check. Not a job our own reset
-                # killed, nor one that named a known fabric/topology fault: those already have their own path. A job
+                # killed, nor one that named a known fabric fault: those already have their own path. A job
                 # that did not exit 0 and left chips at the busy AI clock died with the device open: something stopped
                 # it mid-run that the broker did not send (a signal it did not handle, often a child's, so its own exit
                 # can be a plain 1). Same mesh state, same debt (03 B-post-job clock check): a forced fabric pass first
                 # only 77s or fails on it. A preempted job is read whatever its exit code: its proven 0 (spec 01 I20) is
                 # a report, not a reason to skip the clock read it always had.
                 clock_read = (
-                    not killed_by_reset
-                    and not known
-                    and not topo
-                    and (job.exit_code != 0 or job.status == JobStatus.PREEMPTED)
+                    not killed_by_reset and not known and (job.exit_code != 0 or job.status == JobStatus.PREEMPTED)
                 )
                 left_busy = _aiclk_left_busy() if clock_read else {}
                 # Same debt for a job that failed on its own because the runtime could not bring the device up
@@ -15874,12 +15645,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                 # grace ran out: it exits with a plain code, so the clean-exit shortcut (03 I36) would hand the same
                 # wedged mesh to the next job, and every job fails the same way.
                 init_fault = None
-                if (
-                    not killed_by_reset
-                    and not known
-                    and not topo
-                    and job.status in (JobStatus.FAILED, JobStatus.HANDED_BACK)
-                ):
+                if not killed_by_reset and not known and job.status in (JobStatus.FAILED, JobStatus.HANDED_BACK):
                     init_fault = _scan_output_for_runtime_init_fault(job_log_file)
                     if init_fault is None and job.doomed_monotonic is not None:
                         init_fault = "runtime reported the device unrecoverable"
@@ -15902,7 +15668,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                     or left_busy
                     or init_fault
                 )
-                if not killed_by_reset and not known and not topo and (broker_stop or nonzero_end):
+                if not killed_by_reset and not known and (broker_stop or nonzero_end):
                     stronger_debt_open = bool(_kill_reset_debt()) and not _kill_reset_plain
                     _owe_kill_reset(
                         f"job {job_id} {job.status.value}"
@@ -17677,9 +17443,6 @@ def create_mcp_server() -> MCPServer:
 
         recovery = select_recovery()
         argv = recovery.reset_argv(indices)
-        # The I42 latch stays through an operator reset: it withholds no check, so the post-reset check
-        # runs the descriptor and only its clean pass ends the latch (spec 03 I78). Clearing it here let
-        # that check lift the mismatch onto the links the first job already failed on.
         yield f"$ {' '.join(argv)}   ({len(indices)} device(s); ~30-60s)\n"
         reset_owner = _reset_action_owner()
         _plog = (lambda m: logger.info(m)) if logger else (lambda m: None)
@@ -19315,9 +19078,6 @@ def create_mcp_server() -> MCPServer:
 
         recovery = select_recovery()
         argv = recovery.reset_argv(indices)
-        # The I42 latch stays through an operator reset: it withholds no check, so the post-reset check
-        # runs the descriptor and only its clean pass ends the latch (spec 03 I78). Clearing it here let
-        # that check lift the mismatch onto the links the first job already failed on.
         command = " ".join(argv)
         step(f"exec: {command}  ({len(indices)} device(s); ~30-60s on a Galaxy)")
 

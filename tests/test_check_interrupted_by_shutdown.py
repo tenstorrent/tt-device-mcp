@@ -96,12 +96,12 @@ def fab(monkeypatch, health_deps):
     async def check(argv, env, **kw):
         if state.get("raise"):
             raise state["raise"]
-        return state["rc"], "fabric-check: running run_cluster_validation --send-traffic"
+        return state["rc"], "fabric-check: running fabric_open_probe"
 
     monkeypatch.setattr(m, "_fabric_check_cmd", lambda: "fabric-wrapper")
     monkeypatch.setattr(m, "_begin_action_row", lambda *a, **k: None)
     monkeypatch.setattr(m, "_write_action_log", lambda *a, **k: None)
-    monkeypatch.setattr(fabric, "build_command", lambda descriptor=True: (["fabric-wrapper"], {}))
+    monkeypatch.setattr(fabric, "build_command", lambda: (["fabric-wrapper"], {}))
     monkeypatch.setattr(fabric, "check", check)
     return m, state
 
@@ -153,6 +153,7 @@ async def test_post_reset_verify_killed_by_shutdown_requests_no_host_rung_and_re
     shutdown."""
     mesh["reset_heals"] = False
     srv.recovery_mechanism.last_reset_failed = True
+    srv.recovery_mechanism.last_reset_failed = True
     real = srv.galaxy_recovery._verify_device
     calls = {"n": 0}
 
@@ -165,6 +166,8 @@ async def test_post_reset_verify_killed_by_shutdown_requests_no_host_rung_and_re
     for r in (srv.galaxy_recovery, srv.per_target_recovery):
         r._verify_device = verify
     before = srv.fsm.state
+    mesh["bad"] = False  # the gate finds the mesh healthy ...
+    srv._owe_kill_reset("job 7 timeout")  # ... and a job the broker stopped owes it one reset (spec 03 I69)
     with pytest.raises(asyncio.CancelledError):
         await _gate()
     assert armed_power_cycle == [], "no power cycle is requested over a check the shutdown killed"

@@ -142,12 +142,11 @@ class FabricDebt:
         self.pass_monotonic = 0.0
         self.note_reset(what, journal, at=0.0)
 
-    def note_fabric(self, ok: Optional[bool], *, light: bool = False) -> None:
-        """Fold a fabric verdict in: a light success settles the debt without stamping full-pass freshness."""
+    def note_fabric(self, ok: Optional[bool]) -> None:
+        """Fold one fabric verdict in: only a healthy one settles the debt."""
         if ok is True:
             self.passed_since_start = True
-            if not light:
-                self.pass_monotonic = time.monotonic()
+            self.pass_monotonic = time.monotonic()
         elif ok is False:
             self.pass_monotonic = 0.0
         if ok is True and self.owed:
@@ -195,7 +194,7 @@ class FabricDebt:
         """Fold the fabric verdict of a verify pass's evidence in, when that pass ran one."""
         fab = (evidence or {}).get("fabric")
         if isinstance(fab, dict):
-            self.note_fabric(fab.get("ok"), light=bool(fab.get("light", False)))
+            self.note_fabric(fab.get("ok"))
 
     def blocks_release(self, expected: int) -> str:
         """The reset that still owes a fabric pass, or "" when a release may proceed."""

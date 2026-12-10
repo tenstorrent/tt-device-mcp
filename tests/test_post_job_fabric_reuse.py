@@ -60,15 +60,6 @@ async def test_a_pass_after_the_job_and_the_fault_is_reused_and_lifts_the_hold(g
 
 
 @pytest.mark.asyncio
-async def test_a_light_pass_after_the_job_is_not_reused(gate, monkeypatch):
-    monkeypatch.setattr(FABRIC_DEBT, "pass_monotonic", 0.0)
-    FABRIC_DEBT.note_evidence({"fabric": {"ok": True, "light": True}})
-    assert srv._fresh_full_pass_unproven(not_before=srv.job_stopped_monotonic)
-    await _post_job(gate)
-    assert gate["ran"] == [True] and not _reused(gate)
-
-
-@pytest.mark.asyncio
 async def test_a_pass_older_than_the_freshness_bound_is_not_reused(gate, monkeypatch):
     monkeypatch.setattr(FABRIC_DEBT, "pass_monotonic", gate["now"] - srv.HOLD_LIFT_PASS_FRESH_SEC - 1)
     monkeypatch.setattr(srv, "job_stopped_monotonic", gate["now"] - srv.HOLD_LIFT_PASS_FRESH_SEC - 2)

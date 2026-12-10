@@ -332,7 +332,7 @@ async def test_update_logs_and_sets_device_op_detail_per_probe(monkeypatch, heal
         "health check: chip heartbeat",
         "health check: chip enumeration (tt-smi)",
         "health check: eth-core heartbeat (passive)",
-        "health check: fabric traffic pass across all links (~45s)",
+        "health check: fabric open of the whole mesh (~30s)",
     ]
     # host-pci SKIPs here rather than passing: conftest sandboxes pci.PCI_DEVICES_DIR to an empty
     # dir, so the bus shows no Tenstorrent function and this probe has no opinion — the same shape

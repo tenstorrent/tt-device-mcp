@@ -43,21 +43,13 @@ RESET_MODE="${TTDEV_RESET_MODE:-}"
 [ -z "$RESET_MODE" ] && [ -r "$UNIT" ] && RESET_MODE="$(sed -n 's/^Environment=TT_DEVICE_MCP_RESET_MODE=//p' "$UNIT" 2>/dev/null | head -1)"
 FABRIC="${TTDEV_FABRIC_CHECK_CMD:-}"
 [ -z "$FABRIC" ] && [ -r "$UNIT" ] && FABRIC="$(sed -n 's/^Environment=TT_DEVICE_MCP_FABRIC_CHECK_CMD=//p' "$UNIT" 2>/dev/null | head -1)"
-DESC_PRESET="${TTDEV_FABRIC_DESCRIPTOR:-}"
-[ -z "$DESC_PRESET" ] && [ -r "$UNIT" ] && DESC_PRESET="$(sed -n 's/^Environment=TTDEV_FABRIC_DESCRIPTOR=//p' "$UNIT" 2>/dev/null | head -1)"
 # The fabric check is not optional on ANY multi-chip machine: chip liveness (sysfs/tt-smi) cannot see
 # an ethernet core that never retrained, and that is what the next tenant meets as "waiting for active
 # ethernet core". Nor is its absence free — with no fabric evidence the health gate cannot clear a
 # device after an abnormal exit and falls back to a full reset (server.py, `fabric_ok is None`), so a
 # host without this check resets the whole board every time a job dies badly.
-# It was galaxy-only because it defaulted to the galaxy cabling descriptor and aborted on anything
-# else; the descriptor is opt-in now and the traffic pass needs none, so arm it everywhere. Hosts that
-# cannot run it (validator not built) report CANNOT CHECK and the gate leaves the device alone.
+# Hosts that cannot run it (validator not built) report CANNOT CHECK and the gate leaves the device alone.
 [ -z "$FABRIC" ] && FABRIC="$ROOT/fabric-check.sh"
-# Only a galaxy gets a golden descriptor: it is the one machine we ship a matching one for.
-DESCRIPTOR="$DESC_PRESET"
-[ -z "$DESCRIPTOR" ] && [ "$RESET_MODE" = "galaxy" ] && \
-    DESCRIPTOR="$ROOT/validator/current/tools/tests/scaleout/cabling_descriptors/bh_galaxy_xy_torus.textproto"
 # The passive eth-heartbeat pre-read is a built-in, in-process probe now (see
 # health.monitors.eth) — no separate staged wrapper, and it runs by default, mirroring the
 # fabric traffic check's own built-in path. It stays behaviour-neutral until validated: the
@@ -181,8 +173,6 @@ ETH_PYTHON="${TTDEV_ETH_CHECK_PYTHON:-}"
 [ -z "$ETH_PYTHON" ] && [ -r "$UNIT" ] && ETH_PYTHON="$(sed -n 's/^Environment=TTDEV_ETH_CHECK_PYTHON=//p' "$UNIT" 2>/dev/null | head -1)"
 reset_env=""; [ -n "$RESET_MODE" ] && reset_env="Environment=TT_DEVICE_MCP_RESET_MODE=$RESET_MODE"
 fabric_env=""; [ -n "$FABRIC" ] && fabric_env="Environment=TT_DEVICE_MCP_FABRIC_CHECK_CMD=$FABRIC"
-# fabric-check.sh reads this from its own environment, so it has to reach the broker's unit.
-desc_env=""; [ -n "$DESCRIPTOR" ] && desc_env="Environment=TTDEV_FABRIC_DESCRIPTOR=$DESCRIPTOR"
 hb_env=""; [ -n "$HEARTBEAT" ] && hb_env="Environment=TT_DEVICE_MCP_ETH_HEARTBEAT_CMD=$HEARTBEAT"
 floor_env=""; [ -n "$RESET_FLOOR" ] && floor_env="Environment=TT_DEVICE_MCP_RESET_MIN_DEAD_FRAC=$RESET_FLOOR"
 relift_env=""; [ -n "$RELIFT" ] && relift_env="Environment=TT_DEVICE_MCP_SELFHEAL_RELIFT=$RELIFT"
@@ -220,7 +210,7 @@ ensure_default() {
 if [ -z "$RENDER_ONLY" ]; then
     ensure_default TTDEV_RESET_MODE "$RESET_MODE"
     ensure_default TTDEV_FABRIC_CHECK_CMD "$FABRIC"
-    ensure_default TTDEV_FABRIC_DESCRIPTOR "$DESCRIPTOR"
+    sed -i '/^TTDEV_FABRIC_DESCRIPTOR=/d' /etc/default/tt-device-broker 2>/dev/null || true
     ensure_default TTDEV_ETH_HEARTBEAT_CMD "$HEARTBEAT"
     ensure_default TTDEV_RESET_MIN_DEAD_FRAC "$RESET_FLOOR"
     ensure_default TTDEV_SELFHEAL_RELIFT "$RELIFT"
@@ -283,7 +273,6 @@ Environment=TT_DEVICE_MCP_PRIVSEP=1
 Environment=PATH=$VENV/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 $reset_env
 $fabric_env
-$desc_env
 $hb_env
 $floor_env
 $relift_env
@@ -327,9 +316,9 @@ visudo -cf /etc/sudoers.d/tt-device-mcp-smi >/dev/null 2>&1 \
 install -m 0755 "$DEPLOY/tt-device-fabric-check.sh"     "$ROOT/fabric-check.sh"
 install -m 0755 "$DEPLOY/install-fabric-validator.sh"   "$ROOT/install-fabric-validator.sh"
 install -m 0644 "$DEPLOY/fabric-validator.pin"          "$ROOT/fabric-validator.pin"
-install -m 0644 "$DEPLOY/fabric-validator-ramp.patch"   "$ROOT/fabric-validator-ramp.patch"
-install -m 0644 "$DEPLOY/fabric-validator-dispatch-ramp.patch" "$ROOT/fabric-validator-dispatch-ramp.patch"
 install -m 0644 "$DEPLOY/fabric-validator-open-stagger.patch" "$ROOT/fabric-validator-open-stagger.patch"
+install -m 0644 "$DEPLOY/fabric-validator-tray-open.patch" "$ROOT/fabric-validator-tray-open.patch"
+rm -f "$ROOT/fabric-validator-ramp.patch" "$ROOT/fabric-validator-dispatch-ramp.patch"
 install -m 0644 "$DEPLOY/tt-device-fabric-validator.service" /etc/systemd/system/tt-device-fabric-validator.service
 install -m 0644 "$DEPLOY/tt-device-fabric-validator.timer"   /etc/systemd/system/tt-device-fabric-validator.timer
 
@@ -466,7 +455,7 @@ fi
 # The pin's prefix name: its SHA plus a hash of its patches (spec 08 I27).
 pinned_key="$("$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --key 2>/dev/null)" || pinned_key=""
 # Either of the pin's two build slots (spec 08 I27).
-pinned_bin=build/tools/scaleout/run_cluster_validation
+pinned_bin=build/programming_examples/distributed/fabric_open_probe
 if [ -n "$pinned_key" ] && [ ! -x "/opt/tt-device-broker/validator/$pinned_key/$pinned_bin" ] \
         && [ ! -x "/opt/tt-device-broker/validator/$pinned_key.build/$pinned_bin" ]; then
     echo "apply-host-config: fabric validator for $pinned_key not built; starting build out of band" >&2
