@@ -140,6 +140,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     CONFIG_UNREADABLE,
     DEFER,
     DEVICE_CLOSE_CLOCK,
+    EVENTS_FILE,
     FABRIC_DEBT,
     FABRIC_KILLED_BY_ISOLATION,
     FAULT_CLASS_ALL_OFF,
@@ -208,6 +209,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     heartbeat_verdict,
     hold_report,
     host_action_pending_sec,
+    host_pci_verdict,
     isolate_chip,
     journal_interrupted_fabric_check,
     link_down,
@@ -243,8 +245,6 @@ from tt_device_mcp.health import (
 from tt_device_mcp.health import (
     hugepages_shortfall as health_hugepages_shortfall,
 )
-from tt_device_mcp.health.evidence import EVENTS_FILE
-from tt_device_mcp.health.monitors.hostpci import host_pci_verdict
 from tt_device_mcp.holder_identity import describe_identity, read_holder_identities
 from tt_device_mcp.job_log_store import exit_signal, find_job_log, prune_job_logs, read_log_tail
 from tt_device_mcp.job_preflight import preflight_output_dirs
@@ -17229,8 +17229,7 @@ async def run_startup_tasks() -> None:
     _startup_tasks_done = True
     global _startup_skip_decision
     # Spec 03 I127, before this start writes a row of its own: read what the last broker left.
-    if should_privsep():
-        _startup_skip_decision = await asyncio.to_thread(_decide_startup_skip)
+    _startup_skip_decision = await asyncio.to_thread(_decide_startup_skip)
     # A dead chip's killed holder still stuck in the kernel keeps its fence and its 120 s clock
     # across this restart, before anything here could reset or re-enumerate (spec 04 I77).
     _restore_dead_chip_stuck()

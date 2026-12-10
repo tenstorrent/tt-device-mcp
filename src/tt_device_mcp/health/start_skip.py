@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
 """Whether a broker start may skip its startup fabric check (spec 03 I127).
 
 Pure decision over the health journal: no I/O, no device read, no clock of its own. The broker
