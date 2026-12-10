@@ -562,6 +562,31 @@ def parent_bridge(bdf: Optional[str]) -> Optional[str]:
     return bridge if _BDF_RE.fullmatch(bridge) else None
 
 
+_ROOT_COMPLEX_RE = re.compile(r"pci[0-9a-f]{4}:[0-9a-f]{2}")
+
+
+def chip_location(idx) -> str:
+    """Where a chip sits, for a log line: its PCI address and root complex, '0000:88:00.0 (pci0000:80)'.
+    A chip the broker removed is read from its record, as its node is gone; '?' marks a part that cannot
+    be read. Reads sysfs only, writes nothing."""
+    with _REMOVED_LOCK:
+        rec = dict(REMOVED_CHIPS.get(str(idx)) or {})
+    bdf = rec.get("bdf") or chip_pci_bdf(str(idx))
+    bdf = bdf if bdf and _BDF_RE.fullmatch(bdf) else None
+    root = None
+    for node in (bdf, rec.get("bridge")):
+        if not node:
+            continue
+        try:
+            parts = (PCI_DEVICES_DIR / node).resolve().parts
+        except OSError:
+            continue
+        root = next((part for part in parts if _ROOT_COMPLEX_RE.fullmatch(part)), None)
+        if root:
+            break
+    return f"{bdf or '?'} ({root or '?'})"
+
+
 def _boot_id() -> str:
     try:
         return BOOT_ID_FILE.read_text().strip()

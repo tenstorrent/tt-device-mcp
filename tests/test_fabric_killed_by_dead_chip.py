@@ -176,7 +176,7 @@ async def test_dead_chip_isolation_marks_the_fabric_check_killed_and_no_lift_fol
     await srv._kill_device_holders(REASON)
 
     assert (3210, signal.SIGKILL) in killed
-    assert srv.health_monitor._fabric_killed == REASON
+    assert srv.health_monitor._fabric_killed.startswith(REASON), "the reason first; each chip's address after it"
     assert FABRIC_DEBT.owed and FABRIC_DEBT.pass_monotonic == 0.0
     # Even a release that verified enum+ARC (the chip came back) is refused: the debt holds it
     # fabric-unverified, so only a fresh passing fabric pass can free it.
@@ -294,3 +294,72 @@ async def test_a_clean_record_with_a_chip_isolated_is_marked_dirty_not_held_clea
     assert srv.fsm.record.dirty and srv.fsm.record.why == "heartbeat"
     assert srv.fsm.record.why != srv.FABRIC_RELIFT_WHY
     assert srv.fsm.state is not ServerState.HEALTHY
+
+
+def _fake_sysfs(tmp_path, monkeypatch):
+    """A root complex pci0000:80 with chip 15 still enumerated at 0000:88:00.0 under bridge 0000:80:01.0,
+    and bridge 0000:80:02.0 whose chip the broker removed (only its record knows its address)."""
+    from tt_device_mcp.health.monitors import pci
+
+    root = tmp_path / "devices" / "pci0000:80"
+    chip = root / "0000:80:01.0" / "0000:88:00.0"
+    chip.mkdir(parents=True)
+    (root / "0000:80:02.0").mkdir()
+    bus = tmp_path / "bus"
+    bus.mkdir()
+    for node in (chip, root / "0000:80:01.0", root / "0000:80:02.0"):
+        (bus / node.name).symlink_to(node)
+    cls = tmp_path / "class" / "tenstorrent!15"
+    cls.mkdir(parents=True)
+    (cls / "device").symlink_to(chip)
+    monkeypatch.setattr(pci, "PCI_DEVICES_DIR", bus)
+    monkeypatch.setattr(pci, "SYSFS_CLASS_DIR", tmp_path / "class")
+    monkeypatch.setitem(pci.REMOVED_CHIPS, "16", {"bdf": "0000:89:00.0", "bridge": "0000:80:02.0"})
+
+
+@pytest.mark.asyncio
+async def test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step(
+    tmp_path, monkeypatch, health_deps
+):
+    _fake_sysfs(tmp_path, monkeypatch)
+    m = HealthMonitor(health_deps)
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(mon.time, "monotonic", lambda: clock["t"])
+    step = "fabric-check: step 2026-12-10T08:00:34Z dispatch tray pci0000:80 started"
+
+    async def check(argv, env, **kw):
+        m._fabric_started = 1000.0  # what _track sets as the check starts
+        clock["t"] = 1034.4
+        m.note_fabric_check_killed("chip(s) 15,16 left the PCIe bus")
+        return -signal.SIGKILL, f"fabric-check: running run_cluster_validation\n{step}\n"
+
+    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "fabric-wrapper")
+    monkeypatch.setattr(m, "_fabric_check_cmd", lambda: "fabric-wrapper")
+    monkeypatch.setattr(m, "_begin_action_row", lambda *a, **k: None)
+    monkeypatch.setattr(m, "_write_action_log", lambda *a, **k: None)
+    monkeypatch.setattr(fabric, "check", check)
+    ok, detail = await m.verify_fabric_health(60)
+    assert ok is None
+    assert "chip(s) 15,16 left the PCIe bus; chip 15 0000:88:00.0 (pci0000:80) at 34s" in detail
+    assert "; chip 16 0000:89:00.0 (pci0000:80) at 34s" in detail, "a removed chip is read from its record"
+    assert "(last step: " in detail and "dispatch tray pci0000:80 started" in detail.split("(last step: ", 1)[1]
+
+
+def test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix(tmp_path, monkeypatch, health_deps):
+    _fake_sysfs(tmp_path, monkeypatch)
+    m = HealthMonitor(health_deps)
+    m.note_fabric_check_killed(f"{mon.AER_BURST_REASON} 15 (12 errors)")
+    assert m._fabric_killed.startswith(f"{mon.AER_BURST_REASON} 15 (12 errors); chip 15 0000:88:00.0 (pci0000:80)")
+    assert " at " not in m._fabric_killed, "no check start recorded: no seconds"
+
+
+def test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged(health_deps, monkeypatch):
+    from tt_device_mcp.health.monitors import pci
+
+    monkeypatch.setattr(pci, "SYSFS_CLASS_DIR", pci.Path("/nonexistent-class"))
+    monkeypatch.setattr(pci, "PCI_DEVICES_DIR", pci.Path("/nonexistent-bus"))
+    m = HealthMonitor(health_deps)
+    m.note_fabric_check_killed("chip(s) 99 left the PCIe bus")
+    assert m._fabric_killed.endswith("; chip 99 ? (?)")
+    m.note_fabric_check_killed("full check deadline")
+    assert m._fabric_killed == "full check deadline"

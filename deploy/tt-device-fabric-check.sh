@@ -69,7 +69,8 @@
 #
 # Each stage prints `fabric-check: step <UTC time> <what>` (validator, each tray's dispatch, each gap), and the
 # tt-metal binaries run line-buffered (stdbuf, where installed) into $OUT/validator.out and $OUT/dispatch.out, so a
-# check killed mid-run shows where it was and leaves what the tool had printed.
+# check killed mid-run shows where it was and leaves what the tool had printed. The validator's traffic launch is a
+# step too (`traffic started`). Every failed run's log is kept as $OUT/fabric-fail-<UTC stamp>.log, the newest 20.
 set -u
 
 EXIT_CANNOT_CHECK=77
@@ -171,10 +172,36 @@ OUT="${TTDEV_FABRIC_OUTPUT:-$TT_METAL_CACHE/cluster_validation_logs}"
 mkdir -p "$OUT" 2>/dev/null || true
 # The whole output of each run, so a 77 shows its cause and not only its last line. Overwritten each
 # run; a run whose output passes TTDEV_FABRIC_LAST_RUN_MAX_BYTES (default 4 MiB) keeps both ends.
+# Spec 03 I125: a failed run's whole log is kept as fabric-fail-<UTC stamp>.log beside last-run.log, the
+# newest FAIL_KEEP of them. A run copies its own on any exit but 0 and 79 (on_exit). A run SIGKILLed by
+# the broker's dead-chip isolation runs no trap and writes no "run exit" line: the next run keeps its
+# log here, before overwriting it, with the tt-metal output it left (run_file).
+FAIL_KEEP=20
+keep_fail_log() {  # $1: UTC stamp, $2: the log; any file not older than it was written after its last line
+    local dst="$OUT/fabric-fail-$1.log" f extra=()
+    for f in "$OUT/validator.out" "$OUT/dispatch.out" ${RUNLOG:+"$RUNLOG"} ${DOUT:+"$DOUT"}; do
+        [ -s "$f" ] && ! [ "$f" -ot "$2" ] && [[ " ${extra[*]-} " != *" $f "* ]] && extra+=("$f")
+    done
+    cat "$2" ${extra[@]+"${extra[@]}"} >"$dst" 2>/dev/null || return 0
+    ls -1 "$OUT"/fabric-fail-*.log 2>/dev/null | sort -r | tail -n +$((FAIL_KEEP + 1)) | while IFS= read -r f; do rm -f -- "$f"; done
+    return 0
+}
+if [ -s "$OUT/last-run.log" ] && ! grep -q '^fabric-check: run exit ' "$OUT/last-run.log" 2>/dev/null; then
+    keep_fail_log "$(date -u -r "$OUT/last-run.log" +%Y%m%dT%H%M%SZ)" "$OUT/last-run.log"
+fi
 if : >"$OUT/last-run.log" 2>/dev/null; then
     LAST="$OUT/last-run.log"
     echo "fabric-check: run started $(date -Is)" >>"$LAST"
 fi
+RUNLOG="" DOUT=""
+on_exit() {
+    if [ -n "$LAST" ]; then
+        echo "fabric-check: run exit $1 $(date -Is)" >>"$LAST"
+        case "$1" in 0 | "$EXIT_PARTIAL") ;; *) keep_fail_log "$(date -u +%Y%m%dT%H%M%SZ)" "$LAST" ;; esac
+    fi
+    rm -f ${RUNLOG:+"$RUNLOG"} ${DOUT:+"$DOUT"}
+}
+trap 'on_exit $?' EXIT
 # A cap that is not a plain byte count (e.g. "4M") would break the arithmetic below after the
 # validator ran and turn its verdict into a fault: say so and use the default.
 LAST_MAX="${TTDEV_FABRIC_LAST_RUN_MAX_BYTES:-4194304}"
@@ -269,7 +296,18 @@ run_file() {
     if [ -n "$LAST" ] && : >"$OUT/$1" 2>/dev/null; then echo "$OUT/$1"; else mktemp; fi
 }
 RUNLOG="$(run_file validator.out)" || cannot_check "cannot create a file for the validator output"
-trap 'rm -f "$RUNLOG"' EXIT
+# Spec 03 I125: the traffic round runs inside the validator, so no step line marked it and a killed check
+# could not say whether traffic was out. The patched launch loop (fabric-validator-ramp.patch) prints one
+# "Traffic start ramp:" line once every chip's traffic is launched: echo it as a step while the run goes.
+traffic_watch() {
+    local line=""
+    while kill -0 "$1" 2>/dev/null; do
+        line="$(grep -m1 -o 'Traffic start ramp:.*' "$RUNLOG" 2>/dev/null)" && break
+        sleep 0.2
+    done
+    [ -n "$line" ] && step "traffic started (${line#Traffic start ramp: })"
+    return 0
+}
 run_validator() {
     # Light mode (TT_DEVICE_MCP_FABRIC_LIGHT=1): the broker's post-job check opens the fabric
     # and counts every inter-chip link against the cabling without pushing traffic — the traffic
@@ -283,7 +321,9 @@ run_validator() {
         ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail >"$RUNLOG" 2>&1
     else
         log "running run_cluster_validation --num-iterations $ITERS"
-        ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1
+        ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" "$@" --output-path "$OUT" --hard-fail --send-traffic --num-iterations "$ITERS" >"$RUNLOG" 2>&1 &
+        traffic_watch $!
+        wait $!
     fi
     rc=$?
     now_us
@@ -435,7 +475,6 @@ DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/dist
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
 [[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds, counted to the microsecond below
 DOUT="$(run_file dispatch.out)" || cannot_check "cannot create a file for the dispatch probe"
-trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 
 # One run of the probe. $1: the TT_VISIBLE_DEVICES list of one tray; none = the whole mesh.
 # Every run shares one cap of DTMO seconds and gets the time left of it, so the stage never outlasts

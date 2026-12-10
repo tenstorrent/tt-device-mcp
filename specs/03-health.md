@@ -558,7 +558,7 @@ cooldown (spec 04 I65) holds longer.
   without opening the device, and it names a validator run that died on `Failed to pin pages for
   hugepage` the same way. It keeps each run's whole output in `<output>/last-run.log`, overwritten
   per run (head and tail of each validator run past `TTDEV_FABRIC_LAST_RUN_MAX_BYTES`, default 4 MiB;
-  the topology rerun can so leave two). A cap that is not a byte count of at least 1024 is logged
+  the topology rerun can so leave two); a failed run's copy stays as `fabric-fail-<stamp>.log` (I125). A cap that is not a byte count of at least 1024 is logged
   and read as the default, never turned into a fault.
 - **I34 — A hold whose only cause is a fabric 77 is re-checked, not reset below the 10-min bound.** `fabric_unverified`,
   not dirty, no reported fault, no isolated chip, and no pass measured the fabric bad
@@ -2304,6 +2304,17 @@ cooldown (spec 04 I65) holds longer.
   (79) when nothing it ran failed; a failure keeps its own exit (1, 77, 78). The broker reads 79 on an operator
   wrapper like 77 and 78: no verdict (`None`), so it neither lifts a hold nor resets, and `FABRIC_DEBT.note_fabric`
   stamps no fresh pass and settles no reset's debt. Only a full check passes a hold's lift (I78, I8, I11).
+- **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check
+  was doing.** The `fabric check KILLED by dead-chip isolation` line (I82) keeps its reason first (so the AER
+  prefixes still classify it) and adds, per chip the reason names, its PCI address, its root complex and the seconds
+  into the check (`; chip 29 0000:86:00.0 (pci0000:80) at 16s`; a chip the broker removed is read from its
+  removal record, `?` marks a part sysfs no longer has), then the check's last step line. The wrapper prints a
+  `traffic started` step line when the validator's patched launch loop reports every chip's traffic launched; a light
+  run prints none. A run that exits with anything but 0 or 79 copies `last-run.log`, with any tt-metal output written
+  after its last line, to `fabric-fail-<UTC stamp>.log` beside it; a run SIGKILLed before it could (no `run exit`
+  line in its log) is copied the same way by the next run before it overwrites the log. The newest 20 copies stay,
+  and only older files of that name pattern are deleted. Log lines and files only: no gap, ramp, stagger, link or
+  pass rule changes.
 
 ## Interfaces
 
@@ -3050,6 +3061,7 @@ refuses.
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
 | I124 | `tests/test_fabric_partial_run.py` (all) |
+| I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

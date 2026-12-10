@@ -26,15 +26,15 @@ from tt_device_mcp.health.post_reset import FABRIC_DEBT, FabricDebt
 pytestmark = pytest.mark.xdist_group("forks")
 
 
-def _wrapper(tmp_path, bus, *args, validator_rc=0, probe_rc=0, **env_extra):
+def _wrapper(tmp_path, bus, *args, validator_rc=0, probe_rc=0, validator_body="echo validator-ran", **env_extra):
     """The wrapper with ``args``. The stand-in validator and probe each append their name to ``ran`` and the probe records
     the TT_VISIBLE_DEVICES of each call; returns ``(result, who ran, dispatch calls)``."""
     root = tmp_path / "root"
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     ran = tmp_path / "ran"
     calls = tmp_path / "dispatch-calls"
     validator = tmp_path / "run_cluster_validation"
-    validator.write_text(f'#!/bin/sh\necho validator >>"{ran}"\necho validator-ran\nexit {validator_rc}\n')
+    validator.write_text(f'#!/bin/sh\necho validator >>"{ran}"\n{validator_body}\nexit {validator_rc}\n')
     probe = tmp_path / "distributed_program_dispatch"
     probe.write_text(
         f'#!/bin/bash\necho probe >>"{ran}"\necho "${{TT_VISIBLE_DEVICES-UNSET}}" >>"{calls}"\n'
@@ -91,7 +91,7 @@ def test_dispatch_stage_alone_on_one_tray_is_partial_and_runs_nothing_else(tmp_p
     )
     assert "fabric healthy" not in r.stderr and "dispatch OK: every chip" in r.stderr
     last = (tmp_path / "cache" / "cluster_validation_logs" / "last-run.log").read_text()
-    assert "PARTIAL run" in last.splitlines()[-1]
+    assert "PARTIAL run" in last.splitlines()[-2] and last.splitlines()[-1].startswith("fabric-check: run exit 79 ")
 
 
 def test_dispatch_trays_pick_and_order_the_trays(tmp_path, galaxy):

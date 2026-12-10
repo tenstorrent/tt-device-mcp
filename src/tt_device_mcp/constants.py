@@ -199,7 +199,7 @@ FABRIC_CHECK_HARDWARE_FAULT_RC = 78
 
 # The fabric check wrapper exits with this when an operator narrowed the run with ``--stages`` or
 # ``--dispatch-trays`` and nothing failed: part of the check, so no verdict. Never a pass: it lifts no
-# hold and stamps no fresh full pass (goals 8/11; spec 03). The broker's own call sites pass neither option.
+# hold and stamps no fresh full pass (spec 03). The broker's own call sites pass neither option.
 FABRIC_CHECK_PARTIAL_RC = 79
 
 # The recovery ladder's three named rungs, in severity order (0..2) — the one place that names

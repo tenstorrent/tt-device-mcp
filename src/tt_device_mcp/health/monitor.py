@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -294,6 +295,8 @@ SNAPSHOT_KILLED_BY_ISOLATION = "tt-smi snapshot STOPPED by dead-chip isolation"
 # from the chip state (spec 04 I119), never from the text.
 AER_BURST_REASON = "AER burst on chip(s)"
 AER_RISE_REASON = "AER rise on the root port of chip(s)"
+# The chip ids a dead-chip reason names ("chip(s) 13,14 left the PCIe bus", AER_BURST_REASON ...).
+_REASON_CHIPS_RE = re.compile(r"chip\(s\) (\d+(?:,\d+)*)")
 
 
 def fabric_killed_by_aer(detail: str) -> bool:
@@ -410,6 +413,9 @@ class HealthMonitor:
         # Why the broker's dead-chip isolation killed the in-flight fabric pass ("" when it did not):
         # that run's exit is no verdict (spec 03 I82). Set by note_fabric_check_killed, read once.
         self._fabric_killed: str = ""
+        # When the in-flight fabric check started (monotonic; 0.0 before the first): a loss line
+        # names the seconds into the check.
+        self._fabric_started: float = 0.0
         # The in-flight full check's tt-smi snapshot, in its own session so a dead chip can stop and
         # kill its group like the fabric pass's (spec 03 I86); and why the isolation did ("" if not).
         self.snapshot_proc: subprocess.Popen | None = None
@@ -1346,8 +1352,18 @@ class HealthMonitor:
         """The broker's dead-chip isolation SIGKILLed the in-flight fabric pass (spec 03 I82). Its exit
         (-9) then says nothing about the links: the run is no verdict, the fabric unknown, and a full
         pass is owed before any release (04 I32)."""
-        self._fabric_killed = reason or "dead-chip isolation"
+        self._fabric_killed = (reason or "dead-chip isolation") + self._dropped_chips_where(reason)
         FABRIC_DEBT.note_fabric_killed(f"fabric check killed ({self._fabric_killed})", journal)
+
+    def _dropped_chips_where(self, reason: str) -> str:
+        """Per chip the reason names, its PCI address, root complex and the seconds into the fabric
+        check, so a loss can be tied to a step and a tray: '; chip 13 0000:88:00.0 (pci0000:80) at 34s'.
+        Appended after the reason, so a reason's own prefix (AER_BURST_REASON, ...) stays first."""
+        m = _REASON_CHIPS_RE.search(reason or "")
+        if not m:
+            return ""
+        at = f" at {time.monotonic() - self._fabric_started:.0f}s" if self._fabric_started else ""
+        return "".join(f"; chip {idx} {pci.chip_location(idx)}{at}" for idx in m.group(1).split(","))
 
     async def stop_check_readers(self, reason: str, grace_sec: float) -> list:
         """Spec 04 I97: end the full check's own readers at its deadline. SIGTERM the process group of the fabric pass
@@ -1494,6 +1510,8 @@ class HealthMonitor:
             # reading a dead address — and removing the endpoint does not revoke its mapping. It
             # has killed a host twice.
             self.fabric_check_proc = proc
+            if proc is not None:
+                self._fabric_started = time.monotonic()
 
         desc = "" if override else fabric._validator_paths()[2]
         # Spec 03 I118: per-chip AER deltas and phase for this fabric check: one snapshot
@@ -2030,6 +2048,8 @@ class HealthMonitor:
             # chip memory, so a chip leaving the bus mid-read is the likeliest thing still reading
             # a dead address.
             self.fabric_check_proc = proc
+            if proc is not None:
+                self._fabric_started = time.monotonic()
             if proc is not None:
                 held["proc"] = proc
 
