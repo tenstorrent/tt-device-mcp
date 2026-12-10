@@ -1134,13 +1134,16 @@ async def test_an_exit_0_job_whose_log_shows_a_fatal_device_marker_owes_the_rese
     assert ("end", {"ok": True}) not in carry
 
 
+def _log_header(command: str) -> str:
+    """The header the submit path writes before a job's output: the command line sits above its end marker."""
+    return f"JOB ID: 1\nCOMMAND:     {command}\n{'=' * 70}\n\n[Waiting to start...]\n\n"
+
+
 def test_a_marker_only_in_the_log_header_does_not_count(tmp_path):
     """The command line sits in the header; only output after it is the job's own."""
     marker = srv._JOB_LOG_FATAL_MARKERS[0]
     log = tmp_path / "job.log"
-    log.write_text(
-        f"JOB ID: 1\nCOMMAND:     grep '{marker}' old.log\n{'=' * 70}\n\n[Waiting to start...]\n\nall done\n"
-    )
+    log.write_text(_log_header(f"grep '{marker}' old.log") + "all done\n")
     assert srv._scan_job_log_for_fatal_marker(log) is None
     log.write_text(log.read_text() + f"{marker}\n")
     assert srv._scan_job_log_for_fatal_marker(log) == f"job log: {marker}"
@@ -1187,6 +1190,31 @@ async def test_a_nonzero_job_with_the_exit_0_marker_keeps_its_own_path(runner_en
         srv._kill_reset_debt() == "job 944 failed: runtime could not initialize the device ('failed to initialize fw')"
     )
     assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
+
+
+@pytest.mark.parametrize("signature", srv._RUNTIME_INIT_FAULT_SIGNATURES + srv._DEVICE_FAULT_SIGNATURES)
+def test_a_signature_only_in_the_log_header_matches_no_scan(tmp_path, signature):
+    """A command that greps for a fault text echoes it into the header; the output scans read only what follows."""
+    log = tmp_path / "job.log"
+    log.write_text(_log_header(f"grep '{signature}' old.log") + "no match\n")
+    assert srv._scan_output_for_runtime_init_fault(log) is None
+    assert srv._scan_output_for_device_fault(log) is None
+    log.write_text(log.read_text() + f"{signature}\n")
+    assert srv._scan_output_for_runtime_init_fault(log) or srv._scan_output_for_device_fault(log)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_whose_command_only_names_the_fw_init_text_keeps_the_plain_path(runner_env, monkeypatch):
+    """Exit 1 with clean output and a command that mentions the text: the plain failed-job debt, not the runtime-init one."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    command = "grep -q 'failed to initialize FW' /dev/null"
+    log = runner_env["tmp"] / "945.log"
+    log.write_text(_log_header(command))
+    job = await _run_job("945", command, runner_env["tmp"], calls)
+    assert job.status is srv.JobStatus.FAILED and job.exit_code == 1
+    assert "could not initialize" not in srv._kill_reset_debt()
+    assert srv._kill_reset_plain
 
 
 @pytest.mark.asyncio
