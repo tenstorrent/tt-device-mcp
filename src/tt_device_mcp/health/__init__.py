@@ -46,6 +46,7 @@ from tt_device_mcp.health.evidence import (
 from tt_device_mcp.health.monitor import (
     AER_BURST_REASON,
     AER_RISE_REASON,
+    FABRIC_INFLIGHT_FILE,
     FABRIC_KILLED_BY_ISOLATION,
     HealthMonitor,
     _normalized_board,
@@ -84,6 +85,7 @@ from tt_device_mcp.health.monitors.heartbeat import (
 # preflight can assert them without spawning anything or touching a device.
 from tt_device_mcp.health.monitors.hostpci import (
     CONFIG_UNREADABLE,
+    host_pci_verdict,
     hugepages_counts,
     hugepages_shortfall,
     link_down,
@@ -223,6 +225,7 @@ __all__ = [
     "AER_BURST_REASON",  # spec 04 I119: the reasons the AER stop gives, read back off a killed pass
     "AER_RISE_REASON",
     "FABRIC_KILLED_BY_ISOLATION",  # spec 03 I82: the gate holds a pass the isolation killed dirty
+    "FABRIC_INFLIGHT_FILE",
     "journal_interrupted_fabric_check",
     "note_broker_stopping",
     "RecoveryMechanism",
@@ -265,6 +268,7 @@ __all__ = [
     "heartbeat_supported",
     "heartbeat_verdict",
     "read_heartbeats",
+    "host_pci_verdict",
     "hugepages_counts",
     "hugepages_shortfall",
     "IPMI_SUDO_RULE",
