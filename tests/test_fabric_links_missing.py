@@ -207,7 +207,7 @@ def lost_mesh(monkeypatch, mesh):  # noqa: F811
         mesh["verifies"].append(False)
         return True, {"snapshot": {"ok": True, "detail": "32/32"}}
 
-    async def eth_unreadable(timeout_sec=60.0):
+    async def eth_unreadable(timeout_sec=60.0, *, core_state=False):
         return None, "eth read timed out"
 
     for r in (srv.galaxy_recovery, srv.per_target_recovery):

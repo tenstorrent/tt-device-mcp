@@ -395,7 +395,7 @@ async def test_the_measured_fabric_failure_reset_on_the_first_relift(mesh, monke
         FABRIC_DEBT.note_reset(" ".join(argv))
         return 0, ""
 
-    async def eth_unreadable(timeout_sec=60.0):
+    async def eth_unreadable(timeout_sec=60.0, *, core_state=False):
         return None, "eth read timed out"
 
     monkeypatch.setattr(g.mechanism, "reset_with_quiesce", glx_reset)
@@ -433,7 +433,7 @@ async def test_a_frozen_eth_reset_runs_the_full_check_and_a_failed_check_keeps_t
         FABRIC_DEBT.note_reset(" ".join(argv))
         return 0, ""
 
-    async def eth_frozen(timeout_sec=60.0):
+    async def eth_frozen(timeout_sec=60.0, *, core_state=False):
         return False, "eth heartbeat frozen"
 
     monkeypatch.setattr(g.mechanism, "reset_with_quiesce", glx_reset)

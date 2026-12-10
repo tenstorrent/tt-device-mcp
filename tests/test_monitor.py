@@ -232,7 +232,7 @@ def _run_eth_monitor(monkeypatch, health_deps, eth):
     async def healthy_pci(expected):
         return True, "ok"
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_state=False):
         calls["eth"] += 1
         calls["eth_timeout"] = timeout_sec
         return eth

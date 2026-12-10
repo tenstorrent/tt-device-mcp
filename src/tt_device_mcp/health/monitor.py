@@ -2116,6 +2116,10 @@ class HealthMonitor:
             links = eth.parse_link_count(text)
             if core_state:
                 self.last_core_state = eth.parse_core_state(text)
+                if self.last_core_state is None and ok is not False:
+                    # The probe was killed on its own bound or crashed before it printed the line: the cores were not
+                    # read, which is an error, never "no core information".
+                    self.last_core_state = {"state": "error", "chips": 0, "cores": 0, "not_done": 0, "ms": 0}
                 if self.last_core_state is not None:
                     state = self.last_core_state["state"]
                     metrics.probe_observed(

@@ -54,7 +54,7 @@ def _monitor(monkeypatch, health_deps):
     async def healthy_pci(expected):
         return True, "ok"
 
-    async def eth(timeout_sec=60.0):
+    async def eth(timeout_sec=60.0, *, core_state=False):
         calls["eth"] += 1
         return True, "advancing"
 

@@ -116,7 +116,7 @@ async def test_an_eth_frozen_hold_lifts_only_on_a_passing_full_check(monkeypatch
     calls = []
     _stub_verify(monkeypatch, verdict, calls)
 
-    async def eth_advancing(timeout_sec=60.0):
+    async def eth_advancing(timeout_sec=60.0, *, core_state=False):
         return True, "every active-eth-core heartbeat advancing"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_advancing)
@@ -139,7 +139,7 @@ async def test_an_off_bus_floor_hold_lifts_only_on_a_passing_full_check(
     monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: None)
     _stub_verify(monkeypatch, verdict)
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_state=False):
         return None, "skipped"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_unconfigured)
@@ -190,7 +190,7 @@ async def test_a_handed_off_hold_with_no_power_cycle_lifts_only_on_a_passing_ful
     monkeypatch.setattr(srv, "_auto_power_cycle_host", power_cycle)
     _stub_verify(monkeypatch, verdict)
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_state=False):
         return None, "skipped"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_unconfigured)

@@ -137,9 +137,9 @@ def core_state_sweep(
 
     Reads every core once; each one whose signal is not RUN_MSG_DONE is read again after ``recheck_sec`` and is a hit
     only if it is still not done. A chip whose id is in ``skip`` (its eth reads came back off-bus) is never read, and a
-    chip is left at its first failed or off-bus read, so nothing keeps reading a chip that left the bus. A core that
-    cannot be read and a read that runs past ``deadline_sec`` are an ``error`` unless another core is a hit; the caller
-    never releases on either. ``workers`` chips are read at once, each by one thread only. Nothing is written to the
+    chip is left at its first failed or off-bus read (and not read again), so nothing keeps reading a chip that left
+    the bus. A core that cannot be read, a skipped Blackhole chip and a read that runs past ``deadline_sec`` are an
+    ``error`` unless another core is a hit; the caller never releases on either. ``workers`` chips are read at once, each by one thread only. Nothing is written to the
     chip."""
     t0 = time.monotonic()
     deadline = t0 + deadline_sec
@@ -151,18 +151,25 @@ def core_state_sweep(
     else:
         reads = [_chip_cores(d, context, deadline) for d in todo]
     cores = sum(r[0] for r in reads)
-    suspects = [s for r in reads for s in r[1]]
-    incomplete = any(r[2] for r in reads)
+    # A chip left unfinished is an error already: its not-done cores are not read again, so a chip that dropped off the
+    # bus mid-pass is not read a second time.
+    suspects = [s for r in reads if not r[2] for s in r[1]]
+    # A Blackhole chip in ``skip`` was not read at all: nothing can be said of its cores.
+    incomplete = any(r[2] for r in reads) or any(d.is_blackhole() and d.id in skip for d in devices)
     not_done = 0
     if suspects:
         time.sleep(recheck_sec)
+        failed: set = set()
         for device, loc in suspects:
             if time.monotonic() > deadline + recheck_sec:
                 incomplete = True
                 break
+            if device.id in failed:
+                continue
             word = _go_word(loc, context)
             if word is None:
                 incomplete = True
+                failed.add(device.id)
             elif go_signal(word) != RUN_MSG_DONE:
                 not_done += 1
                 print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(go_signal(word))})")

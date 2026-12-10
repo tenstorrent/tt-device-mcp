@@ -134,6 +134,14 @@ def test_a_chip_absent_from_pci_is_not_read(monkeypatch, slept):
     assert seen["reads"] == 2, "chip 0 skipped (zero reads); chip 1 stopped at its first off-bus word; chip 2 read"
 
 
+def test_a_chip_that_drops_off_the_bus_mid_pass_is_not_read_again_for_its_suspects(monkeypatch, slept):
+    seen = _words(monkeypatch, {"a": GO, "b": probe.OFF_BUS, "c": GO})
+    line = _sweep([_Cores(0, ["a", "b"]), _Cores(1, ["c"])])
+    f = _fields(line)
+    assert (f["not_done"], f["verdict"]) == ("1", "hit"), "chip 1's core is a hit; chip 0 is an error beside it"
+    assert seen["reads"] == 4, "a, b, c once each and c again; chip 0's suspect a is not read a second time"
+
+
 def test_chips_are_read_at_once_and_each_by_one_thread_only(monkeypatch, slept):
     import threading
 
@@ -166,7 +174,7 @@ def test_main_reads_with_the_workers_the_broker_names(monkeypatch, slept, capsys
 
 def test_every_chip_skipped_reads_nothing(monkeypatch, slept):
     seen = _words(monkeypatch, {"a": DONE})
-    assert _fields(_sweep([_Cores(0, ["a"])], skip={0}))["verdict"] == "unknown"
+    assert _fields(_sweep([_Cores(0, ["a"])], skip={0}))["verdict"] == "error", "unread is not unknown"
     assert seen["reads"] == 0
 
 
@@ -243,7 +251,7 @@ def test_main_never_reads_the_cores_of_a_chip_whose_eth_reads_came_back_off_bus(
     _fast_window(monkeypatch)
     probe.main()
     assert go_reads == [], "a chip that left the bus is never read for its cores"
-    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "unknown"
+    assert eth.parse_core_state(capsys.readouterr().out)["state"] == "error"
 
 
 # ---------------------------------------------------------------- the parser and the monitor
@@ -327,6 +335,7 @@ def probe_env(monkeypatch):
         return 0, "core_state chips=1 cores=1 not_done=0 ms=1 verdict=ok\nall 1 active-eth core heartbeat(s) advancing"
 
     mon = srv.health_monitor
+    monkeypatch.setattr(mon, "last_core_state", None)  # the real read assigns it: restored after the test
     monkeypatch.setattr(mon, "_eth_heartbeat_cmd", lambda: "")
     monkeypatch.setattr(monitor_mod.chip_state, "unreadable_lost", lambda: [])
     monkeypatch.setattr(monitor_mod.eth, "build", lambda: (["probe"], {"BASE": "1"}))
@@ -343,6 +352,19 @@ async def test_the_asked_read_hands_the_built_in_probe_its_switch_and_deadline(p
     assert 0 < float(seen[0]["TTDEV_CORE_STATE_BUDGET_SEC"]) <= 10.0, "the probe's own bound, under the caller's"
     assert int(seen[0]["TTDEV_CORE_STATE_WORKERS"]) == constants.CORE_STATE_WORKERS
     assert mon.last_core_state["state"] == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rc,text", [(77, "eth-heartbeat-probe: crashed, cannot check: boom"), (None, "")])
+async def test_a_probe_that_printed_no_core_line_is_an_error(probe_env, monkeypatch, rc, text):
+    mon, _seen = probe_env
+
+    async def check(argv, env, **_kw):
+        return rc, text
+
+    monkeypatch.setattr(monitor_mod.eth, "check", check)
+    await mon.verify_eth_heartbeat(timeout_sec=10.0, core_state=True)
+    assert mon.last_core_state["state"] == "error"
 
 
 @pytest.mark.asyncio

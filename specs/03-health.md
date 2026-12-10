@@ -2301,16 +2301,17 @@ cooldown (spec 04 I65) holds longer.
   second read is not. The probe prints one line, `core_state chips=<n> cores=<m> not_done=<k> ms=<t>
   verdict=<ok|hit|error|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. A chip whose eth reads
   in the same run came back off-bus (or failed) is never read, and a chip's cores are no longer read after its first
-  failed or off-bus read: nothing reads a chip that left the bus. A core that cannot be read (on either read), a read
+  failed or off-bus read, its not-done cores included in the re-read: nothing reads a chip that left the bus. A chip
+  left unread, a core that cannot be read (on either read), a probe killed or crashed before it printed its line, a read
   that cannot finish inside `CORE_STATE_POST_JOB_TIMEOUT_SEC` (a cap of 8 s, and always inside what is left of the
-  probe's own bound after the attach, the eth sweep and the re-read wait) or a crash is an `error` unless another core
+  probe's own bound after the attach, the eth sweep and the re-read wait) is an `error` unless another core
   is a hit; it never delays the eth read's own. The read that also reads the cores has its own bound,
   `ETH_POST_JOB_CORE_TIMEOUT_SEC` (24 s, the probe ending itself inside 90% of it), because the attach and the pass of a
   32-chip galaxy (measured: 130 cores and 0.2-1.2 s per chip, 12.4 s one chip after another, 18 s with the attach) do
   not fit the 10 s of a read that reads none. The probe reads `CORE_STATE_WORKERS` (4) chips at once, each chip by one
   thread only, which brings a 32-chip pass to about a quarter of the serial time (not yet measured on hardware).
-  `unknown` is only a layout or architecture the probe does not read, or no Blackhole chip to read. An error owes what a hit owes (below): a read that could not look at the cores proves nothing about
-  them, so it never releases the device. A slow pass is an error, never a pass. The read runs only in the
+  `unknown` is only a layout or architecture the probe does not read, or no Blackhole chip to read. An error owes what a
+  hit owes (below): a read that could not look at the cores proves nothing about them, so it never releases the device. A slow pass is an error, never a pass. The read runs only in the
   post-job phase, only when the gate also runs the eth read (a clean exit's shortcut and the idle, pre-job and startup
   gates are untouched), and is off unless the broker's own probe wrapper asks for it (`TTDEV_CORE_STATE_CHECK=1`).
   A hit or an error is recorded as a `core_state` observation with no verdict (`state`, `chips`, `cores`, `not_done`,
