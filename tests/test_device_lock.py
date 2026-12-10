@@ -605,9 +605,9 @@ def test_health_shows_drift_and_members(tmp_path, monkeypatch):
 # The only places a command is wrapped in the privsep scope: the tenant's own job and exec, and the
 # job's output-dir probe. Recovery (ladder, glx_reset, power cycle, startup check, full health check
 # with fabric) runs as the broker, outside any job scope, and the lock never changes that.
-# ``_core_state_job`` only asks whether a job is scoped, to pick whose environment names its tt-metal tree;
+# ``_job_core_layout`` only asks whether a job is scoped, to pick whose environment names its tt-metal tree;
 # it wraps no command.
-_PRIVSEP_WRAPS = {"_job_output_dir_problems", "_job_runner_loop", "_exec_impl", "_core_state_job"}
+_PRIVSEP_WRAPS = {"_job_output_dir_problems", "_job_runner_loop", "_exec_impl", "_job_core_layout"}
 
 
 def _innermost_users(tree, name: str) -> set:

@@ -9,6 +9,8 @@ gate run here; only the device reads are scripted. The address a core is read at
 layout class (``ring``, ``flat144``, ``flat112``), so every class is read here at its own address.
 """
 
+import asyncio
+import json
 import os
 
 import pytest
@@ -494,6 +496,93 @@ async def test_the_runner_hands_the_gate_the_jobs_layout_and_guest_flag(
     assert await srv._core_state_job(job) == eth.CoreStateJob(layout="ring", guest=guest)
     job.env_vars = {}
     assert await srv._core_state_job(job) == eth.CoreStateJob(layout=None, guest=guest)
+
+
+# ---------------------------------------------------------------- admission of a guest job at submit
+
+
+async def _submit(monkeypatch, tmp_path, env_vars, *, yield_at_once=True, scoped=False, broker_home=None):
+    """Submit one job over the socket path with ``env_vars`` as its resolved environment; the runner is stubbed out, so
+    nothing runs and the reply is the submit's own."""
+    from tt_device_mcp.socket_transport import current_peer_uid, current_via_mcp
+
+    srv.device_op_lock = None
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    monkeypatch.setattr(srv, "get_activation_script", lambda *a, **k: ("", dict(env_vars)))
+    monkeypatch.setattr(srv, "privsep_prefix_for", lambda uid: ["sudo"] if scoped else None)
+    monkeypatch.setattr(srv, "job_runner_task", None)
+    monkeypatch.setattr(srv, "job_runner", lambda: asyncio.Event().wait())
+    monkeypatch.delenv("TT_METAL_HOME", raising=False)
+    if broker_home is not None:
+        monkeypatch.setenv("TT_METAL_HOME", str(broker_home))
+    mcp = srv.create_mcp_server()
+    tok, mtok = current_peer_uid.set(os.geteuid()), current_via_mcp.set(False)
+    try:
+        res = await mcp.call_tool(
+            "tt_device_job_run_bg",
+            {"params": {"workspace": str(tmp_path), "command": "true", "yield_at_once": yield_at_once}},
+        )
+    finally:
+        current_peer_uid.reset(tok)
+        current_via_mcp.reset(mtok)
+    return json.loads(res.content[0].text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])
+async def test_a_guest_job_with_no_readable_tree_is_refused_at_submit_with_one_line(
+    monkeypatch, tmp_path, clear_job_state, scoped
+):
+    """Spec 03 I123: the refusal names TT_METAL_HOME, comes before the job exists, and leaves no log."""
+    monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", "/x/idle")
+    reply = await _submit(monkeypatch, tmp_path, {}, scoped=scoped)
+    assert reply == {"error": srv.GUEST_LAYOUT_REFUSAL}
+    assert "\n" not in srv.GUEST_LAYOUT_REFUSAL and "TT_METAL_HOME" in srv.GUEST_LAYOUT_REFUSAL
+    assert "env_vars" in srv.GUEST_LAYOUT_REFUSAL
+    assert srv.jobs == {} and srv.get_job_queue().empty()
+    assert [p for p in tmp_path.iterdir() if p.is_file()] == [], "no log was created"
+
+
+@pytest.mark.asyncio
+async def test_a_guest_job_naming_a_tree_with_no_header_is_refused(monkeypatch, tmp_path, clear_job_state):
+    monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", "/x/idle")
+    reply = await _submit(monkeypatch, tmp_path, {"TT_METAL_HOME": str(tmp_path / "nowhere")})
+    assert reply == {"error": srv.GUEST_LAYOUT_REFUSAL} and srv.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_guest_job_gets_no_fallback_to_the_brokers_tree(monkeypatch, tmp_path, clear_job_state):
+    """The broker's own TT_METAL_HOME rescues a direct job, never a scoped one (it runs with only its env_vars)."""
+    monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", "/x/idle")
+    broker_tree = _tree(tmp_path / "broker", _HEADERS["ring"])
+    reply = await _submit(monkeypatch, tmp_path, {}, scoped=True, broker_home=broker_tree)
+    assert reply == {"error": srv.GUEST_LAYOUT_REFUSAL} and srv.jobs == {}
+    reply = await _submit(monkeypatch, tmp_path, {}, scoped=False, broker_home=broker_tree)
+    assert "error" not in reply and reply["job_id"] in srv.jobs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", sorted(_HEADERS))
+async def test_a_guest_job_with_a_readable_tree_is_admitted(monkeypatch, tmp_path, clear_job_state, layout):
+    monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", "/x/idle")
+    tree = _tree(tmp_path / "tree", _HEADERS[layout])
+    reply = await _submit(monkeypatch, tmp_path, {"TT_METAL_HOME": str(tree)})
+    assert "error" not in reply and reply["job_id"] in srv.jobs
+    assert srv.jobs[reply["job_id"]].yield_at_once is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "idle_cmd,yield_at_once",
+    [("/x/idle", False), ("", True), (" ", True)],
+    ids=["not-yielding", "no-idle-cmd", "blank"],
+)
+async def test_a_job_that_is_not_a_guest_is_admitted_with_no_tree(
+    monkeypatch, tmp_path, clear_job_state, idle_cmd, yield_at_once
+):
+    monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", idle_cmd)
+    reply = await _submit(monkeypatch, tmp_path, {}, yield_at_once=yield_at_once)
+    assert "error" not in reply and reply["job_id"] in srv.jobs
 
 
 # ---------------------------------------------------------------- the parser and the monitor
