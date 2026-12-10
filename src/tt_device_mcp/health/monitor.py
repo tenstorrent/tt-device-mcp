@@ -1188,9 +1188,7 @@ class HealthMonitor:
             return False, f"chip(s) [{','.join(silent)}] returned no board_id/telemetry (ARC wedged)"
         return True, f"all {len(devs)} chips enumerated with live ARC telemetry"
 
-    async def verify_fabric_health(
-        self, timeout_sec: float = FABRIC_CHECK_TIMEOUT_SEC
-    ) -> tuple[Optional[bool], str]:
+    async def verify_fabric_health(self, timeout_sec: float = FABRIC_CHECK_TIMEOUT_SEC) -> tuple[Optional[bool], str]:
         """Run the fabric check (see ``health.monitors.fabric``): one open of the whole mesh's fabric,
         synchronize, close. The open fails when a cabled link is down or untrained. This is the only
         check that proves the FABRIC initialises — the tt-smi snapshot only proves chips enumerate +

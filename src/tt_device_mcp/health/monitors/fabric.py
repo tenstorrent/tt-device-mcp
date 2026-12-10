@@ -223,7 +223,10 @@ def _validator_paths() -> tuple[str, str]:
     """``(binary, runtime root)`` of the pinned open tool, from the same env the wrapper script reads."""
     vroot = os.environ.get("TTDEV_VALIDATOR_ROOT", "/opt/tt-device-broker/validator").strip()
     current = f"{vroot}/current"
-    binpath = os.environ.get("TTDEV_FABRIC_BIN", "").strip() or f"{current}/build/programming_examples/distributed/fabric_open_probe"
+    binpath = (
+        os.environ.get("TTDEV_FABRIC_BIN", "").strip()
+        or f"{current}/build/programming_examples/distributed/fabric_open_probe"
+    )
     runtime_root = os.environ.get("TTDEV_FABRIC_RUNTIME_ROOT", "").strip() or current
     return binpath, runtime_root
 

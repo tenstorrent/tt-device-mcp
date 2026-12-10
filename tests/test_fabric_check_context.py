@@ -186,7 +186,10 @@ async def test_a_failure_to_log_never_fails_the_check(fab, monkeypatch):
 
 
 def test_a_step_names_its_stage():
-    assert fabric.step_stage_tray("open stage: fabric open ended (exit 0, 12 s) at 2026-01-02T03:04:09Z") == ("open", "")
+    assert fabric.step_stage_tray("open stage: fabric open ended (exit 0, 12 s) at 2026-01-02T03:04:09Z") == (
+        "open",
+        "",
+    )
     assert fabric.step_stage_tray("") == ("", "")
 
 

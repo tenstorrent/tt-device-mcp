@@ -40,7 +40,7 @@ def _arm_power_cycle(monkeypatch):
     return fired
 
 
-def _owe_reset(mesh):
+def _owe_reset(mesh):  # noqa: F811 - the imported fixture, used as a plain helper argument
     """A job the broker stopped owes the mesh one reset (spec 03 I69): the gate finds the mesh healthy, resets it, and the
     reset leaves the fabric open failing, as ``mesh["reset_heals"]`` says."""
     mesh["bad"] = False

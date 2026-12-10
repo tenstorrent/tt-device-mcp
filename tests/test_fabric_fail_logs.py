@@ -66,7 +66,9 @@ def test_a_run_killed_with_no_exit_line_is_kept_by_the_next_run_with_the_output_
     out = _out(tmp_path)
     out.mkdir(parents=True)
     last = out / "last-run.log"
-    last.write_text("fabric-check: run started x\nfabric-check: step 2026-12-10T08:00:01Z open stage: fabric open started\n")
+    last.write_text(
+        "fabric-check: run started x\nfabric-check: step 2026-12-10T08:00:01Z open stage: fabric open started\n"
+    )
     os.utime(last, (1796000000, 1796000000))
     (out / "open.out").write_text("BUSY chip 29\n")  # written after its last log line
     os.utime(out / "open.out", (1796000016, 1796000016))

@@ -20,7 +20,10 @@ _LINE = "fabric-check: HARDWARE FAULT: 1 port/cable connection(s) of d missing a
 def cable(monkeypatch, health_deps, tmp_path):
     """A HealthMonitor running an operator's wrapper that answers ``state['run']``."""
     m = HealthMonitor(health_deps)
-    state = {"run": (FABRIC_CHECK_HARDWARE_FAULT_RC, f"  what():  Connection mismatch detected.\n{_LINE}\n"), "events": []}
+    state = {
+        "run": (FABRIC_CHECK_HARDWARE_FAULT_RC, f"  what():  Connection mismatch detected.\n{_LINE}\n"),
+        "events": [],
+    }
 
     async def check(argv, env, **kw):
         return state["run"]
