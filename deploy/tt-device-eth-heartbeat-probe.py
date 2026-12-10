@@ -112,6 +112,18 @@ def heartbeat_verdict(loc, hb_addr: int, context, window_sec: float, poll_sec: f
         time.sleep(poll_sec)
 
 
+def chip_label(device) -> str:
+    """``dev<id>@<pci address>`` for the frozen-core line, so a hold names the bus a chip sits on, not only UMD's logical
+    id (which need not follow the kernel's chip index). The address is the PCI info UMD already holds from the attach: no
+    device read. A remote chip has no PCI function of its own, so it shows its gateway's as ``via``. Any failure falls
+    back to ``dev<id>``: the label never decides a verdict."""
+    try:
+        bdf = device._umd_device.get_local_tt_device().get_pci_device().get_device_info().pci_bdf
+    except Exception:
+        return f"dev{device.id}"
+    return f"dev{device.id}@{'' if device.is_local else 'via '}{bdf}"
+
+
 def main() -> int:
     window = float(os.environ.get("TTDEV_ETH_CHECK_HEARTBEAT_WINDOW_SEC", "0.5"))
     poll = float(os.environ.get("TTDEV_ETH_CHECK_POLL_SEC", "0.01"))
@@ -154,7 +166,7 @@ def main() -> int:
                 continue
             measured += 1
             if verdict == "frozen":
-                frozen.append(f"dev{device.id}:{loc}")
+                frozen.append(f"{chip_label(device)}:{loc}")
 
     print(f"eth-links: measured={measured} down={down} unreadable={unreadable}")
     if measured == 0:
