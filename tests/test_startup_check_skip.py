@@ -227,8 +227,6 @@ def test_a_reset_owed_row_that_names_no_start_is_doubt():
 def test_a_previous_broker_cut_off_mid_check_runs_the_full_check(monkeypatch, tmp_path):
     """No clean-exit record exists in the builds being replaced: the in-flight mark every build writes while a fabric
     check runs, and the healthy fsm record, are what show the last broker stopped between jobs."""
-    from tt_device_mcp.fsm import FsmRecord, ServerState
-
     monkeypatch.setattr(srv, "health_dir", lambda: tmp_path)
     monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState.HEALTHY, why="", since="x"))
     (tmp_path / srv.FABRIC_INFLIGHT_FILE).write_text("{}")
@@ -290,6 +288,23 @@ async def test_a_fault_hold_opened_after_the_decision_is_not_lifted_on_the_carri
     assert broker == []  # no startup_check_skipped, no settle row
 
 
+async def test_a_dirty_mark_on_the_startup_hold_is_not_lifted_on_the_carried_pass(broker, monkeypatch):
+    """Spec 03 I127/I78: a dirty mark keeps the startup_unverified reason, so the reason alone cannot tell."""
+    cleared = []
+    monkeypatch.setattr(srv, "_clear_device_dirty", lambda **k: cleared.append(k) or True)
+    monkeypatch.setattr(srv, "chip_snapshot_event", lambda *a, **k: None)
+    monkeypatch.setattr(
+        srv.fsm, "_record", FsmRecord(state=ServerState.RECOVERING, why="startup_unverified", since="x", dirty=False)
+    )
+    srv._mark_device_dirty("broker start: ARC heartbeat stalled", why="heartbeat")  # made by this process
+    assert srv.fsm.record.dirty
+    why = await srv._release_startup_on_cheap_reads(start_skip.Decision(True, "ok", PASS_AT, 10.0))
+    assert why and cleared == []
+    assert srv.fsm.state is ServerState.RECOVERING and srv.fsm.record.dirty
+    assert srv.FABRIC_DEBT.owed == "broker start" and srv.FABRIC_DEBT.pass_monotonic == 0.0
+    assert broker == []  # no startup_check_skipped, no settle row
+
+
 async def test_a_refused_lift_leaves_the_start_owing_its_pass_and_journals_no_settle(broker, monkeypatch):
     monkeypatch.setattr(srv, "_clear_device_dirty", lambda **k: False)
     why = await srv._release_startup_on_cheap_reads(start_skip.Decision(True, "ok", PASS_AT, 10.0))
@@ -300,8 +315,6 @@ async def test_a_refused_lift_leaves_the_start_owing_its_pass_and_journals_no_se
 
 @pytest.mark.parametrize("state", ["recovering", "down"])
 def test_an_episode_the_last_broker_left_open_runs_the_full_check(monkeypatch, tmp_path, state):
-    from tt_device_mcp.fsm import FsmRecord, ServerState
-
     monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState(state), why="gate_error", since="x"))
     d = srv._decide_startup_skip()
     assert not d.skip and "not healthy" in d.reason

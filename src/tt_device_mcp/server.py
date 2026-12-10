@@ -17095,9 +17095,9 @@ async def _release_startup_on_cheap_reads(decision: start_skip.Decision) -> str:
     with FABRIC_DEBT.carried_pass() as only_start:
         if not only_start:
             return f"a reset is owed a fabric pass: {FABRIC_DEBT.owed}"
-        if _fault_episode_open():
-            # The carried pass vouches for the start's own hold only: a fault opened since the decision lifts
-            # on a full check (spec 03 I78, I127).
+        # The carried pass vouches for the start's own hold only: a fault opened, or a dirty mark made, since the
+        # decision lifts on a full check (spec 03 I78, I127). The decision required a clean record, so dirty is new.
+        if _fault_episode_open() or fsm.record.dirty:
             return f"a hold for {fsm.record.why} opened since the decision"
         if not _clear_device_dirty(verified=True, why="startup: update restart, last full check green"):
             return "the verified lift was refused"

@@ -32,7 +32,6 @@ from tt_device_mcp.health.core import HealthState, Verdict
 # The durable event journal and forensic incident capture — genuinely server-facing: this IS
 # how the gate/reset/reset tool record their own decisions and freeze evidence for a post-mortem.
 from tt_device_mcp.health.evidence import (
-    EVENTS_FILE,
     append_trace,
     capture_incident,
     health_dir,
@@ -269,7 +268,6 @@ __all__ = [
     "heartbeat_supported",
     "heartbeat_verdict",
     "read_heartbeats",
-    "EVENTS_FILE",
     "host_pci_verdict",
     "hugepages_counts",
     "hugepages_shortfall",
