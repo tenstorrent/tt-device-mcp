@@ -131,11 +131,12 @@ async def test_the_hold_bound_keeps_the_latch_so_a_discovered_links_pass_is_not_
     ("output", "light"),
     [
         ("fabric OK (light: links counted, no traffic pass)\n", True),
+        ("an operator wrapper's own light text\nall links ok\n", True),
         ("running run_cluster_validation --num-iterations 1\nall links ok\n", False),
     ],
 )
 async def test_an_override_stamps_freshness_unless_it_reports_a_light_pass(topo, monkeypatch, output, light):
-    """A wrapper that ignores the light request, including its no-descriptor fallback, is a full pass."""
+    """Only an override whose output shows the traffic run is a full pass; any other light-requested success stays light."""
     m, _ = topo
     monkeypatch.setattr(m, "_fabric_check_cmd", lambda: "an operator wrapper")
 

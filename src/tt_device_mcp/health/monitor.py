@@ -669,7 +669,6 @@ class HealthMonitor:
                     if not fabric_light
                     else "health check: light fabric open (links counted against the cabling)"
                 )
-                self.last_fabric_light = fabric_light
                 fok, fdetail = await self.verify_fabric_health(**({"light": True} if fabric_light else {}))
                 if log:
                     log(f"fabric: {'SKIPPED' if fok is None else ('OK' if fok else 'UNHEALTHY')} — {fdetail}")
@@ -1555,9 +1554,10 @@ class HealthMonitor:
                 lines = [line.strip() for line in text.splitlines() if line.strip()]
                 reason = f"{fabric.CABLE_FAULT} (fabric check exit {rc}): {lines[-1] if lines else '(no output)'}"
             elif ok is True:
-                # A wrapper that ignores the light request still runs traffic. Only its explicit
-                # light-success line proves otherwise (a descriptor-less run falls back to traffic).
-                light_result = "(light: links counted, no traffic pass)" in text
+                # A wrapper that ignores the light request still runs traffic. Only the shipped
+                # wrapper's traffic line proves that (a descriptor-less run falls back to traffic);
+                # any other output stays light, so it never stamps the full-pass clock.
+                light_result = light and "running run_cluster_validation --num-iterations" not in text
         elif not cached:
             ok, reason = fabric.classify(rc, text)
             if ok is None and desc and fabric.is_topology_mismatch(text):
@@ -1643,7 +1643,6 @@ class HealthMonitor:
             bundle = await self._keep_skip_output(rc, text, reason, cmd) if rc is not None else None
             kept = f"; exit {rc}, output in {bundle}/fabric.log" if bundle else ""
             return None, f"fabric check COULD NOT RUN ({dt:.0f}s{kept}): {reason[:400]}"
-        self.last_fabric_light = light_result
         self.last_fabric_ok = False
         if lost:
             missing, extra = fabric.marker_ports(marker)

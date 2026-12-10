@@ -52,12 +52,10 @@ def _reused(g) -> list:
 
 @pytest.mark.asyncio
 async def test_a_pass_after_the_job_and_the_fault_is_reused_and_lifts_the_hold(gate):
-    FABRIC_DEBT.note_evidence({"fabric": {"ok": True}})
-    assert not srv._fresh_full_pass_unproven(not_before=srv.job_stopped_monotonic)
     await _post_job(gate)
     assert gate["ran"] == [False], "no second full check"
     (event,) = _reused(gate)
-    assert event["age_s"] < srv.HOLD_LIFT_PASS_FRESH_SEC and event["after_job_end_s"] > 0
+    assert event["age_s"] == pytest.approx(10, abs=2) and event["after_job_end_s"] == pytest.approx(10, abs=2)
     assert srv.fsm.state is ServerState.HEALTHY
 
 

@@ -16798,6 +16798,7 @@ async def test_a_light_pass_settles_a_debt_owed_while_it_ran_without_stamping_fr
 
     async def fabric(timeout_sec=60.0, *, light=False):
         calls["light"] = light
+        srv.health_monitor.last_fabric_light = light
         FABRIC_DEBT.note_reset("a reset while the light pass ran")
         return True, "links healthy"
 

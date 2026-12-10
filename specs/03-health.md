@@ -2098,10 +2098,10 @@ cooldown (spec 04 I65) holds longer.
   recovery ladder, hold-deadline and post-reset checks, an operator reset — keeps the traffic pass
   unchanged. An operator's `TT_DEVICE_MCP_FABRIC_CHECK_CMD` wrapper gets
   `TT_DEVICE_MCP_FABRIC_LIGHT=1` for a light run; the shipped `deploy/tt-device-fabric-check.sh`
-  then skips its traffic pass, and a wrapper that ignores it runs as before. Only a successful override that reports
-  the wrapper's light-pass line counts as light; one that falls back to traffic counts as a full pass. A light success settles the
+  then skips its traffic pass, and a wrapper that ignores it runs as before. Under a light request a successful override
+  counts as a full pass only when its output shows the wrapper's traffic run; any other output counts as light. A light success settles the
   post-reset fabric debt and updates the fabric verdict, but never stamps the full-pass freshness clock; a light
-  failure zeroes that clock. A light result that reruns with traffic stamps it as a full pass does.
+  failure zeroes that clock. A light result that reruns with traffic stamps it, as a full pass does.
 
 - **I116 — A job that did not exit 0 is followed by one reset, then the full check.** The I69 debt
   is also owed for a job that ended FAILED or KILLED with a nonzero exit code and no broker stop
