@@ -25,10 +25,11 @@ The debt also keeps when its newest reset happened, so the gate can let a multi-
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitors import fabric
@@ -153,6 +154,25 @@ class FabricDebt:
                     listener()
                 except Exception:  # noqa: BLE001 - a settle hook must never break the verdict
                     logging.getLogger(__name__).exception("fabric settle listener failed")
+
+    @contextlib.contextmanager
+    def carried_pass(self) -> Iterator[bool]:
+        """Spec 03 I127: stand the last full pass in for the one a start would run, for one hold lift.
+
+        Yields whether the open debt is only the broker start's own (any other owed reset keeps its
+        debt, and the caller must not lift). The debt settles with ``carried`` on its row, the pass
+        clock reads fresh while the block runs, and it is cleared again on the way out, so the
+        freshness rule of every later lift is unchanged."""
+        only_start = self.owed == "broker start"
+        if only_start:
+            health_event("post_reset_fabric_settled", reset=self.owed, carried=True)
+            self.owed = self.tenant_job = ""
+            self.tenant_wall = 0.0
+        self.pass_monotonic = time.monotonic()
+        try:
+            yield only_start
+        finally:
+            self.pass_monotonic = 0.0
 
     def note_evidence(self, evidence: Optional[dict]) -> None:
         """Fold the fabric verdict of a verify pass's evidence in, when that pass ran one."""

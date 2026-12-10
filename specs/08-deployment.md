@@ -227,12 +227,14 @@ job log, so every "installed" claim below is verified, not assumed.
   starts it, over a listed reset scope too (the new broker's startup waits it out before its queue
   opens); only a live-pid device-op lock still bars it (I7). A device holder outside every broker
   job counts as busy like any other, since a restart would not free it. The restart after an apply
-  is an ordinary broker start, so the queue opens only once the startup check (spec 03 I4: the
-  forced fabric pass, after the 1G hugepage pool is ready) has passed.
+  is a broker start, so the queue opens only once the startup check (spec 03 I4: the
+  forced fabric pass, after the 1G hugepage pool is ready) has passed, or the start qualifies for the
+  skip of spec 03 I127 (the `last-apply` stamp this restart leaves is its mark).
 - **I21 — Applies are rate-limited per box, and the limit only moves when an apply happens.**
   Every apply restarts the broker (except a docs/tests/CI/pre-commit/updater-only one, I29), and every start runs the
-  full startup check, fabric traffic pass included (spec 03 I4), so a burst of pushes is a burst of restarts and fabric passes, each
-  holding the queue. The limit is on by default: `TTDEV_MIN_APPLY_INTERVAL_SEC` defaults to 1800 s
+  full startup check, fabric traffic pass included (spec 03 I4), unless it is an apply restart on a running host whose
+  record on disk shows nothing touched the chips since the last full pass (spec 03 I127), so a burst of pushes is a
+  burst of restarts and mostly fabric passes, each holding the queue. The limit is on by default: `TTDEV_MIN_APPLY_INTERVAL_SEC` defaults to 1800 s
   in the script itself, so no box needs config to get it (0 turns it off). A lap that finds
   a new sha less than that long after the last apply exits 0 and says when the sha will apply; the
   first lap past the interval applies the newest sha, so a burst becomes one restart. The check
@@ -240,7 +242,8 @@ job log, so every "installed" claim below is verified, not assumed.
   apply is the epoch in `$ROOT/last-apply`, written just before `systemctl restart`, so an apply
   that fails before the restart is retried on the next lap; a missing, non-numeric or future stamp
   bars nothing; the stamp is read base 10. The dispatch hold and busy gate (I18, I20, I24)
-  are unchanged, and the startup check after the restart is never skipped, deferred or shortened. **The limit applies to a
+  are unchanged, and the startup check after the restart is never deferred or shortened; it is skipped only under the spec 03 I127 rule, and the
+  stamp this section writes is that rule's mark. **The limit applies to a
   healthy broker only**: the next sha may be the fix for a broker the last apply broke, so a lap
   inside the interval applies at once (past the rate limit; later gates may still defer it), and logs `rate limit skipped` with the reason, when the
   broker is not `active` (failed, activating, inactive), when its systemd `NRestarts` grew past the
@@ -319,8 +322,8 @@ job log, so every "installed" claim below is verified, not assumed.
   timer are new, and an old broker left on them (it imports some modules lazily, at a fault's
   onset) is worse than a restart, so a hold that begins during the install is logged and the
   restart goes ahead; the only stop after the install is the I7 device-op bar of the I24 last look.
-  The restart is still an ordinary start (I20: the startup check with the fabric pass, after the
-  hugepage pool, gates the queue).
+  The restart is still a start (I20: the startup check with the fabric pass, after the
+  hugepage pool, gates the queue; spec 03 I127 names the one case that skips the pass).
 - **I24 — An update never restarts the broker under a running tenant job, and ends a serving
   worker only inside a window its owner gives, when the box says it is idle.** A running job is
   re-adopted across a restart (spec 01), but the restart still costs it: its client's socket

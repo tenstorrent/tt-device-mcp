@@ -52,6 +52,8 @@ cooldown (spec 04 I65) holds longer.
   (or raises) leaves it RECOVERING under a self-heal hold (`off_bus`, not dirty), with the `gate`
   row journaled. A restart that loads HEALTHY from `fsm.json` runs the pass too; one that loads an
   open episode keeps it and skips the pass.
+  One start path is excepted (I127): the broker's own auto-update restart on a running host, when the
+  record on disk shows nothing touched the chips since the last full check passed.
 - **I5 — `why` is a closed vocabulary** (`fsm.FAULTS`). An unknown value asserts at the write
   site and clamps to `gate_error`; an unknown value read from disk clamps silently. The idle
   relift and the escalation routing branch on exact membership, so a value outside the set is a
@@ -2333,6 +2335,30 @@ cooldown (spec 04 I65) holds longer.
   a check runs, its pass rule, timeouts and every recovery are unchanged, and a failure to write them never fails
   the check.
 
+- **I127 — The startup check may be skipped after the broker's own auto-update restart, and only then.** The broker
+  skips the startup full check (fabric included) only when every one of these holds; any one missing, unreadable or
+  unexpected runs the full check exactly as I4 says. (a) The updater's `last-apply` stamp, written right before it
+  restarts the service, is 0-120 s before this process started, and no earlier broker start since the stamp has used
+  it (a hand restart, a crash or a unit restart leaves no fresh stamp or a spent one). (b) The host did not reboot:
+  the saved boot id is this boot's. (c) The health journal (`health_events.jsonl` and its roll, read strictly: one
+  unparseable line is doubt) shows a startup-phase gate pass with a clean fabric result, or an I126 `pass` outcome of
+  a full check, from this boot and under 24 h old. (d) Every row since that pass is on a short allow-list of rows
+  that open no chip (job begin/end markers, clean software exits, a post-job reset not run, an AER delta with no
+  chips, green gate rows, this broker's start rows); a reset of any kind, a power cycle, a hold, a job that failed,
+  was killed, timed out or owes a post-job reset, a chip fault or an unknown row kind is doubt. A job that the
+  previous broker still held on re-adoption is doubt too. (e) The chips present equal the chips expected. On a skip
+  the broker still reads host PCI (every expected chip present) and the ARC heartbeats (every expected chip
+  advancing) inside the device op, with no chip opened and no fabric run; a read not green runs the full check.
+  Only then does the broker lift the startup hold, through the same verified clear every hold lift uses, carrying
+  the last full pass for that one clear (`FabricDebt.carried_pass`): the debt owed for the start is settled, and the
+  carried pass is gone when the clear returns, so every later lift and every other start still needs a full check
+  that just passed (I78). Each start logs one line, `startup check skipped|ran:
+  <why>; last full pass at <t> (<n>s ago), events since: ...`, and a skip writes a `startup_check_skipped` row; a
+  start that ran the check for a doubt writes `startup_check_ran` with the reason. The decision is the pure
+  function `health/start_skip.decide`; it reads rows every build already writes, so the install that ships it can
+  skip. The previous process's clean exit is not on record in older builds; the fresh stamp stands in for it. No
+  setting turns it on or off, and it adds no place where a fabric check runs.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -3080,6 +3106,7 @@ refuses.
 | I124 | `tests/test_fabric_partial_run.py` (all) |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
 | I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_fabric_settle_gaps.py::test_each_stage_prints_a_utc_timestamped_step_line` |
+| I127 | `tests/test_startup_check_skip.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
