@@ -115,6 +115,7 @@ from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
 from tt_device_mcp.health.post_reset import (
     DEVICE_CLOSE_CLOCK,
     FABRIC_DEBT,
+    LAST_ENDED,
     POST_RESET_SETTLE_SEC,
     fabric_start_settle_sec,
 )
@@ -335,6 +336,7 @@ __all__ = [
     # the post-reset fabric debt (spec 04 I32): no reset releases until a fabric pass settles it
     "DEVICE_CLOSE_CLOCK",
     "FABRIC_DEBT",
+    "LAST_ENDED",
     # and the settle a multi-tray mesh gets after a reset before that pass runs
     "POST_RESET_SETTLE_SEC",
     "fabric_start_settle_sec",

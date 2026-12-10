@@ -60,7 +60,8 @@ def replay(monkeypatch, tmp_path, mesh):  # noqa: F811
 
     async def eth_check(argv, env, **kw):
         mesh["eth_reads"] += 1
-        return 0, f"all active-eth cores advancing\neth-links: measured={mesh['links']}\n"
+        core = "core_state chips=1 cores=1 not_done=0 ms=1 verdict=ok\n" if env.get("TTDEV_CORE_STATE_CHECK") else ""
+        return 0, f"all active-eth cores advancing\neth-links: measured={mesh['links']}\n{core}"
 
     def build_command():
         return ["fabric_open_probe"], {}

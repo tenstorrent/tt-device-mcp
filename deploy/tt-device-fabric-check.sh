@@ -48,7 +48,7 @@
 #
 # No command-line options: what the broker's own check runs must not change by environment or flag.
 #
-# The step lines are `fabric-check: step <UTC time> <what>`, and the tool runs line-buffered (stdbuf, where
+# The step lines are `fabric-check: step <UTC time> open stage: <what>`, and the tool runs line-buffered (stdbuf, where
 # installed) into $OUT/open.out, so a check killed mid-run shows where it was and leaves what the tool had printed.
 # Every failed run's log is kept as $OUT/fabric-fail-<UTC stamp>.log, the newest 20.
 set -u
@@ -264,7 +264,7 @@ kill_tree() {
 
 aer_watch_start "$all_bdfs"
 START=$SECONDS
-step "fabric open started (FABRIC_1D, 4x8 mesh, cap ${OPEN_TMO}s)"
+step "open stage: fabric open started (FABRIC_1D, 4x8 mesh, cap ${OPEN_TMO}s)"
 (
     exec timeout --foreground --signal=KILL "$OPEN_TMO" ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" >"$RUNLOG" 2>&1
 ) &
@@ -278,7 +278,7 @@ wait "$pid"
 rc=$?
 # one last look: a rise in the final gap, or after the close, is still a rise
 [ -n "$aer_hit" ] || aer_rise
-step "fabric open ended (exit $rc, $((SECONDS - START)) s)"
+step "open stage: fabric open ended (exit $rc, $((SECONDS - START)) s)"
 
 if [ -n "$aer_hit" ]; then
     save_to_last "$RUNLOG"

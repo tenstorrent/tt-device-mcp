@@ -58,7 +58,7 @@ from tt_device_mcp.health import (
 from tt_device_mcp.telemetry import CheckAerWatch, TelemetrySampler
 
 if TYPE_CHECKING:
-    from tt_device_mcp.health import HealthState, Recovery
+    from tt_device_mcp.health import HealthState, Recovery, eth
 
 # A boot-attribution clause names how THIS boot came up; it must not ride forward on a long episode's
 # carried detail (an 18h-old reboot then reads as this boot's cause). Stripped on carry so only the
@@ -360,6 +360,8 @@ class ServerFsm:
         run_eth: bool = False,
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
+        core_reset_ok: bool = False,
+        core_job: "Optional[eth.CoreStateJob]" = None,
         recovery: "Optional[Recovery]" = None,
     ) -> tuple[bool, dict]:
         """Trigger one probe pass of the system — the root's read of the mesh, routed through the
@@ -373,10 +375,13 @@ class ServerFsm:
         choice; omitted, the platform is selected fresh. ``run_eth`` asks for the passive eth read without the traffic
         pass (spec 03 I30); it and ``fabric_stale`` (may a link-drop skip of that read buy the traffic pass) are passed
         on only when ``run_eth`` is set, so a ``_verify_device`` test fake that predates them keeps its signature.
-        ``eth_no_verdict_reset`` (spec 03 I116) is passed on only when set, for the same reason."""
+        ``eth_no_verdict_reset`` (spec 03 I116) and ``core_reset_ok`` and ``core_job`` (I123)
+        are passed on only when set, for the same reason."""
         r = recovery if recovery is not None else self.select_recovery()
         if run_eth:
             extra = {"eth_no_verdict_reset": True} if eth_no_verdict_reset else {}
+            extra |= {"core_reset_ok": True} if core_reset_ok else {}
+            extra |= {"core_job": core_job} if core_job is not None else {}
             healthy, evidence = await r._verify_device(
                 expected,
                 log,

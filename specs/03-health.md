@@ -2130,6 +2130,57 @@ cooldown (spec 04 I65) holds longer.
   a pass the gate ran, so the lift test (I78) still applies. The mesh reset, the ladder at the 10-minute mark, the
   full ladder and last-chance sweep before a power cycle, and the sweep's timing are untouched.
 
+- **I123 — A Tensix core a job left running owes the post-job reset.** A job whose process tree is gone can leave a
+  Tensix core still running its kernel: the core's run signal (the top byte of its `go_msg` word in L1) is then not
+  `RUN_MSG_DONE`, and the next tenant's dispatch hangs on it. Where that word sits depends on the tt-metal build the
+  finished job ran, so the broker reads the layout class from the job's own
+  `<TT_METAL_HOME>/tt_metal/hw/inc/hostdev/dev_msgs.h` (a plain file read of a regular file only, bounded in time, never a device read; the tree is the job's `TT_METAL_HOME`, or the broker's own for a job that runs as the broker) and hands it to the
+  probe as `TTDEV_CORE_STATE_LAYOUT`: `ring` (the header has `struct go_ring_t`: `go_messages` at mailbox offset +1168,
+  9 rows of 8 slots of 4 bytes, read as one 72-word block), `flat144` (no ring, `cross_node_dfb_offset` present: one
+  word at +1168) or `flat112` (neither: one word at +912); the mailbox base is 96. The live ring word is
+  `go_messages[go_message_index].slot[launch_msg_rd_ptr % 8]`; the firmware writes `RUN_MSG_DONE` to every row and slot
+  at init and to the live slot when a program ends, so every slot that is not live reads done and the block read finds
+  the live signal without either pointer and without a false hit. Only byte 3 of a word is a signal. A core costs at
+  most two reads (the block, and the same block once more after a suspect's wait). A header that is missing, unreadable
+  or has no `go_messages` and `go_msg_t`, or a job with no tt-metal tree, has an unknown layout: the probe reads no core
+  and prints `verdict=unknown`. An unknown layout owes no reset, except for a guest job on a serving box (a job with
+  `yield_at_once` where `TTDEV_GUEST_IDLE_CMD` is set), which cannot be shown clean and takes the existing post-job
+  present-mesh reset below; every other job gets no core verdict and no reset. The post-job gate reads that signal for every Tensix core
+  on every chip, in the eth-heartbeat probe's own process and device attach (no second probe process, no new place the
+  fabric check runs), after the job's process tree and leftovers are gone and before the device is released. A core
+  whose signal is not done on two reads `CORE_STATE_RECHECK_SEC` (1 s) apart is a hit; a core that reads done on the
+  second read is not. The probe prints one line, `core_state chips=<n> cores=<m> not_done=<k> ms=<t>
+  verdict=<ok|hit|error|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. A chip whose eth reads
+  in the same run came back off-bus (or failed) is never read, and a chip's cores are no longer read after its first
+  failed or off-bus read, its not-done cores included in the re-read: nothing reads a chip that left the bus. A chip
+  left unread, a core that cannot be read (on either read), a probe killed or crashed before it printed its line, a read
+  that cannot finish inside `CORE_STATE_POST_JOB_TIMEOUT_SEC` (a cap of 20 s, and always inside what is left of the
+  probe's own bound after the attach, the eth sweep and the re-read wait) is an `error` unless another core
+  is a hit; it never delays the eth read's own. The read that also reads the cores has its own bound,
+  `ETH_POST_JOB_CORE_TIMEOUT_SEC` (32 s, the probe ending itself inside 90% of it: 0.9 x 32 - 6 s attach and eth sweep
+  - 2 s re-read wait = 20.8 s, at least the core deadline), because the attach and the pass of a 32-chip galaxy
+  (measured: 130 cores and 0.2-1.2 s per chip, 12.4 s one chip after another, 18 s with the attach) do not fit the 10 s
+  of a read that reads none. The probe reads `CORE_STATE_WORKERS` (1) chip at a time: no parallel speed-up is assumed,
+  because none is measured, and the deadline is 20 s, at least 1.5 times the serial 32-chip time of 12.4 s, so a
+  healthy pass never reaches it. More readers need a measurement first.
+  `unknown` is only a layout or architecture the probe does not read, or no Blackhole chip to read. An error owes what a
+  hit owes (below): a read that could not look at the cores proves nothing about them, so it never releases the device. A slow pass is an error, never a pass. The read runs only in the
+  post-job phase, only when the gate also runs the eth read (a clean exit's shortcut and the idle, pre-job and startup
+  gates are untouched), and is off unless the broker's own probe wrapper asks for it (`TTDEV_CORE_STATE_CHECK=1`).
+  A hit or an error is recorded as a `core_state` observation with no verdict (`state`, `chips`, `cores`, `not_done`,
+  `ms` in its evidence), so the pass stays healthy and the gate decides. When the guards that allow the present-mesh reset hold
+  (post-job, more than one chip, not dirty, no device fault or isolated chip, no spent reset latch, no cooldown; the
+  reset path itself refuses a tenant),
+  the gate takes the existing post-job reset path:
+  `kill_mesh_reset` with `cause="core_state"`, one reset on the shared I55/I69 latch, then the full check with
+  fabric, which alone decides release (I11, I78); the reset also skips the fabric pass a hit would otherwise run
+  before it (only when those guards hold; the monitor is told them, so a bare hit never skips the pass on its own).
+  When any guard fails the device is not healthy (`core_state_unhealthy`) and the failed-check ladder
+  (I69, goal-10 timing) runs. A hit or an error is never released as it stands, and nothing lifts a hold on it.
+  Added cost per job: one read of every core inside the existing eth attach, one chip after another (measured per chip
+  0.2-1.2 s on a flat layout, so about 0.4 s on 1 chip, 3 s on 8 and 12.4 s on 32, never more than the 20 s deadline;
+  the 72-word ring block per core is not yet measured on hardware), plus the 1 s wait and re-read only when some core
+  read not done the first time. A job whose layout is unknown reads no core and adds nothing beyond the eth read.
 - **I124 — Removed: the check is one device open (I128).** `deploy/tt-device-fabric-check.sh` takes no option, so
   there is no partial run and no exit 79; a check that is not the whole open does not exist.
 - **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check
@@ -2140,6 +2191,22 @@ cooldown (spec 04 I65) holds longer.
   after its last line, to `fabric-fail-<UTC stamp>.log` beside it; a run SIGKILLed before it could (no `run exit`
   line in its log) is copied the same way by the next run before it overwrites the log. The newest 20 copies stay,
   and only older files of that name pattern are deleted. Log lines and files only: no stagger, link or pass rule changes.
+- **I126 — Every fabric check logs what ran before it and how it ended.** At the start of each check the broker runs
+  (start-up, post-job, post-reset verify, ladder rung verify, hold lift, operator reset verify, idle
+  re-check) it writes one `FABRIC check <id> start` log line and one `fabric_check_context` health event carrying the
+  `phase`, what ended last (`last`: the last job with its id and the chips
+  enumerated when it stopped, the last reset command or rung, or the broker start; a reset with a start and no end
+  counts from its start), the seconds since that job ended
+  and since that reset ended (a reset the broker did not run through its reset funnel has a start time only), the
+  seconds since the chips were last closed, the chips expected and the reset the fabric debt still owes; a figure the
+  broker does not know is `null`. At the end it writes one `FABRIC check <id> end` line and one `fabric_check_outcome`
+  event under the same `check` id: `pass`, `fail`, `killed` (I82), `skipped` (the check reached no verdict: a wedged PCI bus stopped it before the
+  open), `cancelled` or `error` (the check raised), the seconds the check took
+  and, when the wrapper printed a step or a chip loss was named, the stage, the tray (root complex) and each lost
+  chip with its PCI address, root complex and seconds into the check, read from the wrapper's step lines and the I125
+  loss text, never a second source. Each wrapper step line names its stage (`open stage: ...`); the open is of the whole mesh, so no step names one tray. Log lines and events only: when, where and how often
+  a check runs, its pass rule, timeouts and every recovery are unchanged, and a failure to write them never fails
+  the check.
 - **I128 — The fabric check is one device open.** The full check's only device open is one FABRIC_1D open of the whole
   4x8 mesh, a synchronize and a close: the pinned build's `fabric_open_probe` tool (`deploy/fabric-validator-tray-open.patch`,
   08 I30) gets the device count, sets the fabric config FABRIC_1D, opens a 4x8 mesh (a count other than 32 fails before
@@ -2890,7 +2957,9 @@ refuses.
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
+| I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the classifier fixtures, the one-reader deadline), `tests/test_eth_heartbeat_probe.py` (the probe's stub reads) |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
+| I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0` |
 | I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_build_command_takes_no_parameters`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers`, `tests/test_fabric_open_tool.py::test_no_option_or_setting_for_traffic_programs_or_tray_dispatch_remains` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,

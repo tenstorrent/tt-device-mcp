@@ -54,7 +54,7 @@ def _monitor(monkeypatch, health_deps):
     async def healthy_pci(expected):
         return True, "ok"
 
-    async def eth(timeout_sec=60.0):
+    async def eth(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return True, "advancing"
 
@@ -273,6 +273,21 @@ async def test_operator_reset_verify_runs_the_quick_check_only_when_off(rig, mon
     after = rig.after_last_reset()
     assert "fabric" not in after and after[-1] == "release", rig.order
     assert any(fabric.AUTO_FABRIC_SKIP_LINE in line for line in lines), lines
+
+
+@pytest.mark.asyncio
+async def test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log(
+    rig, monkeypatch, setting_off  # noqa: F811
+):
+    """Spec 03 I126: the check after a reset logs which reset it was and how long ago it ended."""
+    from tt_device_mcp.health.post_reset import LAST_ENDED
+
+    fsm_dirty(srv, "operator reset", why="job_killed")
+    rc, _ = await srv.recovery_mechanism.reset_with_quiesce(["tt-smi", "-glx_reset"], lambda m: None)
+    assert rc == 0
+    snap = LAST_ENDED.snapshot()
+    assert (snap["last"], snap["reset"]) == ("reset", "tt-smi -glx_reset")
+    assert snap["since_reset_end_s"] is not None and snap["since_reset_end_s"] < 60
 
 
 # --- /health ------------------------------------------------------------------------------------

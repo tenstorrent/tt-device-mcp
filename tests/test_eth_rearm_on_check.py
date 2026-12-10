@@ -206,7 +206,7 @@ async def test_the_eth_frozen_relift_holds_while_the_selftest_still_hangs(
     async def _hung():
         return "eth self-test read hung past its 10s budget during an open fault episode (eth_frozen)"
 
-    async def _read(timeout_sec=60.0):
+    async def _read(timeout_sec=60.0, *, core_job=None):
         reads.append(1)
         return True, "advancing"
 
@@ -229,7 +229,7 @@ async def test_the_eth_frozen_relift_rearms_then_reads(monkeypatch, tmp_path, cl
         srv.eth_check_armed = True
         return ""
 
-    async def _read(timeout_sec=60.0):
+    async def _read(timeout_sec=60.0, *, core_job=None):
         calls.append("read")
         return (True, "advancing") if srv.eth_check_armed else (None, "skipped (not armed)")
 

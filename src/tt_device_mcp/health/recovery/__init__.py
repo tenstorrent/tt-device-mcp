@@ -29,7 +29,7 @@ from tt_device_mcp import constants, metrics
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION, fabric_killed_by_aer
-from tt_device_mcp.health.monitors import fabric, pci
+from tt_device_mcp.health.monitors import eth, fabric, pci
 from tt_device_mcp.health.monitors.heartbeat import (
     arc_live_chips,
     arc_not_ready_chips,
@@ -522,6 +522,8 @@ class Recovery(ABC):
         run_eth: bool = False,
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
+        core_reset_ok: bool = False,
+        core_job: Optional[eth.CoreStateJob] = None,
     ) -> tuple[bool, dict]:
         """Is the mesh usable? A thin adapter over :meth:`HealthMonitor.update` — the ONE probe
         pass implementation (see monitor.py); this method exists only as the seam
@@ -543,6 +545,8 @@ class Recovery(ABC):
             run_eth=run_eth,
             fabric_stale=fabric_stale,
             eth_no_verdict_reset=eth_no_verdict_reset,
+            core_reset_ok=core_reset_ok,
+            core_job=core_job,
             expected=expected,
             log=log,
         )
@@ -1022,7 +1026,7 @@ class Recovery(ABC):
         isolation) is a failed verify at once, with no retry and no wait (:meth:`_note_post_reset_pass`). Returns
         ``(healthy, evidence, fabric_retries)``."""
         isolated_before = set(map(str, self.deps.isolated_chips()))
-        healthy, evidence = await self._verify_device(expected, log)
+        healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
         healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         retries = 0
         not_built = None
@@ -1046,7 +1050,7 @@ class Recovery(ABC):
                 f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
             )
             await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
-            healthy, evidence = await self._verify_device(expected, log)
+            healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         if healthy and expected > 1 and self._fabric_ran_but_unverified(evidence):
             log(
@@ -1149,7 +1153,7 @@ class Recovery(ABC):
             # a dead endpoint the cooldown exists to prevent.
             self.mechanism.last_reset_monotonic = time.monotonic()
             self.monitor.last_fabric_ok = None  # the pre-reset verdict describes a mesh that is gone
-            healthy, evidence = await self._verify_device(expected, log)
+            healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             FABRIC_DEBT.note_evidence(evidence)
             self.mechanism.last_reset_failed = not healthy
             return healthy

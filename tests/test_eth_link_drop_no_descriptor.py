@@ -269,7 +269,7 @@ async def test_the_clean_post_job_gate_holds_a_descriptorless_drop_inside_the_fa
     st = {"bad": bad}
     m = _wire(monkeypatch, tmp_path, st)
 
-    async def eth_read(timeout_sec=60.0):
+    async def eth_read(timeout_sec=60.0, *, core_job=None):
         calls["eth"] += 1
         return await real_eth_read(timeout_sec=timeout_sec)
 
