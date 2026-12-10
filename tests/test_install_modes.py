@@ -14,6 +14,7 @@ platform and from what the process can execute (spec 04 I17). Nothing here persi
 
 import argparse
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -314,11 +315,11 @@ def test_broker_install_restarts_so_an_upgrade_takes_effect():
 def _env_file_block(tmp_path):
     """The installer's own lines that write /etc/default/tt-device-broker, pointed at a scratch path."""
     body = _BROKER_INSTALL.read_text()
-    start = body.index("cat > /etc/default/tt-device-broker")
+    start = body.index("# The automatic-fabric-pass opt-in")
     end = body.index("chmod 0644 /etc/default/tt-device-broker", start)
     end = body.index("\n", end)
     target = tmp_path / "default-file"
-    return body[start:end].replace("/etc/default/tt-device-broker", str(target)), target
+    return body[start:end].replace("/etc/default/tt-device-broker", shlex.quote(str(target))), target
 
 
 @pytest.mark.parametrize("umask", ["077", "0"])
@@ -327,6 +328,43 @@ def test_the_broker_env_file_is_0644_whatever_the_callers_umask(tmp_path, umask)
     script = f"umask {umask}\nR=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}\n"
     subprocess.run(["bash", "-c", script], check=True)
     assert target.stat().st_mode & 0o7777 == 0o644
+
+
+def test_the_guest_idle_command_survives_repeated_install_config_rewrites(tmp_path):
+    block, target = _env_file_block(tmp_path)
+    command = "'/opt/serving/idle check' --owner 'box owner' --note '\"ready\"'"
+    setup = "R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n"
+    for caller_value in (command, ""):
+        # The old file's other settings must not leak into the new one (a caller's branch wins).
+        target.write_text(f"TTDEV_BRANCH=old-branch\nTTDEV_GUEST_IDLE_CMD={shlex.quote(command)}\n")
+        subprocess.run(
+            ["bash", "-ec", f"{setup}TTDEV_GUEST_IDLE_CMD={shlex.quote(caller_value)}\n{block}"],
+            check=True,
+        )
+        assert (
+            subprocess.run(
+                ["bash", "-ec", f'. {shlex.quote(str(target))}\nprintf %s "$TTDEV_GUEST_IDLE_CMD"'],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            == command
+        )
+        assert "TTDEV_BRANCH=main" in target.read_text().splitlines()
+    assert command not in target.read_text(), "the saved value must not accumulate shell escapes"
+
+
+def test_an_unset_guest_idle_command_adds_no_config_key(tmp_path):
+    block, target = _env_file_block(tmp_path)
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}",
+        ],
+        check=True,
+    )
+    assert "TTDEV_GUEST_IDLE_CMD" not in target.read_text()
 
 
 def _capture_daemon_env(monkeypatch, tmp_path):

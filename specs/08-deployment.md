@@ -480,6 +480,8 @@ job log, so every "installed" claim below is verified, not assumed.
   writes it back. A build that predates the key ignores it, so writing it first is harmless.
   Reason: the install or restart is itself a startup check, and the setting must be in place for it.
 
+`TTDEV_GUEST_IDLE_CMD` (spec 01 I73) follows the same install/update preservation path, rendering as its own `Environment=TTDEV_GUEST_IDLE_CMD` with systemd double-quote escaping; unset renders no line.
+
 - **I33 — A job queued under the broker's job-end hold is no reason to defer.** The broker holds
   dispatch for a bounded time after a natural job end while an update is pending, and starts this
   lap itself (spec 01 I74). Under the mark it writes (`update-job-end-hold`, beside the dispatch hold,

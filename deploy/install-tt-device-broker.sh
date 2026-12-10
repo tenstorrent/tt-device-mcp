@@ -142,6 +142,11 @@ AUTOUPDATE="${TTDEV_AUTOUPDATE:-1}"
 # The automatic-fabric-pass opt-in (spec 08 I32) survives this rewrite: read from the caller's environment,
 # else from the file about to be replaced, and written back below. apply-host-config.sh then renders it into
 # the unit before the restart this install ends in, so the new build's first startup check already honours it.
+# The guest-idle command (spec 01 I73) survives it the same way. It is a %q-quoted command, so it is read by
+# sourcing the old file in a subshell, which leaves this script's own settings (TTDEV_BRANCH) as they are.
+GUEST_IDLE="${TTDEV_GUEST_IDLE_CMD:-}"
+[ -z "$GUEST_IDLE" ] && [ -r /etc/default/tt-device-broker ] \
+    && GUEST_IDLE="$(. /etc/default/tt-device-broker >/dev/null 2>&1; printf %s "${TTDEV_GUEST_IDLE_CMD:-}")"
 AUTO_FABRIC="${TTDEV_AUTO_FABRIC:-}"
 [ -z "$AUTO_FABRIC" ] && [ -r /etc/default/tt-device-broker ] \
     && AUTO_FABRIC="$(sed -n 's/^TTDEV_AUTO_FABRIC=//p' /etc/default/tt-device-broker | head -1)"
@@ -155,6 +160,7 @@ TTDEV_AUTOUPDATE=$AUTOUPDATE
 TTDEV_BRANCH=$(printf %q "$TTDEV_BRANCH")
 CONF
 [ -n "$AUTO_FABRIC" ] && echo "TTDEV_AUTO_FABRIC=$(printf %q "$AUTO_FABRIC")" >> /etc/default/tt-device-broker
+[ -n "$GUEST_IDLE" ] && echo "TTDEV_GUEST_IDLE_CMD=$(printf %q "$GUEST_IDLE")" >> /etc/default/tt-device-broker
 # `cat >` keeps the mode of a file that exists and takes the caller's umask for a new one.
 chmod 0644 /etc/default/tt-device-broker
 install -m 0755 "$REPO/deploy/tt-device-client-setup.sh" "$R/client-setup.sh"

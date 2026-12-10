@@ -153,6 +153,20 @@ PREJOB_DISPATCH="${TTDEV_PREJOB_DISPATCH:-}"
 # fallback keeps it across updates the way the other opt-ins are kept.
 AUTO_FABRIC="${TTDEV_AUTO_FABRIC:-}"
 [ -z "$AUTO_FABRIC" ] && [ -r "$UNIT" ] && AUTO_FABRIC="$(sed -n 's/^Environment=TT_DEVICE_MCP_AUTO_FABRIC=//p' "$UNIT" 2>/dev/null | head -1)"
+# The serving-idle command (spec 01 I73); unset renders no line and guests read busy.
+GUEST_IDLE="${TTDEV_GUEST_IDLE_CMD:-}"
+[ -z "$GUEST_IDLE" ] && [ -r "$UNIT" ] && GUEST_IDLE="$(sed -n 's/^Environment=TTDEV_GUEST_IDLE_CMD=//p' "$UNIT" 2>/dev/null | head -1)"
+if [ -z "${TTDEV_GUEST_IDLE_CMD:-}" ]; then
+    # A command from the unit is wrapped in double quotes; an operator's caller value may not be.
+    case "$GUEST_IDLE" in
+    \"*\")
+        GUEST_IDLE="${GUEST_IDLE:1:-1}"
+        GUEST_IDLE="${GUEST_IDLE//\\\\/\\}"
+        GUEST_IDLE="${GUEST_IDLE//\\\"/\"}"
+        GUEST_IDLE="${GUEST_IDLE//%%/%}"
+        ;;
+    esac
+fi
 # Device pollers to quiesce around a reset. server.py reads TT_DEVICE_MCP_POLLER_SERVICES (a comma
 # list; its default covers tt-telemetry and tt-metrics-exporter, and a unit a host lacks
 # is skipped). A host running yet another unit that reads the device overrides it with the full list
@@ -176,6 +190,13 @@ expected_env=""; [ -n "$EXPECTED_CHIPS" ] && expected_env="Environment=TT_DEVICE
 autopc_env=""; [ -n "$AUTO_POWER_CYCLE" ] && autopc_env="Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=$AUTO_POWER_CYCLE"
 prejobdispatch_env=""; [ -n "$PREJOB_DISPATCH" ] && prejobdispatch_env="Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=$PREJOB_DISPATCH"
 autofabric_env=""; [ -n "$AUTO_FABRIC" ] && autofabric_env="Environment=TT_DEVICE_MCP_AUTO_FABRIC=$AUTO_FABRIC"
+guestidle_env=""
+if [ -n "$GUEST_IDLE" ]; then
+    guestidle_env="${GUEST_IDLE//\\/\\\\}"
+    guestidle_env="${guestidle_env//\"/\\\"}"
+    guestidle_env="${guestidle_env//%/%%}"
+    guestidle_env="Environment=TTDEV_GUEST_IDLE_CMD=\"$guestidle_env\""
+fi
 pollers_env=""; [ -n "$POLLER_SERVICES" ] && pollers_env="Environment=TT_DEVICE_MCP_POLLER_SERVICES=$POLLER_SERVICES"
 ethpython_env=""; [ -n "$ETH_PYTHON" ] && ethpython_env="Environment=TTDEV_ETH_CHECK_PYTHON=$ETH_PYTHON"
 
@@ -210,6 +231,7 @@ if [ -z "$RENDER_ONLY" ]; then
     ensure_default TTDEV_ETH_CHECK_PYTHON "$ETH_PYTHON"
     ensure_default TTDEV_POLLER_SERVICES "$POLLER_SERVICES"
     ensure_default TTDEV_AUTO_FABRIC "$AUTO_FABRIC"
+    [ -z "$GUEST_IDLE" ] || ensure_default TTDEV_GUEST_IDLE_CMD "$(printf %q "$GUEST_IDLE")"
 fi
 # Preserve the lock: `tt-device-mcp lock` adds DEVICE_GROUP and the broker's flip switch to the
 # unit; keep both across a re-render so an update doesn't silently unlock a shared host or turn
@@ -269,6 +291,7 @@ $expected_env
 $autopc_env
 $prejobdispatch_env
 $autofabric_env
+$guestidle_env
 $pollers_env
 $ethpython_env
 $group_env
