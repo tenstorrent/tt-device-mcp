@@ -30,6 +30,14 @@ Every run that got past the attach also prints one count line ahead of the verdi
 mark of it, so a link that went down since the last read shows up as a drop in the count instead of
 as one core fewer silently skipped. ``down`` counts cores whose link is not up and ``unreadable``
 counts cores whose read raised or came back off-bus. The line changes no exit code.
+
+With ``TTDEV_CORE_STATE_CHECK=1`` (set by the broker's post-job read only) the same attach also reads each
+Tensix core's go_msg run signal once the eth sweep found no frozen core, and prints one line:
+    core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<ok|hit|unknown>
+A core whose signal is not RUN_MSG_DONE on two reads one second apart is a ``hit``; ``unknown`` is a layout this
+probe does not know, a core that could not be read, or a pass that ran out of its time (``TTDEV_CORE_STATE_DEADLINE_SEC``,
+kept inside ``TTDEV_CORE_STATE_BUDGET_SEC``, the whole probe's own bound). The line changes no exit code: the
+broker reads it and owes the mesh its existing post-job reset on a hit. Every read is a plain L1 word read.
 """
 
 import os
@@ -73,8 +81,79 @@ BLACKHOLE = EthRegs(port_status=0x7CC04, rx_link_up=0x7CE04, heartbeat=0x7CC70)
 WORMHOLE = EthRegs(port_status=None, rx_link_up=0x1EC0 + 0x20, heartbeat=0x1C)
 
 
+# go_msg_t run signal of a Blackhole Tensix core, from the tt-metal tree the broker validates against
+# (tt_metal/hw/inc/hostdev/dev_msgs.h, tt_metal/hw/inc/internal/tt-1xx/blackhole/dev_mem_map.h): the first
+# go_messages entry sits at MEM_MAILBOX_BASE (96) + offsetof(mailboxes_t, go_messages) (912), a packed 4-byte
+# union whose byte 3 is the signal (tt-metal 09a878e5419b4c2c8d1465381f04ff6b91300dfc). A different tree may move it,
+# so any other architecture reads no verdict.
+GO_MSG_ADDR_BLACKHOLE = 96 + 912
+RUN_MSG_DONE = 0
+GO_SIGNAL_SHIFT = 24
+CORE_STATE_RECHECK_SEC = 1.0
+
+
 def _read(loc, addr, context) -> int:
     return read_word_from_device(loc, addr, context=context)
+
+
+def go_signal(word: int) -> int:
+    return (word >> GO_SIGNAL_SHIFT) & 0xFF
+
+
+def _go_word(loc, context) -> Optional[int]:
+    """The core's go_msg word, or ``None`` when the read failed or came back off-bus."""
+    try:
+        word = _read(loc, GO_MSG_ADDR_BLACKHOLE, context)
+    except Exception:  # noqa: BLE001 - an unreadable core gives no verdict
+        return None
+    return None if word == OFF_BUS else word
+
+
+def core_state_sweep(devices, context, deadline_sec: float, recheck_sec: float = CORE_STATE_RECHECK_SEC) -> str:
+    """The ``core_state ...`` line for the post-job read of every Blackhole Tensix core's run signal.
+
+    Reads every core once; each one whose signal is not RUN_MSG_DONE is read again after ``recheck_sec`` and is a hit
+    only if it is still not done. A core that cannot be read (a dropped chip is the eth read's verdict, not this one's)
+    and a read that runs past ``deadline_sec`` give no verdict: ``unknown`` unless another core is a hit. Nothing is
+    written to the chip."""
+    t0 = time.monotonic()
+    deadline = t0 + deadline_sec
+    chips = cores = 0
+    suspects: list = []
+    incomplete = False
+    for device in devices:
+        if not device.is_blackhole():
+            continue
+        chips += 1
+        for loc in device.get_block_locations(block_type="functional_workers"):
+            if time.monotonic() > deadline:
+                incomplete = True
+                break
+            word = _go_word(loc, context)
+            if word is None:
+                incomplete = True
+                continue
+            cores += 1
+            if go_signal(word) != RUN_MSG_DONE:
+                suspects.append((device, loc))
+    not_done = 0
+    if suspects:
+        time.sleep(recheck_sec)
+        for device, loc in suspects:
+            if time.monotonic() > deadline + recheck_sec:
+                incomplete = True
+                break
+            word = _go_word(loc, context)
+            if word is None:
+                incomplete = True
+            elif go_signal(word) != RUN_MSG_DONE:
+                not_done += 1
+                print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(go_signal(word))})")
+    if incomplete:
+        print(f"core-state-probe: {cores} core(s) read; the rest could not be read in {deadline_sec:g}s")
+    verdict = "hit" if not_done else "unknown" if incomplete or cores == 0 else "ok"
+    ms = round((time.monotonic() - t0) * 1000)
+    return f"core_state chips={chips} cores={cores} not_done={not_done} ms={ms} verdict={verdict}"
 
 
 def core_is_measurable(loc, regs: EthRegs, context) -> bool:
@@ -125,6 +204,7 @@ def chip_label(device) -> str:
 
 
 def main() -> int:
+    started = time.monotonic()
     window = float(os.environ.get("TTDEV_ETH_CHECK_HEARTBEAT_WINDOW_SEC", "0.5"))
     poll = float(os.environ.get("TTDEV_ETH_CHECK_POLL_SEC", "0.01"))
 
@@ -169,6 +249,17 @@ def main() -> int:
                 frozen.append(f"{chip_label(device)}:{loc}")
 
     print(f"eth-links: measured={measured} down={down} unreadable={unreadable}")
+    if os.environ.get("TTDEV_CORE_STATE_CHECK") == "1" and not frozen:
+        try:
+            # The pass runs inside this process's own bound: what is left of the budget, less the re-read wait and a
+            # margin, so a slow attach costs the core pass its verdict and never the eth verdict its exit.
+            budget = float(os.environ.get("TTDEV_CORE_STATE_BUDGET_SEC", "0")) or float("inf")
+            left = budget - (time.monotonic() - started) - CORE_STATE_RECHECK_SEC - 1.0
+            deadline = min(float(os.environ.get("TTDEV_CORE_STATE_DEADLINE_SEC", "4.0")), left)
+            print(core_state_sweep(devices, context, deadline))
+        except Exception as e:  # noqa: BLE001 - the core pass never changes the eth verdict
+            print(f"core-state-probe: crashed, no verdict: {e!r}")
+            print("core_state chips=0 cores=0 not_done=0 ms=0 verdict=unknown")
     if measured == 0:
         print("eth-heartbeat-probe: no active-eth core with its link up was measurable")
         return EXIT_CANNOT_CHECK

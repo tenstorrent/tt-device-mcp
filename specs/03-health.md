@@ -2292,6 +2292,31 @@ cooldown (spec 04 I65) holds longer.
   a pass the gate ran, so the lift test (I78) still applies. The mesh reset, the ladder at the 10-minute mark, the
   full ladder and last-chance sweep before a power cycle, and the sweep's timing are untouched.
 
+- **I123 — A Tensix core a job left running owes the post-job reset.** A job whose process tree is gone can leave a
+  Tensix core still running its kernel: the core's run signal (the top byte of its `go_msg` word in L1) is then not
+  `RUN_MSG_DONE`, and the next tenant's dispatch hangs on it. The post-job gate reads that signal for every Tensix core
+  on every chip, in the eth-heartbeat probe's own process and device attach (no second probe process, no new place the
+  fabric check runs), after the job's process tree and leftovers are gone and before the device is released. A core
+  whose signal is not done on two reads `CORE_STATE_RECHECK_SEC` (1 s) apart is a hit; a core that reads done on the
+  second read is not. The probe prints one line, `core_state chips=<n> cores=<m> not_done=<k> ms=<t>
+  verdict=<ok|hit|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. A core that cannot be read
+  (on either read), a read that cannot finish inside `CORE_STATE_POST_JOB_TIMEOUT_SEC` (4 s, and always inside what is
+  left of the probe's own bound after the re-read wait) or a crash is `unknown`: it adds no verdict, never delays the eth
+  read's own, and never marks the device unhealthy (a miss costs only the check, as before). The read runs only in the
+  post-job phase, only when the gate also runs the eth read (a clean exit's shortcut and the idle, pre-job and startup
+  gates are untouched), and is off unless the broker's own probe wrapper asks for it (`TTDEV_CORE_STATE_CHECK=1`).
+  A hit is recorded as a `core_state` observation with no verdict (`state`, `chips`, `cores`, `not_done`, `ms` in its
+  evidence), so the pass stays healthy and the gate decides. When the guards that allow the present-mesh reset hold
+  (post-job, more than one chip, not dirty, no device fault or isolated chip, no spent reset latch, no cooldown; the
+  reset path itself refuses a tenant),
+  the gate takes the existing post-job reset path:
+  `kill_mesh_reset` with `cause="core_state"`, one reset on the shared I55/I69 latch, then the full check with
+  fabric, which alone decides release (I11, I78); the reset also skips the fabric pass a hit would otherwise run
+  before it. When any guard fails the device is not healthy (`core_state_unhealthy`) and the failed-check ladder
+  (I69, goal-10 timing) runs. A hit is never released as it stands, and nothing lifts a hold on it. Added cost per
+  job: one read of every core inside the existing eth attach, plus the 1 s wait and re-read only when some core read
+  not done the first time.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -3036,6 +3061,7 @@ refuses.
 | I120 | `tests/test_fabric_settle_gaps.py` (all) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
+| I123 | `tests/test_core_state_post_job.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

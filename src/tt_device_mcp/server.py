@@ -8351,9 +8351,9 @@ async def device_health_gate(
         # check, so a read that reaches no verdict may skip the pre-reset fabric pass. A clean exit (exit 0) owes none:
         # its read is tried again and a no-verdict read runs the pass (I61). Each guard here is one a reset would
         # otherwise trip on; any that fails keeps the pass.
-        plain_reset_first = (
+        # Spec 03 I123: the same guards decide whether a Tensix core the job left running is paid by that reset.
+        core_reset_ok = (
             run_eth
-            and bool(plain_shortcut)
             and phase == "post-job"
             and expected > 1
             and not dirty
@@ -8362,6 +8362,7 @@ async def device_health_gate(
             and not _dispatch_reset_spent
             and not recovery_mechanism.cooling()
         )
+        plain_reset_first = core_reset_ok and bool(plain_shortcut)
         # Spec 04 I32: a multi-tray mesh settles after the reset the full check is owed for, held.
         if full:
             await _post_reset_settle(expected, recovery, _log)
@@ -8429,10 +8430,33 @@ async def device_health_gate(
         # A deferred debt is paid by its full check passing, fabric included with a verdict; a failed one with every
         # chip present and ARC healthy gets the reset, then the full check again; any other fault takes its own rung.
         kill_check_passed = deferral is not None and healthy and fabric_ok is True
+        # Spec 03 I123: the post-job read found a Tensix core whose run signal was not done on two reads. The probe
+        # records it as no verdict, so the pass above is still healthy and this gate decides: the guards that allow the
+        # present-mesh reset take it (the full check, fabric included, then decides the release); with any of them
+        # failing the device is not healthy and the ordinary failed-check ladder runs. It is never released as it stands.
+        core_state_ev = evidence.get("core_state") or {}
+        core_hit = run_eth and healthy and not owed_reset and core_state_ev.get("state") == "hit"
+        core_reset = core_hit and core_reset_ok
         if deferral is not None:
             kill_reset_due = not kill_check_passed and _fast_checks_ok(state)
         else:
-            kill_reset_due = (kill_reset and healthy) or owed_reset
+            kill_reset_due = (kill_reset and healthy) or owed_reset or core_reset
+        if core_hit:
+            _log(
+                f"core-state: {core_state_ev.get('not_done')} of {core_state_ev.get('cores')} Tensix core(s) still not "
+                f"done after the job"
+                + (
+                    ""
+                    if core_reset
+                    else " and a present-mesh reset is not available here — the device is not healthy, the failed-check "
+                    "ladder decides"
+                )
+            )
+            if core_reset:
+                kill_debt = "a Tensix core still running after the job"
+            else:
+                healthy = False
+                health_event("core_state_unhealthy", phase=phase, expected=expected, state=dict(core_state_ev))
         if owed_reset:
             kill_debt = plain_shortcut
             _log(
@@ -8457,7 +8481,11 @@ async def device_health_gate(
                     + (
                         "a job that ended without exit 0 owes the mesh one reset"
                         if owed_reset or plain_exit_debt
-                        else "a kill mid-run can leave the mesh wedged"
+                        else (
+                            "a core the job left running owes the mesh one reset"
+                            if core_reset
+                            else "a kill mid-run can leave the mesh wedged"
+                        )
                     )
                     + " — one reset, then the full check, before release"
                 )
@@ -8467,7 +8495,7 @@ async def device_health_gate(
                 phase=phase,
                 expected=expected,
                 why=why[:200],
-                cause="plain_exit" if owed_reset or plain_exit_debt else "kill",
+                cause="plain_exit" if owed_reset or plain_exit_debt else "core_state" if core_reset else "kill",
             )
         if post_kill is not None:
             route = _post_kill_route(post_kill, expected, kill_reset_due, kill_check_passed)
@@ -8797,7 +8825,9 @@ async def device_health_gate(
             )
             return
 
-        reasons = ["failed health check"] if not healthy and not kill_reset_due else []
+        reasons = ["failed health check"] if not healthy and not kill_reset_due and not core_hit else []
+        if core_hit and not core_reset:
+            reasons.append("a Tensix core still running after the job")
         if kill_reset_due:
             reasons.append(f"{kill_debt}: reset before release")
         if device_fault_reported:

@@ -93,13 +93,13 @@ STAGES = STAGE_NAMES
 # health.core.Verdict's three values.
 VERDICTS = ("healthy", "unhealthy", "skipped")
 
-# The four probe names HealthMonitor.update() actually records as Observation.monitor (see
+# The probe names HealthMonitor.update() actually records as Observation.monitor (see
 # health/monitor.py) — "eth_heartbeat", not "eth": that is the real label the aggregate already
 # writes into HealthState, and probe_observed() is wired into the same methods update() calls
 # (verify_device_health/verify_fabric_health/verify_eth_heartbeat/heartbeat_verdict) so every
 # caller of those — the gate, Recovery._verify_device, and update() itself — is covered from one
 # instrumentation point per probe.
-PROBES = ("hostpci", "heartbeat", "pci", "eth_heartbeat", "fabric")
+PROBES = ("hostpci", "heartbeat", "pci", "eth_heartbeat", "core_state", "fabric")
 
 # The JobStatus values server.Stats.record_job_completion counts. There is no separate
 # "cancelled" outcome in the real code: _kill_job() cancels a QUEUED job by setting the same

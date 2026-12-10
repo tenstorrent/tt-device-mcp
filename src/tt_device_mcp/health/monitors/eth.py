@@ -399,6 +399,21 @@ def parse_link_count(text: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+_CORE_STATE = re.compile(
+    r"^core_state chips=(\d+) cores=(\d+) not_done=(\d+) ms=(\d+) verdict=(ok|hit|unknown)\s*$", re.MULTILINE
+)
+
+
+def parse_core_state(text: str) -> Optional[dict]:
+    """The built-in probe's ``core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<v>`` line as a dict, or ``None``
+    when the output has none (an older probe, a probe that never reached the core pass, an operator override)."""
+    m = _CORE_STATE.search(text or "")
+    if not m:
+        return None
+    chips, cores, not_done, ms = (int(g) for g in m.groups()[:4])
+    return {"state": m.group(5), "chips": chips, "cores": cores, "not_done": not_done, "ms": ms}
+
+
 _FROZEN_CORES = re.compile(r"^No heartbeat detected on .*$", re.MULTILINE)
 _FROZEN_CORES_MAX = 300
 

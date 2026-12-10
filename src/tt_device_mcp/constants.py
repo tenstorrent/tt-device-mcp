@@ -183,6 +183,10 @@ ETH_POST_JOB_RETRY_SETTLE_SEC = 2.0
 # a timeout (see monitor._verify_eth_heartbeat_body): a SIGKILLed reader is normally gone in
 # milliseconds, and until it is, a holder scan still sees its pid through the driver.
 ETH_REAP_SEC = 2.0
+# The built-in probe's own bound on the first read of the core-state pass it runs after the eth sweep on a post-job read
+# (spec 03 I123); the 1 s re-read of a core that looked not done comes on top. A pass that runs past it gives no verdict
+# (never a hit): the caller's ETH_POST_JOB_TIMEOUT_SEC still bounds the whole process.
+CORE_STATE_POST_JOB_TIMEOUT_SEC = 4.0
 
 # The fabric check exits with this when it could not run at all (validator or
 # descriptor absent). It means "nothing was learned about the fabric" and must stay
