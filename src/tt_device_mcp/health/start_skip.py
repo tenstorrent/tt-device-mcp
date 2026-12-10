@@ -17,10 +17,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 # A pass older than this is not "the last check" any more: aging chips and drift get a full look.
 PASS_MAX_AGE_SEC = 24 * 3600.0
+# The reason the broker writes on the ``device_released`` row that closes a carried-over hold after the
+# startup gate's own passing check; the one release that is no doubt (see ``_row_is_benign``).
+CARRIED_HOLD_RELEASED_WHY = "carried-over hold released after the startup gate"
 # The updater writes its stamp right before it restarts the service; a start further out is no
 # update restart (a crash, a hand restart, a boot).
 STAMP_WINDOW_SEC = 120.0
@@ -109,11 +112,11 @@ def _gate_green(row: dict) -> bool:
     return row.get("healthy") is True and not row.get("unverified") and (f is None or ran_none or _fabric_pass(row))
 
 
-def _last_full_pass(rows: list[dict]) -> Optional[tuple[float, float]]:
-    """``(passed_at, row_ts)`` of the newest full fabric pass the journal shows: a startup-phase gate
+def _last_full_pass(rows: list[dict]) -> Optional[float]:
+    """When the newest full fabric pass the journal shows passed: a startup-phase gate
     row (always the forced full check) or a ``fabric_check_outcome`` pass. A check whose ``fabric_check_context``
     says ``light`` (journals of an earlier build that ran a reduced pass) is no full pass."""
-    best: Optional[tuple[float, float]] = None
+    best: Optional[float] = None
     light: set[str] = set()
     for r in rows:
         k = r.get("kind")
@@ -130,8 +133,8 @@ def _last_full_pass(rows: list[dict]) -> Optional[tuple[float, float]]:
             at = ts - (age if isinstance(age, (int, float)) and age >= 0 else 0.0)
         elif k == "fabric_check_outcome" and r.get("outcome") == "pass" and str(r.get("check")) not in light:
             at = ts
-        if at is not None and (best is None or at >= best[0]):
-            best = (at, ts)
+        if at is not None and (best is None or at >= best):
+            best = at
     return best
 
 
@@ -157,12 +160,12 @@ def _row_is_benign(r: dict) -> bool:
     if k == "device_released":
         # The release that closes a carried-over hold after the startup gate's own passing check; any other
         # release closes a hold that opened since the pass.
-        return str(r.get("why", "")).startswith("carried-over hold released after the startup gate")
+        return str(r.get("why", "")).startswith(CARRIED_HOLD_RELEASED_WHY)
     return True
 
 
 def decide(
-    rows: Iterable[dict],
+    rows: list[dict],
     *,
     now: float,
     boot_wall: float,
@@ -189,24 +192,21 @@ def decide(
         for r in rows
     ):
         return Decision(False, "the update mark was already used by an earlier start")
-    last = _last_full_pass(rows)
-    if last is None:
+    passed_at = _last_full_pass(rows)
+    if passed_at is None:
         return Decision(False, "no full check pass on record")
-    passed_at, row_ts = last
     age = now - passed_at
     ctx = {"passed_at": passed_at, "age_s": age}
     if passed_at < boot_wall:
         return Decision(False, "the last full pass is from before this boot", **ctx)
     if age < 0 or age > PASS_MAX_AGE_SEC:
         return Decision(False, "the last full pass is too old", **ctx)
-    since = [
-        r
-        for r in rows
-        if isinstance(r.get("ts"), (int, float))
-        and r["ts"] > passed_at
-        and not (r.get("kind") == "broker_start" and r.get("pid") == pid)
-    ]
-    for r in since:
+    for r in rows:
+        ts = r.get("ts")
+        if not isinstance(ts, (int, float)):
+            return Decision(False, f"{r.get('kind')} row without a readable time", **ctx)
+        if ts <= passed_at or (r.get("kind") == "broker_start" and r.get("pid") == pid):
+            continue
         if not _row_is_benign(r):
             return Decision(False, f"{r.get('kind')} since the last full pass", **ctx)
     return Decision(True, "update restart on a running host, last full check green, nothing since", passed_at, age)

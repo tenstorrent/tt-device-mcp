@@ -81,7 +81,7 @@ AER_STOP_WINDOW_SEC = 2.0
 # function, and the check went on reading it for 7 s; the port above the chip is the first to count a link that fails.
 # Only the root port, only during the broker's own check: an endpoint's isolated record stays under AER_STOP_COUNT.
 AER_CHECK_ROOT_STOP_COUNT = 1
-# Spec 03 I118: the fabric check's traffic ramp pauses when a chip's endpoint counts this many
+# Spec 03 I118: the fabric check's device open pauses when a chip's endpoint counts this many
 # corrected-AER records within AER_STOP_WINDOW_SEC while the broker's own fabric check runs — below
 # AER_STOP_COUNT, a rise I92 never stopped on. A root-port record I92 counts keeps its stop
 # (AER_CHECK_ROOT_STOP_COUNT), whatever its class and count.
@@ -89,12 +89,12 @@ AER_RAMP_PAUSE_COUNT = 2
 # Spec 03 I118: the root-port side of the pause is the port's routine corrected link-noise rows (RxErr, BadTLP,
 # BadDLLP, Rollover, Timeout), which I92 does not count. A healthy link posts the odd one, so one or two prove
 # nothing; this many in AER_STOP_WINDOW_SEC is the burst size I92 already stops an endpoint on, here read as a
-# link retraining under the ramp's traffic. Counts on the port above a chip while the broker's check runs.
+# link retraining under the open's traffic. Counts on the port above a chip while the broker's check runs.
 AER_RAMP_PAUSE_ROOT_NOISE_COUNT = AER_STOP_COUNT
-# The ramp pause budget: how long the traffic ramp may stay SIGSTOPped waiting for the endpoint to go
+# The ramp pause budget: how long the open may stay SIGSTOPped waiting for the endpoint to go
 # quiet. A pause past it aborts the check as a FAIL (the hold stays), so the added check time stays
 # bounded and small — the normal case (one pause, endpoint settles) costs about 5 s: the rise stays in the
-# AER_STOP_WINDOW_SEC watch window, then AER_RAMP_PAUSE_QUIET_SEC without one resumes the ramp.
+# AER_STOP_WINDOW_SEC watch window, then AER_RAMP_PAUSE_QUIET_SEC without one resumes the open.
 AER_RAMP_PAUSE_QUIET_SEC = 2.5
 AER_RAMP_PAUSE_MAX_SEC = 10.0
 # Spec 03 I95, 04 I112: how long the containment waits for the trigger-and-stop record's fsync before the PCI remove.
@@ -1752,10 +1752,10 @@ class CheckAerWatch:
         # {"chips", "reason", "since" (wall), "at" (watch clock), "readers"}; resolved by a later poll
         # within PENDING_STOP_CAP_SEC, or dropped once its readers are gone or a reset step starts (I92).
         self.pending_stop: Optional[dict] = None
-        # Spec 03 I118: the fabric check's ramp-guard latch, set on a chip endpoint's corrected-AER rise
+        # Spec 03 I118: the fabric check's AER pause latch, set on a chip endpoint's corrected-AER rise
         # at the AER_RAMP_PAUSE_COUNT threshold (below the I92 stop) or a root port's link-noise rise at
         # AER_RAMP_PAUSE_ROOT_NOISE_COUNT while the check runs. The check's abort closure polls it: the
-        # first hit SIGSTOPs the traffic child, a burst past the budget or while already paused aborts
+        # first hit SIGSTOPs the open's process group, a burst past the budget or while already paused aborts
         # the run. {"why": str, "at": clock}
         self.ramp_pause: Optional[dict] = None
         # The confirm reads, one each per trigger chip (I96); replaced in tests.

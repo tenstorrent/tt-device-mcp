@@ -109,6 +109,18 @@ def test_a_start_after_a_job_end_update_lap_skips():
     assert _decide(_rows(*_job_end_update_cycle(extra=restarted))).skip
 
 
+def test_a_job_end_update_lap_after_a_fabric_outcome_pass_skips():
+    """The base pass is a full ``fabric_check_outcome`` (not the startup gate's own pass)."""
+    outcome = [
+        {"ts": PASS_AT - 1, "kind": "fabric_check_context", "check": "c1", "light": False},
+        {"ts": PASS_AT, "kind": "fabric_check_outcome", "check": "c1", "outcome": "pass"},
+    ]
+    rows = _rows(*_job_end_update_cycle(), passed=False)
+    d = _decide(rows[:1] + outcome + rows[1:])
+    assert d.skip and d.passed_at == PASS_AT
+    assert not _decide(rows[:1] + outcome + rows[1:] + [{"ts": PASS_AT + 500, "kind": "reset_begin"}]).skip
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -122,6 +134,14 @@ def test_a_start_after_a_job_end_update_lap_skips():
 )
 def test_a_job_end_update_lap_with_a_fault_row_runs_the_full_check(bad):
     assert not _decide(_rows(*_job_end_update_cycle(**bad))).skip
+
+
+@pytest.mark.parametrize("ts", [None, "1040100"])
+def test_a_row_without_a_numeric_time_runs_the_full_check(ts):
+    rows = _rows()
+    rows.append({"kind": "device_op_end", "ts": ts})
+    d = _decide(rows)
+    assert not d.skip and "without a readable time" in d.reason
 
 
 def test_a_non_update_start_skips_nothing():

@@ -1290,7 +1290,7 @@ _recovery_deps = RecoveryDeps(
     freeze_device_readers=lambda reason: _freeze_device_readers(reason),
     broker_check_readers=lambda: _broker_device_readers(),
     stop_check_readers_on_aer=lambda reason, kill=True: _stop_check_readers_on_aer(reason, kill),
-    # Spec 03 I118: the AER watch's ramp-guard latch, live from the watch thread.
+    # Spec 03 I118: the AER watch's AER pause latch, live from the watch thread.
     fabric_ramp_latch=lambda: getattr(fsm.aer_watch, "ramp_pause", None) or {},
     kill_stopped_check_readers=lambda stopped: _kill_stopped_check_readers(stopped),
     stop_device_users=lambda reason: _stop_device_users(reason),
@@ -16337,7 +16337,7 @@ def _release_carried_hold(closed: FsmRecord) -> None:
         held_s = 0.0
     health_event(
         "device_released",
-        why="carried-over hold released after the startup gate",
+        why=start_skip.CARRIED_HOLD_RELEASED_WHY,
         prior_why=closed.why,
         held_since=held.get("iso") or held.get("ts"),
         held_s=round(held_s, 1),

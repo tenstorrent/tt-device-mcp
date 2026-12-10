@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""The fabric check's traffic ramp pauses on a chip endpoint's corrected-AER rise or a root port's link noise (03 I118).
+"""The fabric check's open pauses on a chip endpoint's corrected-AER rise or a root port's link noise (03 I118).
 
 A corrected-only rise on a chip's own endpoint below I92's stop count, or a burst of routine link-noise
 rows on its root port, while the broker's own check runs, does not stop the run: the watch latches a
-pause, and the check's abort closure SIGSTOPs the traffic child until the path is quiet, resumes it,
+pause, and the check's abort closure SIGSTOPs the open's process group until the path is quiet, resumes it,
 and on a repeat or a budget overrun kills the group and fails the check, so the hold stays. Every
 counted root-port rise keeps I92's stop. No device is touched and no process is spawned: the watch
 is driven by folded reads, the check body by a stubbed fabric runner that invokes the abort closure
@@ -359,7 +359,7 @@ async def test_a_pause_resumes_after_quiet(check_env):
 def _assert_aborted(ok, detail, signals, events, m):
     """An aborted ramp is a FAIL with its own cause, and its group is killed, not left stopped."""
     assert ok is False, "an aborted run is a failure, never a pass or a no-verdict"
-    assert "FAILED" in detail and "aborted by the traffic ramp guard" in detail, detail
+    assert "FAILED" in detail and "aborted by the AER pause guard" in detail, detail
     assert m.last_fabric_ok is False, "no pass is recorded"
     assert (4242, signal.SIGKILL) in signals, signals
     last_stop = max(i for i, s in enumerate(signals) if s[1] == signal.SIGSTOP)

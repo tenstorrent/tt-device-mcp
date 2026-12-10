@@ -2228,7 +2228,7 @@ cooldown (spec 04 I65) holds longer.
   skip. The previous process's clean exit is not on record in any build before this one: the evidence that it
   stopped between jobs is the fresh unspent stamp (only the updater's path writes it), no in-flight check mark, a healthy clean
   record and no re-adopted job. A host whose last pass is a startup gate older than 24 h, or whose journal shows
-  resets or failed jobs since, runs the full check; a busy test host mostly does. No
+  resets or failed jobs since, or any journal row without a readable time, runs the full check; a busy test host mostly does. No
   setting turns it on or off, and it adds no place where a fabric check runs.
 - **I128 — The fabric check is one device open.** The full check's only device open is one FABRIC_1D open of the whole
   4x8 mesh, a synchronize and a close: the pinned build's `fabric_open_probe` tool (`deploy/fabric-validator-tray-open.patch`,
