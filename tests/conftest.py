@@ -130,16 +130,18 @@ _REAL_ASYNCIO_SLEEP = asyncio.sleep
 
 @pytest.fixture(autouse=True)
 def no_wall_settle_sleep(monkeypatch):
-    """The post-reset settle (spec 04 I32, 90 s) and the fabric start settle (03 I120, 60 s) run on a fake clock: the
-    same slices, chip checks and seconds returned, no wall time. A ladder test that resets a 32-chip mesh otherwise
-    sleeps the whole settle. A test that stubs ``asyncio.sleep`` (the settle's own tests) still gets every slice."""
+    """The post-reset settle (spec 04 I32, 90 s) and the fabric start settle (03 I120, 60 s) take no wall time: the
+    same slices, chip checks and seconds returned. A ladder test that resets a 32-chip mesh otherwise sleeps the whole
+    settle. A test that stubs ``asyncio.sleep`` (the settle's own tests) runs the real ``_settle_sleep``."""
+    real = srv._settle_sleep
 
     async def settle_sleep(left, chips_gone, on_gone):
+        if asyncio.sleep is not _REAL_ASYNCIO_SLEEP:
+            return await real(left, chips_gone, on_gone)
         waited = 0.0
         while waited < left:
-            step = min(srv.POST_RESET_SETTLE_SLICE_SEC, left - waited)
-            await asyncio.sleep(0 if asyncio.sleep is _REAL_ASYNCIO_SLEEP else step)
-            waited += step
+            await asyncio.sleep(0)
+            waited += min(srv.POST_RESET_SETTLE_SLICE_SEC, left - waited)
             gone = chips_gone() if waited < left else 0
             if gone:
                 on_gone(waited, gone)
