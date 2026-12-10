@@ -141,6 +141,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     DEFER,
     DEVICE_CLOSE_CLOCK,
     FABRIC_DEBT,
+    FABRIC_INFLIGHT_FILE,
     FABRIC_KILLED_BY_ISOLATION,
     FAULT_CLASS_ALL_OFF,
     HOLD_ESCALATION_REARM_SEC,
@@ -208,6 +209,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     heartbeat_verdict,
     hold_report,
     host_action_pending_sec,
+    host_pci_verdict,
     isolate_chip,
     journal_interrupted_fabric_check,
     link_down,
@@ -230,6 +232,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     read_health_events,
     read_heartbeats,
     set_pending_marker_context,
+    start_skip,
     sysfs_chip_ids,
     version_floor_warnings,
 )
@@ -3861,8 +3864,9 @@ _DEVICE_FAULT_SIGNATURES = (
 
 
 def _read_job_log_tail(job_log_file: Optional[Path], tail_bytes: int = 262144) -> Optional[str]:
-    """The last ``tail_bytes`` of a job's log, lowercased; None when there is no log or it cannot be
-    read. Never raises."""
+    """The last ``tail_bytes`` of a job's log, lowercased, from the end of the runner's header on (the command
+    line and environment are not the job's output: a command that only mentions a signature must not match);
+    None when there is no log or it cannot be read. Never raises."""
     if not job_log_file:
         return None
     try:
@@ -3871,9 +3875,10 @@ def _read_job_log_tail(job_log_file: Optional[Path], tail_bytes: int = 262144) -
                 f.seek(-tail_bytes, os.SEEK_END)
             except OSError:
                 f.seek(0)
-            return f.read().decode("utf-8", "replace").lower()
+            blob = f.read().decode("utf-8", "replace").lower()
     except OSError:
         return None
+    return blob[blob.rfind("[waiting to start...]") + 1 :]
 
 
 def _scan_output_for_device_fault(job_log_file: Optional[Path], *, tail_bytes: int = 262144) -> Optional[str]:
@@ -3931,9 +3936,6 @@ def _scan_job_log_for_fatal_marker(job_log_file: Optional[Path]) -> Optional[str
     blob = _read_job_log_tail(job_log_file, _JOB_LOG_FATAL_TAIL_BYTES)
     if blob is None:
         return None
-    # The header (command line, environment) is not the job's output: a command that only mentions a marker
-    # must not count. The runner's header ends at this line.
-    blob = blob[blob.rfind("[waiting to start...]") + 1 :]
     for marker in _JOB_LOG_FATAL_MARKERS:
         if marker.lower() in blob:
             return f"job log: {marker}"
@@ -7953,9 +7955,9 @@ async def device_health_gate(
     rung armed and no device event during the job, the forced pass becomes the passive eth read of a clean exit
     (spec 03 I36).
 
-    ``job_exit0`` says the job behind a post-job pass ended with exit 0; only then may its fabric check run light
-    (spec 03 I115). ``fabric_ok_job`` is the job whose trusted fabric-ok marker settles its own tenant reset's
-    check choice: that debt alone then runs the check light (spec 04 I32)."""
+    ``job_exit0`` (the job behind a post-job pass ended with exit 0) and ``fabric_ok_job`` (the job whose trusted
+    fabric-ok marker names it) are passed for the caller's record; neither changes which fabric check runs
+    (spec 03 I115, spec 04 I32)."""
     global _dispatch_reset_spent, _isolation_kill_hold, _pre_pass_reset_sec
     # Fabric output from before this pass is another pass's transcript: an incident bundle names
     # it stale instead of presenting it as this pass's (spec 03 I57).
@@ -13211,7 +13213,7 @@ async def _verify_device_after_job(
     wedged eth core: a frozen core holds the door, and a read that reaches no verdict runs the traffic pass in the same
     gate. ``job_failed`` forces a CHECK, not a reset — an exit 1 from a pytest assertion is not evidence of broken
     silicon, and a clean software exit (``clean_exit_code``) whose quick checks all pass drops the forced pass
-    (spec 03 I36). After a job that ended with exit 0 (``job_exit0``) that pass runs light (spec 03 I115).
+    (spec 03 I36). A job that ended with exit 0 (``job_exit0``) adds no fabric check (spec 03 I115).
 
     Spec 03 I116: one line and one journal row per gate say whether the pre-pass reset ran, with the job's exit code
     (``job_exit``, None when no job record stands behind the gate).
@@ -14509,8 +14511,8 @@ async def job_runner():
                 current_process = None
                 current_job_id = None
                 post_job_gate_pending = True
-                if LAST_ENDED.job != (job_id or ""):  # the normal exit already stamped this job, chips included
-                    LAST_ENDED.note_job_ended(job_id or "", None)
+                if job_id and LAST_ENDED.job != job_id:  # the normal exit already stamped this job, chips included
+                    LAST_ENDED.note_job_ended(job_id, None)
             if failed_job is not None:
                 # FAILED is terminal: a restart must not restore the spec and run the job again.
                 _forget_queued_job(failed_job.id)
@@ -16463,6 +16465,9 @@ VALIDATOR_BUILD_REQUEST_TIMEOUT_SEC = 30.0
 # Spec 03 I75: the startup gate task, and when it stopped waiting on re-adopted jobs (monotonic).
 _startup_verify_task: Optional[asyncio.Task] = None
 _startup_verify_ready_at: Optional[float] = None
+# Spec 03 I127: the start-skip decision made at the top of run_startup_tasks (None until then). Only the
+# privsep start has a startup fabric check to skip.
+_startup_skip_decision: Optional[start_skip.Decision] = None
 # Spec 03 I76, report only: wall-clock times of the gate task's start and of its stop waiting on
 # re-adopted jobs (the check's start), for the /health view's since/check_started_at/deadline.
 _startup_verify_started_wall: Optional[float] = None
@@ -16893,6 +16898,64 @@ def _startup_pollers_log(msg: str) -> None:
         logger.info(f"STARTUP FABRIC {msg}")
 
 
+def _decide_startup_skip() -> start_skip.Decision:
+    """Spec 03 I127: whether this start may skip the startup fabric check. Decided from the fsm record the last broker
+    left (healthy, clean) and the journal, before this start writes a row of its own; any error is doubt."""
+    start_wall = time.time()
+    try:
+        rec = fsm.record
+        if rec.state is not ServerState.HEALTHY or rec.dirty:
+            # An episode the last broker left open is adopted as it was (boot_merge): a hold the journal may not
+            # show lifts only on a full check.
+            return start_skip.Decision(False, f"the last broker left the record at {rec.state.value}, not healthy")
+        if (health_dir() / FABRIC_INFLIGHT_FILE).exists():
+            # The last broker was stopped, killed or lost mid fabric check: it did not exit cleanly, and the check
+            # it cut off may have left the mesh anywhere.
+            return start_skip.Decision(False, "the last broker was cut off mid fabric check")
+        present = len(_present_chip_indices())
+        return start_skip.decide(
+            read_health_events(strict=True),  # an unreadable line may hide the row that forbids a skip
+            now=start_wall,
+            boot_wall=float(_boot_btime_id() or "inf"),
+            pid=os.getpid(),
+            stamp=start_skip.read_stamp(Path(_broker_root()) / "last-apply"),
+            same_boot=fsm.restarted_this_boot,
+            expected=health_monitor.expected(present),
+            present=present,
+        )
+    except Exception as e:  # noqa: BLE001 - doubt runs the full check
+        return start_skip.Decision(False, f"the decision could not be made ({type(e).__name__}: {e})")
+
+
+async def _release_startup_on_cheap_reads(decision: start_skip.Decision) -> str:
+    """Spec 03 I127: the skip. Every expected chip on the PCI bus and its ARC heartbeat advancing (reads that open no
+    chip and run no fabric), then the one verified lift every start goes through, with the last full pass carried for
+    it. Returns "" when the device was released, else why it was not (the caller runs the full check)."""
+    async with _device_op("startup-skip-check"):
+        pci_ok, pci_detail, _ = await asyncio.to_thread(host_pci_verdict)
+        beats = await asyncio.to_thread(read_heartbeats)
+        expected = health_monitor.expected(len(beats))
+        verdict, detail, _ev = await asyncio.to_thread(heartbeat_verdict, expected)
+    if pci_ok is not True:
+        return f"host PCI read not green: {pci_detail}"
+    if verdict is not Verdict.HEALTHY or len(beats) != expected:
+        return f"heartbeat read not green ({len(beats)} of {expected}): {detail}"
+    with FABRIC_DEBT.carried_pass() as only_start:
+        if not only_start:
+            return f"a reset is owed a fabric pass: {FABRIC_DEBT.owed}"
+        # The carried pass vouches for the start's own hold only: a fault opened, or a dirty mark made, since the
+        # decision lifts on a full check (spec 03 I78, I127). The decision required a clean record, so dirty is new.
+        if _fault_episode_open() or fsm.record.dirty:
+            return f"a hold for {fsm.record.why} opened since the decision"
+        if not _clear_device_dirty(verified=True, why="startup: update restart, last full check green"):
+            return "the verified lift was refused"
+        FABRIC_DEBT.keep_carry()
+    health_event(
+        "startup_check_skipped", reason=decision.reason, last_full_pass=decision.passed_at, age_s=decision.age_s
+    )
+    return ""
+
+
 async def _verify_fabric_on_start() -> None:
     """Prove the mesh moves data, not merely that every chip answers.
 
@@ -16919,6 +16982,20 @@ async def _verify_fabric_on_start() -> None:
             LAST_ENDED.note_job_ended(",".join(readopted), None, _startup_verify_ready_at)
         _startup_verify_ready_wall = time.time()
         _sync_fsm_readopted_jobs()  # spec 03 I76: fsm.json gets the check's deadline
+        decision = _startup_skip_decision
+        if decision is not None:
+            if decision.skip and readopted:
+                decision = start_skip.Decision(False, "a job re-adopted from the previous broker is running")
+            elif decision.skip:
+                why_not = await _release_startup_on_cheap_reads(decision)
+                if not why_not:
+                    if logger:
+                        logger.info(f"STARTUP {decision.line()}")
+                    return
+                decision = start_skip.Decision(False, why_not, decision.passed_at, decision.age_s)
+            if logger:
+                logger.info(f"STARTUP {decision.line()}")
+            health_event("startup_check_ran", reason=decision.reason)
         auto_fabric = fabric.auto_enabled()
         if not auto_fabric and logger:
             logger.info(f"STARTUP FABRIC {fabric.AUTO_FABRIC_ENV}=0: the startup check runs without the fabric pass")
@@ -17003,6 +17080,9 @@ async def run_startup_tasks() -> None:
     if _startup_tasks_done:
         return
     _startup_tasks_done = True
+    global _startup_skip_decision
+    # Spec 03 I127, before this start writes a row of its own: read what the last broker left.
+    _startup_skip_decision = await asyncio.to_thread(_decide_startup_skip)
     # A dead chip's killed holder still stuck in the kernel keeps its fence and its 120 s clock
     # across this restart, before anything here could reset or re-enumerate (spec 04 I77).
     _restore_dead_chip_stuck()

@@ -1494,7 +1494,7 @@ class RecoveryMechanism:
         # every other machine the queue told operators a command that was not the one executing.
         self._set_device_op_detail(f"device reset: {' '.join(argv)} (~60s)")
         # A reset leaves the fabric unproven: no release until a fabric pass passes (post_reset).
-        FABRIC_DEBT.note_reset(" ".join(argv))
+        FABRIC_DEBT.note_reset(" ".join(argv), stamp=False)
         quiesced = await self._set_device_pollers(False, log)
         # With our own pollers stopped, nothing else may map the device either (spec 04 I92).
         refused = await self.clear_readers_before_reset(argv, owner, log)
@@ -1520,6 +1520,7 @@ class RecoveryMechanism:
                 log(f"reset refused: {refused}")
                 await self.restore_pollers(quiesced, log, ok=False, after="reset refused: PCI-wedged")
                 return None, f"reset refused: {refused}"
+        LAST_ENDED.note_reset_started(" ".join(argv), time.monotonic())  # the reset starts here, not at the debt
         stream, driver_wait = self._driver_wait_rescan_hook(argv, on_output, log)
         cancelled_mid = False
         late_cancel = False
