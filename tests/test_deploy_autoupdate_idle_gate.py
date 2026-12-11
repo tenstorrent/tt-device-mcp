@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from tests.deploy_helpers import LAP_STAND_INS, _clock
+from tt_device_mcp.server import UPDATE_LAP_ARGV
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
 pytestmark = pytest.mark.xdist_group("forks")
@@ -72,6 +73,7 @@ def _gate(
     scopes="",
     queued=0,
     kid=False,
+    lap=False,
     stand_ins="",
     lap_stand_ins=True,
     env=None,
@@ -82,7 +84,7 @@ def _gate(
     applied=False,
     mark=None,
 ):
-    """`mark`: (pid, age_sec) writes the broker's job-end hold mark (spec 08 I33) beside the dispatch hold.
+    """`lap`: the broker's own update lap is also one of its children. `mark`: (pid, age_sec) writes the broker's job-end hold mark (spec 08 I33) beside the dispatch hold.
     `install`: also run the last look before the restart (spec 08 I24), with this shell text standing in for the
     install between the gate and it; the restart then follows the STATE write. `applied` (with `install`): run on
     through the restart to the `applied` decision the lap logs."""
@@ -119,6 +121,8 @@ def _gate(
         (logs / "queued" / f"{i}.json").write_text("{}")
     if kid:
         (tmp_path / "kid").write_text("")
+    if lap:
+        (tmp_path / "lap").write_text("")
     if scopes:
         (tmp_path / "scope").write_text(scopes)
     root = tmp_path / "root"
@@ -128,7 +132,12 @@ SOCK={tmp_path / "broker.sock"}; ROOT={root}; BR=main; remote_sha=abc123; INHIBI
 LAST_APPLY={root / "last-apply"}; LAST_APPLY_NRESTARTS={root / "nrestarts"}; RECOVERY_PENDING={root / "rp"}; src_desc=test
 {_clock(text)}seen() {{ local h; if [ -e "$HOLD" ]; then read -r h < "$HOLD"; echo "$1 held $h" >> {trace}; else echo "$1 free" >> {trace}; fi; }}
 sleep() {{ seen "sleep $*"; }}
-pgrep() {{ seen pgrep; [ -e {tmp_path / "kid"} ] && echo 777; return 0; }}
+pgrep() {{
+    seen pgrep
+    [ -e {tmp_path / "kid"} ] && echo "777 systemd-run --scope ttdev-job-1"
+    [ -e {tmp_path / "lap"} ] && echo "778 {" ".join(UPDATE_LAP_ARGV)}"
+    return 0
+}}
 ls() {{ :; }}  # no real /proc holders
 curl() {{ cat {tmp_path / "health"} 2>/dev/null; }}  # the broker's /health: whatever the test wrote
 recovery_gate() {{ recovery_why=""; return 1; }}  # a healthy broker: spec 08 I23 has its own tests
@@ -254,6 +263,38 @@ def test_a_running_job_still_defers_under_a_live_job_end_mark(tmp_path):
     )
     _deferred(scoped, done, trace, hold)
     assert "scopes=1" in done.stderr, done.stderr
+
+
+def test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark(tmp_path):
+    """The lap the broker starts at a job end is its child for as long as it runs: with nothing else on the box it
+    is not busy, so the lap can install."""
+    done, trace, hold = _gate(tmp_path, lap=True, mark=(os.getpid(), 5))
+    assert done.returncode == 0 and "applying" in done.stdout, (done.stdout, done.stderr)
+    assert not any("decision=deferred" in line for line in _log(tmp_path)), _log(tmp_path)
+
+
+def test_only_the_lap_is_excused_under_a_live_mark(tmp_path):
+    """A job's child or scope beside the lap still defers; the lap itself is not counted."""
+    done, trace, hold = _gate(tmp_path, lap=True, kid=True, mark=(os.getpid(), 5))
+    _deferred(tmp_path, done, trace, hold)
+    assert "children=1" in done.stderr, done.stderr
+    scoped = tmp_path / "scoped"
+    scoped.mkdir()
+    done, trace, hold = _gate(
+        scoped, lap=True, scopes="ttdev-job-428.scope loaded active running", mark=(os.getpid(), 5)
+    )
+    _deferred(scoped, done, trace, hold)
+    assert "children=0" in done.stderr and "scopes=1" in done.stderr, done.stderr
+
+
+def test_the_lap_child_is_counted_without_a_live_mark(tmp_path):
+    """A lap child under a dead, stale or missing mark is a child like any other."""
+    for n, mark in enumerate(((_dead_pid(), 5), (os.getpid(), 901), (os.getpid(), -60), None)):
+        box = tmp_path / str(n)
+        box.mkdir()
+        done, trace, hold = _gate(box, lap=True, mark=mark)
+        _deferred(box, done, trace, hold)
+        assert "children=1" in done.stderr, (mark, done.stderr)
 
 
 def test_the_mark_is_read_again_under_the_lap_s_own_hold(tmp_path):

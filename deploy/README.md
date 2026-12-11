@@ -99,7 +99,8 @@ a new sha at once. Spec 08 I21.
 A lap that defers for a busy box writes `update-ready` (the sha). A broker that sees it at a natural job end
 starts `tt-device-reconcile.service` and holds the next dispatch while it runs (at most
 `TTDEV_UPDATE_JOB_END_HOLD_SEC`, default 90, `0` = off), marked by `update-job-end-hold` beside the dispatch
-hold. While the mark is live the lap counts queued specs as no busy signal; a running job still defers it.
+hold. While the mark is live the lap counts neither queued specs nor the broker's own lap child as a busy
+signal; a running job still defers it.
 Specs 01 I74, 08 I33.
 
 ## Autoupdate source: local mirror

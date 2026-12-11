@@ -492,7 +492,10 @@ job log, so every "installed" claim below is verified, not assumed.
   hold keeps them queued, and they survive the restart (spec 01 I6). The mark counts only while its
   pid is alive and it is not older than `DISPATCH_HOLD_MAX_SEC` (900 s); it is read again at the
   count under the lap's own dispatch hold, so a job the broker dispatched at the end of its hold shows
-  as a child and defers the lap. With no live mark, a queued spec still defers (I24). Everything else
+  as a child and defers the lap. Under a live mark the broker's own update lap
+  (a child whose whole command line is `systemctl start tt-device-reconcile.service`) is the very lap
+  counting and is not a running job; every other child still counts.
+  With no live mark, a queued spec still defers (I24), and so does the lap child. Everything else
   in the gate is unchanged: a running job, a holder, a job scope and the device-op bar still defer,
   and a deferral's log line names the specs it let pass (`queued_held=<n>`).
   The lap's busy deferral writes `$ROOT/update-ready` (the sha it deferred): the one signal by which the
