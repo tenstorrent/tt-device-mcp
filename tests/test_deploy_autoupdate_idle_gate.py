@@ -134,8 +134,9 @@ LAST_APPLY={root / "last-apply"}; LAST_APPLY_NRESTARTS={root / "nrestarts"}; REC
 sleep() {{ seen "sleep $*"; }}
 pgrep() {{
     seen pgrep
-    [ -e {tmp_path / "kid"} ] && echo "777 systemd-run --scope ttdev-job-1"
-    [ -e {tmp_path / "lap"} ] && echo "778 {" ".join(UPDATE_LAP_ARGV)}"
+    local cmd=""; [[ " $* " == *" -a "* ]] && cmd=1   # real pgrep prints command lines only under -a
+    [ -e {tmp_path / "kid"} ] && echo "777${{cmd:+ systemd-run --scope ttdev-job-1}}"
+    [ -e {tmp_path / "lap"} ] && echo "778${{cmd:+ {" ".join(UPDATE_LAP_ARGV)}}}"
     return 0
 }}
 ls() {{ :; }}  # no real /proc holders
