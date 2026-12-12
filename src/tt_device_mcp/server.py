@@ -4376,13 +4376,14 @@ async def _post_reset_settle(expected: int, recovery, log) -> float:
     return await _settle_sleep(left, lambda: _settle_chips_off_bus(expected), ended)
 
 
-async def _settle_sleep(left: float, chips_gone, on_gone) -> float:
-    """Sleep ``left`` seconds in slices; a slice that finds chips gone (``chips_gone()``) calls ``on_gone(waited, gone)``
-    and ends the wait. Returns the seconds waited."""
+async def _settle_sleep(left: float, chips_gone, on_gone, sleep=None) -> float:
+    """Sleep ``left`` seconds in slices (with ``sleep``, default ``asyncio.sleep``); a slice that finds chips gone
+    (``chips_gone()``) calls ``on_gone(waited, gone)`` and ends the wait. Returns the seconds waited."""
+    sleep = sleep or asyncio.sleep
     waited = 0.0
     while waited < left:
         step = min(POST_RESET_SETTLE_SLICE_SEC, left - waited)
-        await asyncio.sleep(step)
+        await sleep(step)
         waited += step
         gone = chips_gone() if waited < left else 0
         if gone:

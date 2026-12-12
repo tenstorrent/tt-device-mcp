@@ -6,6 +6,7 @@
 import asyncio
 import errno
 import fnmatch
+import functools
 import os
 import resource
 import shutil
@@ -125,30 +126,23 @@ def reset_post_reset_fabric_debt():
     FABRIC_DEBT.tenant_job, FABRIC_DEBT.tenant_wall = "", 0.0
 
 
-_REAL_ASYNCIO_SLEEP = asyncio.sleep
-
-
 @pytest.fixture(autouse=True)
 def no_wall_settle_sleep(monkeypatch):
     """The post-reset settle (spec 04 I32, 90 s) and the fabric start settle (03 I120, 60 s) take no wall time: the
     same slices, chip checks and seconds returned. A ladder test that resets a 32-chip mesh otherwise sleeps the whole
-    settle. A test that stubs ``asyncio.sleep`` (the settle's own tests) runs the real ``_settle_sleep``."""
-    real = srv._settle_sleep
+    settle. The settle's own tests ask for ``wall_settle_sleep`` and run the real ``_settle_sleep``."""
+    real_sleep = asyncio.sleep
 
-    async def settle_sleep(left, chips_gone, on_gone):
-        if asyncio.sleep is not _REAL_ASYNCIO_SLEEP:
-            return await real(left, chips_gone, on_gone)
-        waited = 0.0
-        while waited < left:
-            await asyncio.sleep(0)
-            waited += min(srv.POST_RESET_SETTLE_SLICE_SEC, left - waited)
-            gone = chips_gone() if waited < left else 0
-            if gone:
-                on_gone(waited, gone)
-                break
-        return waited
+    async def zero_wait(_step):
+        await real_sleep(0)
 
-    monkeypatch.setattr(srv, "_settle_sleep", settle_sleep)
+    monkeypatch.setattr(srv, "_settle_sleep", functools.partial(srv._settle_sleep, sleep=zero_wait))
+
+
+@pytest.fixture
+def wall_settle_sleep(monkeypatch, no_wall_settle_sleep):
+    """Undo ``no_wall_settle_sleep``: the test stubs ``asyncio.sleep`` and counts the settle's slices."""
+    monkeypatch.setattr(srv, "_settle_sleep", srv._settle_sleep.func)
 
 
 @pytest.fixture(autouse=True)
