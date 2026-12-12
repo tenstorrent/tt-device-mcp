@@ -543,3 +543,29 @@ def test_a_no_restart_apply_clears_the_recovery_deferral_clock(box):
     assert _restarts(lines) == [] and _installed(box) == docs, (done.stderr, lines)
     assert "decision=deferred" in log.read_text().splitlines()[-1], log.read_text()
     assert marker.read_text().split() == [code, "200000"]
+
+
+def _window_only(tmp, *, window):
+    """The script's window block as stand-ins, with the setting on and the window file present or not."""
+    text = _SCRIPT.read_text()
+    block = text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")]
+    win = tmp / "update-window"
+    if window:
+        win.write_text("")
+    return block + f"WINDOW_FILE={win}; WINDOW_ONLY=1\n"
+
+
+def test_window_only_a_no_restart_apply_waits_for_the_window(box):
+    """Spec 08 I24: moving the tree and installed.sha is an install, so with the window-only setting a
+    closed window defers it, and an open one applies it as before."""
+    new = _push(box, {"docs/guide.md": "g\n"})
+    done, lines, events = _lap(box, new, stand_ins=_window_only(box["tmp"], window=False))
+    assert done.returncode == 0, done.stderr
+    assert _installed(box) == box["installed"] == _head(box) and events == [] and lines == []
+    log = (box["tmp"] / "logs" / "autoupdate.log").read_text()
+    assert "deferred" in log and "outside the owner's update window" in log, log
+    assert not (box["tmp"] / "root" / "update-ready").exists()
+    done, lines, events = _lap(box, new, stand_ins=_window_only(box["tmp"], window=True))
+    assert done.returncode == 0, done.stderr
+    assert _installed(box) == new == _head(box) and _restarts(lines) == []
+    assert [e["kind"] for e in events] == ["autoupdate_applied_no_restart"]
