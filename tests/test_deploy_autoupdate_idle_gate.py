@@ -502,7 +502,7 @@ def test_without_window_only_an_idle_box_installs_with_the_window_closed_as_befo
 
 def test_the_stale_marker_is_dropped_at_the_top_before_any_gate_that_could_exit_without_touching_it():
     text = _SCRIPT.read_text()
-    top = text.index('if outside_window; then rm -f "$READY"')
+    top = text.index('if outside_window && [ -e "$READY" ]; then rm -f')
     assert top < text.index("device op in flight") < text.index("count_busy\nbusy_gate")
 
 

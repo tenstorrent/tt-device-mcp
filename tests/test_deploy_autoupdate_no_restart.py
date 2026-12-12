@@ -166,6 +166,7 @@ systemctl() {{
     esac
 }}
 curl() {{ printf '%s' '{health}'; }}
+WINDOW_ONLY=0; outside_window() {{ false; }}
 {LAP_STAND_INS}{stand_ins}
 """
     run_env = {
