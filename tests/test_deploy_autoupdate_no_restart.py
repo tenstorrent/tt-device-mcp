@@ -15,6 +15,7 @@ to record what ran.
 """
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -123,12 +124,12 @@ def _lap(box, sha, *, now=10_000, health=_HEALTHY, job_polls=0, stand_ins=""):
     body = text[text.index("# Read as $(cat) would") :]
     for old, new in (
         ("INHIBIT=/run/tt-device-broker/device-op.lock\n", f"INHIBIT={tmp / 'device-op.lock'}\n"),
-        ("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={tmp / 'run' / 'dispatch-hold'}\n"),
         ("for p in /proc/[0-9]*; do", f"for p in {tmp}/proc/[0-9]*; do"),
     ):
         assert body.count(old) == 1, old
         body = body.replace(old, new)
     prelude = f"""set -u
+HOLD={tmp / 'run' / 'dispatch-hold'}; IDLE_CMD=""; idle_verdict=""
 ROOT={root}; CLONE={root}/src; clone={root}/src; STATE={root}/installed.sha; READY={root}/update-ready; VENV={tmp}/venv
 BR=main; src_desc=test; TT_DEVICE_MCP_HEALTH_DIR={root}
 remote_sha={sha}
@@ -546,14 +547,16 @@ def test_a_no_restart_apply_clears_the_recovery_deferral_clock(box):
     assert marker.read_text().split() == [code, "200000"]
 
 
-def _window_only(tmp, *, window):
+def _window_only(tmp, *, window, idle_cmd=""):
     """The script's window block as stand-ins, with the setting on and the window file present or not."""
     text = _SCRIPT.read_text()
     block = text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")]
+    block = block.replace("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={tmp / 'run' / 'dispatch-hold'}\n")
+    (tmp / "run").mkdir(exist_ok=True)
     win = tmp / "update-window"
     if window:
         win.write_text("")
-    return block + f"WINDOW_FILE={win}; WINDOW_ONLY=1\n"
+    return block + f"WINDOW_FILE={win}; WINDOW_ONLY=1; IDLE_CMD={shlex.quote(idle_cmd)}\n"
 
 
 def test_window_only_a_no_restart_apply_waits_for_the_window(box):
@@ -570,3 +573,19 @@ def test_window_only_a_no_restart_apply_waits_for_the_window(box):
     assert done.returncode == 0, done.stderr
     assert _installed(box) == new == _head(box) and _restarts(lines) == []
     assert [e["kind"] for e in events] == ["autoupdate_applied_no_restart"]
+
+
+@pytest.mark.parametrize("idle_exit, applies", [(1, False), (0, True)], ids=["worker back", "worker idle"])
+def test_window_only_a_no_restart_apply_also_asks_the_idle_command(box, idle_exit, applies):
+    """Spec 08 I24: with the window file present the no-restart apply still waits for the idle command, so a
+    returned worker (idle command failing) sees no tree move and no installed.sha change."""
+    new = _push(box, {"docs/guide.md": "g\n"})
+    stand_ins = _window_only(box["tmp"], window=True, idle_cmd=f"exit {idle_exit}")
+    done, lines, events = _lap(box, new, stand_ins=stand_ins)
+    assert done.returncode == 0, done.stderr
+    if applies:
+        assert _installed(box) == new == _head(box) and _restarts(lines) == []
+        return
+    assert _installed(box) == box["installed"] == _head(box) and events == [] and lines == []
+    log = (box["tmp"] / "logs" / "autoupdate.log").read_text()
+    assert "deferred" in log and "the idle command exited 1" in log, log

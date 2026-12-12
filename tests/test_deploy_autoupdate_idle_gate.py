@@ -874,6 +874,31 @@ def test_an_idle_box_at_the_restart_point_is_restarted_under_a_fresh_hold(tmp_pa
     assert not _log(tmp_path)
 
 
+def test_window_only_an_idle_command_that_fails_at_the_restart_point_gets_no_restart(tmp_path):
+    """The worker comes back during the install: the idle command passed before the hold and under it, then fails at
+    the last look, so the hold is released, nothing restarts and installed.sha stays old."""
+    runs = tmp_path / "idle-runs"
+    done, trace, hold, count = _only(tmp_path, idle_cmd=f'[ "$(wc -l < {runs})" -lt 3 ]', install=":")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+    assert "the idle command exited 1 at the restart point" in _log(tmp_path)[0], _log(tmp_path)
+    assert count == 3, "the idle command is asked before the hold, under it and at the last look"
+
+
+def test_window_only_a_window_taken_back_during_the_install_gets_no_restart(tmp_path):
+    done, trace, hold, _ = _only(tmp_path, idle_cmd="true", install=f"rm -f {tmp_path / 'update-window'}")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+    assert "outside the owner's update window at the restart point" in _log(tmp_path)[0], _log(tmp_path)
+    assert not _ready(tmp_path).exists()
+
+
+@pytest.mark.parametrize("knob", [None, "0"], ids=["unset", "zero"])
+def test_without_window_only_the_restart_point_ignores_the_window_and_the_idle_command(tmp_path, knob):
+    done, trace, hold, runs = _only(tmp_path, window=False, knob=knob, idle_cmd="exit 1", install=":")
+    assert done.returncode == 0, done.stderr
+    assert trace[-1].startswith("restart held "), trace
+    assert runs == 0 and not _log(tmp_path)
+
+
 def test_nothing_slow_runs_between_the_last_busy_look_and_the_restart():
     text = _SCRIPT.read_text()
     last = text.index("Last look before the restart")

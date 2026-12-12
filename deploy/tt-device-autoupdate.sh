@@ -103,6 +103,33 @@ outside_window() { [ "$WINDOW_ONLY" = "1" ] && ! window_open; }
 # Outside a window-only window nothing is ready to install: drop a marker an earlier lap left, so the
 # broker holds no job end for it (spec 08 I33).
 if outside_window && [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null || true; fi
+# The dispatch hold's path, set here because the idle command's scratch file sits beside it.
+HOLD=/run/tt-device-broker/dispatch-hold
+# The optional TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash, with a 15 s limit, once a
+# preemptable job runs (with the window-only setting also on an idle box and before the install's last
+# look). Exit 0 says its holder has no work in flight and nothing holds the box. Any other exit, a
+# timeout, or no command set, says busy: the safe default.
+IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
+IDLE_CMD_TIMEOUT=15
+# The first line of the command's stdout, printable characters only and at most 200, is kept in
+# $idle_verdict and logged with the lap's decision, so the log says why the holder said busy or idle.
+idle_verdict=""
+idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
+    local rc=0 out="${HOLD}.idle.$$"
+    idle_verdict=""
+    [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
+    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >"$out" 2>/dev/null </dev/null || rc=$?
+    { IFS= read -r idle_verdict || :; } 2>/dev/null < "$out"
+    rm -f "$out" 2>/dev/null || true
+    idle_verdict="$(printf '%s' "$idle_verdict" | tr -cd '[:print:]')"
+    idle_verdict="${idle_verdict:0:200}"
+    case "$rc" in
+        0) return 0 ;;
+        124|137) idle_why="the idle command timed out after ${IDLE_CMD_TIMEOUT}s" ;;
+        *) idle_why="the idle command exited $rc" ;;
+    esac
+    return 1
+}
 
 # The clock: whole seconds since the epoch, into the variable named $1, by the shell itself (a
 # lap reads it at each decision). Every time a lap decides on comes from here, so it is the one
@@ -468,6 +495,11 @@ if [ -z "$why_restart" ] && outside_window; then
     au_log deferred "outside the owner's update window; no hold, the next lap retries"
     exit 0
 fi
+if [ -z "$why_restart" ] && [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
+    # The window is open but its holder is back at work: the no-restart apply waits for the idle command too.
+    au_log deferred "$idle_why; no hold, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
+    exit 0
+fi
 if [ -z "$why_restart" ]; then
     # Nothing to install: the venv, the other staged scripts and the host config already match
     # the new tree, which is now the one on disk. A new copy of this script is staged before
@@ -609,7 +641,6 @@ au_exit() {
 # the broker removes a hold it cannot parse, so it must never see this one empty or half-written.
 # A live hold is one more waiting job to the broker (spec 01 I20), so it is never held over a busy
 # job: that would preempt it. Over an idle preemptable job that preempt is the handover.
-HOLD=/run/tt-device-broker/dispatch-hold
 hold_write() {
     [ -d "${HOLD%/*}" ] || return 0
     local t; au_now t
@@ -711,30 +742,6 @@ read_preempt() {
     au_cap h curl -s --max-time 5 --unix-socket "$SOCK" http://localhost/health 2>/dev/null
     preempt_state=none
     if [[ $h =~ $pg ]]; then preempt_state=preempting; elif [[ $h =~ $pb ]]; then preempt_state=preemptable; fi
-}
-# The optional TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash, with a 15 s limit, once a
-# preemptable job runs. Exit 0 says its holder has no work in flight and nothing holds the box. Any
-# other exit, a timeout, or no command set, says busy: the safe default.
-IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
-IDLE_CMD_TIMEOUT=15
-# The first line of the command's stdout, printable characters only and at most 200, is kept in
-# $idle_verdict and logged with the lap's decision, so the log says why the holder said busy or idle.
-idle_verdict=""
-idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
-    local rc=0 out="${HOLD}.idle.$$"
-    idle_verdict=""
-    [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
-    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >"$out" 2>/dev/null </dev/null || rc=$?
-    { IFS= read -r idle_verdict || :; } 2>/dev/null < "$out"
-    rm -f "$out" 2>/dev/null || true
-    idle_verdict="$(printf '%s' "$idle_verdict" | tr -cd '[:print:]')"
-    idle_verdict="${idle_verdict:0:200}"
-    case "$rc" in
-        0) return 0 ;;
-        124|137) idle_why="the idle command timed out after ${IDLE_CMD_TIMEOUT}s" ;;
-        *) idle_why="the idle command exited $rc" ;;
-    esac
-    return 1
 }
 # A busy box defers: no drain, preempt or restart, and a hold taken is released (spec 08 I20, I24).
 defer_busy() {  # <where> <which test said busy>
@@ -950,6 +957,20 @@ if [ $(( kids + holders + ${scopes:-0} )) -ne 0 ] || op_in_flight; then
     rm -f "$HOLD" 2>/dev/null || true
     echo "autoupdate: not restarting, not marking current" >&2
     au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; no drain, preempt or restart, the next lap retries"
+    exit 0
+fi
+# Window-only: the install can take minutes, so the window and the idle command are asked once more.
+# The idle command's 15 s bound keeps "nothing slow between the last look and the restart" true.
+if outside_window; then
+    rm -f "$HOLD" "$READY" 2>/dev/null || true
+    echo "autoupdate: not restarting, not marking current (outside the owner's update window)" >&2
+    au_log deferred "outside the owner's update window at the restart point; no drain, preempt or restart, the next lap retries"
+    exit 0
+fi
+if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
+    rm -f "$HOLD" 2>/dev/null || true
+    echo "autoupdate: not restarting, not marking current ($idle_why)" >&2
+    au_log deferred "$idle_why at the restart point; no drain, preempt or restart, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 fi
 # No recovery deferral from here on (spec 08 I23): the install has already changed the broker's
