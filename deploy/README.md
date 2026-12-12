@@ -103,6 +103,11 @@ hold. While the mark is live the lap counts neither queued specs nor the broker'
 signal; a running job still defers it.
 Specs 01 I74, 08 I33.
 
+With `TTDEV_UPDATE_WINDOW_FILE` and `TTDEV_UPDATE_WINDOW_ONLY=1` in `/etc/default/tt-device-broker`, the box
+installs only while the window file exists (and `TTDEV_UPDATE_IDLE_CMD`, if set, exits 0): an idle box and
+a job-end lap included. Outside the window the lap defers, takes no hold and removes `update-ready`, so
+the broker holds no job end for it. Spec 08 I24.
+
 ## Autoupdate source: local mirror
 
 The updater fetches the public repository, or a local bare mirror at `$TTDEV_ROOT/mirror.git`

@@ -91,7 +91,9 @@ def _gate(
     text = _SCRIPT.read_text()
     start = text.index("# Dispatch hold (spec 08 I18")
     end = text.index('echo "autoupdate: applying', start)
-    gate = text[start:end]
+    # The update window and its opt-in setting are defined at the top of the script, before the cut.
+    window = text.index("# The serving owner's window")
+    gate = text[window : text.index("# The clock: whole seconds", window)] + text[start:end]
     if install is not None:
         look = text.index("# Last look before the restart (spec 08 I24)")
         state_write = text.index('echo "$remote_sha" > "$STATE"', look)
@@ -393,6 +395,115 @@ def test_an_idle_preemptable_job_is_handed_over_by_the_brokers_preempt_and_the_u
     assert runs == 3, "the idle command runs before the hold, under it and once before the preempt starts"
     log = _log(tmp_path)
     assert len(log) == 1 and " decision=applied " in log[0] and log[0].endswith("; idle_verdict=idle: y"), log
+
+
+# --- TTDEV_UPDATE_WINDOW_ONLY (spec 08 I24): install only inside the owner's window ----------------------
+
+_STALE_MARKER = 'echo old > "$READY"\n'
+
+
+def _only(tmp_path, *, window=True, idle_cmd=None, knob="1", **kw):
+    """The setting on (`knob`; None leaves it unset), the window file present or absent, and the optional idle command,
+    which logs each run to `idle-runs`. Returns what _gate does, plus how often the idle command ran."""
+    env = {"TTDEV_UPDATE_WINDOW_FILE": str(_window_file(tmp_path) if window else tmp_path / "no-such-window")}
+    if knob is not None:
+        env["TTDEV_UPDATE_WINDOW_ONLY"] = knob
+    runs = tmp_path / "idle-runs"
+    if idle_cmd is not None:
+        env["TTDEV_UPDATE_IDLE_CMD"] = f"echo x >> {runs}; {idle_cmd}"
+    done, trace, hold = _gate(tmp_path, env=env, **kw)
+    return done, trace, hold, len(runs.read_text().split()) if runs.exists() else 0
+
+
+def _ready(tmp_path):
+    return tmp_path / "root" / "update-ready"
+
+
+def test_window_only_an_idle_box_outside_the_window_defers_with_no_hold_and_no_marker(tmp_path):
+    """Idle is no reason to install outside the window: no hold, and a marker an earlier lap left is removed, so the
+    broker has no pending sha to hold a job end for."""
+    done, trace, hold, runs = _only(tmp_path, window=False, idle_cmd="true", stand_ins=_STALE_MARKER)
+    _deferred(tmp_path, done, trace, hold)
+    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
+    assert "outside the owner's update window" in done.stderr, done.stderr
+    assert not _ready(tmp_path).exists(), "a lap outside the window left update-ready for the broker's job-end hold"
+    assert runs == 0, "the idle command ran with the window closed"
+
+
+def test_window_only_a_job_end_lap_outside_the_window_installs_nothing_and_holds_nothing(tmp_path):
+    """The lap the broker starts at a natural job end (spec 01 I74) is a lap like any other: a worker that resubmitted
+    at once leaves a queued job, and the window still decides, with no hold and no marker."""
+    done, trace, hold, runs = _only(tmp_path, window=False, queued=1, stand_ins=_STALE_MARKER)
+    _deferred(tmp_path, done, trace, hold)
+    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
+    assert not _ready(tmp_path).exists()
+
+
+def test_window_only_a_running_job_outside_the_window_defers_and_leaves_no_marker(tmp_path):
+    done, trace, hold, runs = _only(tmp_path, window=False, kid=True)
+    _deferred(tmp_path, done, trace, hold)
+    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
+    assert not _ready(tmp_path).exists()
+
+
+def test_window_only_an_idle_box_inside_the_window_applies_under_the_hold(tmp_path):
+    done, trace, hold, runs = _only(tmp_path)
+    assert done.returncode == 0 and "applying" in done.stdout + done.stderr, done.stderr
+    assert trace[1].startswith("sleep 7 held ") and trace[-1].startswith("restart held "), trace
+
+
+def test_window_only_the_idle_command_is_asked_on_an_idle_box_before_the_hold_and_under_it(tmp_path):
+    done, trace, hold, runs = _only(tmp_path, idle_cmd="true")
+    assert done.returncode == 0 and "applying" in done.stdout + done.stderr, done.stderr
+    assert runs == 2, "the idle command runs before the hold and once more under it"
+
+
+def test_window_only_an_idle_command_that_says_busy_defers_an_idle_box_but_keeps_the_marker(tmp_path):
+    """Inside the window the sha is ready for an idle moment: the marker stays, so the broker's job-end lap retries."""
+    done, trace, hold, runs = _only(tmp_path, idle_cmd="exit 1")
+    _deferred(tmp_path, done, trace, hold)
+    assert "the idle command exited 1" in _log(tmp_path)[0], _log(tmp_path)
+    assert _ready(tmp_path).read_text() == "abc123\n"
+    assert runs == 1
+
+
+def test_window_only_a_window_that_closes_under_the_hold_releases_it_and_defers(tmp_path):
+    """The owner takes the window back during the settle: the second look releases the hold and defers, no marker."""
+    closes = f'sleep() {{ seen "sleep $*"; rm -f {tmp_path / "update-window"}; }}'
+    done, trace, hold, runs = _only(tmp_path, idle_cmd="true", stand_ins=closes)
+    _deferred(tmp_path, done, trace, hold, where="under the dispatch hold", held=True)
+    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
+    assert not _ready(tmp_path).exists()
+    assert runs == 1, "the idle command was asked under the hold with the window closed"
+
+
+def test_window_only_an_idle_command_that_turns_busy_under_the_hold_releases_it_and_defers(tmp_path):
+    flag = tmp_path / "asked"
+    done, trace, hold, runs = _only(tmp_path, idle_cmd=f"[ -e {flag} ] && exit 1; : > {flag}")
+    _deferred(tmp_path, done, trace, hold, where="under the dispatch hold", held=True)
+    assert "the idle command exited 1" in _log(tmp_path)[0], _log(tmp_path)
+    assert runs == 2
+
+
+def test_window_only_without_a_window_file_is_ignored_with_a_warning(tmp_path):
+    done, trace, hold = _gate(tmp_path, env={"TTDEV_UPDATE_WINDOW_ONLY": "1"})
+    assert done.returncode == 0 and "applying" in done.stdout + done.stderr, done.stderr
+    assert "TTDEV_UPDATE_WINDOW_ONLY=1 needs TTDEV_UPDATE_WINDOW_FILE; ignored" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("knob", [None, "0", "yes"], ids=["unset", "zero", "not one"])
+def test_without_window_only_an_idle_box_installs_with_the_window_closed_as_before(tmp_path, knob):
+    done, trace, hold, runs = _only(tmp_path, window=False, knob=knob, idle_cmd="exit 1", stand_ins=_STALE_MARKER)
+    assert done.returncode == 0 and "applying" in done.stdout + done.stderr, done.stderr
+    assert runs == 0, "the idle command is asked on an idle box only with the setting on"
+    assert _ready(tmp_path).read_text() == "old\n", "the setting off must leave update-ready alone"
+    assert "ignored" not in done.stderr, done.stderr
+
+
+def test_the_stale_marker_is_dropped_at_the_top_before_any_gate_that_could_exit_without_touching_it():
+    text = _SCRIPT.read_text()
+    top = text.index('if outside_window && [ -e "$READY" ]; then rm -f')
+    assert top < text.index("device op in flight") < text.index("count_busy\nbusy_gate")
 
 
 def test_an_idle_command_that_says_busy_defers_and_leaves_no_hold(tmp_path):
@@ -761,6 +872,31 @@ def test_an_idle_box_at_the_restart_point_is_restarted_under_a_fresh_hold(tmp_pa
     assert trace[-1].startswith("restart held "), trace
     assert (tmp_path / "root" / "installed.sha").read_text().strip() == "abc123"
     assert not _log(tmp_path)
+
+
+def test_window_only_an_idle_command_that_fails_at_the_restart_point_gets_no_restart(tmp_path):
+    """The worker comes back during the install: the idle command passed before the hold and under it, then fails at
+    the last look, so the hold is released, nothing restarts and installed.sha stays old."""
+    runs = tmp_path / "idle-runs"
+    done, trace, hold, count = _only(tmp_path, idle_cmd=f'[ "$(wc -l < {runs})" -lt 3 ]', install=":")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+    assert "the idle command exited 1 at the restart point" in _log(tmp_path)[0], _log(tmp_path)
+    assert count == 3, "the idle command is asked before the hold, under it and at the last look"
+
+
+def test_window_only_a_window_taken_back_during_the_install_gets_no_restart(tmp_path):
+    done, trace, hold, _ = _only(tmp_path, idle_cmd="true", install=f"rm -f {tmp_path / 'update-window'}")
+    _no_restart_at_the_restart_point(tmp_path, done, trace, hold)
+    assert "outside the owner's update window at the restart point" in _log(tmp_path)[0], _log(tmp_path)
+    assert not _ready(tmp_path).exists()
+
+
+@pytest.mark.parametrize("knob", [None, "0"], ids=["unset", "zero"])
+def test_without_window_only_the_restart_point_ignores_the_window_and_the_idle_command(tmp_path, knob):
+    done, trace, hold, runs = _only(tmp_path, window=False, knob=knob, idle_cmd="exit 1", install=":")
+    assert done.returncode == 0, done.stderr
+    assert trace[-1].startswith("restart held "), trace
+    assert runs == 0 and not _log(tmp_path)
 
 
 def test_nothing_slow_runs_between_the_last_busy_look_and_the_restart():

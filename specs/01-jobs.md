@@ -541,7 +541,9 @@ the queue and a running job outlive the broker process.
   stands the broker writes `<dispatch-hold dir>/update-job-end-hold` (`<broker pid> <epoch>`, whole by rename), the one
   mark by which the updater tells a job queued under this hold from an ordinary queued job
   (spec 08 I33); the file is removed first when the hold ends and at startup, and a mark whose pid is
-  dead or that is older than `DISPATCH_HOLD_MAX_SEC` is no mark.
+  dead or that is older than `DISPATCH_HOLD_MAX_SEC` is no mark. On a box set to install only inside the
+  owner's update window (spec 08 I24, `TTDEV_UPDATE_WINDOW_ONLY`) a lap outside it removes
+  `update-ready`, so no sha is pending and the broker starts and keeps no hold.
   The lap is the broker's own child while it runs, and the updater does not count it as a running job
   (spec 08 I33). The hold is no waiter (I20): no job
   runs during it, so there is nothing to preempt. It never ends a running job, opens an update window, or lifts a

@@ -12,6 +12,7 @@
 #   TTDEV_MIN_APPLY_INTERVAL_SEC=1800  # optional: min seconds between applies (default 1800; 0 = off)
 #   TTDEV_UPDATE_IDLE_CMD='<command>'  # optional: exit 0 = the preemptable job's holder is idle (see Idle-only)
 #   TTDEV_UPDATE_WINDOW_FILE=/path     # optional: while this file exists, an update may end a warm worker (see Idle-only)
+#   TTDEV_UPDATE_WINDOW_ONLY=1         # optional, needs the window file: install only while it exists (see Idle-only)
 #
 # A new sha also waits for its branch to go quiet (600 s) or for the oldest unapplied sha to
 # have waited 3600 s, whichever comes first (spec 08 I21, burst coalescing). Code defaults.
@@ -42,12 +43,16 @@
 # timeout, or no command set = busy. A busy lap logs `decision=deferred reason=busy` and which test
 # said so, and does nothing else, so a live job never feels the updater; the next lap looks again,
 # and no time bound forces an apply on a busy box. A running job is handed over only inside a window
-# its owner gives (TTDEV_UPDATE_WINDOW_FILE), and the idle command still gates it (spec 08 I24). Only
+# its owner gives (TTDEV_UPDATE_WINDOW_FILE), and the idle command still gates it (spec 08 I24).
+# With TTDEV_UPDATE_WINDOW_ONLY=1 (and the window file set) the window gates an idle box and a job-end
+# lap too: outside the window the lap defers (`outside the owner's update window`), takes no hold and
+# removes $ROOT/update-ready, so the broker starts no job-end hold either; inside it the idle command,
+# when set, is asked on an idle box as well. Unset, the rules are as before. Only
 # on an idle box does the lap hold dispatch
 # (spec 08 I18: the broker starts no queued job while the hold names a live pid, so a job queued
-# behind the restart waits, persisted, for the new broker), and it counts again, and asks the
-# idle command again, under that hold: a job that appeared in between releases the hold at once
-# and defers. A preemptable job that is idle is then handed over by the broker's own preempt.
+# behind the restart waits, persisted, for the new broker), and it counts again under that hold (with the
+# window-only setting it checks the window and asks the idle command again too): a job that appeared in
+# between, or a window that closed, releases the hold at once and defers. A preemptable job that is idle is then handed over by the broker's own preempt.
 # A box whose worker resubmits seconds after every job end is never idle at a timer lap, so the broker
 # starts this lap itself at a natural job end while an update is ready (a busy deferral writes
 # $ROOT/update-ready), and holds dispatch for a bounded time (spec 01 I74), marking that in $HOLD's
@@ -82,6 +87,49 @@ ETH_EXALENS_VERSION="0.3.20"
 # The timer fires every 60s and an admin may run this by hand, so overlap is real.
 exec 9>"$ROOT/.autoupdate.lock"
 flock -n 9 || { echo "autoupdate: another run holds the lock; skipping" >&2; exit 0; }
+
+# The serving owner's window: open while TTDEV_UPDATE_WINDOW_FILE exists (spec 08 I24).
+WINDOW_FILE="${TTDEV_UPDATE_WINDOW_FILE:-}"
+window_open() { [ -n "$WINDOW_FILE" ] && [ -e "$WINDOW_FILE" ]; }
+# Opt-in (spec 08 I24): install only while the window is open, on an idle box and at a job end too. It
+# needs a window file; without one the setting is ignored (one warning), as if unset.
+WINDOW_ONLY="${TTDEV_UPDATE_WINDOW_ONLY:-0}"
+if [ "$WINDOW_ONLY" = "1" ] && [ -z "$WINDOW_FILE" ]; then
+    echo "autoupdate: TTDEV_UPDATE_WINDOW_ONLY=1 needs TTDEV_UPDATE_WINDOW_FILE; ignored" >&2
+    WINDOW_ONLY=0
+fi
+# True when the setting is on and the window is closed: the lap may not install now.
+outside_window() { [ "$WINDOW_ONLY" = "1" ] && ! window_open; }
+# Outside a window-only window nothing is ready to install: drop a marker an earlier lap left, so the
+# broker holds no job end for it (spec 08 I33).
+if outside_window && [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null || true; fi
+# The dispatch hold's path, set here because the idle command's scratch file sits beside it.
+HOLD=/run/tt-device-broker/dispatch-hold
+# The optional TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash, with a 15 s limit, once a
+# preemptable job runs (with the window-only setting also on an idle box and before the install's last
+# look). Exit 0 says its holder has no work in flight and nothing holds the box. Any other exit, a
+# timeout, or no command set, says busy: the safe default.
+IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
+IDLE_CMD_TIMEOUT=15
+# The first line of the command's stdout, printable characters only and at most 200, is kept in
+# $idle_verdict and logged with the lap's decision, so the log says why the holder said busy or idle.
+idle_verdict=""
+idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
+    local rc=0 out="${HOLD}.idle.$$"
+    idle_verdict=""
+    [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
+    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >"$out" 2>/dev/null </dev/null || rc=$?
+    { IFS= read -r idle_verdict || :; } 2>/dev/null < "$out"
+    rm -f "$out" 2>/dev/null || true
+    idle_verdict="$(printf '%s' "$idle_verdict" | tr -cd '[:print:]')"
+    idle_verdict="${idle_verdict:0:200}"
+    case "$rc" in
+        0) return 0 ;;
+        124|137) idle_why="the idle command timed out after ${IDLE_CMD_TIMEOUT}s" ;;
+        *) idle_why="the idle command exited $rc" ;;
+    esac
+    return 1
+}
 
 # The clock: whole seconds since the epoch, into the variable named $1, by the shell itself (a
 # lap reads it at each decision). Every time a lap decides on comes from here, so it is the one
@@ -442,6 +490,16 @@ if [ -z "$why_restart" ]; then
     changed_paths="$(git -C "$clone" diff --name-only --no-renames "$installed_sha" "$remote_sha" 2>/dev/null)" \
         || why_restart="cannot diff ${installed_sha:0:9}..${remote_sha:0:9}"
 fi
+if [ -z "$why_restart" ] && outside_window; then
+    # Window-only: the no-restart apply moves the tree and installed.sha, which is an install too.
+    au_log deferred "outside the owner's update window; no hold, the next lap retries"
+    exit 0
+fi
+if [ -z "$why_restart" ] && [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
+    # The window is open but its holder is back at work: the no-restart apply waits for the idle command too.
+    au_log deferred "$idle_why; no hold, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
+    exit 0
+fi
 if [ -z "$why_restart" ]; then
     # Nothing to install: the venv, the other staged scripts and the host config already match
     # the new tree, which is now the one on disk. A new copy of this script is staged before
@@ -583,7 +641,6 @@ au_exit() {
 # the broker removes a hold it cannot parse, so it must never see this one empty or half-written.
 # A live hold is one more waiting job to the broker (spec 01 I20), so it is never held over a busy
 # job: that would preempt it. Over an idle preemptable job that preempt is the handover.
-HOLD=/run/tt-device-broker/dispatch-hold
 hold_write() {
     [ -d "${HOLD%/*}" ] || return 0
     local t; au_now t
@@ -686,37 +743,11 @@ read_preempt() {
     preempt_state=none
     if [[ $h =~ $pg ]]; then preempt_state=preempting; elif [[ $h =~ $pb ]]; then preempt_state=preemptable; fi
 }
-# The optional TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash, with a 15 s limit, once a
-# preemptable job runs. Exit 0 says its holder has no work in flight and nothing holds the box. Any
-# other exit, a timeout, or no command set, says busy: the safe default.
-IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
-IDLE_CMD_TIMEOUT=15
-# The first line of the command's stdout, printable characters only and at most 200, is kept in
-# $idle_verdict and logged with the lap's decision, so the log says why the holder said busy or idle.
-idle_verdict=""
-idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
-    local rc=0 out="${HOLD}.idle.$$"
-    idle_verdict=""
-    [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
-    timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >"$out" 2>/dev/null </dev/null || rc=$?
-    { IFS= read -r idle_verdict || :; } 2>/dev/null < "$out"
-    rm -f "$out" 2>/dev/null || true
-    idle_verdict="$(printf '%s' "$idle_verdict" | tr -cd '[:print:]')"
-    idle_verdict="${idle_verdict:0:200}"
-    case "$rc" in
-        0) return 0 ;;
-        124|137) idle_why="the idle command timed out after ${IDLE_CMD_TIMEOUT}s" ;;
-        *) idle_why="the idle command exited $rc" ;;
-    esac
-    return 1
-}
-# The serving owner's window: open while TTDEV_UPDATE_WINDOW_FILE exists (spec 08 I24).
-WINDOW_FILE="${TTDEV_UPDATE_WINDOW_FILE:-}"
-window_open() { [ -n "$WINDOW_FILE" ] && [ -e "$WINDOW_FILE" ]; }
 # A busy box defers: no drain, preempt or restart, and a hold taken is released (spec 08 I20, I24).
 defer_busy() {  # <where> <which test said busy>
     rm -f "$HOLD" 2>/dev/null || true
-    echo "$remote_sha" > "$READY" 2>/dev/null || true
+    # Outside a window-only window nothing is ready to install: no marker, so the broker holds no job end.
+    if outside_window; then rm -f "$READY" 2>/dev/null || true; else echo "$remote_sha" > "$READY" 2>/dev/null || true; fi
     echo "autoupdate: $1: busy ($2; children=$kids holders=$holders scopes=${scopes:-0} queued=$queued${queued_held:+ queued_held=$queued_held}); nothing drained or restarted, any hold released, the next lap retries" >&2
     au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued${queued_held:+ queued_held=$queued_held}) $1: $2; no drain, preempt or restart, any hold released, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
@@ -727,8 +758,15 @@ defer_busy() {  # <where> <which test said busy>
 busy_gate() {  # <where>
     local running=$(( kids + holders + ${scopes:-0} ))
     handover=0
+    if outside_window; then defer_busy "$1" "outside the owner's update window"; fi
     if [ "$queued" -gt 0 ]; then defer_busy "$1" "a job is queued"; fi
-    [ "$running" -gt 0 ] || return 0
+    if [ "$running" -eq 0 ]; then
+        # Idle. With the window-only setting the idle command still has to pass.
+        if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ]; then
+            idle_cmd_says_idle || defer_busy "$1" "$idle_why"
+        fi
+        return 0
+    fi
     if [ "$kids" -eq 0 ] && [ "${scopes:-0}" -eq 0 ] && [ "$jobholders" -eq 0 ]; then
         defer_busy "$1" "a device holder outside any broker job"
     fi
@@ -919,6 +957,20 @@ if [ $(( kids + holders + ${scopes:-0} )) -ne 0 ] || op_in_flight; then
     rm -f "$HOLD" 2>/dev/null || true
     echo "autoupdate: not restarting, not marking current" >&2
     au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; no drain, preempt or restart, the next lap retries"
+    exit 0
+fi
+# Window-only: the install can take minutes, so the window and the idle command are asked once more.
+# The idle command's 15 s bound keeps "nothing slow between the last look and the restart" true.
+if outside_window; then
+    rm -f "$HOLD" "$READY" 2>/dev/null || true
+    echo "autoupdate: not restarting, not marking current (outside the owner's update window)" >&2
+    au_log deferred "outside the owner's update window at the restart point; no drain, preempt or restart, the next lap retries"
+    exit 0
+fi
+if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
+    rm -f "$HOLD" 2>/dev/null || true
+    echo "autoupdate: not restarting, not marking current ($idle_why)" >&2
+    au_log deferred "$idle_why at the restart point; no drain, preempt or restart, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 fi
 # No recovery deferral from here on (spec 08 I23): the install has already changed the broker's

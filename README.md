@@ -196,7 +196,9 @@ nothing fires and the device stays held (spec 04 I88).
 When a job ends on its own and the updater has an update ready (it deferred only for a busy box), the
 broker starts the update lap at once and holds the next dispatch while it runs, at most
 `TTDEV_UPDATE_JOB_END_HOLD_SEC` seconds (default 90; `0` turns it off). Queued jobs stay queued and run
-after the update's restart; a running job is never ended. Spec 01 I74.
+after the update's restart; a running job is never ended. Spec 01 I74. A box that gives the updater a window
+(`TTDEV_UPDATE_WINDOW_FILE`) can set `TTDEV_UPDATE_WINDOW_ONLY=1` so that it installs only while the window
+file exists; outside it no update runs and no job end is held. Spec 08 I24.
 
 ## Reading chip state from other tools
 
