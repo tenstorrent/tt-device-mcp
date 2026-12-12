@@ -1414,9 +1414,9 @@ class HealthMonitor:
         # Spec 03 I118: the AER pause guard on the open check. The watch thread (telemetry.CheckAerWatch)
         # latches ramp_pause on a chip endpoint's corrected-AER rise or a root port's link-noise
         # rise, below the I92 stop threshold, while this check runs. The abort closure below polls
-        # that latch: the first hit SIGSTOPs the traffic child (the pause), AER_RAMP_PAUSE_QUIET_SEC
+        # that latch: the first hit SIGSTOPs the open's process group (the pause), AER_RAMP_PAUSE_QUIET_SEC
         # after the last rise resumes it, a new burst while paused or a pause past
-        # AER_RAMP_PAUSE_MAX_SEC kills the traffic group and FAILS the check (never a pass, the hold
+        # AER_RAMP_PAUSE_MAX_SEC kills the open's process group and FAILS the check (never a pass, the hold
         # stays and bounded recovery owns the device).
         ramp = {"paused": False, "at": 0.0, "why": "", "paused_at": 0.0, "last_hit": 0.0, "abort": ""}
         # telemetry.py imports this package, so it is loaded where it is used.
@@ -1453,17 +1453,17 @@ class HealthMonitor:
             if hit:
                 ramp["last_hit"] = now
             # A pause past the budget, or a new latch (its "at" moved) while paused, aborts: the
-            # traffic group is killed (SIGKILL reaches a stopped group) and the check FAILS.
+            # process group is killed (SIGKILL reaches a stopped group) and the check FAILS.
             if ramp["paused"]:
                 if now - ramp["paused_at"] > RAMP_MAX_SEC:
-                    ramp["abort"] = f"the traffic ramp stayed paused past {RAMP_MAX_SEC:g}s: {ramp['why']}"
+                    ramp["abort"] = f"the fabric open stayed paused past {RAMP_MAX_SEC:g}s: {ramp['why']}"
                 elif hit and at > ramp["at"]:
-                    ramp["abort"] = f"AER rise on the ramp did not settle: {why}"
+                    ramp["abort"] = f"AER rise during the fabric open did not settle: {why}"
                 if ramp["abort"]:
                     _signal_group(signal.SIGKILL)
                     return ramp["abort"]
             if hit:
-                # First hit: SIGSTOP the traffic child for the pause; the next polls watch for quiet.
+                # First hit: SIGSTOP the open's process group for the pause; the next polls watch for quiet.
                 # Nothing to stop: no pause state to leave behind.
                 if not ramp["paused"] and _signal_group(signal.SIGSTOP):
                     ramp["paused"], ramp["at"], ramp["why"] = True, at, why
@@ -1639,14 +1639,14 @@ class HealthMonitor:
         return None, detail
 
     def _fabric_ramp_aborted(self, cmd: str, rc: Optional[int], text: str, dt: float, why: str) -> tuple[bool, str]:
-        """A pass the ramp guard aborted (spec 03 I118): the traffic group was killed, and the check FAILED —
+        """A check the AER pause guard aborted (spec 03 I118): the open's process group was killed, and the check FAILED —
         never a pass on the links it had seen, and no lift: the hold stays and the bounded recovery runs.
         Its own cause in the journal, not the PCI-wedged one."""
         self._write_action_log("[broker]fabric-check", cmd, dt, "failed", rc, output=_action_log_output(text))
         self.last_fabric_ok = False
         self.last_fabric_skipped = False
         health_event("fabric_check_aborted", cause="aer_ramp_abort", reason=why[:400])
-        detail = f"fabric check FAILED ({dt:.0f}s): aborted by the traffic ramp guard: {why[:400]}"
+        detail = f"fabric check FAILED ({dt:.0f}s): aborted by the AER pause guard: {why[:400]}"
         log = self._logger()
         if log:
             log.error(f"FABRIC-CHECK {detail}")

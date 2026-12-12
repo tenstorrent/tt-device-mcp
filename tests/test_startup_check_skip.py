@@ -124,6 +124,14 @@ def test_a_job_end_update_lap_with_a_fault_row_runs_the_full_check(bad):
     assert not _decide(_rows(*_job_end_update_cycle(**bad))).skip
 
 
+@pytest.mark.parametrize("ts", [None, "1040100"])
+def test_a_row_without_a_numeric_time_runs_the_full_check(ts):
+    rows = _rows()
+    rows.append({"kind": "device_op_end", "ts": ts})
+    d = _decide(rows)
+    assert not d.skip and "without a readable time" in d.reason
+
+
 def test_a_non_update_start_skips_nothing():
     # crash, hand restart or unit restart: the updater's mark is absent, old, or already spent.
     assert not _decide(_rows(), stamp=None).skip
