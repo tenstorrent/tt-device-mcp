@@ -11,10 +11,12 @@ from typing import Any, Mapping, Optional
 class Verdict(str, Enum):
     """A health check answers exactly one question: is the device usable?
 
-    There is no third state, apart from SKIPPED (below), which is no verdict and
-    never a pass. A check that crashed, hung, or returned garbage is
+    Apart from SKIPPED (below: no verdict, never a pass), there is no third state.
+    A check that crashed, hung, or returned garbage is
     reporting UNHEALTHY, not reporting nothing — on this hardware a tool blows up
-    precisely because the chip underneath it is wedged. Treating a broken check as
+    precisely because the chip underneath it is wedged. The exception is an
+    eth-heartbeat read that did not measure: it is SKIPPED, and the fabric pass
+    that follows decides the lift. Treating a broken check as
     "inconclusive, do nothing" leaves a dead chip in service for the next tenant,
     which is the failure this gate exists to prevent.
 
@@ -28,8 +30,9 @@ class Verdict(str, Enum):
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
     # No verdict, never a pass: an unconfigured probe, an explicit exit-77, or an
-    # eth-heartbeat read that timed out (spec 03 I28); the fabric pass that follows
-    # decides the lift (I61, I78). Any other crash or hang is UNHEALTHY.
+    # eth-heartbeat read that did not measure (a timeout, crash, link-drop skip or
+    # isolation stop: spec 03 I28, I61); the fabric pass that follows decides the
+    # lift (I78). Any other probe that crashes or hangs is UNHEALTHY.
     SKIPPED = "skipped"
 
 
