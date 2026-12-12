@@ -597,6 +597,30 @@ def test_the_parser_reads_the_line_and_none_for_no_line():
     assert eth.parse_core_state("core_state chips=x") is None
 
 
+def _not_done_lines(n):
+    return "".join(
+        f"core-state-probe: dev{i}@0000:0{i}:00.0:(x=1,y=2) go_msg signal not done (0x80)\n" for i in range(n)
+    )
+
+
+def test_the_parser_keeps_the_not_done_core_lines_and_caps_them():
+    head = "eth-links: measured=3 down=0 unreadable=0\n"
+    tail = "core_state chips=32 cores=4480 not_done={n} ms=950 verdict=hit\n"
+    few = eth.parse_core_state(head + _not_done_lines(2) + tail.format(n=2))
+    assert few["not_done_cores"] == [
+        "dev0@0000:00:00.0:(x=1,y=2) go_msg signal not done (0x80)",
+        "dev1@0000:01:00.0:(x=1,y=2) go_msg signal not done (0x80)",
+    ]
+    assert (few["state"], few["not_done"]) == ("hit", 2)
+    cap = eth.CORE_NOT_DONE_LINES_MAX
+    assert cap == 64
+    many = eth.parse_core_state(_not_done_lines(cap) + tail.format(n=cap))
+    assert len(many["not_done_cores"]) == cap and "more" not in many["not_done_cores"][-1]
+    over = eth.parse_core_state(_not_done_lines(cap + 36) + tail.format(n=cap + 36))
+    assert len(over["not_done_cores"]) == cap + 1 and over["not_done_cores"][-1] == "+36 more"
+    assert "not_done_cores" not in eth.parse_core_state(tail.format(n=0)), "no line, no key"
+
+
 @pytest.fixture
 def core_read(mesh, monkeypatch):  # noqa: F811
     """The mesh whose eth read advances and reports ``st['core']`` (a state dict, or None) only on a read that asked."""
@@ -674,6 +698,23 @@ def probe_env(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_hit_logs_each_core_under_its_verdict_and_keeps_it_in_the_evidence(core_read):
+    text = _not_done_lines(70) + "core_state chips=32 cores=4480 not_done=70 ms=900 verdict=hit\nall 8 advancing"
+    core_read["core"] = eth.parse_core_state(text)
+    logged = []
+    state = await srv.health_monitor.update("post-job", expected=32, run_fabric=False, run_eth=True, log=logged.append)
+    obs = state.of("core_state")
+    assert obs.verdict is Verdict.SKIPPED and obs.evidence["not_done"] == 70, "the verdict is what it was"
+    verdict_at = next(i for i, m in enumerate(logged) if m.startswith("core-state: HIT"))
+    cores = logged[verdict_at + 1 :]
+    assert len(cores) == eth.CORE_NOT_DONE_LINES_MAX + 1 and cores[-1] == "core-state: +6 more"
+    assert cores[0] == "core-state: dev0@0000:00:00.0:(x=1,y=2) go_msg signal not done (0x80)"
+    assert (
+        state.as_evidence()["core_state"]["not_done_cores"] == obs.evidence["not_done_cores"]
+    ), "it reaches incident.json"
+
+
+@pytest.mark.asyncio
 async def test_the_asked_read_hands_the_built_in_probe_its_switch_and_deadline(probe_env, monkeypatch):
     mon, seen = probe_env
     await mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring"))
@@ -733,6 +774,18 @@ async def test_a_core_the_job_left_running_resets_once_then_the_full_check_relea
     assert srv._dispatch_reset_spent is True
     assert "core-state: 3 of 4480 Tensix core(s) still not done" in core_read["log"].text()
     assert core_read["asked"][0] is True and not any(core_read["asked"][1:]), "the post-reset check reads no cores"
+
+
+@pytest.mark.asyncio
+async def test_a_hit_with_its_core_lines_takes_the_same_reset_and_logs_them(core_read):
+    core_read["core"] = {
+        **core_read["core"],
+        "not_done_cores": ["dev0@0000:00:00.0:(x=1,y=2) go_msg signal not done (0x80)"],
+    }
+    await _gate()
+    assert core_read["resets"] == [["tt-smi", "-glx_reset"]], "the lines change no decision"
+    assert core_read["fabric"] == [1] and srv.fsm.state is ServerState.HEALTHY
+    assert "core-state: dev0@0000:00:00.0:(x=1,y=2) go_msg signal not done (0x80)" in core_read["log"].text()
 
 
 @pytest.mark.asyncio
