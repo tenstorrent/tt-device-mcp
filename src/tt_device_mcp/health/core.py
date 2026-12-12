@@ -26,8 +26,10 @@ class Verdict(str, Enum):
 
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
-    # Only an unconfigured probe or an explicit exit-77 is a skip; a crash or hang
-    # is UNHEALTHY. A check that cannot fail is not a check.
+    # Only an unconfigured probe, an explicit exit-77 or an eth-heartbeat read
+    # with no verdict (a timeout: spec 03 I28) is a skip; a fabric crash or hang
+    # is UNHEALTHY. A skipped eth read is no pass: the fabric pass that follows
+    # decides the lift (I61, I78). A check that cannot fail is not a check.
     SKIPPED = "skipped"
 
 
