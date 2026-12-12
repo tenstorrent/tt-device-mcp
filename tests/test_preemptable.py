@@ -967,28 +967,42 @@ def test_closing_the_witness_unsubscribes_first():
         w.close()  # idempotent
 
 
-def test_the_witness_on_a_real_tree():
+_LOST = "process events were lost"
+
+
+def test_the_witness_on_a_real_tree(tmp_path):
     """The kernel's own records, where this host lets the test subscribe (the broker runs as root):
-    a process that exits on SIGTERM by its own handler is clean; one the signal kills is not."""
-    handles = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); time.sleep(30)"
-    for argv, want in (([sys.executable, "-c", handles], True), (["sleep", "30"], False)):
-        p = subprocess.Popen(argv, start_new_session=True)
-        try:
-            time.sleep(0.3)
-            w = ExitWitness(p.pid, None)
-            if not w.ok:
-                pytest.skip(f"no process events here: {w.why}")
-            os.killpg(p.pid, signal.SIGTERM)
-            p.wait(timeout=10)
-            deadline = time.monotonic() + 2
-            while w.clean() is not want and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert w.clean() is want, (argv[0], w.why)
-            w.close()
-        finally:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+    a process that exits on SIGTERM by its own handler is clean; one the signal kills is not.
+    The connector is system-wide and a busy host can overflow a non-root listener's buffer: the
+    witness then reports the loss (the broker takes the safe path) and the run is repeated."""
+    ready = tmp_path / "ready"
+    handles = [sys.executable, "-c", _HANDLES_TERM.format(rc=0, ready=ready)]
+    for argv, want in ((handles, True), (["sleep", "30"], False)):
+        for _ in range(10):
+            ready.unlink(missing_ok=True)
+            p = subprocess.Popen(argv, start_new_session=True)
+            try:
+                while argv is handles and not ready.exists() and p.poll() is None:
+                    time.sleep(0.01)
+                w = ExitWitness(p.pid, None)
+                if not w.ok and w.why != _LOST:
+                    pytest.skip(f"no process events here: {w.why}")
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait(timeout=10)
+                # the kernel sends the exit record after the reaper can see the exit
+                deadline = time.monotonic() + 30
+                while p.pid not in w.exits and w.ok and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                clean = w.clean()
+                w.close()
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            if w.why != _LOST:
+                break
+        assert p.pid in w.exits, (argv[0], w.why)
+        assert clean is want and (want or w.signalled == {p.pid}), (argv[0], w.why)
 
 
 class _EventPipe:
