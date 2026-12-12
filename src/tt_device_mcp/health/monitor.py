@@ -562,6 +562,8 @@ class HealthMonitor:
                 cdetail = f"{core['cores']} Tensix core(s) on {core['chips']} chip(s), {core['not_done']} not done"
                 if log:
                     log(f"core-state: {core['state'].upper()} — {cdetail} ({core['ms']} ms)")
+                    for line in core.get("not_done_cores", ()):
+                        log(f"core-state: {line}")
                 _record("core_state", True if core["state"] == "ok" else None, cdetail, core)
             link_drop = eok is None and edetail.startswith(ETH_LINK_DROP_SKIP)
             # With no cabling descriptor this read is the only measurement of the drop and no traffic

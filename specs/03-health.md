@@ -2142,7 +2142,10 @@ cooldown (spec 04 I65) holds longer.
   fabric check runs), after the job's process tree and leftovers are gone and before the device is released. A core
   whose signal is not done on two reads `CORE_STATE_RECHECK_SEC` (1 s) apart is a hit; a core that reads done on the
   second read is not. The probe prints one line, `core_state chips=<n> cores=<m> not_done=<k> ms=<t>
-  verdict=<ok|hit|error|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. A chip whose eth reads
+  verdict=<ok|hit|error|unknown>`, and its exit codes are unchanged: a hit is not an eth fault. On a hit the
+  broker also keeps the probe's per-core not-done lines (chip, core location, signal value), at most 64 with a
+  `+N more` line: logged at INFO after the verdict line and listed as `not_done_cores` in the incident's core-state
+  evidence; the verdict and the reset decision do not change. A chip whose eth reads
   in the same run came back off-bus (or failed) is never read, and a chip's cores are no longer read after its first
   failed or off-bus read, its not-done cores included in the re-read: nothing reads a chip that left the bus. A chip
   left unread, a core that cannot be read (on either read), a probe killed or crashed before it printed its line, a read

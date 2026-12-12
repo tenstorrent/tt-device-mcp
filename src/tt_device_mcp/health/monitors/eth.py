@@ -405,6 +405,11 @@ _CORE_STATE = re.compile(
     r"^core_state chips=(\d+) cores=(\d+) not_done=(\d+) ms=(\d+) verdict=(ok|hit|error|unknown)\s*$", re.MULTILINE
 )
 
+# The probe's per-core line for a core whose run signal was not done on two reads: ``<chip>:<core> go_msg signal not done
+# (<value>)``. The broker keeps the first CORE_NOT_DONE_LINES_MAX of them, for its log and the incident record only.
+_CORE_NOT_DONE = re.compile(r"^core-state-probe: (.+ go_msg signal not done \(0x[0-9a-f]+\))\s*$", re.MULTILINE)
+CORE_NOT_DONE_LINES_MAX = 64
+
 
 def parse_core_state(text: str) -> Optional[dict]:
     """The built-in probe's ``core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<v>`` line as a dict, or ``None``
@@ -413,7 +418,13 @@ def parse_core_state(text: str) -> Optional[dict]:
     if not m:
         return None
     chips, cores, not_done, ms = (int(g) for g in m.groups()[:4])
-    return {"state": m.group(5), "chips": chips, "cores": cores, "not_done": not_done, "ms": ms}
+    core = {"state": m.group(5), "chips": chips, "cores": cores, "not_done": not_done, "ms": ms}
+    lines = [g.group(1) for g in _CORE_NOT_DONE.finditer(text)]
+    if lines:
+        if len(lines) > CORE_NOT_DONE_LINES_MAX:
+            lines = lines[:CORE_NOT_DONE_LINES_MAX] + [f"+{len(lines) - CORE_NOT_DONE_LINES_MAX} more"]
+        core["not_done_cores"] = lines
+    return core
 
 
 # The three go_messages layouts a finished job's tt-metal tree can have (``ring``, ``flat144``, ``flat112``), told apart
