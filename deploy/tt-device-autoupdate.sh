@@ -617,14 +617,21 @@ jobend_mark_live() {
 # bound forces an apply, so a box busy around the clock simply updates at its next idle gap. The
 # in-flight device-op bar above is separate, and absolute.
 count_busy() {
-    local mp p uu q out cg l
+    local mp p uu q out cg l marklive=0
+    jobend_mark_live && marklive=1
     au_cap mp systemctl show tt-device-broker -p MainPID --value 2>/dev/null
     # A stopped broker reads MainPID 0, and `pgrep -P 0` lists init and kthreadd: count no kids.
     kids=0
     if [ "${mp:-0}" -gt 0 ] 2>/dev/null; then
-        # One pid a line, counted as `wc -l` counts them, without the pipe.
-        au_cap out pgrep -P "$mp" 2>/dev/null; l="${out//[!$'\n']/}"
-        [ -z "$out" ] || kids=$(( ${#l} + 1 ))
+        # One "<pid> <command line>" a line. Under a live job-end mark the broker's own update lap (the
+        # command it starts at the job end, spec 01 I74) is the very lap asking: it is no running job.
+        # Matched on its whole command line; any other child counts.
+        au_cap out pgrep -P "$mp" -a 2>/dev/null
+        while IFS= read -r l; do
+            [ -n "$l" ] || continue
+            [ "$marklive" = 1 ] && [[ $l =~ ^[0-9]+\ systemctl\ start\ tt-device-reconcile\.service$ ]] && continue
+            kids=$((kids+1))
+        done <<< "$out"
     fi
     holders=0; jobholders=0
     for p in /proc/[0-9]*; do
@@ -650,7 +657,7 @@ count_busy() {
         [ -e "$q" ] && queued=$((queued+1))
     done
     # Specs the broker itself holds back under its live job-end mark are no busy signal (spec 08 I33).
-    if [ "$queued" -gt 0 ] && jobend_mark_live; then queued_held=$queued; queued=0; fi
+    if [ "$queued" -gt 0 ] && [ "$marklive" = 1 ]; then queued_held=$queued; queued=0; fi
     busy=$(( kids + holders + ${scopes:-0} + queued ))
 }
 # The device-op bar above, asked again before the restart: the broker can start a device op (a
