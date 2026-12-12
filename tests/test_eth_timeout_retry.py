@@ -169,7 +169,7 @@ async def test_two_timeouts_then_a_passing_fabric_pass_releases_with_no_reset(me
     mesh["eth_seq"] = [TIMED_OUT, TIMED_OUT]
     await _gate()
     assert mesh["eth_reads"] == 2, "the read is retried once, never twice"
-    assert mesh["fabric"] == [0], "the fabric pass ran"
+    assert mesh["fabric"] == [0], "the fabric pass ran, with no reset before it"
     assert mesh["resets"] == [], "no glx_reset"
     assert srv.fsm.state is ServerState.HEALTHY
     assert srv._dispatch_reset_spent is False

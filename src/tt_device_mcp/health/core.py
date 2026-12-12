@@ -11,7 +11,8 @@ from typing import Any, Mapping, Optional
 class Verdict(str, Enum):
     """A health check answers exactly one question: is the device usable?
 
-    There is no third state. A check that crashed, hung, or returned garbage is
+    There is no third state, apart from SKIPPED (below), which is no verdict and
+    never a pass. A check that crashed, hung, or returned garbage is
     reporting UNHEALTHY, not reporting nothing — on this hardware a tool blows up
     precisely because the chip underneath it is wedged. Treating a broken check as
     "inconclusive, do nothing" leaves a dead chip in service for the next tenant,
@@ -26,10 +27,9 @@ class Verdict(str, Enum):
 
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
-    # Only an unconfigured probe, an explicit exit-77 or an eth-heartbeat read
-    # with no verdict (a timeout: spec 03 I28) is a skip; a fabric crash or hang
-    # is UNHEALTHY. A skipped eth read is no pass: the fabric pass that follows
-    # decides the lift (I61, I78). A check that cannot fail is not a check.
+    # No verdict, never a pass: an unconfigured probe, an explicit exit-77, or an
+    # eth-heartbeat read that timed out (spec 03 I28); the fabric pass that follows
+    # decides the lift (I61, I78). Any other crash or hang is UNHEALTHY.
     SKIPPED = "skipped"
 
 
