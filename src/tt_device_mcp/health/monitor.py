@@ -676,6 +676,7 @@ class HealthMonitor:
         )
         async with scope:
             timeout = ETH_POST_JOB_CORE_TIMEOUT_SEC if core_job else ETH_POST_JOB_TIMEOUT_SEC
+            self.last_eth_timeout_progress = None  # the retry decision reads only what this read leaves
             eok, edetail = await self.verify_eth_heartbeat(timeout_sec=timeout, core_job=core_job)
             if eok is None and eth_read_timed_out(edetail) and hp_ok is True:
                 progress = self.last_eth_timeout_progress

@@ -59,6 +59,7 @@ def read(monkeypatch):
     monkeypatch.setattr(eth, "build", lambda: (["probe"], {}))
     monkeypatch.setattr(eth, "check", check)
     monkeypatch.setattr(monitor_mod, "ETH_POST_JOB_RETRY_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(mon, "last_eth_timeout_progress", None)  # teardown restores what the test leaves
     return st, mon
 
 
@@ -110,3 +111,18 @@ async def test_a_timed_out_read_leaves_the_link_baseline_and_drop_alone(read):
     st["text"] = st["text"].replace("measured=16", "measured=24")  # above the mark: still no ratchet
     await mon._post_job_eth_read(True, None)
     assert json.loads(path.read_text()) == {"links": 20}
+
+
+@pytest.mark.asyncio
+async def test_the_retry_ignores_a_futile_flag_an_earlier_read_left(read, monkeypatch):
+    st, mon = read
+    reads = []
+
+    async def timed_out(*, timeout_sec, core_job=None):
+        reads.append(timeout_sec)
+        return None, f"{ETH_COULD_NOT_CHECK}: {eth.READ_TIMED_OUT}"
+
+    monkeypatch.setattr(mon, "verify_eth_heartbeat", timed_out)
+    mon.last_eth_timeout_progress = (SWEEP.strip(), True)  # left by an earlier read of the shared monitor
+    ok, detail = await mon._post_job_eth_read(True, None)
+    assert len(reads) == 2 and ok is None and eth_read_timed_out(detail)
