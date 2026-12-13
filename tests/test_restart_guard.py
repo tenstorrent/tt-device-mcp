@@ -9,6 +9,7 @@ a boot, a power cycle, a crash and a record that is missing or not green keep no
 
 import asyncio
 import json
+import signal
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from tt_device_mcp.fsm import FsmRecord, ServerState
 from tt_device_mcp.health import restart_guard
 from tt_device_mcp.health.monitors.heartbeat import Verdict
 from tt_device_mcp.server import PowerCycleReason
+from tt_device_mcp.socket_transport import serve_unix_socket
 
 BUILD = "b" * 40
 OLD = "a" * 40
@@ -33,6 +35,7 @@ def _decide(rows, **kw):
         stamp=STAMP,
         same_boot=True,
         record_healthy=True,
+        clean_stop=True,
         check_cut_off=False,
         carried=None,
         build=BUILD,
@@ -67,6 +70,7 @@ def test_a_used_update_mark_is_no_update_restart():
     [
         ({"same_boot": False}, "rebooted"),
         ({"record_healthy": False}, "unhealthy or dirty"),
+        ({"clean_stop": False, "stamp": None}, "crash"),
         ({"check_cut_off": True}, "cut off"),
     ],
 )
@@ -140,6 +144,21 @@ def test_a_second_restart_on_the_failing_build_keeps_the_rollback_request():
     assert not _decide(_rows(), carried={"build": BUILD, "rollback": False}).update
 
 
+def test_no_orderly_stop_row_is_a_crash_unless_the_updater_restarted_the_broker():
+    rows = _rows({"kind": "broker_start", "pid": PID})
+    g = _decide(rows, clean_stop=False, stamp=STAMP - 10_000)
+    assert not g.active and not g.update and "crash" in g.reason
+    g = _decide(rows, clean_stop=False)
+    assert g.active and g.update, "a build from before the row could not have written one"
+
+
+def test_a_clean_stop_row_is_valid_for_its_boot_only(tmp_path):
+    path = tmp_path / restart_guard.CLEAN_STOP_FILE
+    restart_guard.write_clean_stop(path, "100")
+    assert restart_guard.read_marker(path, "100") is not None
+    assert restart_guard.read_marker(path, "101") is None
+
+
 def test_a_marker_from_another_boot_is_ignored(tmp_path):
     path = tmp_path / restart_guard.MARKER_FILE
     restart_guard.write_marker(path, "100", build=BUILD, since=1.0, rollback=True)
@@ -192,6 +211,9 @@ def broker(monkeypatch, tmp_path):
     monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState.HEALTHY, why="", since="x"))
     monkeypatch.setattr(srv.fsm, "_on_close", [])
     (tmp_path / "last-apply").write_text(f"{int(STAMP)}\n")
+    restart_guard.write_clean_stop(
+        tmp_path / restart_guard.CLEAN_STOP_FILE, str(int(BOOT))
+    )  # the last stop was orderly
     return type("Broker", (), {"events": events, "laps": laps, "root": tmp_path})
 
 
@@ -215,6 +237,80 @@ def test_the_broker_guards_a_start_after_its_own_update_restart(broker, monkeypa
     monkeypatch.setattr(srv.time, "time", lambda: NOW)
     g = srv._decide_restart_guard()
     assert g.active and g.update, g.reason
+
+
+def _at_start(monkeypatch):
+    _journal(monkeypatch, _rows({"kind": "broker_start", "pid": PID}))
+    monkeypatch.setattr(srv.os, "getpid", lambda: PID)
+    monkeypatch.setattr(srv.time, "time", lambda: NOW)
+
+
+def _crash_start(broker):
+    """The last broker left no orderly-stop row, and the updater did not restart it (its stamp is long past)."""
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink(missing_ok=True)
+    (broker.root / "last-apply").write_text(f"{int(NOW) - 1000}\n")
+
+
+def test_an_update_restart_is_guarded_with_or_without_the_row_the_old_build_could_not_write(broker, monkeypatch):
+    _at_start(monkeypatch)
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    guard = srv._decide_restart_guard()
+    assert guard.active and guard.update, guard.reason
+
+
+def test_the_stop_signal_leaves_the_row_that_keeps_the_next_start_guarded(broker, monkeypatch):
+    """An orderly stop (unit stop or update restart, both SIGTERM) leaves a row; a crash leaves none."""
+    _at_start(monkeypatch)
+    _crash_start(broker)
+    assert not srv._decide_restart_guard().active, "no row: a crash"
+    srv._note_orderly_stop(signal.SIGTERM)
+    assert srv._decide_restart_guard().active, "SIGTERM left the row"
+
+
+async def test_the_start_spends_the_row_so_a_later_crash_leaves_none(broker, monkeypatch):
+    """The first start reads the row and clears it; a crash of that broker then reads as a crash."""
+    _at_start(monkeypatch)
+    srv._note_orderly_stop(signal.SIGTERM)
+    assert srv._decide_restart_guard().active
+    monkeypatch.setattr(srv, "_startup_tasks_done", False)
+    monkeypatch.setattr(srv, "_startup_skip_decision", None)
+    monkeypatch.setattr(srv, "_decide_startup_skip", lambda: None)
+
+    def stop_here():
+        raise RuntimeError("past the guard decision")
+
+    monkeypatch.setattr(srv, "_restore_dead_chip_stuck", stop_here)
+    with pytest.raises(RuntimeError, match="past the guard"):
+        await srv.run_startup_tasks()
+    assert srv._restart_guard is not None and srv._restart_guard.active
+    assert not (broker.root / restart_guard.CLEAN_STOP_FILE).exists()
+    _crash_start(broker)
+    assert not srv._decide_restart_guard().active
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_the_socket_server_calls_its_stop_hook_on_both_stop_signals(broker, tmp_path, monkeypatch, sig):
+    """Production serves the socket only, so the socket server's own stop hook counts, not just the HTTP one."""
+    stops = []
+    # uvicorn re-raises each captured stop signal to the process when serve() ends; this one was only simulated.
+    monkeypatch.setattr(signal, "raise_signal", lambda _sig: None)
+
+    async def app(scope, receive, send):
+        pass
+
+    server = await serve_unix_socket(app, str(tmp_path / "s.sock"), on_stop=stops.append)
+    server.handle_exit(sig, None)
+    server.should_exit = True
+    await server._tt_serve_task
+    assert stops == [sig]
+
+
+def test_a_hold_carried_on_this_boot_survives_a_crash_start(broker, monkeypatch):
+    """The marker records a device already held under the guard; a crash of the holding broker keeps it."""
+    _at_start(monkeypatch)
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    restart_guard.write_marker(broker.root / restart_guard.MARKER_FILE, str(int(BOOT)), build=BUILD, since=NOW - 5)
+    assert srv._decide_restart_guard().active
 
 
 def test_a_boot_or_a_dirty_record_is_not_guarded_by_the_broker(broker, monkeypatch):
@@ -479,6 +575,45 @@ async def test_a_failed_start_fabric_check_after_an_update_on_a_green_record_hol
     assert guarded_mesh["resets"] == [] and armed_power_cycle == []
     assert srv.fsm.state is not ServerState.HEALTHY
     _paged_and_asked_for_rollback(broker)
+
+
+async def test_a_failed_start_check_after_a_crash_is_not_guarded_and_normal_recovery_decides(
+    guarded_mesh, broker, armed_power_cycle, monkeypatch
+):
+    """A green record, nothing since, every chip present, but the last broker left no orderly-stop row: the start is
+    not guarded, so the failed fabric check takes the gate's own present-mesh hold (no page, no rollback request),
+    the hold-deadline escalation enters the ladder at the bound, and the power cycle entry point is not refused."""
+    _at_start(monkeypatch)
+    _crash_start(broker)
+    guard = srv._decide_restart_guard()
+    assert not guard.active and "crash" in guard.reason
+    monkeypatch.setattr(srv, "_restart_guard", None)
+    guarded_mesh["fabric_bad"] = True
+    guarded_mesh["reset_heals"] = False
+    await _startup_gate()
+    assert srv.fsm.state is not ServerState.HEALTHY
+    assert "restart_guard_hold" not in [k for k, _ in broker.events]
+    assert not (broker.root / "rollback-request").exists()
+    assert await srv._restart_guard_blocks(_log([]), context="power cycle") is False
+
+    entered = []
+
+    class LadderEntered(Exception):
+        pass
+
+    def device_op(what):
+        entered.append(what)
+        raise LadderEntered
+
+    monkeypatch.setattr(srv, "_forced_run_route", lambda kind, age: SimpleNamespace(action="run"))
+    monkeypatch.setattr(srv, "device_hold_tenant_deferred", False)
+    monkeypatch.setattr(srv, "device_hold_escalation_kind", "forced")
+    monkeypatch.setattr(srv, "_hold_bound_sec", lambda: 600.0)
+    monkeypatch.setattr(srv, "_hold_age_now", lambda: 700.0)
+    monkeypatch.setattr(srv, "_device_op", device_op)
+    with pytest.raises(LadderEntered):
+        await srv._force_escalate_stuck_hold()
+    assert entered == ["hold-deadline-escalate"]
 
 
 async def test_the_ladder_and_its_cooldown_power_cycle_refuse_under_the_guard(guarded_mesh, broker, armed_power_cycle):

@@ -16981,6 +16981,15 @@ def _startup_pollers_log(msg: str) -> None:
         logger.info(f"STARTUP FABRIC {msg}")
 
 
+def _note_orderly_stop(_sig: int = 0) -> None:
+    """Spec 03 I129: the broker's stop signal arrived (a unit stop, an update restart, SIGINT): leave the row the next
+    start reads to tell this stop from a crash. Runs in the signal handler: one small file, never raises."""
+    try:
+        restart_guard.write_clean_stop(health_dir() / restart_guard.CLEAN_STOP_FILE, _boot_btime_id() or "")
+    except Exception:  # noqa: BLE001 - no row reads as a crash, which keeps normal recovery
+        pass
+
+
 def _decide_restart_guard() -> restart_guard.Guard:
     """Spec 03 I129: whether this start follows a device that was healthy or in use, so a failed start check is the
     new broker's fault and no reset answers it. Decided from the same record as I127, before this start writes a row
@@ -16996,6 +17005,7 @@ def _decide_restart_guard() -> restart_guard.Guard:
             stamp=start_skip.read_stamp(Path(_broker_root()) / "last-apply"),
             same_boot=fsm.restarted_this_boot,
             record_healthy=rec.state is ServerState.HEALTHY and not rec.dirty,
+            clean_stop=restart_guard.read_marker(health_dir() / restart_guard.CLEAN_STOP_FILE, boot_id) is not None,
             check_cut_off=(health_dir() / FABRIC_INFLIGHT_FILE).exists(),
             carried=restart_guard.read_marker(health_dir() / restart_guard.MARKER_FILE, boot_id),
             build=_installed_sha(),
@@ -17331,6 +17341,8 @@ async def run_startup_tasks() -> None:
     # Spec 03 I129, from the same record: a failed start check on a device that was healthy before this start is a
     # fault of this build, and holds the device instead of resetting it.
     _restart_guard = await asyncio.to_thread(_decide_restart_guard)
+    # The orderly-stop row is spent: a crash of this broker leaves none.
+    restart_guard.clear_marker(health_dir() / restart_guard.CLEAN_STOP_FILE)
     if logger:
         logger.info(f"STARTUP {_restart_guard.line()}")
     if not _restart_guard.active:
@@ -19707,7 +19719,7 @@ async def run_transports(mcp: MCPServer, port: int, socket_path: str | None, ser
     socket_server = None
     if socket_path:
         try:
-            socket_server = await serve_unix_socket(app, socket_path)
+            socket_server = await serve_unix_socket(app, socket_path, on_stop=_note_orderly_stop)
         except Exception as exc:  # noqa: BLE001 - socket is optional, never fatal
             if logger:
                 logger.error(f"unix-socket transport failed to start: {exc}")
@@ -19724,6 +19736,7 @@ async def run_transports(mcp: MCPServer, port: int, socket_path: str | None, ser
             # reads as interrupted by shutdown, never as a failure (03 I63).
             def handle_exit(self, sig, frame):
                 note_broker_stopping(sig)
+                _note_orderly_stop(sig)
                 super().handle_exit(sig, frame)
 
         config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="info")
