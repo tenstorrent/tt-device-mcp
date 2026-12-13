@@ -73,6 +73,14 @@ def test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0(tmp_pa
     assert argv_log.read_text().splitlines() == ["0"], "the tool was handed arguments"
 
 
+def test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host(tmp_path):
+    body = 'echo "expected=$TT_DEVICE_MCP_EXPECTED_CHIPS"\n[ "$TT_DEVICE_MCP_EXPECTED_CHIPS" = 8 ] || exit 2\nexit 0'
+    r, _ = run_wrapper(tmp_path, body, extra_env={"TT_DEVICE_MCP_EXPECTED_CHIPS": "8"})
+    assert r.returncode == 0, r.stderr
+    assert "fabric open OK" in r.stderr
+    assert "32 devices" not in r.stderr, "an 8-chip host's pass must not claim a galaxy open"
+
+
 def test_the_wrapper_refuses_an_option(tmp_path):
     r, argv_log = run_wrapper(tmp_path, "exit 0", args=("--stages",))
     assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC

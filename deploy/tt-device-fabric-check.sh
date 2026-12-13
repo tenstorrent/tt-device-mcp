@@ -7,9 +7,10 @@
 #
 # The check is the fabric step of the tray test, as a small tool built into the pinned tt-metal tree
 # (deploy/fabric-validator-tray-open.patch): ttnn's get_num_devices, set_fabric_config(FABRIC_1D),
-# open_mesh_device(MeshShape(4, 8)), synchronize_device, close_mesh_device, set_fabric_config(DISABLED), as the
-# same tt-metal calls. A host that does not show 32 devices fails without opening anything. The open's own strict
-# link check fails it when a cabled link is down or untrained. There is no traffic round, no per-chip program
+# open_mesh_device(MeshShape(4, 8)) on a 32-chip galaxy (the system mesh on a host that declares another count),
+# synchronize_device, close_mesh_device, set_fabric_config(DISABLED), as the same tt-metal calls. A host that does
+# not show its own chip count (TT_DEVICE_MCP_EXPECTED_CHIPS, 32 when unset) fails without opening anything. The
+# open's own strict link check fails it when a cabled link is down or untrained. There is no traffic round, no per-chip program
 # and no per-tray dispatch, and no option or setting turns one on.
 #
 # The broker runs this script when TT_DEVICE_MCP_FABRIC_CHECK_CMD names it (the installer sets that), and the same
@@ -264,7 +265,7 @@ kill_tree() {
 
 aer_watch_start "$all_bdfs"
 START=$SECONDS
-step "open stage: fabric open started (FABRIC_1D, 4x8 mesh, cap ${OPEN_TMO}s)"
+step "open stage: fabric open started (FABRIC_1D, cap ${OPEN_TMO}s)"
 (
     exec timeout --foreground --signal=KILL "$OPEN_TMO" ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" >"$RUNLOG" 2>&1
 ) &
@@ -302,7 +303,7 @@ if [ -n "$gone" ]; then
 fi
 
 case "$rc" in
-    0)   save_to_last "$RUNLOG"; log "fabric open OK: 32 devices, FABRIC_1D 4x8 open, synchronize and close"; exit 0 ;;
+    0)   save_to_last "$RUNLOG"; log "fabric open OK: FABRIC_1D open, synchronize and close"; exit 0 ;;
     # Killed at the cap. We did NOT measure a fault — we failed to measure at all, and this is the verdict that
     # reset hosts in a loop when the probe itself was the slow thing. A real hang comes back through tt-metal's
     # operation timeout as a non-zero exit below, so nothing is lost by refusing to guess here. With --foreground,
