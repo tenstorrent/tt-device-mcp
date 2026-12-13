@@ -402,13 +402,29 @@ def parse_link_count(text: str) -> Optional[int]:
 
 
 _CORE_STATE = re.compile(
-    r"^core_state chips=(\d+) cores=(\d+) not_done=(\d+) ms=(\d+) verdict=(ok|hit|error|unknown)\s*$", re.MULTILINE
+    r"^core_state chips=(\d+) cores=(\d+) not_done=(\d+) ms=(\d+) verdict=(ok|hit|error|unknown)"
+    r"(?: chips_not_done=(\S+))?(?: (incomplete)=1)?\s*$",
+    re.MULTILINE,
 )
 
 # The probe's per-core line for a core whose run signal was not done on two reads: ``<chip>:<core> go_msg signal not done
 # (<value>)``. The broker keeps the first CORE_NOT_DONE_LINES_MAX of them, for its log and the incident record only.
 _CORE_NOT_DONE = re.compile(r"^core-state-probe: (.+ go_msg signal not done \(0x[0-9a-f]+\))\s*$", re.MULTILINE)
 CORE_NOT_DONE_LINES_MAX = 64
+
+
+def _chips_not_done(field: Optional[str], not_done: int) -> Optional[dict]:
+    """The probe's ``chips_not_done=<chip>=<n>,...`` field as ``{chip: n}``, or ``None`` when it is absent, malformed or
+    its counts do not add up to the line's ``not_done``: a count that cannot be trusted is never used."""
+    if not field:
+        return None
+    by_chip: dict = {}
+    for item in field.split(","):
+        chip, sep, n = item.rpartition("=")
+        if not sep or not chip or not n.isdigit() or chip in by_chip:
+            return None
+        by_chip[chip] = int(n)
+    return by_chip if sum(by_chip.values()) == not_done else None
 
 
 def parse_core_state(text: str) -> Optional[dict]:
@@ -419,6 +435,10 @@ def parse_core_state(text: str) -> Optional[dict]:
         return None
     chips, cores, not_done, ms = (int(g) for g in m.groups()[:4])
     core = {"state": m.group(5), "chips": chips, "cores": cores, "not_done": not_done, "ms": ms}
+    by_chip = _chips_not_done(m.group(6), not_done)
+    if by_chip:
+        core["not_done_by_chip"] = by_chip
+        core["incomplete"] = m.group(7) is not None
     lines = [g.group(1) for g in _CORE_NOT_DONE.finditer(text)]
     if lines:
         if len(lines) > CORE_NOT_DONE_LINES_MAX:
@@ -462,10 +482,39 @@ def classify_core_state_layout(tt_metal_home) -> Optional[str]:
 @dataclass(frozen=True)
 class CoreStateJob:
     """What the post-job core read needs of the finished job: its go_messages layout class (``None`` when unknown) and
-    whether it was a guest job on a serving box, which owes the post-job mesh reset when the layout is unknown."""
+    whether it was a guest job on a serving box, which owes the post-job mesh reset when the layout is unknown. ``opened``
+    is the PCI addresses of the chips the job held open (``None`` when that is not known)."""
 
     layout: Optional[str] = None
     guest: bool = False
+    opened: Optional[frozenset] = None
+
+
+# A chip key is excused only in the full ``<domain>:<bus>:<slot>.<function>`` form sysfs gives, so a differently written
+# address never matches the job's set by accident of format: it stays counted.
+_FULL_BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+
+
+def excuse_unopened_chips(core: dict, job: Optional[CoreStateJob]) -> tuple[dict, int]:
+    """``core`` without the not-done cores on chips the finished job did not open, and how many chips that excused.
+
+    Only for a read taken when the broker's own fabric check was the last code to run on those chips: the caller decides
+    that. A chip is excused only when the probe named it by PCI address and the job's open set is known and lacks it; a
+    chip the probe named without a full one (a remote chip) or any count that does not add up stays counted, as does every
+    core on a chip the job opened. A hit whose cores are all excused reads ``ok``, or ``error`` when the pass did not
+    read every core."""
+    by_chip = core.get("not_done_by_chip")
+    if core["state"] != "hit" or not by_chip or job is None or job.opened is None:
+        return core, 0
+    opened = {b.lower() for b in job.opened}
+    kept = {c: n for c, n in by_chip.items() if not _FULL_BDF.fullmatch(c.lower()) or c.lower() in opened}
+    excused = len(by_chip) - len(kept)
+    if not excused:
+        return core, 0
+    left = sum(kept.values())
+    # A pass that could not read every core may have missed one on a chip the job opened: no all-clear from it.
+    state = "hit" if left else "error" if core.get("incomplete") else "ok"
+    return {**core, "state": state, "not_done": left, "not_done_by_chip": kept}, excused
 
 
 def core_owes_reset(core: dict, job: Optional[CoreStateJob]) -> bool:

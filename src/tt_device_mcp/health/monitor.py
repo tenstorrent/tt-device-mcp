@@ -326,6 +326,9 @@ class HealthMonitor:
         # The core-state line the last built-in eth read printed (spec 03 I123): a dict with state/chips/cores/
         # not_done/ms, or None when that read printed none. Cleared at the start of every read.
         self.last_core_state: Optional[dict] = None
+        # True from a healthy fabric pass until a post-job core read finds every core done: the broker's own pass was
+        # then the last code to run on the chips a job did not open, so cores it left running are not that job's.
+        self._fabric_last_on_chips: bool = False
         self._cable_fault_alerted: set[str] = set()
         self._fabric_route_fault_streak: int = 0
         # The in-flight fabric traffic pass. It maps every chip's BARs, so when a chip leaves the
@@ -562,6 +565,11 @@ class HealthMonitor:
                 cdetail = f"{core['cores']} Tensix core(s) on {core['chips']} chip(s), {core['not_done']} not done"
                 if log:
                     log(f"core-state: {core['state'].upper()} — {cdetail} ({core['ms']} ms)")
+                    if core.get("excused_chips"):
+                        log(
+                            f"core-state: INFO — {core['excused_chips']} chip(s) the job did not open still hold cores "
+                            "the broker's own fabric check left running; not counted against the job"
+                        )
                     for line in core.get("not_done_cores", ()):
                         log(f"core-state: {line}")
                 _record("core_state", True if core["state"] == "ok" else None, cdetail, core)
@@ -1677,6 +1685,7 @@ class HealthMonitor:
     def _note_fabric_ok(self) -> None:
         """What every healthy fabric verdict settles: the post-reset debt (04 I32) and a known fabric fault (I46)."""
         self.last_fabric_ok = True
+        self._fabric_last_on_chips = True
         FABRIC_DEBT.note_fabric(True)  # the one verdict that settles a post-reset debt (04 I32)
         if self.fabric_known_fault:
             health_event("fabric_known_fault_cleared", detail=self.fabric_known_fault)
@@ -1926,6 +1935,15 @@ class HealthMonitor:
                     # read, which is an error, never "no core information".
                     self.last_core_state = {"state": "error", "chips": 0, "cores": 0, "not_done": 0, "ms": 0}
                 if self.last_core_state is not None:
+                    if self._fabric_last_on_chips:
+                        # Cores the broker's own fabric pass left running on chips this job never opened are not the
+                        # job's (spec 03 I123); cores on a chip it opened, or a count it cannot place, still count.
+                        core, excused = eth.excuse_unopened_chips(self.last_core_state, core_job)
+                        if excused:
+                            core = {**core, "excused_chips": excused}
+                        elif core["state"] == "ok" and core["cores"]:
+                            self._fabric_last_on_chips = False  # every core read done: a clean slate
+                        self.last_core_state = core
                     state = self.last_core_state["state"]
                     metrics.probe_observed(
                         "core_state",

@@ -82,7 +82,7 @@ def _sweep(devices, deadline=4.0, skip=frozenset(), workers=1, layout="flat112")
 def _fields(line):
     head, *rest = line.split()
     assert head == "core_state"
-    return dict(kv.split("=") for kv in rest)
+    return dict(kv.split("=", 1) for kv in rest)
 
 
 def test_every_core_done_is_ok_with_no_second_read(monkeypatch, slept):
@@ -896,3 +896,139 @@ def test_the_deadline_is_serial_safe_for_a_full_galaxy():
     assert constants.CORE_STATE_WORKERS == 1
     assert constants.CORE_STATE_POST_JOB_TIMEOUT_SEC >= 1.5 * 12.4
     assert constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 2.0 >= constants.CORE_STATE_POST_JOB_TIMEOUT_SEC
+
+
+# ---------------------------------------------------------------- cores the broker's own fabric check left running
+
+BDF_A, BDF_B = "0000:01:00.0", "0000:02:00.0"
+
+
+def _hit_text(by_chip, total=None):
+    total = sum(by_chip.values()) if total is None else total
+    field = ",".join(f"{k}={n}" for k, n in by_chip.items())
+    return f"core_state chips=32 cores=4480 not_done={total} ms=900 verdict=hit chips_not_done={field}\nall 8 advancing"
+
+
+def test_the_probe_names_the_chips_that_hold_not_done_cores_on_its_line(monkeypatch, slept, capsys):
+    monkeypatch.setenv("TTDEV_CORE_STATE_CHECK", "1")
+    _main(monkeypatch, {"a": GO})
+    out = capsys.readouterr().out
+    assert eth.parse_core_state(out)["not_done_by_chip"] == {"dev0": 1}, "a chip with no PCI address keeps its id"
+
+
+def test_the_parser_reads_the_per_chip_counts_only_when_they_add_up():
+    core = eth.parse_core_state(_hit_text({BDF_A: 2, "dev4": 1}))
+    assert core["not_done_by_chip"] == {BDF_A: 2, "dev4": 1} and core["not_done"] == 3
+    for bad in (
+        _hit_text({BDF_A: 2}, total=3),  # counts short of the total
+        _hit_text({BDF_A: 4}, total=3),  # counts over it
+        "core_state chips=1 cores=9 not_done=1 ms=9 verdict=hit chips_not_done=junk\n",
+        "core_state chips=1 cores=9 not_done=2 ms=9 verdict=hit chips_not_done=a=1,a=1\n",
+        "core_state chips=1 cores=9 not_done=1 ms=9 verdict=hit chips_not_done=a=-1\n",
+    ):
+        core = eth.parse_core_state(bad)
+        assert core["state"] == "hit" and "not_done_by_chip" not in core, "a count that cannot be trusted is unused"
+    old = "core_state chips=1 cores=9 not_done=1 ms=9 verdict=hit\n"
+    assert "not_done_by_chip" not in eth.parse_core_state(old), "an older probe prints none"
+
+
+def _hit(by_chip):
+    return eth.parse_core_state(_hit_text(by_chip))
+
+
+def test_a_hit_from_a_pass_that_could_not_read_every_core_says_so_and_is_never_excused_to_ok(monkeypatch, slept):
+    _words(monkeypatch, {"a": OSError("gone"), "b": GO})
+    line = _sweep([_Cores(0, ["a"]), _Cores(1, ["b"])])
+    assert _fields(line)["verdict"] == "hit" and line.endswith(" incomplete=1")
+    core = eth.parse_core_state(_hit_text({BDF_B: 3}).replace("\nall", " incomplete=1\nall", 1))
+    assert core["incomplete"] is True and eth.parse_core_state(line)["incomplete"] is True
+    # The not-done core sits on a chip the job never opened, but an unread core may sit on one it did.
+    excused, n = eth.excuse_unopened_chips(core, eth.CoreStateJob(opened=frozenset({BDF_A})))
+    assert n == 1 and excused["state"] == "error" and eth.core_owes_reset(excused, eth.CoreStateJob())
+    whole = eth.parse_core_state(_hit_text({BDF_B: 3}))
+    assert whole["incomplete"] is False
+
+
+def test_cores_on_chips_the_job_did_not_open_are_excused_and_the_rest_still_count():
+    job = eth.CoreStateJob(opened=frozenset({BDF_A}))
+    core, excused = eth.excuse_unopened_chips(_hit({BDF_A: 2, BDF_B: 5}), job)
+    assert excused == 1 and core["state"] == "hit" and core["not_done"] == 2, "the opened chip's cores count"
+    assert eth.core_owes_reset(core, job)
+    core, excused = eth.excuse_unopened_chips(_hit({BDF_B: 31}), job)
+    assert excused == 1 and core["state"] == "ok" and core["not_done"] == 0
+    assert not eth.core_owes_reset(core, job)
+
+
+@pytest.mark.parametrize(
+    "core, job",
+    [
+        (_hit({BDF_B: 31}), eth.CoreStateJob()),  # the job's chip set is unknown
+        (_hit({BDF_B: 31}), None),
+        (_hit({"dev4": 31}), eth.CoreStateJob(opened=frozenset({BDF_A}))),  # a chip with no address of its own
+        (_hit({"02:00.0": 31}), eth.CoreStateJob(opened=frozenset({BDF_A}))),  # an address in another form
+        (_hit({BDF_A: 31}), eth.CoreStateJob(opened=frozenset({BDF_A}))),  # the job opened it
+        (eth.parse_core_state(_hit_text({BDF_B: 1}, total=2)), eth.CoreStateJob(opened=frozenset({BDF_A}))),
+        ({"state": "error", "chips": 1, "cores": 0, "not_done": 0, "ms": 1}, eth.CoreStateJob(opened=frozenset())),
+    ],
+)
+def test_a_count_the_broker_cannot_place_off_the_job_stays_counted_as_before(core, job):
+    assert eth.excuse_unopened_chips(core, job) == (core, 0)
+
+
+def _read(monkeypatch, probe_env, text, *, fabric, opened=frozenset({BDF_A})):
+    """One post-job read of the real monitor whose probe prints ``text``, after a fabric pass or not."""
+    mon, seen = probe_env
+
+    async def check(argv, env, **_kw):
+        return 0, text
+
+    monkeypatch.setattr(monitor_mod.eth, "check", check)
+    monkeypatch.setattr(mon, "_fabric_last_on_chips", False)
+    if fabric:
+        mon._note_fabric_ok()
+    return mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring", opened=opened))
+
+
+@pytest.mark.asyncio
+async def test_cores_the_fabric_check_left_on_chips_the_job_never_opened_are_not_a_hit(probe_env, monkeypatch):
+    mon = probe_env[0]
+    await _read(monkeypatch, probe_env, _hit_text({BDF_B: 31}), fabric=True)
+    assert mon.last_core_state["state"] == "ok" and mon.last_core_state["excused_chips"] == 1
+    assert mon._fabric_last_on_chips, "still the fabric check's, so the next job is not blamed either"
+    await _read(monkeypatch, probe_env, _hit_text({BDF_B: 31}), fabric=False)
+    assert mon.last_core_state["state"] == "hit", "with no fabric check since the last clean read, as today"
+
+
+@pytest.mark.asyncio
+async def test_cores_on_a_chip_the_job_opened_still_hit_after_a_fabric_check(probe_env, monkeypatch):
+    mon = probe_env[0]
+    await _read(monkeypatch, probe_env, _hit_text({BDF_A: 2, BDF_B: 31}), fabric=True)
+    assert mon.last_core_state["state"] == "hit" and mon.last_core_state["not_done"] == 2
+    await _read(monkeypatch, probe_env, _hit_text({BDF_B: 31}), fabric=True, opened=None)
+    assert mon.last_core_state["state"] == "hit" and mon.last_core_state["not_done"] == 31, "no chip set, no excuse"
+
+
+@pytest.mark.asyncio
+async def test_a_clean_core_read_ends_the_fabric_checks_claim(probe_env, monkeypatch):
+    mon = probe_env[0]
+    clean = "core_state chips=32 cores=4480 not_done=0 ms=9 verdict=ok\nall 8 advancing"
+    await _read(monkeypatch, probe_env, clean, fabric=True)
+    assert mon.last_core_state["state"] == "ok" and not mon._fabric_last_on_chips
+    await _read(monkeypatch, probe_env, _hit_text({BDF_B: 3}), fabric=False)
+    assert mon.last_core_state["state"] == "hit", "cores left since the clean read are not the fabric check's"
+
+
+@pytest.mark.asyncio
+async def test_the_gate_logs_one_info_line_with_the_chip_count_instead_of_a_hit(core_read):
+    core_read["core"] = {
+        **eth.parse_core_state(_hit_text({BDF_B: 31})),
+        "state": "ok",
+        "not_done": 0,
+        "excused_chips": 1,
+    }
+    core_read["core"]["not_done_by_chip"] = {}
+    await _gate()
+    text = core_read["log"].text()
+    assert "core-state: OK" in text and "core-state: HIT" not in text
+    assert text.count("core-state: INFO — 1 chip(s) the job did not open") == 1
+    assert core_read["resets"] == [], "nothing to pay for"

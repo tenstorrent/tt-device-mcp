@@ -25,6 +25,7 @@ from tt_device_mcp import constants
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import monitor as monitor_mod
+from tt_device_mcp.health.monitors import eth
 from tt_device_mcp.health.recovery import STAGE_SMI_RESET
 from tt_device_mcp.health.recovery.galaxy import _route
 
@@ -383,6 +384,75 @@ async def test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full
     (line,) = _pre_pass_lines(caplog)
     assert line.startswith(f"{_PRE_PASS}ran (job exit 8, ")
     assert _pre_pass_row(pre_pass)["ran"] is True
+
+
+@pytest.fixture
+def core_failed(fw_init_failed, monkeypatch):
+    """The fw_init mesh whose post-job eth read also answers the Tensix core-state read (``core`` in the dict)."""
+    mon = srv.health_monitor
+    monkeypatch.setattr(mon, "last_core_state", None)  # restored after the test; the fake assigns it
+    fw_init_failed["core"] = {"state": "ok", "chips": 32, "cores": 4480, "not_done": 0, "ms": 900}
+
+    async def eth_read(timeout_sec=None, *, core_job=None):
+        mon.last_core_state = fw_init_failed["core"] if core_job is not None else None
+        fw_init_failed["eth_reads"] += 1
+        return fw_init_failed["eth"]
+
+    monkeypatch.setattr(mon, "verify_eth_heartbeat", eth_read)
+    return fw_init_failed
+
+
+async def _failed_gate(**kw):
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False, force_fabric=True, clean_exit_code=8, **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["ok", "unknown"])
+async def test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check(core_failed, state):
+    """The I36 shortcut gives a failed job the exit-0 job's reads (host-pci, ARC heartbeat, eth heartbeat, core state)
+    and nothing else: a clean read releases it, with no reset and no full check."""
+    core_failed["core"] = {**core_failed["core"], "state": state}
+    await _failed_gate(core_job=eth.CoreStateJob())
+    assert core_failed["resets"] == [] and core_failed["fabric"] == []
+    assert "post_job_fabric_skipped" in core_failed["events"] and "kill_mesh_reset" not in core_failed["events"]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "core",
+    [
+        {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900},
+        {"state": "error", "chips": 32, "cores": 4000, "not_done": 0, "ms": 4100},
+    ],
+    ids=["core-left-running", "core-read-incomplete"],
+)
+async def test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_check(core_failed, core):
+    core_failed["core"] = core
+    await _failed_gate(core_job=eth.CoreStateJob())
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
+    assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
+    assert core_failed["events"].count("kill_mesh_reset") == 1
+    assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_guest_job_with_no_known_layout_keeps_the_reset(core_failed):
+    core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+    await _failed_gate(core_job=eth.CoreStateJob(guest=True))
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_never_gets_the_full_check_without_the_reset_first(core_failed):
+    """A core left running, and the reset cannot heal: every fabric pass that ran came after the reset."""
+    core_failed["core"] = {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900}
+    core_failed["reset_heals"] = False
+    await _failed_gate(core_job=eth.CoreStateJob())
+    assert core_failed["resets"][0] == ["tt-smi", "-glx_reset"]
+    assert core_failed["fabric"] and min(core_failed["fabric"]) >= 1
+    assert srv.fsm.state is ServerState.RECOVERING
 
 
 @pytest.mark.asyncio

@@ -341,8 +341,8 @@ def _iter_pids() -> list[int]:
     return [int(name) for name in os.listdir("/proc") if name.isdigit()]
 
 
-def _driver_holder_pids() -> "tuple[set[int], bool] | None":
-    """The pids tt-kmd itself reports holding a device, or None when it publishes no such record.
+def _driver_holder_map() -> "tuple[dict[int, set[int]], bool] | None":
+    """The driver's own per-chip record: ``({chip index: pids holding it}, complete)``, or None when it publishes none.
 
     ``/proc/driver/tenstorrent/<n>/pids`` is the driver's own answer to the question the fd walk
     below can only infer: one pid per line, no header, empty while the device is free. It is
@@ -350,10 +350,9 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
     uid's fd table, so an unprivileged scan is blind to exactly the tenants the reset gate exists
     to protect, and fails closed for lack of privilege rather than for anything about the device.
 
-    Returns ``(pids, complete)``. A process holding two devices is listed under both, so the pids
-    are unioned. ``complete`` is False when some device's file could not be read at all: the
-    driver knows of holders we could not enumerate, which is a real blind spot. None (rather than
-    an empty result) when the directory or its per-device files are absent, so a host whose driver
+    ``complete`` is False when some device's file could not be read at all: the driver knows of
+    holders we could not enumerate, which is a real blind spot. None (rather than an empty
+    result) when the directory or its per-device files are absent, so a host whose driver
     predates this interface falls back to the walk instead of reading "no holders".
     """
     try:
@@ -363,7 +362,7 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
     if not indices:
         return None
 
-    pids: set[int] = set()
+    by_chip: dict[int, set[int]] = {}
     complete = True
     published = False
     for index in indices:
@@ -374,9 +373,7 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
             complete = False
             continue
         published = True
-        for line in raw.split():
-            if line.isdigit():
-                pids.add(int(line))
+        by_chip[int(index)] = {int(line) for line in raw.split() if line.isdigit()}
 
     if not published:
         # Every per-device file was unreadable, so nothing distinguishes "the driver does not
@@ -384,7 +381,19 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
         # gate would then fail closed on: the walk can still answer, and its blind spots are the
         # ones the gate's rules were written against.
         return None
-    return pids, complete
+    return by_chip, complete
+
+
+def _driver_holder_pids() -> "tuple[set[int], bool] | None":
+    """The pids tt-kmd itself reports holding a device, or None when it publishes no such record.
+
+    Returns ``(pids, complete)`` from ``_driver_holder_map``. A process holding two devices is listed under both, so
+    the pids are unioned."""
+    held = _driver_holder_map()
+    if held is None:
+        return None
+    by_chip, complete = held
+    return set().union(*by_chip.values()), complete
 
 
 def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:

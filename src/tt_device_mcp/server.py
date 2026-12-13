@@ -953,6 +953,9 @@ current_job_id: str | None = None  # job_id of current_process, so a kill can sc
 # job_id -> the 1 s device-activity sampler of that running job (spec 03 I54). Started at spawn,
 # stopped at the top of the runner's finally; never on the between-jobs path.
 _job_activity: dict[str, device_activity.DeviceActivitySampler] = {}
+# job_id -> the chip indices the finished job held open (its sampler's record, None when unknown), kept from the sampler's
+# stop until the post-job core read takes it (spec 03 I123).
+_job_opened_chips: dict[str, Optional[frozenset]] = {}
 # True from a job's exit until its post-job gate returns. current_process is already None in that
 # window, so idle-only device work (the eth self-test retry) checks this too.
 post_job_gate_pending: bool = False
@@ -3346,6 +3349,7 @@ def _parse_job_log_footer(tail: list[str]) -> dict:
 def _start_job_activity(job_id: str, pid: Optional[int], scope: Optional[str], tag: Optional[str]) -> None:
     """Start the job's 1 s device-activity sampler (spec 03 I54). Best effort: a sampler that
     cannot start leaves the job's activity unknown and never touches the job itself."""
+    _job_opened_chips.pop(job_id, None)
     try:
         sampler = device_activity.DeviceActivitySampler(device_activity.JobActivitySource(pid, scope, tag))
         sampler.start()
@@ -3362,6 +3366,8 @@ def _stop_job_activity(job_id: str, job: Optional["Job"], log=None) -> None:
     if sampler is None:
         return
     view = sampler.stop()
+    opened = getattr(sampler.source, "opened_chips", None)
+    _job_opened_chips[job_id] = opened() if opened else None
     if job is not None:
         job.idle_total_sec = view.get("idle_total_sec")
     if log and view.get("idle_total_sec"):
@@ -13201,7 +13207,20 @@ async def _core_state_job(job: "Job") -> eth.CoreStateJob:
     """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
     tt-metal tree it ran from and whether it was a guest job on a serving box."""
     layout = await _job_core_layout(job.peer_uid, job.env_vars)
-    return eth.CoreStateJob(layout=layout, guest=_is_guest_job(job.yield_at_once))
+    return eth.CoreStateJob(layout=layout, guest=_is_guest_job(job.yield_at_once), opened=_opened_chip_bdfs(job.id))
+
+
+def _opened_chip_bdfs(job_id: str) -> Optional[frozenset]:
+    """The PCI addresses of the chips the finished job held open, or ``None`` when that is not known: the sampler saw
+    none (it recorded nothing, or could not read the driver's holder list) or a chip index has no address. Taking it
+    drops the job's record."""
+    opened = _job_opened_chips.pop(job_id, None)
+    if not opened:
+        return None
+    bdfs = chip_pci_bdfs()
+    if any(i not in bdfs for i in opened):
+        return None
+    return frozenset(bdfs[i] for i in opened)
 
 
 async def _verify_device_after_job(

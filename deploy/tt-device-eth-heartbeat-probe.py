@@ -34,6 +34,9 @@ counts cores whose read raised or came back off-bus. The line changes no exit co
 With ``TTDEV_CORE_STATE_CHECK=1`` (set by the broker's post-job read only) the same attach also reads each
 Tensix core's go_msg run signal once the eth sweep found no frozen core, and prints one line:
     core_state chips=<n> cores=<m> not_done=<k> ms=<t> verdict=<ok|hit|error|unknown>
+A ``hit`` line also ends with ``chips_not_done=<chip>=<n>,...``: the not-done cores per chip, keyed by the chip's PCI
+address (a local chip) or ``dev<id>`` (a remote one), so the broker can tell which chips hold them, and ``incomplete=1``
+when some core could not be read.
 Where the signal sits depends on the tt-metal build the finished job ran, so the broker names the layout class it read
 from that job's ``dev_msgs.h`` in ``TTDEV_CORE_STATE_LAYOUT`` (``ring``, ``flat144`` or ``flat112``, the table below).
 A missing, empty or other value is ``unknown``: nothing is read and the line says so.
@@ -198,6 +201,7 @@ def core_state_sweep(
     # A Blackhole chip in ``skip`` was not read at all: nothing can be said of its cores.
     incomplete = any(r[2] for r in reads) or any(d.is_blackhole() and d.id in skip for d in devices)
     not_done = 0
+    by_chip: dict = {}
     if suspects:
         time.sleep(recheck_sec)
         failed: set = set()
@@ -213,12 +217,19 @@ def core_state_sweep(
                 failed.add(device.id)
             elif (signal := _not_done(words)) is not None:
                 not_done += 1
+                key = chip_key(device)
+                by_chip[key] = by_chip.get(key, 0) + 1
                 print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(signal)})")
     if incomplete:
         print(f"core-state-probe: {cores} core(s) read; the rest could not be read in {deadline_sec:g}s")
     verdict = "hit" if not_done else "error" if incomplete else "unknown" if cores == 0 else "ok"
     ms = round((time.monotonic() - t0) * 1000)
-    return f"core_state chips={chips} cores={cores} not_done={not_done} ms={ms} verdict={verdict}"
+    # A hit also says which chips hold the not-done cores (``<pci address>=<count>``, or ``dev<id>=<count>`` for a chip
+    # with no PCI function of its own), on the line the broker already reads.
+    per_chip = " chips_not_done=" + ",".join(f"{k}={n}" for k, n in sorted(by_chip.items())) if by_chip else ""
+    # A hit from a pass that did not finish says so: cores it could not read may sit on a chip the job opened.
+    partial = " incomplete=1" if by_chip and incomplete else ""
+    return f"core_state chips={chips} cores={cores} not_done={not_done} ms={ms} verdict={verdict}{per_chip}{partial}"
 
 
 def core_is_measurable(loc, regs: EthRegs, context, off_bus: Optional[list] = None) -> bool:
@@ -260,6 +271,17 @@ def heartbeat_verdict(loc, hb_addr: int, context, window_sec: float, poll_sec: f
         if time.monotonic() >= deadline:
             return "frozen"
         time.sleep(poll_sec)
+
+
+def chip_key(device) -> str:
+    """The key a chip's not-done count goes under on the ``core_state`` line: its PCI address, or ``dev<id>`` when it has
+    none of its own or UMD cannot say. The same PCI info ``chip_label`` reads: no device read."""
+    try:
+        if device.is_local:
+            return device._umd_device.get_local_tt_device().get_pci_device().get_device_info().pci_bdf
+    except Exception:
+        pass
+    return f"dev{device.id}"
 
 
 def chip_label(device) -> str:
