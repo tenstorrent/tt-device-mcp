@@ -202,6 +202,20 @@ def eth_read_timed_out(detail: str) -> bool:
     return (detail or "").startswith(ETH_COULD_NOT_CHECK) and eth.READ_TIMED_OUT in detail
 
 
+_PROBE_PHASE = re.compile(r"^(?:eth-heartbeat|core-state)-probe: phase (.+?)\s*$")
+
+
+def eth_read_progress(text: str) -> tuple[str, bool]:
+    """``(last phase line, futile)`` from what a timed-out built-in eth read printed before it was killed.
+
+    The phase line names where it stopped (``attach``, ``eth <chip>`` or ``cores <chip>``). ``futile`` is whether
+    a second read of the same mesh would learn nothing new (spec 03 I61): it stopped inside the core sweep, where any
+    core it had found not done was printed. A read that stopped before the sweep (in attach or the eth reads) is not."""
+    lines = reversed((text or "").splitlines())
+    phase = next((m.group(0).strip() for line in lines if (m := _PROBE_PHASE.match(line))), "")
+    return phase[:200], phase.startswith("core-state-probe:")
+
+
 # Every board type tt-smi cannot identify, including the literal it emits when an ARC read fails.
 # Reading these as "not a Galaxy" is how a degraded Galaxy gets the reset that cannot recover it.
 _UNIDENTIFIED_BOARDS = ("", "n/a")
@@ -327,6 +341,9 @@ class HealthMonitor:
         # The core-state line the last built-in eth read printed (spec 03 I123): a dict with state/chips/cores/
         # not_done/ms, or None when that read printed none. Cleared at the start of every read.
         self.last_core_state: Optional[dict] = None
+        # The last phase line and the no-retry call of the last built-in eth read that timed out
+        # (``eth_read_progress``, spec 03 I61); None for any other read. Cleared at the start of every read.
+        self.last_eth_timeout_progress: Optional[tuple[str, bool]] = None
         # The PCI addresses of every chip a job opened since the last healthy fabric pass, or None when that is not
         # known (no pass yet, a job whose open set is unknown, or a post-job core read that found every core done).
         # While it is a set, the broker's own pass was the last code to run on the chips outside it, so cores it left
@@ -646,9 +663,10 @@ class HealthMonitor:
         """The clean post-job eth read (spec 03 I61), with the device's readers stopped as for the fabric check.
 
         A read that timed out with no verdict while host-pci is OK is tried once more after
-        ``ETH_POST_JOB_RETRY_SETTLE_SEC``: the timeouts cluster on the first job after a mesh reset, on a mesh
-        the later read finds healthy. The retry's verdict, measured or not, stands; an unmeasured one runs the
-        fabric pass. Any other first result, and a read whose host-pci is not OK, is returned as it came.
+        ``ETH_POST_JOB_RETRY_SETTLE_SEC``, unless it stopped inside the core sweep (``eth_read_progress``): the timeouts
+        cluster on the first job after a mesh reset, on a mesh the later read finds healthy. The retry's verdict,
+        measured or not, stands; an unmeasured one runs the fabric pass. Any other first result, and a read whose
+        host-pci is not OK, is returned as it came.
         ``core_job`` asks the built-in probe to read every Tensix core's go_msg run signal in the same attach, at the
         address the finished job's tt-metal layout puts it (spec 03 I123); the verdict is ``last_core_state``.
         The readers are restored on every exit."""
@@ -660,6 +678,13 @@ class HealthMonitor:
             timeout = ETH_POST_JOB_CORE_TIMEOUT_SEC if core_job else ETH_POST_JOB_TIMEOUT_SEC
             eok, edetail = await self.verify_eth_heartbeat(timeout_sec=timeout, core_job=core_job)
             if eok is None and eth_read_timed_out(edetail) and hp_ok is True:
+                progress = self.last_eth_timeout_progress
+                if progress and progress[1]:
+                    # The first read stopped inside the core sweep: a second read of that mesh costs about 32 s and
+                    # learns nothing, so the fabric pass decides now (spec 03 I61).
+                    if log:
+                        log(f"eth-heartbeat read timed out in the core sweep ({edetail}) — not read again")
+                    return eok, edetail
                 if log:
                     log(
                         f"eth-heartbeat read timed out after a clean exit ({edetail}) — reading once more "
@@ -1819,6 +1844,7 @@ class HealthMonitor:
         ``last_core_state`` (spec 03 I123); it changes none of the verdict above."""
         _t0 = time.monotonic()
         self.last_core_state = None
+        self.last_eth_timeout_progress = None
         # The drop belongs to the read that measured it: a read that counted no links (a crash,
         # the probe's own timeout, a 77, a disarmed reader, an override) leaves none behind, or an
         # old drop would fail a pass on a mesh the reset since healed (I28).
@@ -1985,6 +2011,12 @@ class HealthMonitor:
                 # A crash, which a python that lost ttexalens in place causes: re-resolve next time.
                 # Not on a timeout or the probe's own 77: that python imported and ran the probe.
                 eth.forget_python()
+            if not override and rc is None and text:
+                # A timeout that kept output says how far the probe got (spec 03 I61).
+                phase, futile = eth_read_progress(text)
+                self.last_eth_timeout_progress = (phase, futile)
+                if phase:
+                    reason = f"{reason} (last phase: {phase})"
             return None, f"{ETH_COULD_NOT_CHECK}: {reason}"
         if ok is False:
             cores = "" if override else eth.frozen_cores(text)
