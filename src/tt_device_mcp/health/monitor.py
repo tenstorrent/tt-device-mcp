@@ -1967,7 +1967,8 @@ class HealthMonitor:
             reason = last
         else:
             ok, reason = eth.classify_exit(rc)
-            links = eth.parse_link_count(text)
+            # A timed-out read counted no links it can vouch for: its partial output never reaches the I28 baseline.
+            links = eth.parse_link_count(text) if rc is not None else 0
             if core_job:
                 self.last_core_state = eth.parse_core_state(text)
                 if self.last_core_state is None and ok is not False:

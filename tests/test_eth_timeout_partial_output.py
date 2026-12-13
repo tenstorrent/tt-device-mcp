@@ -7,6 +7,8 @@ read again when it had already reached the core sweep (a second ~32 s read of th
 Only stand-in probes are spawned (``sh``); the real probe and ttexalens are never run. The monitor's leaf calls
 (``eth.build``, ``eth.check``) are stubbed, so the real retry decision runs."""
 
+import json
+
 import pytest
 
 from tt_device_mcp import server as srv
@@ -93,3 +95,18 @@ async def test_a_read_that_timed_out_with_no_output_is_still_read_again(read):
     ok, detail = await mon._post_job_eth_read(True, None)
     assert st["reads"] == 2 and ok is None and eth_read_timed_out(detail)
     assert mon.last_eth_timeout_progress is None
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_read_leaves_the_link_baseline_and_drop_alone(read):
+    st, mon = read
+    path = srv.health_dir() / mon.ETH_LINK_BASELINE_FILE
+    path.write_text(json.dumps({"links": 20}))
+    st["text"] = (ATTACH + ETH_PASS + SWEEP + NOT_DONE).strip()  # measured=16, below the mark of 20
+    ok, detail = await mon._post_job_eth_read(True, None)
+    assert ok is None and eth_read_timed_out(detail)
+    assert mon.last_eth_link_drop == ""
+    assert json.loads(path.read_text()) == {"links": 20}
+    st["text"] = st["text"].replace("measured=16", "measured=24")  # above the mark: still no ratchet
+    await mon._post_job_eth_read(True, None)
+    assert json.loads(path.read_text()) == {"links": 20}
