@@ -2198,8 +2198,8 @@ cooldown (spec 04 I65) holds longer.
   code run on the chips was the broker's own full fabric check, the verdict does not count not-done cores on a chip that
   no job opened since that check (I54; the chip's PCI address). The monitor starts an empty record of opened chips when a
   full check passes, adds each finished job's opened set to it (a job with no core read included), and drops it at the
-  first core read that finds cores and no hit. A job whose opened set is unknown ends the record until the next passing
-  check, so a chip any job may have opened is never excused. It needs a line with the per-chip counts, a
+  first core read that is `ok` with cores and excused none. A job whose opened set is unknown, or a Slurm post-step gate, ends the
+  record until the next passing check, so a chip any job may have opened is never excused. It needs a line with the per-chip counts, a
   job with a known opened set and an address for every opened chip, and the counts must be well formed (no
   duplicate chip, sum equal to `not_done`); otherwise every core counts, as before. Only a chip keyed by a full PCI
   address (`<domain>:<bus>:<slot>.<function>`, compared without case) is excused. A pass that could not read every core

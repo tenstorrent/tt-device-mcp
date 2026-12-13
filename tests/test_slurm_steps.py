@@ -530,6 +530,7 @@ def test_post_step_reclaims_then_runs_the_gate(monkeypatch, clear_job_state, tmp
     fsm_healthy(srv)
     monkeypatch.setattr(srv, "_device_liveness_reason", lambda: "")
     order = []
+    monkeypatch.setattr(srv.health_monitor, "_opened_since_fabric", set())
 
     def fake_reclaim(**_):
         order.append("reclaim")
@@ -550,6 +551,7 @@ def test_post_step_reclaims_then_runs_the_gate(monkeypatch, clear_job_state, tmp
             body = c.post("/api/tt_device_post_step", json={}).json()
         assert order[:2] == ["reclaim", "gate"], f"wrong order: {order}"
         assert body["status"] == "ok", body
+        assert srv.health_monitor._opened_since_fabric is None, "a step opened chips no sampler saw: nothing excused"
     finally:
         current_peer_uid.reset(tok)
 

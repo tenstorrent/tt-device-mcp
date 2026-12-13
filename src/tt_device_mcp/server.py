@@ -8319,8 +8319,9 @@ async def device_health_gate(
         # chip present and ARC healthy gets the reset, then the full check again; any other fault takes its own rung.
         kill_check_passed = deferral is not None and healthy and fabric_ok is True
         # Spec 03 I123: the post-job read found a Tensix core whose run signal was not done on two reads (a hit), or
-        # could not read the cores at all (an error: a failed or off-bus read, a crash, a pass past its deadline). The
-        # probe records either as no verdict, so the pass above is still healthy and this gate decides: the guards that
+        # could not read the cores at all (an error: a failed or off-bus read, a crash, a pass past its deadline), or
+        # (after a failed job, or a guest job with no known layout) could not tell (unknown). The
+        # probe records any of them as no verdict, so the pass above is still healthy and this gate decides: the guards that
         # allow the present-mesh reset take it (the full check, fabric included, then decides the release); with any of
         # them failing the device is not healthy and the ordinary failed-check ladder runs. Neither is released as it
         # stands.
@@ -8344,7 +8345,8 @@ async def device_health_gate(
                     f"not done after the job"
                     if core_state_ev.get("state") == "hit"
                     else (
-                        "core-state: the job's tt-metal layout is unknown, so a guest job's Tensix cores were not read"
+                        "core-state: the Tensix cores were not read (the job's tt-metal layout is unknown), so a failed "
+                        "or guest job is not shown clean"
                         if core_state_ev.get("state") == "unknown"
                         else "core-state: the Tensix cores could not all be read after the job"
                     )
@@ -8361,7 +8363,7 @@ async def device_health_gate(
                     "a Tensix core still running after the job"
                     if core_state_ev.get("state") == "hit"
                     else (
-                        "Tensix cores of a guest job that could not be read after the job"
+                        "Tensix cores of a failed or guest job that were not read after the job"
                         if core_state_ev.get("state") == "unknown"
                         else "Tensix cores that could not be read after the job"
                     )
@@ -18954,6 +18956,7 @@ def create_mcp_server() -> MCPServer:
                 return out
 
             was_degraded = _recovery_degraded()
+            _note_job_opened(None)  # a step opened chips no sampler of ours saw: no chip is excused after it
             # mark_dirty_on_error=True matches the in-broker twin (_verify_device_after_job): the
             # gate threw before it could clear the device, so its state is unknown, and leaving it
             # unflagged would hand the next tenant a device nothing verified. deadline_sec is
