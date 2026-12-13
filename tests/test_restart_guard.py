@@ -468,7 +468,7 @@ async def test_the_cs04_case_a_green_record_before_an_update_and_a_failed_start_
 
 async def test_the_ladder_and_its_cooldown_power_cycle_refuse_under_the_guard(guarded_mesh, broker, armed_power_cycle):
     """The idle relift, the forced ladder and the gate's escalations all enter through the ladder's phase."""
-    g = srv.fsm.galaxy
+    g = srv.galaxy_recovery
     out = await g._escalate_phase("idle-relift", [], 32, _log([]), stage=None, ev=None, beats=None, measured_fault=True)
     assert out == "waiting"
     assert await g.power_cycle_direct_in_cooldown("startup", 32, None, _log([])) is None
