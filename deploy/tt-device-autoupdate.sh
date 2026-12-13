@@ -402,7 +402,7 @@ APPLY_QUIET="${TTDEV_APPLY_QUIET_SEC:-600}"
 APPLY_BOUND="${TTDEV_APPLY_BOUND_SEC:-3600}"
 APPLY_STAGGER="${TTDEV_APPLY_STAGGER_SEC:-2700}"
 APPLY_STAGGER_OFFSET="${TTDEV_APPLY_STAGGER_OFFSET_SEC:-0}"
-if [ "$rollback" = 1 ]; then APPLY_QUIET=0; APPLY_STAGGER=0; MIN_APPLY=0; fi
+if [ "${rollback:-0}" = 1 ]; then APPLY_QUIET=0; APPLY_STAGGER=0; MIN_APPLY=0; fi
 # The delay for host $2 in a window of $3 s, into the variable named $1: FNV-1a (32 bit) of the
 # name, mod the window. Builtins only, no process.
 au_stagger() {
@@ -525,7 +525,7 @@ restart_needed() {
 }
 # Decided before any reset: restart_needed reads where the clone was left.
 why_restart="$(restart_needed)"
-[ "$rollback" = 0 ] || why_restart="rolling back ${installed_sha:0:9}, whose start check failed, to ${remote_sha:0:9}"
+[ "${rollback:-0}" = 0 ] || why_restart="rolling back ${installed_sha:0:9}, whose start check failed, to ${remote_sha:0:9}"
 changed_paths=""
 if [ -z "$why_restart" ]; then
     # For the event: restart_needed ran in a subshell, so its list is listed again here.
@@ -624,7 +624,7 @@ fi
 # escalation waits on it.
 RECOVERY_DEFER="${TTDEV_RECOVERY_DEFER_SEC:-1200}"
 [ "$RECOVERY_DEFER" -le 1800 ] 2>/dev/null || RECOVERY_DEFER=1800
-[ "$rollback" = 0 ] || RECOVERY_DEFER=0
+[ "${rollback:-0}" = 0 ] || RECOVERY_DEFER=0
 RECOVERY_PENDING="$ROOT/recovery.defer"
 SOCK=/run/tt-device-broker/broker.sock
 broker_hold() {  # prints "<held 0|1> <fsm_state> <held_age_sec, -1 unknown>", nothing if no answer
@@ -802,7 +802,7 @@ busy_gate() {  # <where>
     local running=$(( kids + holders + ${scopes:-0} ))
     handover=0
     if outside_window; then defer_busy "$1" "outside the owner's update window"; fi
-    if [ "$queued" -gt 0 ] && [ "$rollback" = 0 ]; then defer_busy "$1" "a job is queued"; fi
+    if [ "$queued" -gt 0 ] && [ "${rollback:-0}" = 0 ]; then defer_busy "$1" "a job is queued"; fi
     if [ "$running" -eq 0 ]; then
         # Idle. With the window-only setting the idle command still has to pass.
         if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ]; then
@@ -1023,7 +1023,7 @@ fi
 recovery_gate || :
 [ -n "$recovery_why" ] \
     && echo "autoupdate: broker recovery began during the install ($recovery_why); restarting, the install has changed the broker's code" >&2
-if [ "$rollback" = 1 ]; then
+if [ "${rollback:-0}" = 1 ]; then
     # Marked before installed.sha moves, so a lap that dies between the two never applies the bad head again.
     printf '%s\n' "$bad_sha" > "$BAD_HEAD" || echo "autoupdate: warning: could not write $BAD_HEAD" >&2
     rm -f "$ROLLBACK_REQUEST" 2>/dev/null || true

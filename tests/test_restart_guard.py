@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_startup_check_skip import BOOT, NOW, PASS_AT, PID, STAMP, _gate_pass, _rows
+from tests.test_startup_check_skip import BOOT, NOW, PASS_AT, PID, STAMP, _rows
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import FsmRecord, ServerState
 from tt_device_mcp.health import restart_guard
@@ -302,7 +302,9 @@ async def test_the_page_repeats_at_the_next_window(broker, monkeypatch):
 async def test_the_power_cycle_backstop_refuses_under_the_guard(broker, monkeypatch):
     """The 8-chip case end to end: guarded, failed check, no power cycle request, the rollback asked, the hold kept."""
     srv._restart_guard = restart_guard.Guard(True, "r", update=True)
-    reason = PowerCycleReason("hold deadline: the full check still fails", trigger="hold_deadline", fault_class="unknown")
+    reason = PowerCycleReason(
+        "hold deadline: the full check still fails", trigger="hold_deadline", fault_class="unknown"
+    )
     fired = await srv._auto_power_cycle_host(lambda m: None, reason)
     assert fired is False
     assert not any("power_cycle" in k and "guard" not in k for k, _ in broker.events), broker.events
