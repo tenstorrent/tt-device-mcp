@@ -2288,9 +2288,13 @@ cooldown (spec 04 I65) holds longer.
   resets or failed jobs since, or any journal row without a readable time, runs the full check; a busy test host mostly does. No
   setting turns it on or off, and it adds no place where a fabric check runs.
 - **I128 — The fabric check is one device open.** The full check's only device open is one FABRIC_1D open of the whole
-  4x8 mesh, a synchronize and a close: the pinned build's `fabric_open_probe` tool (`deploy/fabric-validator-tray-open.patch`,
-  08 I30) gets the device count, sets the fabric config FABRIC_1D, opens a 4x8 mesh (a count other than 32 fails before
-  the open), synchronizes, closes and sets the fabric config back to DISABLED. Its exit code is the verdict: 0 healthy,
+  mesh (4x8 on a 32-chip galaxy), a synchronize and a close: the pinned build's `fabric_open_probe` tool
+  (`deploy/fabric-validator-tray-open.patch`, 08 I30) gets the device count, sets the fabric config FABRIC_1D, opens the
+  mesh, synchronizes, closes and sets the fabric config back to DISABLED. A host is judged by its own chip count, the
+  broker's `TT_DEVICE_MCP_EXPECTED_CHIPS` (unset or not a positive number: 32): a host that shows another number of
+  devices fails before the open (exit 2, nothing opened); a 32-chip galaxy opens the 4x8 mesh exactly; any other host
+  opens its system mesh, which must hold exactly that many chips. A host that shows fewer chips than it expects fails,
+  and a host that shows exactly what it expects is not failed for not being a galaxy. Its exit code is the verdict: 0 healthy,
   77 cannot check (tool or runtime root absent, the 1G hugepage pool not ready, or the time cap hit with no verdict),
   anything else unhealthy. The open's own strict link check fails a missing or down link, so no cabling descriptor is
   read and no link count is compared with one. Around the open the wrapper keeps the per-chip PCIe AER watch and kill
@@ -3043,7 +3047,7 @@ refuses.
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
 | I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_startup_check_skip.py` (the funnel-stamp and runner-error tests); `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0` |
 | I127 | `tests/test_startup_check_skip.py` (all) |
-| I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
+| I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_probe_chip_count.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
