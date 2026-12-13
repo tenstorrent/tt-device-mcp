@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """The fabric check: one open of the whole mesh's fabric, the same steps a tray test runs: count the
-devices, set ``FABRIC_1D``, open the 4x8 mesh, synchronize, close, set the fabric config back to
-disabled. Unlike tt-smi (which only enumerates) and the eth-heartbeat probe (one passive counter), the open
+devices, set ``FABRIC_1D``, open the mesh (4x8 on a 32-chip galaxy; on any other host the system mesh, which
+must hold exactly the expected chip count), synchronize, close, set the fabric config back to disabled.
+Unlike tt-smi (which only enumerates) and the eth-heartbeat probe (one passive counter), the open
 fails when a cabled link is down or untrained, because the fabric init counts the links it finds against the
 mesh it expects. It moves no data and runs no program: ~20-40s on a healthy mesh.
 

@@ -2303,8 +2303,7 @@ cooldown (spec 04 I65) holds longer.
   mesh, synchronizes, closes and sets the fabric config back to DISABLED. A host is judged by its own chip count, the
   broker's `TT_DEVICE_MCP_EXPECTED_CHIPS` (unset or not a positive number: 32): a host that shows another number of
   devices fails before the open (exit 2, nothing opened); a 32-chip galaxy opens the 4x8 mesh exactly; any other host
-  opens its system mesh, which must hold exactly that many chips. A host that shows fewer chips than it expects fails,
-  and a host that shows exactly what it expects is not failed for not being a galaxy. Its exit code is the verdict: 0 healthy,
+  opens its system mesh, which must hold exactly that many chips. Its exit code is the verdict: 0 healthy,
   77 cannot check (tool or runtime root absent, the 1G hugepage pool not ready, or the time cap hit with no verdict),
   anything else unhealthy. The open's own strict link check fails a missing or down link, so no cabling descriptor is
   read and no link count is compared with one. Around the open the wrapper keeps the per-chip PCIe AER watch and kill
