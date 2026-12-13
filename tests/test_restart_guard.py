@@ -9,6 +9,7 @@ a boot, a power cycle, a crash and a record that is missing or not green keep no
 
 import asyncio
 import json
+import signal
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from tt_device_mcp.fsm import FsmRecord, ServerState
 from tt_device_mcp.health import restart_guard
 from tt_device_mcp.health.monitors.heartbeat import Verdict
 from tt_device_mcp.server import PowerCycleReason
+from tt_device_mcp.socket_transport import serve_unix_socket
 
 BUILD = "b" * 40
 OLD = "a" * 40
@@ -33,6 +35,7 @@ def _decide(rows, **kw):
         stamp=STAMP,
         same_boot=True,
         record_healthy=True,
+        clean_stop=True,
         check_cut_off=False,
         carried=None,
         build=BUILD,
@@ -67,6 +70,7 @@ def test_a_used_update_mark_is_no_update_restart():
     [
         ({"same_boot": False}, "rebooted"),
         ({"record_healthy": False}, "unhealthy or dirty"),
+        ({"clean_stop": False}, "crash"),
         ({"check_cut_off": True}, "cut off"),
     ],
 )
@@ -125,6 +129,19 @@ def test_a_second_restart_on_the_failing_build_keeps_the_rollback_request():
     assert not _decide(_rows(), carried={"build": BUILD, "rollback": False}).update
 
 
+def test_a_crash_start_is_not_guarded_even_with_a_fresh_update_stamp():
+    """No orderly-stop row on a green record: a crash, whatever else the record shows."""
+    g = _decide(_rows({"kind": "broker_start", "pid": PID}), clean_stop=False)
+    assert not g.active and not g.update and "crash" in g.reason
+
+
+def test_a_clean_stop_row_is_valid_for_its_boot_only(tmp_path):
+    path = tmp_path / restart_guard.CLEAN_STOP_FILE
+    restart_guard.write_clean_stop(path, "100")
+    assert restart_guard.read_marker(path, "100") is not None
+    assert restart_guard.read_marker(path, "101") is None
+
+
 def test_a_marker_from_another_boot_is_ignored(tmp_path):
     path = tmp_path / restart_guard.MARKER_FILE
     restart_guard.write_marker(path, "100", build=BUILD, since=1.0, rollback=True)
@@ -177,6 +194,9 @@ def broker(monkeypatch, tmp_path):
     monkeypatch.setattr(srv.fsm, "_record", FsmRecord(state=ServerState.HEALTHY, why="", since="x"))
     monkeypatch.setattr(srv.fsm, "_on_close", [])
     (tmp_path / "last-apply").write_text(f"{int(STAMP)}\n")
+    restart_guard.write_clean_stop(
+        tmp_path / restart_guard.CLEAN_STOP_FILE, str(int(BOOT))
+    )  # the last stop was orderly
     return type("Broker", (), {"events": events, "laps": laps, "root": tmp_path})
 
 
@@ -200,6 +220,56 @@ def test_the_broker_guards_a_start_after_its_own_update_restart(broker, monkeypa
     monkeypatch.setattr(srv.time, "time", lambda: NOW)
     g = srv._decide_restart_guard()
     assert g.active and g.update, g.reason
+
+
+def _at_start(monkeypatch):
+    _journal(monkeypatch, _rows({"kind": "broker_start", "pid": PID}))
+    monkeypatch.setattr(srv.os, "getpid", lambda: PID)
+    monkeypatch.setattr(srv.time, "time", lambda: NOW)
+
+
+def test_the_stop_signal_leaves_the_row_that_keeps_the_next_start_guarded(broker, monkeypatch):
+    """An orderly stop (unit stop or update restart, both SIGTERM) leaves a row; a crash leaves none."""
+    _at_start(monkeypatch)
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    assert not srv._decide_restart_guard().active, "no row: a crash"
+    srv._note_orderly_stop(signal.SIGTERM)
+    assert srv._decide_restart_guard().active, "SIGTERM left the row"
+
+
+async def test_the_start_spends_the_row_so_a_later_crash_leaves_none(broker, monkeypatch):
+    """The first start reads the row and clears it; a crash of that broker then reads as a crash."""
+    _at_start(monkeypatch)
+    srv._note_orderly_stop(signal.SIGTERM)
+    assert srv._decide_restart_guard().active
+    monkeypatch.setattr(srv, "_startup_tasks_done", False)
+    monkeypatch.setattr(srv, "_startup_skip_decision", None)
+    monkeypatch.setattr(srv, "_decide_startup_skip", lambda: None)
+
+    def stop_here():
+        raise RuntimeError("past the guard decision")
+
+    monkeypatch.setattr(srv, "_restore_dead_chip_stuck", stop_here)
+    with pytest.raises(RuntimeError, match="past the guard"):
+        await srv.run_startup_tasks()
+    assert srv._restart_guard is not None and srv._restart_guard.active
+    assert not (broker.root / restart_guard.CLEAN_STOP_FILE).exists()
+    assert not srv._decide_restart_guard().active
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_both_transports_leave_the_row_on_their_stop_signal(broker, tmp_path, sig):
+    """Production serves the socket only, so the socket server's own stop hook counts, not just the HTTP one."""
+    stops = []
+
+    async def app(scope, receive, send):
+        pass
+
+    server = await serve_unix_socket(app, str(tmp_path / "s.sock"), on_stop=stops.append)
+    server.handle_exit(sig, None)
+    server.should_exit = True
+    await server._tt_serve_task
+    assert stops == [sig]
 
 
 def test_a_boot_or_a_dirty_record_is_not_guarded_by_the_broker(broker, monkeypatch):
@@ -464,6 +534,26 @@ async def test_the_cs04_case_a_green_record_before_an_update_and_a_failed_start_
     assert guarded_mesh["resets"] == [] and armed_power_cycle == []
     assert srv.fsm.state is not ServerState.HEALTHY
     _paged_and_asked_for_rollback(broker)
+
+
+async def test_a_failed_start_check_after_a_crash_runs_the_ladder_and_leaves_the_power_cycle_open(
+    guarded_mesh, broker, armed_power_cycle, monkeypatch
+):
+    """A green record, nothing since, every chip present, but the last broker left no orderly-stop row: the start is
+    not guarded, so the failed fabric check resets, pages nothing and asks for no rollback, and the power cycle
+    entry point is not refused."""
+    _at_start(monkeypatch)
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    guard = srv._decide_restart_guard()
+    assert not guard.active and "crash" in guard.reason
+    monkeypatch.setattr(srv, "_restart_guard", None)
+    guarded_mesh["fabric_bad"] = True
+    guarded_mesh["reset_heals"] = False
+    await _startup_gate()
+    assert guarded_mesh["resets"], "the ladder ran"
+    assert "restart_guard_hold" not in [k for k, _ in broker.events]
+    assert not (broker.root / "rollback-request").exists()
+    assert await srv._restart_guard_blocks(_log([]), context="power cycle") is False
 
 
 async def test_the_ladder_and_its_cooldown_power_cycle_refuse_under_the_guard(guarded_mesh, broker, armed_power_cycle):
