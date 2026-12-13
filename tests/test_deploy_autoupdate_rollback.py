@@ -26,11 +26,11 @@ pytestmark = pytest.mark.xdist_group("forks")
 _SRC = {"src/tt_device_mcp/server.py": "x = 2\n"}
 
 
-def _root(box):
+def _root(box):  # noqa: F811
     return box["tmp"] / "root"
 
 
-def _bad_install(box):
+def _bad_install(box):  # noqa: F811
     """A box whose broker restarted onto a bad build: `bad` is installed, the build before it is recorded."""
     bad = _push(box, _SRC)
     _git(box["clone"], "reset", "-q", "--hard", bad)
@@ -40,7 +40,7 @@ def _bad_install(box):
     return bad
 
 
-def test_a_restarting_apply_records_the_build_it_replaces(box):
+def test_a_restarting_apply_records_the_build_it_replaces(box):  # noqa: F811
     new = _push(box, _SRC)
     done, lines, _ = _lap(box, new)
     assert done.returncode == 0, done.stderr
@@ -50,7 +50,7 @@ def test_a_restarting_apply_records_the_build_it_replaces(box):
     assert not (_root(box) / "bad-head").exists()
 
 
-def test_a_no_restart_apply_leaves_the_recorded_build_alone(box):
+def test_a_no_restart_apply_leaves_the_recorded_build_alone(box):  # noqa: F811
     (_root(box) / "previous.sha").write_text("a" * 40 + "\n")
     new = _push(box, {"README.md": "docs\n"})
     done, lines, _ = _lap(box, new)
@@ -59,7 +59,7 @@ def test_a_no_restart_apply_leaves_the_recorded_build_alone(box):
     assert (_root(box) / "previous.sha").read_text().strip() == "a" * 40
 
 
-def test_a_rollback_request_reinstalls_the_previous_build_at_once(box):
+def test_a_rollback_request_reinstalls_the_previous_build_at_once(box):  # noqa: F811
     bad = _bad_install(box)
     root = _root(box)
     (root / "rollback-request").write_text(bad + "\n")
@@ -79,7 +79,7 @@ def test_a_rollback_request_reinstalls_the_previous_build_at_once(box):
     assert events[0]["from_sha"] == bad and events[0]["to_sha"] == box["installed"]
 
 
-def test_the_failing_head_is_not_applied_again_until_the_branch_moves_past_it(box):
+def test_the_failing_head_is_not_applied_again_until_the_branch_moves_past_it(box):  # noqa: F811
     bad = _bad_install(box)
     root = _root(box)
     (root / "rollback-request").write_text(bad + "\n")
@@ -101,7 +101,7 @@ def test_the_failing_head_is_not_applied_again_until_the_branch_moves_past_it(bo
     assert not (root / "bad-head").exists()
 
 
-def test_a_request_that_names_another_build_is_dropped(box):
+def test_a_request_that_names_another_build_is_dropped(box):  # noqa: F811
     root = _root(box)
     (root / "previous.sha").write_text("b" * 40 + "\n")
     (root / "rollback-request").write_text("c" * 40 + "\n")
@@ -112,7 +112,7 @@ def test_a_request_that_names_another_build_is_dropped(box):
 
 
 @pytest.mark.parametrize("previous", [None, "not-a-sha", "d" * 40])
-def test_a_request_with_no_usable_previous_build_restarts_nothing(box, previous):
+def test_a_request_with_no_usable_previous_build_restarts_nothing(box, previous):  # noqa: F811
     bad = _push(box, _SRC)
     root = _root(box)
     (root / "installed.sha").write_text(bad + "\n")
@@ -127,7 +127,7 @@ def test_a_request_with_no_usable_previous_build_restarts_nothing(box, previous)
     assert "no usable previous build" in done.stderr
 
 
-def test_a_running_job_still_defers_a_rollback(box):
+def test_a_running_job_still_defers_a_rollback(box):  # noqa: F811
     bad = _bad_install(box)
     (_root(box) / "rollback-request").write_text(bad + "\n")
     done, lines, _ = _lap(box, bad, health=_HELD, job_polls=1000)
