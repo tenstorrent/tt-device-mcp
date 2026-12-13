@@ -446,6 +446,58 @@ async def test_a_chip_off_the_bus_ends_the_guard_and_normal_recovery_takes_over(
     assert srv.fsm.state is not ServerState.HEALTHY, "a failed check still never releases"
 
 
+async def test_the_cs04_case_a_green_record_before_an_update_and_a_failed_start_fabric_check(
+    guarded_mesh, broker, armed_power_cycle, monkeypatch
+):
+    """Every chip on the bus, heartbeats advancing, a green record before the auto-update, the start fabric check
+    fails: the guard comes from the record, then no reset, no power cycle request, the rollback is asked for and the
+    hold stays. (The 8-chip live read is the parametrized read test above.)"""
+    _journal(monkeypatch, _rows({"kind": "broker_start", "pid": PID}))
+    monkeypatch.setattr(srv.os, "getpid", lambda: PID)
+    monkeypatch.setattr(srv.time, "time", lambda: NOW)
+    guard = srv._decide_restart_guard()
+    assert guard.active and guard.update, guard.reason
+    monkeypatch.setattr(srv, "_restart_guard", guard)
+    guarded_mesh["fabric_bad"] = True
+    guarded_mesh["reset_heals"] = False
+    await _startup_gate()
+    assert guarded_mesh["resets"] == [] and armed_power_cycle == []
+    assert srv.fsm.state is not ServerState.HEALTHY
+    _paged_and_asked_for_rollback(broker)
+
+
+async def test_the_ladder_and_its_cooldown_power_cycle_refuse_under_the_guard(guarded_mesh, broker, armed_power_cycle):
+    """The idle relift, the forced ladder and the gate's escalations all enter through the ladder's phase."""
+    g = srv.fsm.galaxy
+    out = await g._escalate_phase("idle-relift", [], 32, _log([]), stage=None, ev=None, beats=None, measured_fault=True)
+    assert out == "waiting"
+    assert await g.power_cycle_direct_in_cooldown("startup", 32, None, _log([])) is None
+    assert guarded_mesh["resets"] == [] and armed_power_cycle == []
+    assert srv._restart_guard is not None
+
+
+async def test_the_hold_deadline_escalation_reruns_the_check_at_the_bound_and_ladders_nothing(broker, monkeypatch):
+    srv._restart_guard = restart_guard.Guard(True, "r", update=True)
+    rechecks = []
+
+    async def recheck(log):
+        rechecks.append(1)
+
+    def no_ladder(*a, **k):
+        pytest.fail("the ladder ran under the guard")
+
+    monkeypatch.setattr(srv, "_restart_guard_recheck", recheck)
+    monkeypatch.setattr(srv, "_forced_run_route", lambda kind, age: SimpleNamespace(action="run"))
+    monkeypatch.setattr(srv, "device_hold_tenant_deferred", False)
+    monkeypatch.setattr(srv, "device_hold_escalation_kind", "forced")
+    monkeypatch.setattr(srv, "_hold_bound_sec", lambda: 600.0)
+    monkeypatch.setattr(srv, "_device_op", no_ladder)
+    for age, want in ((100.0, 0), (700.0, 1)):
+        monkeypatch.setattr(srv, "_hold_age_now", lambda age=age: age)
+        await srv._force_escalate_stuck_hold()
+        assert len(rechecks) == want
+
+
 async def test_a_passing_check_on_a_guarded_start_releases_with_no_page(guarded_mesh, broker):
     await _startup_gate()
     assert guarded_mesh["resets"] == []
