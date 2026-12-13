@@ -560,7 +560,7 @@ class HealthMonitor:
                 log(f"eth-heartbeat: {'SKIPPED' if eok is None else ('OK' if eok else 'FROZEN')} — {edetail}")
             _record("eth_heartbeat", eok, edetail)
             # Spec 03 I123: the post-job read's core-state line. A hit, an error (cores that could not be read) or, after
-            # a failed job, an unknown read is recorded as no verdict (never UNHEALTHY): the gate owes the mesh its
+            # a failed job (a clean self-yield aside), an unknown read is recorded as no verdict (never UNHEALTHY): the gate owes the mesh its
             # present-mesh reset and the full check after it decides, so the device is not failed here and not released either.
             core = None if fabric_asked else self.last_core_state
             core_hit = core is not None and eth.core_owes_reset(core, core_job)

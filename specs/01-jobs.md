@@ -285,8 +285,9 @@ the queue and a running job outlive the broker process.
   between polls and the minute restarts too: an unsure case gives the running job more time,
   never less. A job that ends itself inside the minute ends as any job does (`completed` or
   `failed` by its exit status), never signalled, except that one returning `EX_TEMPFAIL` (75) under
-  contention, the job's own "I handed the device back" code, ends `handed_back` (a label only: its
-  post-job gate, reset debt and fault scans are a `failed` job's; a job re-adopted after a broker restart
+  contention, the job's own "I handed the device back" code, ends `handed_back` (a label, with one difference: its
+  post-job gate, reset debt and fault scans are a `failed` job's, except that an unknown Tensix core read after a clean
+  eth read owes it no reset, spec 03 I123; a job re-adopted after a broker restart
   keeps `failed`, as its yield is not tracked across the restart); it takes the ordinary post-job gate, except
   that one returning 0 under contention (`Job.preempt_yielded`) gets no post-job check (below);
   a class D fault it leaves is then found at the next job (spec 03 I69).

@@ -8320,7 +8320,7 @@ async def device_health_gate(
         kill_check_passed = deferral is not None and healthy and fabric_ok is True
         # Spec 03 I123: the post-job read found a Tensix core whose run signal was not done on two reads (a hit), or
         # could not read the cores at all (an error: a failed or off-bus read, a crash, a pass past its deadline), or
-        # (after a failed job, or a guest job with no known layout) could not tell (unknown). The
+        # (after a failed job other than a clean self-yield, or a guest job with no known layout) could not tell (unknown). The
         # probe records any of them as no verdict, so the pass above is still healthy and this gate decides: the guards that
         # allow the present-mesh reset take it (the full check, fabric included, then decides the release); with any of
         # them failing the device is not healthy and the ordinary failed-check ladder runs. Neither is released as it
@@ -13218,15 +13218,16 @@ async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) ->
         return None
 
 
-async def _core_state_job(job: "Job", failed: bool = False) -> eth.CoreStateJob:
+async def _core_state_job(job: "Job", clean_exit_code: Optional[int] = None) -> eth.CoreStateJob:
     """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
     tt-metal tree it ran from, whether it was a guest job on a serving box, and whether it ``failed`` in a clean
-    software exit."""
+    software exit (``clean_exit_code``). A clean self-yield (HANDED_BACK: the job's own exit 75 under contention, never
+    a stop by the broker) is not a failure here."""
     layout = await _job_core_layout(job.peer_uid, job.env_vars)
     return eth.CoreStateJob(
         layout=layout,
         guest=_is_guest_job(job.yield_at_once),
-        failed=failed,
+        failed=clean_exit_code is not None and job.status != JobStatus.HANDED_BACK,
         opened=_opened_chip_bdfs(_job_opened_chips.pop(job.id, None)),
     )
 
@@ -15843,7 +15844,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                             job_exit0=job.status == JobStatus.COMPLETED and job.exit_code == 0 and not log_fatal,
                             job_exit=job.exit_code if isinstance(job.exit_code, int) else None,
                             fabric_ok_job=_trust_fabric_ok(job),
-                            core_job=await _core_state_job(job, failed=clean_exit_code is not None),
+                            core_job=await _core_state_job(job, clean_exit_code),
                         )
                 except Exception as e:  # noqa: BLE001 - never crash the runner
                     if logger:

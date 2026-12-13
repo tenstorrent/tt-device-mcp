@@ -483,7 +483,8 @@ def classify_core_state_layout(tt_metal_home) -> Optional[str]:
 class CoreStateJob:
     """What the post-job core read needs of the finished job: its go_messages layout class (``None`` when unknown) and
     whether it was a guest job on a serving box, which owes the post-job mesh reset when the layout is unknown. ``failed``
-    marks a job that ended in a clean software exit with a nonzero code, whose unknown core read owes that reset too.
+    marks a job that ended in a clean software exit with a nonzero code, other than a clean self-yield, whose unknown core
+    read owes that reset too.
     ``opened`` is the PCI addresses of the chips the job held open (``None`` when that is not known)."""
 
     layout: Optional[str] = None
@@ -521,8 +522,8 @@ def excuse_unopened_chips(core: dict, job: Optional[CoreStateJob]) -> tuple[dict
 
 def core_owes_reset(core: dict, job: Optional[CoreStateJob]) -> bool:
     """Whether a post-job ``core_state`` verdict (``parse_core_state``) owes the mesh its present-mesh reset: a hit, an
-    error, a read that could not tell (unknown) after a failed job, or a layout the broker could not classify after a
-    guest job on a serving box. Any other job with an unknown layout owes none."""
+    error, a read that could not tell (unknown) after a failed job other than a clean self-yield, or a layout the broker
+    could not classify after a guest job on a serving box. Any other job with an unknown layout owes none."""
     unknown = core["state"] == "unknown" and job is not None
     unclassified_guest = unknown and job.guest and job.layout is None
     return core["state"] in ("hit", "error") or unclassified_guest or (unknown and job.failed)

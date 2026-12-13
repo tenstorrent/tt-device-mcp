@@ -447,6 +447,108 @@ async def test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full
     assert not eth.core_owes_reset(core_failed["core"], eth.CoreStateJob()), "an exit-0 job keeps owing none"
 
 
+_UNKNOWN_CORE = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+
+
+async def _ended_job(status, exit_code):
+    """The core-state job the runner builds for a job that ended with this status and code."""
+    job = srv.Job(id="j", owner="u", workspace="/tmp", command="x", queued_at="t", timeout_sec=10)
+    job.status, job.exit_code = status, exit_code
+    clean = srv._clean_software_exit_code(job)
+    return job, clean, await srv._core_state_job(job, clean)
+
+
+async def _self_yield_gate(debt=_PLAIN_DEBT):
+    """The post-job gate for a job that handed the device back with its own exit 75: the runner opens the plain-exit
+    debt every job that ends without exit 0 owes; a stronger debt (a kill, a fw init failure) replaces it."""
+    _, clean, core_job = await _ended_job(srv.JobStatus.HANDED_BACK, 75)
+    assert clean == 75
+    srv._owe_kill_reset(debt)
+    srv._note_plain_exit_debt(debt != _PLAIN_DEBT)
+    await srv._device_health_gate(
+        None, phase="post-job", run_fabric=False, force_fabric=True, clean_exit_code=clean, core_job=core_job
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset(core_failed):
+    core_failed["core"] = _UNKNOWN_CORE
+    await _self_yield_gate()
+    assert core_failed["resets"] == [] and core_failed["fabric"] == []
+    assert "post_job_fabric_skipped" in core_failed["events"] and "kill_mesh_reset" not in core_failed["events"]
+    assert srv._kill_reset_debt() == "", "the shortcut settled the plain-exit debt"
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_that_left_a_core_running_still_resets_then_runs_the_full_check(core_failed):
+    core_failed["core"] = {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900}
+    await _self_yield_gate()
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
+    assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_with_a_reset_debt_and_an_unknown_core_read_resets(core_failed):
+    core_failed["core"] = _UNKNOWN_CORE
+    await _self_yield_gate(_FW_INIT_DEBT)
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_whose_eth_read_timed_out_resets_then_runs_the_full_check(core_failed):
+    core_failed["core"] = _UNKNOWN_CORE
+    core_failed["eth"] = TIMED_OUT
+    await _self_yield_gate()
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_plain_nonzero_exit_with_an_unknown_core_read_still_resets_then_runs_the_full_check(core_failed):
+    """Only the exit-75 hand-back is excused: any other failed job keeps the reset."""
+    core_failed["core"] = _UNKNOWN_CORE
+    _, clean, core_job = await _ended_job(srv.JobStatus.FAILED, 8)
+    assert clean == 8 and core_job.failed is True
+    await _failed_gate(core_job=core_job)
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, exit_code",
+    [(srv.JobStatus.KILLED, 75), (srv.JobStatus.FAILED, -9), (srv.JobStatus.FAILED, 137)],
+    ids=["broker-killed", "signal-death", "shell-signal-death"],
+)
+async def test_an_exit_75_after_a_broker_kill_or_a_signal_death_is_no_clean_self_yield(core_failed, status, exit_code):
+    """A stop by the broker, or a death by signal, owes the reset however the job's exit reads: no clean exit reaches
+    the shortcut, and the one that does reach the core-state job is not excused."""
+    core_failed["core"] = _UNKNOWN_CORE
+    job, clean, core_job = await _ended_job(status, exit_code)
+    assert clean is None, "no clean software exit"
+    assert (await srv._core_state_job(job, 75)).failed is True
+    srv._owe_kill_reset("job j was killed")
+    await srv._device_health_gate(
+        None, phase="post-job", run_fabric=False, force_fabric=True, clean_exit_code=clean, core_job=core_job
+    )
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job():
+    for status in (srv.JobStatus.FAILED, srv.JobStatus.KILLED, srv.JobStatus.TIMEOUT, srv.JobStatus.PREEMPTED):
+        job, _, _ = await _ended_job(status, 75)
+        assert (await srv._core_state_job(job, 75)).failed is True, status
+    job, _, core_job = await _ended_job(srv.JobStatus.HANDED_BACK, 75)
+    assert core_job.failed is False
+    assert not eth.core_owes_reset(_UNKNOWN_CORE, core_job)
+    assert eth.core_owes_reset({"state": "hit", "chips": 32, "cores": 1, "not_done": 1, "ms": 1}, core_job)
+
+
 @pytest.mark.asyncio
 async def test_a_failed_guest_job_with_no_known_layout_keeps_the_reset(core_failed):
     core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
