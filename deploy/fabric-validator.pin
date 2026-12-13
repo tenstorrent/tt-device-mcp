@@ -35,7 +35,8 @@ TTDEV_VALIDATOR_PATCHES="fabric-validator-open-stagger.patch fabric-validator-tr
 TTDEV_VALIDATOR_TOOLCHAIN=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
 
 # Build target and the path it produces, relative to the checkout: the fabric check's one tool, a
-# FABRIC_1D open of the whole 4x8 mesh, a synchronize and a close (see fabric-validator-tray-open.patch).
+# FABRIC_1D open of the whole mesh (4x8 on a 32-chip galaxy, otherwise the system mesh with exactly the
+# expected chip count), a synchronize and a close (see fabric-validator-tray-open.patch).
 # Needs BUILD_PROGRAMMING_EXAMPLES at configure time.
 TTDEV_VALIDATOR_TARGET=fabric_open_probe
 TTDEV_VALIDATOR_BIN_REL=build/programming_examples/distributed/fabric_open_probe
