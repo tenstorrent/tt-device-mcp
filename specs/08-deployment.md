@@ -530,7 +530,7 @@ job log, so every "installed" claim below is verified, not assumed.
   `bad-head`, keeps the previous sha, stamps `last-apply` and restarts the broker on the old build, whose own start
   check then runs as I4 says and lifts the hold only on a pass. A request that names another build, or that has no
   usable previous build, is dropped with a log line and restarts nothing. The rollback lap waits for none of the
-  coalescing quiet period, the host stagger, the apply rate limit (I21), the recovery deferral or queued jobs, since the
+  update window, the coalescing quiet period, the host stagger, the apply rate limit (I21), the recovery deferral or queued jobs, since the
   device is held and its tenants wait on the fix; a running job and the device-op bar still defer it. While the branch
   head is the marked bad head the updater applies nothing and logs that it waits for the branch to move past it; once the
   head differs the mark is removed and the new head applies as any update does. The files are the broker's and the updater's

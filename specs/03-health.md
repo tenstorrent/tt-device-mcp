@@ -2320,7 +2320,7 @@ cooldown (spec 04 I65) holds longer.
   function `health/restart_guard.decide`.
   While the guard is on, the broker reads, with no chip opened, host PCI (every expected chip on the bus) and the ARC
   heartbeats (every expected chip advancing) before each step below. A failed startup check, at any stage and the
-  fabric pass included, is then a fault of the broker build, not of the chips. The startup gate, the idle relift and the
+  fabric pass included, is then a fault of the broker build, not of the chips. Every gate phase, the idle relift and the
   hold-deadline escalation (spec 04 I76) start no reset, no ladder rung, no last-chance sweep and no power cycle request, and the
   power cycle entry point refuses as a backstop for every caller. The device stays held, and nothing lifts the hold
   without a full check that just passed (I78). The broker pages once per hold window with a high
