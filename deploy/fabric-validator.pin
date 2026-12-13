@@ -24,8 +24,9 @@ TTDEV_VALIDATOR_SHA=09a878e5419b4c2c8d1465381f04ff6b91300dfc
 # They are part of the build's identity: changing one rebuilds into a new prefix, as a new SHA does.
 # fabric-validator-tray-open.patch adds the fabric open tool built below, and
 # fabric-validator-open-stagger.patch moves each chip's BUSY power-state step when the devices open, for the
-# pre-job probe (see their headers).
-TTDEV_VALIDATOR_PATCHES="fabric-validator-open-stagger.patch fabric-validator-tray-open.patch"
+# pre-job probe, and fabric-validator-rtprof-terminate.patch makes dispatch_s send the RT-profiler terminate
+# when the mesh closes, so the open tool leaves no core running (see their headers).
+TTDEV_VALIDATOR_PATCHES="fabric-validator-open-stagger.patch fabric-validator-tray-open.patch fabric-validator-rtprof-terminate.patch"
 
 # tt-metal rejects anything below GCC-12, and the distro default on these hosts is
 # GCC-11 — an unconfigured cmake picks it and the build dies at configure time. Use

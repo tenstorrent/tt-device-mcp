@@ -318,6 +318,7 @@ install -m 0755 "$DEPLOY/install-fabric-validator.sh"   "$ROOT/install-fabric-va
 install -m 0644 "$DEPLOY/fabric-validator.pin"          "$ROOT/fabric-validator.pin"
 install -m 0644 "$DEPLOY/fabric-validator-open-stagger.patch" "$ROOT/fabric-validator-open-stagger.patch"
 install -m 0644 "$DEPLOY/fabric-validator-tray-open.patch" "$ROOT/fabric-validator-tray-open.patch"
+install -m 0644 "$DEPLOY/fabric-validator-rtprof-terminate.patch" "$ROOT/fabric-validator-rtprof-terminate.patch"
 rm -f "$ROOT/fabric-validator-ramp.patch" "$ROOT/fabric-validator-dispatch-ramp.patch"
 install -m 0644 "$DEPLOY/tt-device-fabric-validator.service" /etc/systemd/system/tt-device-fabric-validator.service
 install -m 0644 "$DEPLOY/tt-device-fabric-validator.timer"   /etc/systemd/system/tt-device-fabric-validator.timer
