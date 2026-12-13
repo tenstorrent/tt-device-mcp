@@ -211,8 +211,8 @@ def test_the_runner_keeps_the_opened_chips_as_pci_addresses_until_the_post_job_r
     monkeypatch.setattr(srv._job_activity["970"].source, "opened_chips", lambda: frozenset({0, 2}), raising=False)
     srv._stop_job_activity("970", job)
     monkeypatch.setattr(srv, "chip_pci_bdfs", lambda: {0: "0000:01:00.0", 1: "0000:02:00.0", 2: "0000:03:00.0"})
-    assert srv._opened_chip_bdfs("970") == frozenset({"0000:01:00.0", "0000:03:00.0"})
-    assert srv._opened_chip_bdfs("970") is None, "taking it drops the record"
+    assert srv._opened_chip_bdfs(srv._job_opened_chips.pop("970")) == frozenset({"0000:01:00.0", "0000:03:00.0"})
+    assert "970" not in srv._job_opened_chips
 
 
 @pytest.mark.parametrize(
@@ -221,9 +221,19 @@ def test_the_runner_keeps_the_opened_chips_as_pci_addresses_until_the_post_job_r
     ids=["no-set", "chip-without-an-address"],
 )
 def test_an_opened_set_that_cannot_be_named_by_address_is_unknown(monkeypatch, opened, bdfs):
-    monkeypatch.setitem(srv._job_opened_chips, "971", opened)
     monkeypatch.setattr(srv, "chip_pci_bdfs", lambda: bdfs)
-    assert srv._opened_chip_bdfs("971") is None
+    assert srv._opened_chip_bdfs(opened) is None
+
+
+def test_every_finished_job_tells_the_monitor_which_chips_it_opened(monkeypatch, clear_job_state):
+    told = []
+    monkeypatch.setattr(srv, "health_monitor", SimpleNamespace(note_job_opened=told.append))
+    monkeypatch.setattr(srv, "chip_pci_bdfs", lambda: {0: "0000:01:00.0", 2: "0000:03:00.0"})
+    job = _running_idle_job(monkeypatch)
+    monkeypatch.setattr(srv._job_activity["970"].source, "opened_chips", lambda: frozenset({0, 2}), raising=False)
+    srv._stop_job_activity("970", job)
+    srv._stop_job_activity("973", None)  # a job with no sampler: not known
+    assert told == [frozenset({"0000:01:00.0", "0000:03:00.0"}), None]
 
 
 def test_a_new_job_with_a_recycled_id_starts_with_no_opened_set(monkeypatch, clear_job_state):

@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import yaml
 from mcp.server.mcpserver import Context, MCPServer
@@ -3360,14 +3360,27 @@ def _start_job_activity(job_id: str, pid: Optional[int], scope: Optional[str], t
     _job_activity[job_id] = sampler
 
 
+def _note_job_opened(opened: Optional[Iterable[int]]) -> None:
+    """Tell the health monitor which chips a finished job opened (spec 03 I123), whether or not it gets a core read."""
+    if health_monitor is None:
+        return
+    try:
+        bdfs = _opened_chip_bdfs(opened)
+    except Exception:  # noqa: BLE001 - an address table that cannot be read is an unknown set; the runner goes on
+        bdfs = None
+    health_monitor.note_job_opened(bdfs)
+
+
 def _stop_job_activity(job_id: str, job: Optional["Job"], log=None) -> None:
     """Stop the job's sampler (cancel, never await) and keep its total idle time on the job."""
     sampler = _job_activity.pop(job_id, None)
     if sampler is None:
+        _note_job_opened(None)  # no sampler: which chips the job opened is not known
         return
     view = sampler.stop()
     opened = getattr(sampler.source, "opened_chips", None)
     _job_opened_chips[job_id] = opened() if opened else None
+    _note_job_opened(_job_opened_chips[job_id])
     if job is not None:
         job.idle_total_sec = view.get("idle_total_sec")
     if log and view.get("idle_total_sec"):
@@ -13203,18 +13216,22 @@ async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) ->
         return None
 
 
-async def _core_state_job(job: "Job") -> eth.CoreStateJob:
+async def _core_state_job(job: "Job", failed: bool = False) -> eth.CoreStateJob:
     """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
-    tt-metal tree it ran from and whether it was a guest job on a serving box."""
+    tt-metal tree it ran from, whether it was a guest job on a serving box, and whether it ``failed`` in a clean
+    software exit."""
     layout = await _job_core_layout(job.peer_uid, job.env_vars)
-    return eth.CoreStateJob(layout=layout, guest=_is_guest_job(job.yield_at_once), opened=_opened_chip_bdfs(job.id))
+    return eth.CoreStateJob(
+        layout=layout,
+        guest=_is_guest_job(job.yield_at_once),
+        failed=failed,
+        opened=_opened_chip_bdfs(_job_opened_chips.pop(job.id, None)),
+    )
 
 
-def _opened_chip_bdfs(job_id: str) -> Optional[frozenset]:
-    """The PCI addresses of the chips the finished job held open, or ``None`` when that is not known: the sampler saw
-    none (it recorded nothing, or could not read the driver's holder list) or a chip index has no address. Taking it
-    drops the job's record."""
-    opened = _job_opened_chips.pop(job_id, None)
+def _opened_chip_bdfs(opened: Optional[Iterable[int]]) -> Optional[frozenset]:
+    """The PCI addresses of the chips a finished job held open, or ``None`` when that is not known: the sampler saw
+    none (it recorded nothing, or could not read the driver's holder list) or a chip index has no address."""
     if not opened:
         return None
     bdfs = chip_pci_bdfs()
@@ -15816,16 +15833,15 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                             )
                     else:
                         await _check_tenant_reset_at_job_end(job_id)
+                        clean_exit_code = _clean_software_exit_code(job) if job_failed and not runner_error else None
                         await _verify_device_after_job(
                             job_log_file,
                             job_failed=job_failed,
-                            clean_exit_code=(
-                                _clean_software_exit_code(job) if job_failed and not runner_error else None
-                            ),
+                            clean_exit_code=clean_exit_code,
                             job_exit0=job.status == JobStatus.COMPLETED and job.exit_code == 0 and not log_fatal,
                             job_exit=job.exit_code if isinstance(job.exit_code, int) else None,
                             fabric_ok_job=_trust_fabric_ok(job),
-                            core_job=await _core_state_job(job),
+                            core_job=await _core_state_job(job, failed=clean_exit_code is not None),
                         )
                 except Exception as e:  # noqa: BLE001 - never crash the runner
                     if logger:

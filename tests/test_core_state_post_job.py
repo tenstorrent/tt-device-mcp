@@ -983,7 +983,7 @@ def _read(monkeypatch, probe_env, text, *, fabric, opened=frozenset({BDF_A})):
         return 0, text
 
     monkeypatch.setattr(monitor_mod.eth, "check", check)
-    monkeypatch.setattr(mon, "_fabric_last_on_chips", False)
+    monkeypatch.setattr(mon, "_opened_since_fabric", None)
     if fabric:
         mon._note_fabric_ok()
     return mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring", opened=opened))
@@ -994,9 +994,33 @@ async def test_cores_the_fabric_check_left_on_chips_the_job_never_opened_are_not
     mon = probe_env[0]
     await _read(monkeypatch, probe_env, _hit_text({BDF_B: 31}), fabric=True)
     assert mon.last_core_state["state"] == "ok" and mon.last_core_state["excused_chips"] == 1
-    assert mon._fabric_last_on_chips, "still the fabric check's, so the next job is not blamed either"
+    assert mon._opened_since_fabric == set(), "still the fabric check's, so the next job is not blamed either"
     await _read(monkeypatch, probe_env, _hit_text({BDF_B: 31}), fabric=False)
     assert mon.last_core_state["state"] == "hit", "with no fabric check since the last clean read, as today"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_a", [frozenset({BDF_A}), None], ids=["a-known-set", "a-set-not-known"])
+async def test_a_chip_an_earlier_job_opened_since_the_fabric_check_is_not_excused_for_a_later_job(
+    probe_env, monkeypatch, job_a
+):
+    """Job A opens chip Y and leaves cores running; its read is unknown and it is released. Job B opens only chip Z and
+    reads a hit on Y: Y is counted, so the gate resets then runs the full check."""
+    mon, _ = probe_env
+
+    async def check(argv, env, **_kw):
+        return 0, _hit_text({BDF_A: 7})
+
+    monkeypatch.setattr(monitor_mod.eth, "check", check)
+    mon._note_fabric_ok()
+    mon.note_job_opened(job_a)
+    mon.note_job_opened(frozenset({BDF_B}))
+    await mon.verify_eth_heartbeat(
+        timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring", opened=frozenset({BDF_B}))
+    )
+    assert mon.last_core_state["state"] == "hit" and mon.last_core_state["not_done"] == 7
+    assert "excused_chips" not in mon.last_core_state
+    assert eth.core_owes_reset(mon.last_core_state, eth.CoreStateJob(layout="ring"))
 
 
 @pytest.mark.asyncio
@@ -1013,7 +1037,7 @@ async def test_a_clean_core_read_ends_the_fabric_checks_claim(probe_env, monkeyp
     mon = probe_env[0]
     clean = "core_state chips=32 cores=4480 not_done=0 ms=9 verdict=ok\nall 8 advancing"
     await _read(monkeypatch, probe_env, clean, fabric=True)
-    assert mon.last_core_state["state"] == "ok" and not mon._fabric_last_on_chips
+    assert mon.last_core_state["state"] == "ok" and mon._opened_since_fabric is None
     await _read(monkeypatch, probe_env, _hit_text({BDF_B: 3}), fabric=False)
     assert mon.last_core_state["state"] == "hit", "cores left since the clean read are not the fabric check's"
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -24,7 +25,7 @@ import subprocess
 import time
 import uuid
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from tt_device_mcp import aio, metrics
 from tt_device_mcp.constants import (
@@ -326,9 +327,11 @@ class HealthMonitor:
         # The core-state line the last built-in eth read printed (spec 03 I123): a dict with state/chips/cores/
         # not_done/ms, or None when that read printed none. Cleared at the start of every read.
         self.last_core_state: Optional[dict] = None
-        # True from a healthy fabric pass until a post-job core read finds every core done: the broker's own pass was
-        # then the last code to run on the chips a job did not open, so cores it left running are not that job's.
-        self._fabric_last_on_chips: bool = False
+        # The PCI addresses of every chip a job opened since the last healthy fabric pass, or None when that is not
+        # known (no pass yet, a job whose open set is unknown, or a post-job core read that found every core done).
+        # While it is a set, the broker's own pass was the last code to run on the chips outside it, so cores it left
+        # running there are not a job's (spec 03 I123).
+        self._opened_since_fabric: Optional[set[str]] = None
         self._cable_fault_alerted: set[str] = set()
         self._fabric_route_fault_streak: int = 0
         # The in-flight fabric traffic pass. It maps every chip's BARs, so when a chip leaves the
@@ -1685,11 +1688,19 @@ class HealthMonitor:
     def _note_fabric_ok(self) -> None:
         """What every healthy fabric verdict settles: the post-reset debt (04 I32) and a known fabric fault (I46)."""
         self.last_fabric_ok = True
-        self._fabric_last_on_chips = True
+        self._opened_since_fabric = set()
         FABRIC_DEBT.note_fabric(True)  # the one verdict that settles a post-reset debt (04 I32)
         if self.fabric_known_fault:
             health_event("fabric_known_fault_cleared", detail=self.fabric_known_fault)
         self.fabric_known_fault, self._fabric_route_fault_streak = "", 0
+
+    def note_job_opened(self, opened: Optional[Iterable[str]]) -> None:
+        """Fold in the chips a finished job held open (``None``: not known). Every job's set counts, a job with no core
+        read included, and an unknown one ends the excuse until the next healthy fabric pass."""
+        if opened is None:
+            self._opened_since_fabric = None
+        elif self._opened_since_fabric is not None:
+            self._opened_since_fabric.update(b.lower() for b in opened)
 
     def adopt_fabric_pass(self) -> str:
         """Fold in a healthy fabric pass, as a clean pass of the monitor's own does, also one run outside the monitor
@@ -1935,14 +1946,18 @@ class HealthMonitor:
                     # read, which is an error, never "no core information".
                     self.last_core_state = {"state": "error", "chips": 0, "cores": 0, "not_done": 0, "ms": 0}
                 if self.last_core_state is not None:
-                    if self._fabric_last_on_chips:
-                        # Cores the broker's own fabric pass left running on chips this job never opened are not the
-                        # job's (spec 03 I123); cores on a chip it opened, or a count it cannot place, still count.
-                        core, excused = eth.excuse_unopened_chips(self.last_core_state, core_job)
+                    if self._opened_since_fabric is not None:
+                        # Cores the broker's own fabric pass left running on chips no job opened since are not a
+                        # job's (spec 03 I123); cores on a chip any of them opened, or a count it cannot place, still
+                        # count.
+                        opened = None if core_job.opened is None else self._opened_since_fabric | core_job.opened
+                        core, excused = eth.excuse_unopened_chips(
+                            self.last_core_state, dataclasses.replace(core_job, opened=opened)
+                        )
                         if excused:
                             core = {**core, "excused_chips": excused}
                         elif core["state"] == "ok" and core["cores"]:
-                            self._fabric_last_on_chips = False  # every core read done: a clean slate
+                            self._opened_since_fabric = None  # every core read done: a clean slate
                         self.last_core_state = core
                     state = self.last_core_state["state"]
                     metrics.probe_observed(

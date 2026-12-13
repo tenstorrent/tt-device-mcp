@@ -407,12 +407,10 @@ async def _failed_gate(**kw):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["ok", "unknown"])
-async def test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check(core_failed, state):
+async def test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check(core_failed):
     """The I36 shortcut gives a failed job the exit-0 job's reads (host-pci, ARC heartbeat, eth heartbeat, core state)
     and nothing else: a clean read releases it, with no reset and no full check."""
-    core_failed["core"] = {**core_failed["core"], "state": state}
-    await _failed_gate(core_job=eth.CoreStateJob())
+    await _failed_gate(core_job=eth.CoreStateJob(failed=True))
     assert core_failed["resets"] == [] and core_failed["fabric"] == []
     assert "post_job_fabric_skipped" in core_failed["events"] and "kill_mesh_reset" not in core_failed["events"]
     assert srv.fsm.state is ServerState.HEALTHY
@@ -434,6 +432,19 @@ async def test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_c
     assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
     assert core_failed["events"].count("kill_mesh_reset") == 1
     assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check(core_failed):
+    """A read that could not tell is no all-clear after a failed job: the reset, then the full check, never the check
+    alone; the same read after an exit-0 job owes nothing."""
+    core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+    await _failed_gate(core_job=eth.CoreStateJob(failed=True))
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
+    assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
+    assert core_failed["events"].count("kill_mesh_reset") == 1
+    assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
+    assert not eth.core_owes_reset(core_failed["core"], eth.CoreStateJob()), "an exit-0 job keeps owing none"
 
 
 @pytest.mark.asyncio
