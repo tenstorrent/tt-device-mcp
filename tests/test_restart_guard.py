@@ -258,9 +258,11 @@ async def test_the_start_spends_the_row_so_a_later_crash_leaves_none(broker, mon
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-async def test_the_socket_server_calls_its_stop_hook_on_both_stop_signals(broker, tmp_path, sig):
+async def test_the_socket_server_calls_its_stop_hook_on_both_stop_signals(broker, tmp_path, monkeypatch, sig):
     """Production serves the socket only, so the socket server's own stop hook counts, not just the HTTP one."""
     stops = []
+    # uvicorn re-raises each captured stop signal to the process when serve() ends; this one was only simulated.
+    monkeypatch.setattr(signal, "raise_signal", lambda _sig: None)
 
     async def app(scope, receive, send):
         pass
