@@ -344,6 +344,9 @@ class RecoveryDeps:
     stop_device_users: Optional[Callable[[str], list]] = None
     signal_device_holders: Optional[Callable[..., tuple]] = None
     record_holders_killed: Optional[Callable[[str, list, list], None]] = None
+    # Spec 03 I129: ``(log, context=...)`` -> True while a restart guard holds the device, so no reset, rung or power
+    # cycle starts (it re-reads the chips itself and drops the guard when one is off the bus). None: no guard.
+    restart_guard_blocks: Optional[Callable[..., Awaitable[bool]]] = None
     # A journal append the journal's own writer thread fsyncs, so the caller never waits on it.
     health_event_detached: Optional[Callable[..., None]] = None
     # Spec 03 I95: queue one record for the journal's writer and wait, bounded, for its fsync.

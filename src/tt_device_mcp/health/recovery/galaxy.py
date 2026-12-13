@@ -1216,6 +1216,12 @@ class GalaxyRecovery(Recovery):
             self._stand_down = None
             self._bound = False
 
+    async def _restart_guard_holds(self, log, context: str) -> bool:
+        """Spec 03 I129: True while the broker's restart guard holds the device (no reset, rung, sweep or power cycle).
+        The guard re-reads the chips on each call and drops itself when one is off the bus or a heartbeat stopped."""
+        fn = self.deps.restart_guard_blocks
+        return bool(fn is not None and await fn(log, context=context))
+
     async def _escalate_phase(
         self,
         phase: str,
@@ -1231,6 +1237,8 @@ class GalaxyRecovery(Recovery):
         # escalate's body: it runs only with escalate's stand_down in place.
         if self.mechanism.host_action_blocks_reset(log, context=f"escalate({phase})"):
             return OUTCOME_WAITING
+        if await self._restart_guard_holds(log, f"escalate({phase})"):
+            return OUTCOME_WAITING  # spec 03 I129: no rung, sweep or power cycle; the hold stays
         rung, _, gate_phase = phase.partition("/")
         if await self._tray_down_latch(expected, beats) == TRAY_DOWN_ONSET and not self._td["prelude_done"]:
             if await self._tray_down_prelude(expected, log, phase=gate_phase or rung):
@@ -1390,6 +1398,8 @@ class GalaxyRecovery(Recovery):
         fabric included, before anything is released."""
         if self.mechanism.host_action_blocks_reset(log, context=f"gate/{gate_phase} cooldown"):
             return None
+        if await self._restart_guard_holds(log, f"gate/{gate_phase} cooldown"):
+            return None  # spec 03 I129: no power cycle either; the gate holds
         return await self._power_cycle_direct_from_escalate("gate", gate_phase, WAIT, expected, beats, log)
 
     async def _power_cycle_direct(

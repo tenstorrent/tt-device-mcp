@@ -164,6 +164,27 @@ def _row_is_benign(r: dict) -> bool:
     return True
 
 
+def last_full_pass(rows: list[dict]) -> Optional[float]:
+    """When the newest full fabric pass the journal shows passed, or None (the I127 record, shared with the
+    restart guard of spec 03 I129)."""
+    return _last_full_pass(rows)
+
+
+def doubt_since(rows: list[dict], passed_at: float, pid: int) -> str:
+    """Why the journal rows after ``passed_at`` cast doubt on the chips ("" when every one opens no chip): a row
+    without a readable time, or the first row kind that is not on the allow-list. ``pid`` is this broker's own
+    start row, which is no doubt."""
+    for r in rows:
+        ts = r.get("ts")
+        if not isinstance(ts, (int, float)):
+            return f"{r.get('kind')} row without a readable time"
+        if ts <= passed_at or (r.get("kind") == "broker_start" and r.get("pid") == pid):
+            continue
+        if not _row_is_benign(r):
+            return f"{r.get('kind')} since the last full pass"
+    return ""
+
+
 def decide(
     rows: list[dict],
     *,
@@ -201,12 +222,7 @@ def decide(
         return Decision(False, "the last full pass is from before this boot", **ctx)
     if age < 0 or age > PASS_MAX_AGE_SEC:
         return Decision(False, "the last full pass is too old", **ctx)
-    for r in rows:
-        ts = r.get("ts")
-        if not isinstance(ts, (int, float)):
-            return Decision(False, f"{r.get('kind')} row without a readable time", **ctx)
-        if ts <= passed_at or (r.get("kind") == "broker_start" and r.get("pid") == pid):
-            continue
-        if not _row_is_benign(r):
-            return Decision(False, f"{r.get('kind')} since the last full pass", **ctx)
+    doubt = doubt_since(rows, passed_at, pid)
+    if doubt:
+        return Decision(False, doubt, **ctx)
     return Decision(True, "update restart on a running host, last full check green, nothing since", passed_at, age)

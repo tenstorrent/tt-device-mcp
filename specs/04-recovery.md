@@ -1382,7 +1382,9 @@ each rung fires only when the gentler one failed or cannot apply.
   cycle at 600 s or the doubling cooldown's end, whichever is later. A present mesh's failed reset climbs
   whatever the hold's age.
 
-- **I76 — No hold goes past 10 min without the full ladder, then the power cycle.** When an open
+- **I76 — No hold goes past 10 min without the full ladder, then the power cycle.** (One case runs no ladder and
+  no power cycle: a start that follows a healthy or in-use device with every chip on the bus and whose own check fails
+  is held and re-checked at this mark instead, spec 03 I129; a chip off the bus or a stopped heartbeat ends that case.) When an open
   hold episode reaches the stuck-hold ceiling (`TT_DEVICE_MCP_STUCK_HOLD_SEC`, 600 s; a larger value
   reads as 600, so the env may shorten the bound, never lengthen it), the hold-deadline watchdog
   forces the broker's own full reset ladder, whatever the hold's class or latch: a 77-only hold

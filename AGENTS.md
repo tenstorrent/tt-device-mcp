@@ -82,7 +82,8 @@ The cross-cutting ones an agent must never violate (each anchored in its spec):
 6. **Health singletons are constructed once, at boot** — never per gate pass (03 I1).
 7. **A restart is never trusted healthy** — the startup gate re-proves the mesh (03 I4). One exception:
    the broker's own auto-update restart on a running host skips the fabric pass when the record on disk shows
-   nothing touched the chips since the last full pass (03 I127).
+   nothing touched the chips since the last full pass (03 I127). A restart that follows a healthy device with every chip on
+   the bus never resets it when its own check fails: the device stays held and the updater rolls the build back (03 I129).
 8. **Under privsep, a job runs as its submitter or is refused — never root by fallback**
    (05 I3).
 9. **The unmarked test suite stays hardware-independent** — the spawn tripwire is law; stub the
