@@ -27,7 +27,7 @@ from . import start_skip
 MARKER_FILE = "restart-guard.json"
 
 # Written by the broker when its stop signal (SIGTERM from a unit stop or an update restart, SIGINT) arrives, read and
-# cleared by the next start. A start that finds none for this boot follows a crash.
+# cleared by the next start. A start that finds none for this boot and was no update restart follows a crash.
 CLEAN_STOP_FILE = "clean-stop.json"
 
 
@@ -107,7 +107,7 @@ def decide(
     """The guard decision. ``rows`` are the journal rows, oldest first, read strictly; ``now`` (this broker
     process's start) and ``boot_wall`` (the host's boot time) are wall-clock epochs; ``stamp`` is the updater's
     last-apply epoch if readable; ``record_healthy`` is the fsm record the last broker left (healthy and clean);
-    ``clean_stop`` says it left its orderly-stop row on this boot; ``check_cut_off`` is an in-flight fabric-check mark
+    ``clean_stop`` says it left its orderly-stop row on this boot (the updater's own restart counts without one); ``check_cut_off`` is an in-flight fabric-check mark
     the last broker left; ``carried`` is the marker a guarded start on this boot left (it outranks the record and the
     row: the device is already held), ``build`` the build now running. Doubt means no guard: every other start keeps
     normal recovery."""
@@ -130,18 +130,6 @@ def decide(
         # it: the marker is stale, and this start is judged from the record like any other.
     if not record_healthy:
         return Guard(False, "the last broker left the record unhealthy or dirty")
-    if not clean_stop:
-        return Guard(False, "the last broker left no orderly-stop row (a crash)")
-    if check_cut_off:
-        return Guard(False, "the last broker was cut off mid fabric check")
-    passed_at = start_skip.last_full_pass(rows)
-    if passed_at is None:
-        return Guard(False, "no full check pass on record")
-    if passed_at < boot_wall:
-        return Guard(False, "the last full pass is from before this boot")
-    doubt = start_skip.doubt_since(rows, passed_at, pid)
-    if doubt:
-        return Guard(False, doubt, anchor=passed_at)
     update = (
         stamp is not None
         and 0.0 <= now - stamp <= start_skip.STAMP_WINDOW_SEC
@@ -153,6 +141,18 @@ def decide(
             for r in rows
         )
     )
+    if not clean_stop and not update:
+        return Guard(False, "the last broker left no orderly-stop row and no update restart is on record (a crash)")
+    if check_cut_off:
+        return Guard(False, "the last broker was cut off mid fabric check")
+    passed_at = start_skip.last_full_pass(rows)
+    if passed_at is None:
+        return Guard(False, "no full check pass on record")
+    if passed_at < boot_wall:
+        return Guard(False, "the last full pass is from before this boot")
+    doubt = start_skip.doubt_since(rows, passed_at, pid)
+    if doubt:
+        return Guard(False, doubt, anchor=passed_at)
     return Guard(
         True,
         "the record shows the last full check passed and nothing opened the chips since",

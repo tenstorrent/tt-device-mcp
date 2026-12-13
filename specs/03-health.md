@@ -2307,20 +2307,20 @@ cooldown (spec 04 I65) holds longer.
   `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
   pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
   than once adds device load of its own, and the open already proves the links.
-- **I129 — A start that follows a healthy or in-use device never resets or power cycles it when its own start check fails.**
+- **I129 — A start after an orderly stop or an update restart, that follows a healthy or in-use device, never resets or power cycles it when its own start check fails.**
   A restart is no cause for a reset of chips that were fine before it. At a start the broker decides, once and before
   it writes a row of its own, from the record I127 reads, whether the device was healthy or in use before the restart:
   the host did not reboot (the saved boot id is this boot's), the record the last broker left is healthy and clean, the last
   broker stopped in an orderly way (its stop signal, SIGTERM from a unit stop or an update restart, or SIGINT, wrote
-  `clean-stop.json` holding this boot's id; every start reads it and then clears it), no fabric-check mark was left in
+  `clean-stop.json` holding this boot's id; the start that reaches its startup tasks reads it and then clears it) or the
+  updater restarted it (the stamp below: a build from before the row cannot have written one), no fabric-check mark was left in
   flight, the health journal shows a full check pass from this boot, and every row since
   it is on I127's allow-list (a job that ended clean is no doubt; a reset, a hold, a power cycle, a failed or killed job
   and an unknown row are). Where I127 also asks for a fresh updater stamp, this rule does not: a hand restart and a unit
   restart on the same boot are guarded too, and the start is marked an update restart only when the stamp is fresh and
-  unspent. A boot, a power cycle and a crash (no orderly-stop row, or a cut-off check), a record that is not healthy and
+  unspent. A boot, a power cycle and a crash (no orderly-stop row and no update restart, or a cut-off check), a record that is not healthy and
   clean, or a failed or killed job row keep normal recovery (the record shows doubt there): a broker that was killed or
-  died left no row, so its start runs the ladder and the escalation as before, and so does the first start after a
-  broker build that wrote no row. The one carry-over is a device already held under the guard: the marker the guarded
+  died left no row, so its start runs the ladder and the escalation as before. The one carry-over is a device already held under the guard: the marker the guarded
   start left on this boot keeps the hold through a later start, crash included, because the hold itself is what the
   marker records and no job ran under it. Any doubt, or an error in the decision, is no guard. The decision is the pure
   function `health/restart_guard.decide`.

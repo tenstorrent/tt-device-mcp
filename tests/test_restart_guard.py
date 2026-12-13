@@ -70,7 +70,7 @@ def test_a_used_update_mark_is_no_update_restart():
     [
         ({"same_boot": False}, "rebooted"),
         ({"record_healthy": False}, "unhealthy or dirty"),
-        ({"clean_stop": False}, "crash"),
+        ({"clean_stop": False, "stamp": None}, "crash"),
         ({"check_cut_off": True}, "cut off"),
     ],
 )
@@ -144,10 +144,12 @@ def test_a_second_restart_on_the_failing_build_keeps_the_rollback_request():
     assert not _decide(_rows(), carried={"build": BUILD, "rollback": False}).update
 
 
-def test_a_crash_start_is_not_guarded_even_with_a_fresh_update_stamp():
-    """No orderly-stop row on a green record: a crash, whatever else the record shows."""
-    g = _decide(_rows({"kind": "broker_start", "pid": PID}), clean_stop=False)
+def test_no_orderly_stop_row_is_a_crash_unless_the_updater_restarted_the_broker():
+    rows = _rows({"kind": "broker_start", "pid": PID})
+    g = _decide(rows, clean_stop=False, stamp=STAMP - 10_000)
     assert not g.active and not g.update and "crash" in g.reason
+    g = _decide(rows, clean_stop=False)
+    assert g.active and g.update, "a build from before the row could not have written one"
 
 
 def test_a_clean_stop_row_is_valid_for_its_boot_only(tmp_path):
@@ -243,10 +245,23 @@ def _at_start(monkeypatch):
     monkeypatch.setattr(srv.time, "time", lambda: NOW)
 
 
+def _crash_start(broker):
+    """The last broker left no orderly-stop row, and the updater did not restart it (its stamp is long past)."""
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink(missing_ok=True)
+    (broker.root / "last-apply").write_text(f"{int(NOW) - 1000}\n")
+
+
+def test_an_update_restart_is_guarded_with_or_without_the_row_the_old_build_could_not_write(broker, monkeypatch):
+    _at_start(monkeypatch)
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    guard = srv._decide_restart_guard()
+    assert guard.active and guard.update, guard.reason
+
+
 def test_the_stop_signal_leaves_the_row_that_keeps_the_next_start_guarded(broker, monkeypatch):
     """An orderly stop (unit stop or update restart, both SIGTERM) leaves a row; a crash leaves none."""
     _at_start(monkeypatch)
-    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    _crash_start(broker)
     assert not srv._decide_restart_guard().active, "no row: a crash"
     srv._note_orderly_stop(signal.SIGTERM)
     assert srv._decide_restart_guard().active, "SIGTERM left the row"
@@ -269,6 +284,7 @@ async def test_the_start_spends_the_row_so_a_later_crash_leaves_none(broker, mon
         await srv.run_startup_tasks()
     assert srv._restart_guard is not None and srv._restart_guard.active
     assert not (broker.root / restart_guard.CLEAN_STOP_FILE).exists()
+    _crash_start(broker)
     assert not srv._decide_restart_guard().active
 
 
@@ -568,7 +584,7 @@ async def test_a_failed_start_check_after_a_crash_is_not_guarded_and_normal_reco
     not guarded, so the failed fabric check takes the gate's own present-mesh hold (no page, no rollback request),
     the hold-deadline escalation enters the ladder at the bound, and the power cycle entry point is not refused."""
     _at_start(monkeypatch)
-    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    _crash_start(broker)
     guard = srv._decide_restart_guard()
     assert not guard.active and "crash" in guard.reason
     monkeypatch.setattr(srv, "_restart_guard", None)
