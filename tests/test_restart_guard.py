@@ -258,7 +258,7 @@ async def test_the_start_spends_the_row_so_a_later_crash_leaves_none(broker, mon
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-async def test_both_transports_leave_the_row_on_their_stop_signal(broker, tmp_path, sig):
+async def test_the_socket_server_calls_its_stop_hook_on_both_stop_signals(broker, tmp_path, sig):
     """Production serves the socket only, so the socket server's own stop hook counts, not just the HTTP one."""
     stops = []
 
@@ -270,6 +270,14 @@ async def test_both_transports_leave_the_row_on_their_stop_signal(broker, tmp_pa
     server.should_exit = True
     await server._tt_serve_task
     assert stops == [sig]
+
+
+def test_a_hold_carried_on_this_boot_survives_a_crash_start(broker, monkeypatch):
+    """The marker records a device already held under the guard; a crash of the holding broker keeps it."""
+    _at_start(monkeypatch)
+    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    restart_guard.write_marker(broker.root / restart_guard.MARKER_FILE, str(int(BOOT)), build=BUILD, since=NOW - 5)
+    assert srv._decide_restart_guard().active
 
 
 def test_a_boot_or_a_dirty_record_is_not_guarded_by_the_broker(broker, monkeypatch):

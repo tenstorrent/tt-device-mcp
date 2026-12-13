@@ -27,7 +27,7 @@ from . import start_skip
 MARKER_FILE = "restart-guard.json"
 
 # Written by the broker when its stop signal (SIGTERM from a unit stop or an update restart, SIGINT) arrives, read and
-# cleared by the next start on the same boot. A start that finds none follows a crash.
+# cleared by the next start. A start that finds none for this boot follows a crash.
 CLEAN_STOP_FILE = "clean-stop.json"
 
 
@@ -96,9 +96,10 @@ def decide(
     """The guard decision. ``rows`` are the journal rows, oldest first, read strictly; ``now`` (this broker
     process's start) and ``boot_wall`` (the host's boot time) are wall-clock epochs; ``stamp`` is the updater's
     last-apply epoch if readable; ``record_healthy`` is the fsm record the last broker left (healthy and clean);
-    ``clean_stop`` says it left its orderly-stop row on this boot; ``check_cut_off`` is an in-flight fabric-check mark the last broker left; ``carried`` is the marker a guarded
-    start on this boot left, ``build`` the build now running. Doubt means no guard: every other start keeps normal
-    recovery."""
+    ``clean_stop`` says it left its orderly-stop row on this boot; ``check_cut_off`` is an in-flight fabric-check mark
+    the last broker left; ``carried`` is the marker a guarded start on this boot left (it outranks the record and the
+    row: the device is already held), ``build`` the build now running. Doubt means no guard: every other start keeps
+    normal recovery."""
     if not same_boot:
         return Guard(False, "the host rebooted since the last broker ran")
     if carried is not None:
