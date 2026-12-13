@@ -13204,18 +13204,19 @@ def _is_guest_job(yield_at_once: bool) -> bool:
     return yield_at_once and bool(os.environ.get(GUEST_IDLE_CMD_ENV, "").strip())
 
 
-async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) -> Optional[str]:
+async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) -> tuple[Optional[str], str]:
     """The go_messages layout class of the tt-metal tree a job runs from (a plain read of its ``dev_msgs.h``, off the
-    event loop; none when unknown). The path is the submitter's, so the read is bounded and refuses anything but a
-    regular file. A scoped job gets only its env_vars, a direct one the broker's too."""
+    event loop; none when unknown) and, when none, why (for the log only). The path is the submitter's, so the read is
+    bounded and refuses anything but a regular file. A scoped job gets only its env_vars, a direct one the broker's
+    too."""
     scoped = privsep_prefix_for(peer_uid) is not None
     home = (env_vars or {}).get("TT_METAL_HOME") or (None if scoped else os.environ.get("TT_METAL_HOME"))
     try:
         return await aio.wait_for(
-            asyncio.to_thread(eth.classify_core_state_layout, home), timeout=JOB_OUTPUT_PREFLIGHT_TIMEOUT_SEC
+            asyncio.to_thread(eth.core_state_layout_and_why, home), timeout=JOB_OUTPUT_PREFLIGHT_TIMEOUT_SEC
         )
-    except Exception:  # a tree that cannot be read in time is an unknown layout, never a stuck gate
-        return None
+    except Exception as e:  # a tree that cannot be read in time is an unknown layout, never a stuck gate
+        return None, f"dev_msgs.h not read ({type(e).__name__})"
 
 
 async def _core_state_job(job: "Job", clean_exit_code: Optional[int] = None) -> eth.CoreStateJob:
@@ -13223,9 +13224,10 @@ async def _core_state_job(job: "Job", clean_exit_code: Optional[int] = None) -> 
     tt-metal tree it ran from, whether it was a guest job on a serving box, and whether it ``failed`` in a clean
     software exit (``clean_exit_code``). A clean self-yield (HANDED_BACK: the job's own exit 75 under contention, never
     a stop by the broker) is not a failure here."""
-    layout = await _job_core_layout(job.peer_uid, job.env_vars)
+    layout, why = await _job_core_layout(job.peer_uid, job.env_vars)
     return eth.CoreStateJob(
         layout=layout,
+        layout_why=why,
         guest=_is_guest_job(job.yield_at_once),
         failed=clean_exit_code is not None and job.status != JobStatus.HANDED_BACK,
         opened=_opened_chip_bdfs(_job_opened_chips.pop(job.id, None)),
@@ -17926,7 +17928,7 @@ def create_mcp_server() -> MCPServer:
 
         # A guest job whose tt-metal layout the broker cannot read could not be shown clean after it ends (spec 03
         # I123): refused here, before it touches the device, rather than reset after it.
-        if _is_guest_job(yield_at_once) and await _job_core_layout(current_peer_uid.get(), resolved_env_vars) is None:
+        if _is_guest_job(yield_at_once) and not (await _job_core_layout(current_peer_uid.get(), resolved_env_vars))[0]:
             if logger:
                 logger.warning("  -> GUEST JOB REFUSED: no readable tt-metal tree (TT_METAL_HOME)")
             return {"error": GUEST_LAYOUT_REFUSAL}
@@ -18823,6 +18825,7 @@ def create_mcp_server() -> MCPServer:
         # itself for a path that never handed that job to the gate task (see _run_step_gate's
         # ``handoff``, which covers this coroutine being cancelled mid-await too).
         token = _reserve_external_step("pre-step")
+        _note_job_opened(None)  # the step's job opens chips no sampler of ours sees: no chip is excused after it
         handoff = {"reserved_by_task": False}
         try:
             timed_out, exc = await _run_step_gate(

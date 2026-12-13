@@ -1341,6 +1341,38 @@ async def test_an_exit_0_job_with_a_clean_log_keeps_the_quick_gate(runner_env, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command, preemptable, status, failed",
+    [
+        ("exit 3", False, "FAILED", True),
+        ("true", False, "COMPLETED", False),
+        ("kill -9 $$", False, "FAILED", False),
+        ("exit 75", True, "HANDED_BACK", False),
+    ],
+    ids=["clean-failure", "exit-0", "signal-death", "handed-back"],
+)
+async def test_the_runner_tells_the_core_read_a_job_failed_only_for_a_clean_failure(
+    runner_env, monkeypatch, command, preemptable, status, failed
+):
+    """The core read's `failed` comes from the runner's own clean-exit code: a clean nonzero exit is a failed job,
+    an exit 0 or a signal death is not, and a contended exit-75 hand-back is the job yielding, never a failure
+    (03 I123)."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    monkeypatch.setattr(srv, "_preempt_contended", lambda limit_end, job: True)  # a waiter is there
+    calls = _record_post_job_gate(monkeypatch)
+    job, runner = await _start(
+        "946", command, log_file=str(runner_env["tmp"] / "946.log"), queued_at=srv.datetime.now().isoformat()
+    )
+    job.preemptable = preemptable
+    try:
+        assert await _until(lambda: _runner_done(job) and calls)
+    finally:
+        await _stop(runner)
+    assert job.status is getattr(srv.JobStatus, status), job.status.value
+    assert len(calls) == 1 and calls[0]["core_job"].failed is failed
+
+
+@pytest.mark.asyncio
 async def test_a_fatal_marker_outside_the_log_tail_does_not_count(runner_env, monkeypatch):
     """The marker sits in output older than the 64 KB tail window the scan reads."""
     monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})

@@ -38,6 +38,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Optional
 
@@ -458,25 +459,33 @@ _DEV_MSGS_MAX_BYTES = 1 << 20
 def classify_core_state_layout(tt_metal_home) -> Optional[str]:
     """The go_messages layout class of the tt-metal tree at ``tt_metal_home`` (``ring``, ``flat144`` or ``flat112``),
     or ``None`` when there is no tree, no readable header or it has no go_messages: a plain file read, nothing else."""
+    return core_state_layout_and_why(tt_metal_home)[0]
+
+
+def core_state_layout_and_why(tt_metal_home) -> tuple[Optional[str], str]:
+    """:func:`classify_core_state_layout`'s class and, when it is ``None``, why (for the log only; empty otherwise)."""
     if not tt_metal_home:
-        return None
+        return None, "no TT_METAL_HOME"
+    header = Path(str(tt_metal_home)) / _DEV_MSGS_HEADER
     try:
         # The path is the submitter's and the broker may be root: O_NOFOLLOW refuses a symlinked header (ELOOP) before
         # anything is opened, O_NONBLOCK keeps a named pipe from blocking, and only a regular file is read. A symlinked
         # parent directory is still followed; the last component must then be a regular dev_msgs.h, never a device node.
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        fd = os.open(Path(str(tt_metal_home)) / _DEV_MSGS_HEADER, flags)
+        fd = os.open(header, flags)
         with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None
+                return None, f"{_DEV_MSGS_HEADER.name} refused at {header} (not a regular file)"
             text = fh.read(_DEV_MSGS_MAX_BYTES)
-    except OSError:
-        return None
+    except FileNotFoundError:
+        return None, f"{_DEV_MSGS_HEADER.name} missing at {header}"
+    except OSError as e:
+        return None, f"{_DEV_MSGS_HEADER.name} refused at {header} ({e.strerror or e})"
     if "go_messages" not in text or "go_msg_t" not in text:
-        return None
+        return None, f"unknown layout version ({header} has no go_messages)"
     if "struct go_ring_t" in text:
-        return "ring"
-    return "flat144" if "cross_node_dfb_offset" in text else "flat112"
+        return "ring", ""
+    return ("flat144" if "cross_node_dfb_offset" in text else "flat112"), ""
 
 
 @dataclass(frozen=True)
@@ -485,12 +494,14 @@ class CoreStateJob:
     whether it was a guest job on a serving box, which owes the post-job mesh reset when the layout is unknown. ``failed``
     marks a job that ended in a clean software exit with a nonzero code, other than a clean self-yield, whose unknown core
     read owes that reset too.
-    ``opened`` is the PCI addresses of the chips the job held open (``None`` when that is not known)."""
+    ``opened`` is the PCI addresses of the chips the job held open (``None`` when that is not known). ``layout_why``
+    says why the layout is unknown, for the log line only: it decides nothing."""
 
     layout: Optional[str] = None
     guest: bool = False
     failed: bool = False
     opened: Optional[frozenset] = None
+    layout_why: str = dataclass_field(default="", compare=False)
 
 
 # A chip key is excused only in the full ``<domain>:<bus>:<slot>.<function>`` form sysfs gives, so a differently written

@@ -2147,7 +2147,9 @@ cooldown (spec 04 I65) holds longer.
   the live signal without either pointer and without a false hit. Only byte 3 of a word is a signal. A core costs at
   most two reads (the block, and the same block once more after a suspect's wait). A header that is missing, unreadable
   or has no `go_messages` and `go_msg_t`, or a job with no tt-metal tree, has an unknown layout: the probe reads no core
-  and prints `verdict=unknown`. An unknown layout owes no reset, except for a guest job on a serving box (a job with
+  and prints `verdict=unknown`. The broker's `core-state: UNKNOWN` log line then names why (no `TT_METAL_HOME`, the
+  header missing or refused at its path, or an unknown layout version); the reason is log text and decides nothing.
+  An unknown layout owes no reset, except for a guest job on a serving box (a job with
   `yield_at_once` where `TTDEV_GUEST_IDLE_CMD` is set), which cannot be shown clean and takes the existing post-job
   present-mesh reset below; every other exit-0 job gets no core verdict and no reset. A failed job (a clean software
   exit with a nonzero code, I36) whose core read is `unknown` is not shown clean either: it owes that reset, then the
@@ -2203,7 +2205,8 @@ cooldown (spec 04 I65) holds longer.
   code run on the chips was the broker's own full fabric check, the verdict does not count not-done cores on a chip that
   no job opened since that check (I54; the chip's PCI address). The monitor starts an empty record of opened chips when a
   full check passes, adds each finished job's opened set to it (a job with no core read included), and drops it at the
-  first core read that is `ok` with cores and excused none. A job whose opened set is unknown, or a Slurm post-step gate, ends the
+  first core read that is `ok` with cores and excused none. A job whose opened set is unknown, a Slurm pre-step or a
+  Slurm post-step gate, ends the
   record until the next passing check, so a chip any job may have opened is never excused. It needs a line with the per-chip counts, a
   job with a known opened set and an address for every opened chip, and the counts must be well formed (no
   duplicate chip, sum equal to `not_done`); otherwise every core counts, as before. Only a chip keyed by a full PCI
@@ -3032,7 +3035,7 @@ refuses.
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
-| I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the guest-job refusal at submit and the admission of readable-tree and non-guest jobs, the classifier fixtures, the one-reader deadline; the per-chip counts on the probe line and the parser, the excuse for chips no job opened since the broker's own fabric check, a chip an earlier job opened since it, and every case that keeps counting, its INFO line), `tests/test_device_activity.py::test_every_finished_job_tells_the_monitor_which_chips_it_opened`, `tests/test_eth_heartbeat_probe.py` (the probe's stub reads), `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset` (and the other clean self-yield and failed-job cases next to it) |
+| I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the guest-job refusal at submit and the admission of readable-tree and non-guest jobs, the classifier fixtures, the one-reader deadline, the reason an unknown layout names in the log; the per-chip counts on the probe line and the parser, the excuse for chips no job opened since the broker's own fabric check, a chip an earlier job opened since it, and every case that keeps counting, its INFO line), `tests/test_slurm_steps.py::test_a_pre_step_ends_the_fabric_checks_excuse_so_a_later_read_counts_every_chip`, `tests/test_device_activity.py::test_every_finished_job_tells_the_monitor_which_chips_it_opened`, `tests/test_eth_heartbeat_probe.py` (the probe's stub reads), `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset` (and the other clean self-yield and failed-job cases next to it), `tests/test_job_kill_reset.py::test_the_runner_tells_the_core_read_a_job_failed_only_for_a_clean_failure` |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
 | I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_startup_check_skip.py` (the funnel-stamp and runner-error tests); `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0` |
 | I127 | `tests/test_startup_check_skip.py` (all) |

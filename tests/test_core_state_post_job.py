@@ -890,6 +890,33 @@ async def test_the_gate_hands_the_probe_the_jobs_layout(core_read):
     assert core_read["jobs"][0] == job and core_read["resets"] == []
 
 
+def test_an_unknown_layout_says_why(tmp_path):
+    """The reason is log text only: the class is the same as before, and the reason never takes part in equality."""
+    header = tmp_path / "tt_metal" / "hw" / "inc" / "hostdev" / "dev_msgs.h"
+    assert eth.core_state_layout_and_why(None) == (None, "no TT_METAL_HOME")
+    assert eth.core_state_layout_and_why(tmp_path) == (None, f"dev_msgs.h missing at {header}")
+    _tree(tmp_path, "struct nothing_here {};\n")
+    assert eth.core_state_layout_and_why(tmp_path) == (None, f"unknown layout version ({header} has no go_messages)")
+    header.unlink()
+    header.symlink_to(tmp_path / "elsewhere")
+    layout, why = eth.core_state_layout_and_why(tmp_path)
+    assert layout is None and why.startswith(f"dev_msgs.h refused at {header} (")
+    assert eth.core_state_layout_and_why(_tree(tmp_path / "t", _HEADERS["ring"])) == ("ring", "")
+    assert eth.CoreStateJob(layout_why="no TT_METAL_HOME") == eth.CoreStateJob()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["unknown", "ok"])
+async def test_an_unknown_core_read_logs_why_the_layout_was_not_known(core_read, state):
+    core_read["core"] = {"state": state, "chips": 32, "cores": 4480 * (state == "ok"), "not_done": 0, "ms": 0}
+    job = eth.CoreStateJob(layout_why="no TT_METAL_HOME")
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False, core_job=job)
+    lines = [ln for ln in core_read["log"].text().splitlines() if "core-state: " + state.upper() in ln]
+    assert len(lines) == 1
+    assert lines[0].endswith(" ms) — no TT_METAL_HOME") is (state == "unknown")
+    assert core_read["resets"] == [], "the reason decides nothing: an unknown read of a job that did not fail owes none"
+
+
 def test_the_deadline_is_serial_safe_for_a_full_galaxy():
     """One reader, so the whole pass is the serial time: 12.4 s measured for 32 chips. The deadline holds it with a
     margin of half again, and the probe's bound holds the deadline after the attach, the eth sweep and the re-read."""

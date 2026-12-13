@@ -567,7 +567,10 @@ class HealthMonitor:
             if core is not None:
                 cdetail = f"{core['cores']} Tensix core(s) on {core['chips']} chip(s), {core['not_done']} not done"
                 if log:
-                    log(f"core-state: {core['state'].upper()} — {cdetail} ({core['ms']} ms)")
+                    # An unknown read names why the job's layout was not known (log text only).
+                    why = core_job.layout_why if core["state"] == "unknown" and core_job is not None else ""
+                    tail = f" — {why}" if why else ""
+                    log(f"core-state: {core['state'].upper()} — {cdetail} ({core['ms']} ms){tail}")
                     if core.get("excused_chips"):
                         log(
                             f"core-state: INFO — {core['excused_chips']} chip(s) the job did not open still hold cores "
