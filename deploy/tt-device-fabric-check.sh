@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Fabric health check for the tt-device-broker health gate: one FABRIC_1D open of the whole 4x8 mesh, a
-# synchronize, a close. Nothing else touches the chips.
+# Fabric health check for the tt-device-broker health gate: one FABRIC_1D open (4x8 on a 32-chip galaxy, otherwise
+# the system mesh with exactly the expected chip count), a synchronize, a close. Nothing else touches the chips.
 #
 # The check is the fabric step of the tray test, as a small tool built into the pinned tt-metal tree
 # (deploy/fabric-validator-tray-open.patch): ttnn's get_num_devices, set_fabric_config(FABRIC_1D),
