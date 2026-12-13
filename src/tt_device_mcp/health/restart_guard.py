@@ -79,6 +79,17 @@ def clear_marker(path: Path) -> None:
         pass
 
 
+def _started_since(rows: list[dict], since: object, pid: int) -> bool:
+    """Whether another broker process started after ``since``, so a marker written before it is spent."""
+    return not isinstance(since, (int, float)) or any(
+        r.get("kind") == "broker_start"
+        and r.get("pid") != pid
+        and isinstance(r.get("ts"), (int, float))
+        and r["ts"] > since
+        for r in rows
+    )
+
+
 def decide(
     rows: list[dict],
     *,
@@ -103,16 +114,20 @@ def decide(
     if not same_boot:
         return Guard(False, "the host rebooted since the last broker ran")
     if carried is not None:
-        if carried.get("rollback") and carried.get("build") != build:
+        rolled_back = carried.get("rollback") and carried.get("build") != build
+        if rolled_back and not _started_since(rows, carried.get("since"), pid):
             # The updater replaced the build whose check failed: this start is the previous build's own check, and a
             # fail there is no new-build fault any more.
             return Guard(False, "the previous build runs after a rollback")
-        # A second start while the same bad build still runs keeps the rollback request the first one made.
-        return Guard(
-            True,
-            "an earlier start on this boot left the device held under the guard",
-            update=bool(carried.get("rollback")),
-        )
+        if not rolled_back:
+            # A second start while the same bad build still runs keeps the rollback request the first one made.
+            return Guard(
+                True,
+                "an earlier start on this boot left the device held under the guard",
+                update=bool(carried.get("rollback")),
+            )
+        # A start of the rolled-back build already followed the marker, and a build from before the guard never clears
+        # it: the marker is stale, and this start is judged from the record like any other.
     if not record_healthy:
         return Guard(False, "the last broker left the record unhealthy or dirty")
     if not clean_stop:

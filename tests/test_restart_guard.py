@@ -114,11 +114,26 @@ def test_a_guarded_start_carries_to_the_next_start_on_the_boot():
 
 
 def test_the_previous_build_after_a_rollback_is_not_guarded():
-    carried = {"build": BUILD, "rollback": True}
+    carried = {"build": BUILD, "rollback": True, "since": PASS_AT + 50}
     g = _decide(_rows(), carried=carried, build=OLD)
     assert not g.active and "previous build" in g.reason
     # The same build again (a plain restart during the rollback wait) keeps the guard.
     assert _decide(_rows(), carried=carried, build=BUILD).active
+
+
+def test_a_rollback_marker_a_later_start_has_spent_no_longer_exempts_the_next_build():
+    """The rolled-back build predates the guard and never clears the marker: the next update on the boot (build C)
+    is judged from the record, so a failed check there is guarded."""
+    since = PASS_AT + 50
+    carried = {"build": BUILD, "rollback": True, "since": since}
+    spent = _rows({"kind": "broker_start", "pid": 77, "ts": since + 5}, {"kind": "broker_start", "pid": PID})
+    g = _decide(spent, carried=carried, build="c" * 40)
+    assert g.active and "last full check passed" in g.reason
+    # The rolled-back build's own start, with no row after the marker yet, is still exempt.
+    unspent = _rows({"kind": "broker_start", "pid": PID})
+    assert not _decide(unspent, carried=carried, build=OLD).active
+    # A spent marker on a record that is not healthy keeps normal recovery.
+    assert not _decide(spent, carried=carried, build="c" * 40, record_healthy=False).active
 
 
 def test_a_second_restart_on_the_failing_build_keeps_the_rollback_request():
@@ -526,7 +541,7 @@ async def test_a_chip_off_the_bus_ends_the_guard_and_normal_recovery_takes_over(
     assert srv.fsm.state is not ServerState.HEALTHY, "a failed check still never releases"
 
 
-async def test_the_cs04_case_a_green_record_before_an_update_and_a_failed_start_fabric_check(
+async def test_a_failed_start_fabric_check_after_an_update_on_a_green_record_holds_and_asks_for_rollback(
     guarded_mesh, broker, armed_power_cycle, monkeypatch
 ):
     """Every chip on the bus, heartbeats advancing, a green record before the auto-update, the start fabric check
