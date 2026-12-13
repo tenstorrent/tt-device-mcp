@@ -2329,7 +2329,7 @@ cooldown (spec 04 I65) holds longer.
   place where a fabric check runs; a pass lifts the hold, a fail pages again.
   After an update restart the broker also asks the updater to roll the build back (spec 08 I34). The start the rollback
   produces is the previous build's: its own failed check is no longer a fault of the new build, so it is not guarded and
-  normal recovery (spec 04 I76 and the ladder before a power cycle) applies. A plain restart with no update to roll back stays held, with no
+  normal recovery (spec 04 I76 and the ladder before a power cycle) applies. That exemption covers only the first start after the marker: once another broker start row is newer than the marker's `since` (a build from before the guard never clears it), the marker is spent and the start is judged from the record like any other. A plain restart with no update to roll back stays held, with no
   reset, and repeats the page each window. A second restart on the same boot while the device is held under the guard
   keeps it, through a marker (`restart-guard.json`, valid for the boot that wrote it).
   The guard ends for good, and normal recovery is back at once, when a read finds a chip off the bus or a heartbeat
