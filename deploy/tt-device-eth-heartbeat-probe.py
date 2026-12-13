@@ -158,6 +158,7 @@ def _chip_cores(device, context, deadline: float, layout: str) -> tuple:
     deadline or at its first failed or off-bus word. One thread reads a chip at a time, never two."""
     cores = 0
     suspects: list = []
+    _say(f"core-state-probe: phase cores {chip_label(device)}")
     for loc in device.get_block_locations(block_type="functional_workers"):
         if time.monotonic() > deadline:
             return cores, suspects, True
@@ -225,7 +226,7 @@ def core_state_sweep(
                 not_done += 1
                 key = chip_key(device)
                 by_chip[key] = by_chip.get(key, 0) + 1
-                print(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(signal)})")
+                _say(f"core-state-probe: {chip_label(device)}:{loc} go_msg signal not done ({hex(signal)})")
     if incomplete:
         print(f"core-state-probe: {cores} core(s) read; the rest could not be read in {deadline_sec:g}s")
     verdict = "hit" if not_done else "error" if incomplete else "unknown" if cores == 0 else "ok"
@@ -290,6 +291,11 @@ def chip_key(device) -> str:
     return f"dev{device.id}"
 
 
+def _say(line: str) -> None:
+    """Print one line and flush it, so a probe killed mid-read has still said how far it got."""
+    print(line, flush=True)
+
+
 def chip_label(device) -> str:
     """``dev<id>@<pci address>`` for the frozen-core line, so a hold names the bus a chip sits on, not only UMD's logical
     id (which need not follow the kernel's chip index). The address is the PCI info UMD already holds from the attach: no
@@ -307,6 +313,7 @@ def main() -> int:
     window = float(os.environ.get("TTDEV_ETH_CHECK_HEARTBEAT_WINDOW_SEC", "0.5"))
     poll = float(os.environ.get("TTDEV_ETH_CHECK_POLL_SEC", "0.01"))
 
+    _say("eth-heartbeat-probe: phase attach")
     try:
         context = init_ttexalens()
     except Exception as e:  # a failure to reach the cluster is a skip, not a frozen verdict
@@ -331,6 +338,7 @@ def main() -> int:
         else:
             print(f"eth-heartbeat-probe: dev {device.id}: unsupported arch, skipping")
             continue
+        _say(f"eth-heartbeat-probe: phase eth {chip_label(device)}")
         for loc in device.active_eth_block_locations:
             gone: list = []
             try:
@@ -353,7 +361,7 @@ def main() -> int:
             if verdict == "frozen":
                 frozen.append(f"{chip_label(device)}:{loc}")
 
-    print(f"eth-links: measured={measured} down={down} unreadable={unreadable}")
+    _say(f"eth-links: measured={measured} down={down} unreadable={unreadable}")
     if os.environ.get("TTDEV_CORE_STATE_CHECK") == "1" and not frozen:
         try:
             # The pass runs inside this process's own bound: what is left of the budget, less the re-read wait and a
