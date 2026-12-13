@@ -112,8 +112,9 @@ def _gate_green(row: dict) -> bool:
     return row.get("healthy") is True and not row.get("unverified") and (f is None or ran_none or _fabric_pass(row))
 
 
-def _last_full_pass(rows: list[dict]) -> Optional[float]:
-    """When the newest full fabric pass the journal shows passed: a startup-phase gate
+def last_full_pass(rows: list[dict]) -> Optional[float]:
+    """When the newest full fabric pass the journal shows passed (the I127 record, shared with the restart guard of
+    spec 03 I129): a startup-phase gate
     row (always the forced full check) or a ``fabric_check_outcome`` pass. A check whose ``fabric_check_context``
     says ``light`` (journals of an earlier build that ran a reduced pass) is no full pass."""
     best: Optional[float] = None
@@ -164,10 +165,16 @@ def _row_is_benign(r: dict) -> bool:
     return True
 
 
-def last_full_pass(rows: list[dict]) -> Optional[float]:
-    """When the newest full fabric pass the journal shows passed, or None (the I127 record, shared with the
-    restart guard of spec 03 I129)."""
-    return _last_full_pass(rows)
+def started_since(rows: list[dict], t: float, pid: int, *, inclusive: bool = False) -> bool:
+    """Whether a broker_start row from a process other than ``pid`` carries a time after ``t`` (at ``t`` too when
+    ``inclusive``): another start followed it."""
+    return any(
+        r.get("kind") == "broker_start"
+        and r.get("pid") != pid
+        and isinstance(r.get("ts"), (int, float))
+        and (r["ts"] >= t if inclusive else r["ts"] > t)
+        for r in rows
+    )
 
 
 def doubt_since(rows: list[dict], passed_at: float, pid: int) -> str:
@@ -205,15 +212,9 @@ def decide(
         return Decision(False, "the host rebooted since the last check")
     if expected <= 0 or present != expected:
         return Decision(False, f"chip count {present} of {expected} expected")
-    if any(
-        r.get("kind") == "broker_start"
-        and r.get("pid") != pid
-        and isinstance(r.get("ts"), (int, float))
-        and r["ts"] >= stamp
-        for r in rows
-    ):
+    if started_since(rows, stamp, pid, inclusive=True):
         return Decision(False, "the update mark was already used by an earlier start")
-    passed_at = _last_full_pass(rows)
+    passed_at = last_full_pass(rows)
     if passed_at is None:
         return Decision(False, "no full check pass on record")
     age = now - passed_at

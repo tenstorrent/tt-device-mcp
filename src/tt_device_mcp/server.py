@@ -8737,10 +8737,6 @@ async def device_health_gate(
                 await _restart_guard_holds(_log, context=f"gate/{phase}", check=_guard_failed_check(state))
             return
 
-        # spec 04 I34: a host reboot / power cycle still pending — no rung of this ladder (bridge,
-        # gone-chip bridge, galaxy/SMI reset, a second host rung) starts under it, and
-        # nothing read off a mesh going down is taken as a verdict. The device stays held; the full
-        # check runs once the host is back. Bounded by the request's pending window.
         # spec 03 I129: a start that followed a healthy or in-use device, every chip on the bus with its heartbeat
         # advancing, failed this check: that is the new build's fault, not the chips'. Hold, page, never reset.
         if await _restart_guard_blocks(_log, context=f"gate/{phase}"):
@@ -8751,6 +8747,10 @@ async def device_health_gate(
             _note_tenant_gate_verdict(f"device unverified: gate/{phase}: held under the restart guard, not reset")
             return
 
+        # spec 04 I34: a host reboot / power cycle still pending — no rung of this ladder (bridge,
+        # gone-chip bridge, galaxy/SMI reset, a second host rung) starts under it, and
+        # nothing read off a mesh going down is taken as a verdict. The device stays held; the full
+        # check runs once the host is back. Bounded by the request's pending window.
         if recovery_mechanism.host_action_blocks_reset(_log, context=f"gate/{phase}"):
             if fsm.state is ServerState.HEALTHY:
                 _mark_device_dirty(f"gate/{phase}: unhealthy while a host action is pending", why="probe_unhealthy")

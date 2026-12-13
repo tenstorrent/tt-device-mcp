@@ -36,7 +36,6 @@ class Guard:
     active: bool
     reason: str
     update: bool = False  # this start follows the updater's own restart (its stamp is fresh and unspent)
-    anchor: Optional[float] = None  # the full pass the record rests on
 
     def line(self) -> str:
         return f"restart guard {'on' if self.active else 'off'}: {self.reason}"
@@ -81,13 +80,7 @@ def clear_marker(path: Path) -> None:
 
 def _started_since(rows: list[dict], since: object, pid: int) -> bool:
     """Whether another broker process started after ``since``, so a marker written before it is spent."""
-    return not isinstance(since, (int, float)) or any(
-        r.get("kind") == "broker_start"
-        and r.get("pid") != pid
-        and isinstance(r.get("ts"), (int, float))
-        and r["ts"] > since
-        for r in rows
-    )
+    return not isinstance(since, (int, float)) or start_skip.started_since(rows, since, pid)
 
 
 def decide(
@@ -133,13 +126,7 @@ def decide(
     update = (
         stamp is not None
         and 0.0 <= now - stamp <= start_skip.STAMP_WINDOW_SEC
-        and not any(
-            r.get("kind") == "broker_start"
-            and r.get("pid") != pid
-            and isinstance(r.get("ts"), (int, float))
-            and r["ts"] >= stamp
-            for r in rows
-        )
+        and not start_skip.started_since(rows, stamp, pid, inclusive=True)
     )
     if not clean_stop and not update:
         return Guard(False, "the last broker left no orderly-stop row and no update restart is on record (a crash)")
@@ -152,10 +139,9 @@ def decide(
         return Guard(False, "the last full pass is from before this boot")
     doubt = start_skip.doubt_since(rows, passed_at, pid)
     if doubt:
-        return Guard(False, doubt, anchor=passed_at)
+        return Guard(False, doubt)
     return Guard(
         True,
         "the record shows the last full check passed and nothing opened the chips since",
         update=update,
-        anchor=passed_at,
     )
