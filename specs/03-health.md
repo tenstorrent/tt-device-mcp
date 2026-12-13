@@ -2313,9 +2313,10 @@ cooldown (spec 04 I65) holds longer.
   the host did not reboot (the saved boot id is this boot's), the record the last broker left is healthy and clean, no
   fabric-check mark was left in flight, the health journal shows a full check pass from this boot, and every row since
   it is on I127's allow-list (a job that ended clean is no doubt; a reset, a hold, a power cycle, a failed or killed job
-  and an unknown row are). Where I127 also asks for a fresh updater stamp, this rule does not: a hand restart, a crash of
-  the broker process and a unit restart on the same boot are guarded too, and the start is marked an update restart only
-  when the stamp is fresh and unspent. Any doubt, or an error in the decision, is no guard. The decision is the pure
+  and an unknown row are). Where I127 also asks for a fresh updater stamp, this rule does not: a hand restart and a unit
+  restart on the same boot are guarded too, and the start is marked an update restart only when the stamp is fresh and
+  unspent. A boot, a power cycle and a crash that left a cut-off check, a record that is not healthy and clean, or a
+  failed or killed job row keep normal recovery (the record shows doubt there). Any doubt, or an error in the decision, is no guard. The decision is the pure
   function `health/restart_guard.decide`.
   While the guard is on, the broker reads, with no chip opened, host PCI (every expected chip on the bus) and the ARC
   heartbeats (every expected chip advancing) before each step below. A failed startup check, at any stage and the

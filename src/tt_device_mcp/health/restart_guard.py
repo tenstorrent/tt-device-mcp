@@ -91,7 +91,12 @@ def decide(
             # The updater replaced the build whose check failed: this start is the previous build's own check, and a
             # fail there is no new-build fault any more.
             return Guard(False, "the previous build runs after a rollback")
-        return Guard(True, "an earlier start on this boot left the device held under the guard")
+        # A second start while the same bad build still runs keeps the rollback request the first one made.
+        return Guard(
+            True,
+            "an earlier start on this boot left the device held under the guard",
+            update=bool(carried.get("rollback")),
+        )
     if not record_healthy:
         return Guard(False, "the last broker left the record unhealthy or dirty")
     if check_cut_off:

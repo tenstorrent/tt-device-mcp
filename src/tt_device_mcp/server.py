@@ -8669,6 +8669,7 @@ async def device_health_gate(
             if phase == "startup":
                 _reopen_boot_carried_fabric_hold()
             _note_tenant_gate_verdict(f"device unverified: gate/{phase}: enum+ARC healthy, fabric unverified (rc 77)")
+            await _restart_guard_holds(_log, context=f"gate/{phase}", check=_guard_failed_check(state))
             return
 
         if stage == WAIT:
@@ -8707,6 +8708,7 @@ async def device_health_gate(
                 _note_tenant_gate_verdict(
                     f"device unverified: gate/{phase}: eth-core heartbeat frozen — held, not reset"
                 )
+                await _restart_guard_holds(_log, context=f"gate/{phase}", check="active-eth-core heartbeat frozen")
             elif ev.cooling:
                 # A reset we already tried and that already failed to revive the mesh will not
                 # revive it now, and hammering a dead endpoint is precisely what escalates a PCIe
@@ -8732,6 +8734,7 @@ async def device_health_gate(
                 health_event("reset_suppressed_cooldown", phase=phase, seconds_left=int(left))
                 metrics.stage_fired("smi_reset", "blocked")
                 _note_tenant_gate_verdict(f"device unverified: gate/{phase}: reset cooldown active ({int(left)}s left)")
+                await _restart_guard_holds(_log, context=f"gate/{phase}", check=_guard_failed_check(state))
             return
 
         # spec 04 I34: a host reboot / power cycle still pending — no rung of this ladder (bridge,
@@ -17092,6 +17095,16 @@ def _restart_guard_hold(context: str, check: str, log) -> None:
     )
     if guard.update and _rollback_requested != build:
         _request_update_rollback(build, log)
+
+
+async def _restart_guard_holds(log, *, context: str, check: str) -> bool:
+    """The gate's holds that never reset (fabric no verdict, a frozen eth core) still answer to the guard: when it is
+    live they page, arm the carry-over and ask for the rollback like the hold that replaces a reset. True when it did.
+    """
+    if not await _restart_guard_blocks(log, context=context):
+        return False
+    _restart_guard_hold(context, check, log)
+    return True
 
 
 async def _restart_guard_recheck(log) -> None:
