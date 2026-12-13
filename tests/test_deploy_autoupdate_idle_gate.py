@@ -132,6 +132,7 @@ def _gate(
     prelude = f"""set -u
 SOCK={tmp_path / "broker.sock"}; ROOT={root}; BR=main; remote_sha=abc123; INHIBIT={tmp_path / "device-op.lock"}; STATE={root / "installed.sha"}; READY={root / "update-ready"}
 LAST_APPLY={root / "last-apply"}; LAST_APPLY_NRESTARTS={root / "nrestarts"}; RECOVERY_PENDING={root / "rp"}; src_desc=test
+installed_sha=old111; PREVIOUS_SHA={root / "previous.sha"}
 {_clock(text)}seen() {{ local h; if [ -e "$HOLD" ]; then read -r h < "$HOLD"; echo "$1 held $h" >> {trace}; else echo "$1 free" >> {trace}; fi; }}
 sleep() {{ seen "sleep $*"; }}
 pgrep() {{

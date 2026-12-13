@@ -433,14 +433,14 @@ async def test_a_frozen_eth_core_on_a_guarded_start_pages_and_holds(guarded_mesh
     _paged_and_asked_for_rollback(broker)
 
 
-async def test_a_chip_off_the_bus_ends_the_guard_and_the_ladder_runs(guarded_mesh, broker, monkeypatch):
-    """The off-bus case: the same failed check with a chip gone is no fault of the new build; normal recovery resets."""
+async def test_a_chip_off_the_bus_ends_the_guard_and_normal_recovery_takes_over(guarded_mesh, broker, monkeypatch):
+    """The off-bus case: the same failed check with a chip gone is no fault of the new build; the guard drops, writes
+    no page and no rollback request, and the gate's own recovery decides, as without a guard."""
     guarded_mesh["fabric_bad"] = True
     guarded_mesh["reset_heals"] = False
     monkeypatch.setattr(srv, "host_pci_verdict", lambda: (False, "31/32", {}))
     await _startup_gate()
     assert srv._restart_guard is None
-    assert guarded_mesh["resets"], "the ladder ran"
     assert not (broker.root / "rollback-request").exists()
     assert "restart_guard_hold" not in [k for k, _ in broker.events]
     assert srv.fsm.state is not ServerState.HEALTHY, "a failed check still never releases"
