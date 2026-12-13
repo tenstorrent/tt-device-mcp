@@ -561,12 +561,12 @@ async def test_a_failed_start_fabric_check_after_an_update_on_a_green_record_hol
     _paged_and_asked_for_rollback(broker)
 
 
-async def test_a_failed_start_check_after_a_crash_runs_the_ladder_and_leaves_the_power_cycle_open(
+async def test_a_failed_start_check_after_a_crash_is_not_guarded_and_normal_recovery_decides(
     guarded_mesh, broker, armed_power_cycle, monkeypatch
 ):
     """A green record, nothing since, every chip present, but the last broker left no orderly-stop row: the start is
-    not guarded, so the failed fabric check resets, pages nothing and asks for no rollback, and the power cycle
-    entry point is not refused."""
+    not guarded, so the failed fabric check takes the gate's own present-mesh hold (no page, no rollback request),
+    the hold-deadline escalation enters the ladder at the bound, and the power cycle entry point is not refused."""
     _at_start(monkeypatch)
     (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
     guard = srv._decide_restart_guard()
@@ -575,10 +575,29 @@ async def test_a_failed_start_check_after_a_crash_runs_the_ladder_and_leaves_the
     guarded_mesh["fabric_bad"] = True
     guarded_mesh["reset_heals"] = False
     await _startup_gate()
-    assert guarded_mesh["resets"], "the ladder ran"
+    assert srv.fsm.state is not ServerState.HEALTHY
     assert "restart_guard_hold" not in [k for k, _ in broker.events]
     assert not (broker.root / "rollback-request").exists()
     assert await srv._restart_guard_blocks(_log([]), context="power cycle") is False
+
+    entered = []
+
+    class LadderEntered(Exception):
+        pass
+
+    def device_op(what):
+        entered.append(what)
+        raise LadderEntered
+
+    monkeypatch.setattr(srv, "_forced_run_route", lambda kind, age: SimpleNamespace(action="run"))
+    monkeypatch.setattr(srv, "device_hold_tenant_deferred", False)
+    monkeypatch.setattr(srv, "device_hold_escalation_kind", "forced")
+    monkeypatch.setattr(srv, "_hold_bound_sec", lambda: 600.0)
+    monkeypatch.setattr(srv, "_hold_age_now", lambda: 700.0)
+    monkeypatch.setattr(srv, "_device_op", device_op)
+    with pytest.raises(LadderEntered):
+        await srv._force_escalate_stuck_hold()
+    assert entered == ["hold-deadline-escalate"]
 
 
 async def test_the_ladder_and_its_cooldown_power_cycle_refuse_under_the_guard(guarded_mesh, broker, armed_power_cycle):
