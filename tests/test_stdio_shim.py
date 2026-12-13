@@ -17,6 +17,7 @@ import pytest
 from mcp.shared.exceptions import MCPError
 
 import tt_device_mcp.constants as constants
+from tests.test_socket_transport import _start_unix_socket_server
 from tt_device_mcp import stdio_shim
 
 
@@ -132,14 +133,7 @@ class _FakeBroker:
         return mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=False, host="0.0.0.0")
 
     async def start(self):
-        from tt_device_mcp.socket_transport import serve_unix_socket
-
-        server = await serve_unix_socket(self._app(), self.socket_path)
-        for _ in range(100):
-            if server.started:
-                return server
-            await asyncio.sleep(0.02)
-        raise AssertionError("unix-socket server did not start")
+        return await _start_unix_socket_server(self._app(), self.socket_path)
 
     @staticmethod
     async def stop(server):
@@ -186,13 +180,26 @@ async def test_a_call_made_while_the_broker_is_down_is_sent_once_it_is_back(tmp_
     and reaches it exactly once."""
     sock = tmp_path / "broker.sock"
     sock.write_text("")  # resolve against the path, then take it away: the broker is mid-restart
-    handlers = await _shim_handlers(monkeypatch, *stdio_shim.resolve_upstream(cli_socket=str(sock)))
+    url, factory = stdio_shim.resolve_upstream(cli_socket=str(sock))
+    tries = 0
+    retried = asyncio.Event()
+
+    def counting_factory():
+        nonlocal tries
+        tries += 1
+        if tries > 1:
+            retried.set()
+        return factory()
+
+    handlers = await _shim_handlers(monkeypatch, url, counting_factory)
+    # The broker's start time on a loaded host is not the shim's retry budget under test.
+    monkeypatch.setattr(stdio_shim, "_RECONNECT_TRIES", 10_000)
     sock.unlink()
     broker = _FakeBroker(str(sock))
     broker.received.append("warm")  # the fake's first call blocks; this one should not
 
     call = asyncio.ensure_future(handlers["call_tool"](None, _call_params("slow_reset")))
-    await asyncio.sleep(0.3)  # a few failed connects
+    await asyncio.wait_for(retried.wait(), timeout=10)  # a connect failed and the shim tries again
     assert not call.done()
     server = await broker.start()
     try:
