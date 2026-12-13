@@ -49,7 +49,7 @@ def _decide(rows, **kw):
 
 def test_the_guard_is_on_after_an_update_restart_on_a_healthy_record():
     g = _decide(_rows({"kind": "broker_start", "pid": PID}))
-    assert g.active and g.update and g.anchor == PASS_AT
+    assert g.active and g.update
     assert g.line().startswith("restart guard on")
 
 

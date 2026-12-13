@@ -277,7 +277,7 @@ fi
 if [ -e "$ROLLBACK_REQUEST" ]; then
     rb_bad=""; { read -r rb_bad < "$ROLLBACK_REQUEST"; } 2>/dev/null || true
     prev_sha=""; { read -r prev_sha < "$PREVIOUS_SHA"; } 2>/dev/null || true
-    if [ "$rb_bad" != "${installed_sha%$'\n'}" ] || [ -z "$rb_bad" ]; then
+    if [ "$rb_bad" != "$installed_sha" ] || [ -z "$rb_bad" ]; then
         rm -f "$ROLLBACK_REQUEST" 2>/dev/null || true   # not about the build that is installed now
     elif [ -z "$prev_sha" ] || [ "$prev_sha" = "$installed_sha" ] || [[ "$prev_sha" == *[!0-9a-f]* ]] \
             || ! git -C "$CLONE" cat-file -e "${prev_sha}^{commit}" 2>/dev/null; then
