@@ -53,7 +53,8 @@ cooldown (spec 04 I65) holds longer.
   row journaled. A restart that loads HEALTHY from `fsm.json` runs the pass too; one that loads an
   open episode keeps it and skips the pass.
   One start path is excepted (I127): the broker's own auto-update restart on a running host, when the
-  record on disk shows nothing touched the chips since the last full check passed.
+  record on disk shows nothing touched the chips since the last full check passed. A start that follows a healthy or
+  in-use device with every chip on the bus is also never answered with a reset when its own check fails (I129).
 - **I5 — `why` is a closed vocabulary** (`fsm.FAULTS`). An unknown value asserts at the write
   site and clamps to `gate_error`; an unknown value read from disk clamps silently. The idle
   relift and the escalation routing branch on exact membership, so a value outside the set is a
@@ -2319,6 +2320,35 @@ cooldown (spec 04 I65) holds longer.
   `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
   pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
   than once adds device load of its own, and the open already proves the links.
+- **I129 — A start that follows a healthy or in-use device never resets or power cycles it when its own start check fails.**
+  A restart is no cause for a reset of chips that were fine before it. At a start the broker decides, once and before
+  it writes a row of its own, from the record I127 reads, whether the device was healthy or in use before the restart:
+  the host did not reboot (the saved boot id is this boot's), the record the last broker left is healthy and clean, no
+  fabric-check mark was left in flight, the health journal shows a full check pass from this boot, and every row since
+  it is on I127's allow-list (a job that ended clean is no doubt; a reset, a hold, a power cycle, a failed or killed job
+  and an unknown row are). Where I127 also asks for a fresh updater stamp, this rule does not: a hand restart and a unit
+  restart on the same boot are guarded too, and the start is marked an update restart only when the stamp is fresh and
+  unspent. A boot, a power cycle and a crash that left a cut-off check, a record that is not healthy and clean, or a
+  failed or killed job row keep normal recovery (the record shows doubt there). Any doubt, or an error in the decision, is no guard. The decision is the pure
+  function `health/restart_guard.decide`.
+  While the guard is on, the broker reads, with no chip opened, host PCI (every expected chip on the bus) and the ARC
+  heartbeats (every expected chip advancing) before each step below. A failed startup check, at any stage and the
+  fabric pass included, is then a fault of the broker build, not of the chips. Every gate phase, the idle relift and the
+  hold-deadline escalation (spec 04 I76) start no reset, no ladder rung, no last-chance sweep and no power cycle request, and the
+  power cycle entry point refuses as a backstop for every caller. The device stays held, and nothing lifts the hold
+  without a full check that just passed (I78). The broker pages once per hold window with a high
+  `restart_guard_hold` event that names the failing check and the build, and logs the same. At the hold's bound (the
+  10-minute mark of I76) the full check runs again, through the same startup check with no skip decision and no new
+  place where a fabric check runs; a pass lifts the hold, a fail pages again.
+  After an update restart the broker also asks the updater to roll the build back (spec 08 I34). The start the rollback
+  produces is the previous build's: its own failed check is no longer a fault of the new build, so it is not guarded and
+  normal recovery (spec 04 I76 and the ladder before a power cycle) applies. That exemption covers only the first start after the marker: once another broker start row is newer than the marker's `since` (a build from before the guard never clears it), the marker is spent and the start is judged from the record like any other. A plain restart with no update to roll back stays held, with no
+  reset, and repeats the page each window. A second restart on the same boot while the device is held under the guard
+  keeps it, through a marker (`restart-guard.json`, valid for the boot that wrote it).
+  The guard ends for good, and normal recovery is back at once, when a read finds a chip off the bus or a heartbeat
+  stopped (or short of the expected count, or a read that cannot run), when the hold closes on a passing full check, and
+  on a boot, a power cycle or a start whose record is missing or not green. Every other start keeps today's behaviour.
+  No setting turns it on or off.
 
 ## Interfaces
 
@@ -3058,6 +3088,7 @@ refuses.
 | I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_startup_check_skip.py` (the funnel-stamp and runner-error tests); `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0` |
 | I127 | `tests/test_startup_check_skip.py` (all) |
 | I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_probe_chip_count.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
+| I129 | `tests/test_restart_guard.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

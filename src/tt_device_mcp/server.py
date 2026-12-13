@@ -231,6 +231,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     previous_boot_error,
     read_health_events,
     read_heartbeats,
+    restart_guard,
     set_pending_marker_context,
     start_skip,
     sysfs_chip_ids,
@@ -1255,6 +1256,7 @@ _recovery_deps = RecoveryDeps(
     write_action_log=lambda *a, **k: write_action_log(*a, **k),
     device_hold_episode_since=lambda: device_hold_episode_since,
     auto_power_cycle_enabled=lambda: _auto_power_cycle_enabled(),
+    restart_guard_blocks=lambda log, context: _restart_guard_blocks(log, context=context),
     terminate_process_group=lambda pid: _terminate_check_reader(pid),
     logger=lambda: logger,
     present_chip_indices=lambda: _present_chip_indices(),
@@ -2385,6 +2387,8 @@ UPDATE_JOB_END_HOLD_NAME = "update-job-end-hold"
 # The lap the reconcile timer runs (reconcile.sh, then autoupdate.sh). `start` on the oneshot blocks
 # until the lap ends. A seam: tests replace `_run_update_lap`.
 UPDATE_LAP_ARGV = ("systemctl", "start", "tt-device-reconcile.service")
+# Spec 08 I34: the broker's request that the updater put the previous build back (the file holds the bad sha).
+ROLLBACK_REQUEST_FILE = "rollback-request"
 _job_end_hold_since: Optional[float] = None  # monotonic start of the hold in force, else None
 _job_end_hold_task: Optional["asyncio.Future"] = None
 
@@ -7738,6 +7742,10 @@ async def _auto_power_cycle_host(log, reason: PowerCycleReason) -> bool:
     left out (the chips with their tray and root port, the hold's start and the rungs it ran) is filled in here from the
     broker's memory."""
     PowerCycleReason.require(reason)
+    # spec 03 I129: the backstop for every caller: no power cycle while the restart guard holds (False: the device
+    # stays held and the caller asks again on its next pass; the guard re-reads the chips each time).
+    if await _restart_guard_blocks(log, context="power cycle"):
+        return False
     try:
         fault_class, bdfs, hold = _power_cycle_context()
         record = reason.completed(
@@ -8661,6 +8669,7 @@ async def device_health_gate(
             if phase == "startup":
                 _reopen_boot_carried_fabric_hold()
             _note_tenant_gate_verdict(f"device unverified: gate/{phase}: enum+ARC healthy, fabric unverified (rc 77)")
+            await _restart_guard_holds(_log, context=f"gate/{phase}", check=_guard_failed_check(state))
             return
 
         if stage == WAIT:
@@ -8699,6 +8708,7 @@ async def device_health_gate(
                 _note_tenant_gate_verdict(
                     f"device unverified: gate/{phase}: eth-core heartbeat frozen — held, not reset"
                 )
+                await _restart_guard_holds(_log, context=f"gate/{phase}", check="active-eth-core heartbeat frozen")
             elif ev.cooling:
                 # A reset we already tried and that already failed to revive the mesh will not
                 # revive it now, and hammering a dead endpoint is precisely what escalates a PCIe
@@ -8724,12 +8734,23 @@ async def device_health_gate(
                 health_event("reset_suppressed_cooldown", phase=phase, seconds_left=int(left))
                 metrics.stage_fired("smi_reset", "blocked")
                 _note_tenant_gate_verdict(f"device unverified: gate/{phase}: reset cooldown active ({int(left)}s left)")
+                await _restart_guard_holds(_log, context=f"gate/{phase}", check=_guard_failed_check(state))
             return
 
         # spec 04 I34: a host reboot / power cycle still pending — no rung of this ladder (bridge,
         # gone-chip bridge, galaxy/SMI reset, a second host rung) starts under it, and
         # nothing read off a mesh going down is taken as a verdict. The device stays held; the full
         # check runs once the host is back. Bounded by the request's pending window.
+        # spec 03 I129: a start that followed a healthy or in-use device, every chip on the bus with its heartbeat
+        # advancing, failed this check: that is the new build's fault, not the chips'. Hold, page, never reset.
+        if await _restart_guard_blocks(_log, context=f"gate/{phase}"):
+            if fsm.state is ServerState.HEALTHY:
+                _mark_device_dirty(f"gate/{phase}: start check failed under the restart guard", why="probe_unhealthy")
+            _restart_guard_hold(f"gate/{phase}", _guard_failed_check(state), _log)
+            metrics.stage_fired("smi_reset", "blocked")
+            _note_tenant_gate_verdict(f"device unverified: gate/{phase}: held under the restart guard, not reset")
+            return
+
         if recovery_mechanism.host_action_blocks_reset(_log, context=f"gate/{phase}"):
             if fsm.state is ServerState.HEALTHY:
                 _mark_device_dirty(f"gate/{phase}: unhealthy while a host action is pending", why="probe_unhealthy")
@@ -10239,6 +10260,13 @@ async def _force_escalate_stuck_hold() -> None:
         return
     if _forced_run_route(kind, _hold_age_now()).action == ROUTE_STAND_DOWN:
         _defer_to_startup_verify(kind, log)
+        return
+    # Spec 03 I129: a hold the restart guard owns is never laddered or power cycled. At the bound its full check runs
+    # again (outside the device lock: the check takes it); a pass lifts the hold, a fail pages again, and a chip off
+    # the bus or a stopped heartbeat ends the guard so the next window runs the normal ladder.
+    if await _restart_guard_blocks(log, context="hold-deadline escalation"):
+        if past_bound:
+            await _restart_guard_recheck(log)
         return
     async with _device_op("hold-deadline-escalate"):
         if await asyncio.to_thread(recovery_mechanism.scope_active):
@@ -16520,6 +16548,9 @@ _startup_verify_ready_at: Optional[float] = None
 # Spec 03 I127: the start-skip decision made at the top of run_startup_tasks (None until then). Only the
 # privsep start has a startup fabric check to skip.
 _startup_skip_decision: Optional[start_skip.Decision] = None
+_restart_guard: Optional[restart_guard.Guard] = None  # spec 03 I129; None: normal recovery
+_restart_guard_alert_at: Optional[float] = None  # monotonic time of the guard's last page
+_restart_guard_close_armed = False  # the guard's end is registered on the fsm's next return to HEALTHY
 # Spec 03 I76, report only: wall-clock times of the gate task's start and of its stop waiting on
 # re-adopted jobs (the check's start), for the /health view's since/check_started_at/deadline.
 _startup_verify_started_wall: Optional[float] = None
@@ -16950,6 +16981,166 @@ def _startup_pollers_log(msg: str) -> None:
         logger.info(f"STARTUP FABRIC {msg}")
 
 
+def _decide_restart_guard() -> restart_guard.Guard:
+    """Spec 03 I129: whether this start follows a device that was healthy or in use, so a failed start check is the
+    new broker's fault and no reset answers it. Decided from the same record as I127, before this start writes a row
+    of its own; any error is doubt, and doubt keeps normal recovery."""
+    try:
+        rec = fsm.record
+        boot_id = _boot_btime_id() or ""
+        return restart_guard.decide(
+            read_health_events(strict=True),
+            now=time.time(),
+            boot_wall=float(boot_id or "inf"),
+            pid=os.getpid(),
+            stamp=start_skip.read_stamp(Path(_broker_root()) / "last-apply"),
+            same_boot=fsm.restarted_this_boot,
+            record_healthy=rec.state is ServerState.HEALTHY and not rec.dirty,
+            check_cut_off=(health_dir() / FABRIC_INFLIGHT_FILE).exists(),
+            carried=restart_guard.read_marker(health_dir() / restart_guard.MARKER_FILE, boot_id),
+            build=_installed_sha(),
+        )
+    except Exception as e:  # noqa: BLE001 - doubt keeps normal recovery
+        return restart_guard.Guard(False, f"the decision could not be made ({type(e).__name__}: {e})")
+
+
+def _restart_guard_live_fault() -> str:
+    """The cheap reads that open no chip (host PCI, ARC heartbeat): "" while every expected chip is on the bus with
+    its heartbeat advancing, else what failed. Blocking: run in a thread."""
+    pci_ok, pci_detail, _ = host_pci_verdict()
+    if pci_ok is not True:
+        return f"host PCI read not green: {pci_detail}"
+    beats = read_heartbeats()
+    expected = health_monitor.expected(len(beats))
+    verdict, detail, _ev = heartbeat_verdict(expected)
+    if verdict is not Verdict.HEALTHY or len(beats) != expected:
+        return f"heartbeat read not green ({len(beats)} of {expected}): {detail}"
+    return ""
+
+
+def _end_restart_guard(why: str, log=None) -> None:
+    """Drop the guard for good (the device is released, or a chip left the bus or a heartbeat stopped): normal
+    recovery is back from this call on. Journals only a guard that had paged."""
+    global _restart_guard, _restart_guard_alert_at, _restart_guard_close_armed
+    if _restart_guard is None:
+        return
+    _restart_guard = None
+    _restart_guard_close_armed = False
+    paged, _restart_guard_alert_at = _restart_guard_alert_at is not None, None
+    restart_guard.clear_marker(health_dir() / restart_guard.MARKER_FILE)
+    if paged:
+        health_event("restart_guard_ended", reason=why)
+    (log or (logger.info if logger else lambda _m: None))(f"restart guard ended: {why}")
+
+
+async def _restart_guard_blocks(log, *, context: str) -> bool:
+    """Spec 03 I129: True while the restart guard holds, so the caller starts no reset, ladder rung, sweep or power
+    cycle. Re-reads the chips on every call: a chip off the bus or a stopped heartbeat ends the guard for good and
+    returns False, which is normal recovery again. Never raises."""
+    if _restart_guard is None or not _restart_guard.active:
+        return False
+    try:
+        fault = await asyncio.to_thread(_restart_guard_live_fault)
+    except Exception as e:  # noqa: BLE001 - a read that cannot run is no proof the chips are fine
+        fault = f"the live read failed ({type(e).__name__}: {e})"
+    if fault:
+        _end_restart_guard(f"{context}: {fault}", log)
+        return False
+    return True
+
+
+def _guard_failed_check(state: HealthState) -> str:
+    """The failing check, named for the page: each unhealthy probe with its own detail."""
+    bad = [f"{o.monitor}: {o.detail}" for o in state.observations if o.verdict is Verdict.UNHEALTHY]
+    if not bad and state.fabric_ran and state.fabric_ok is None:
+        bad.append("fabric: no verdict")
+    return ("; ".join(bad) or "the health check")[:300]
+
+
+def _restart_guard_hold(context: str, check: str, log) -> None:
+    """The guard holds the device instead of a reset: arm the carry-over for a second restart, page high naming the
+    failing check and the build (once per hold window: the 10-min recheck resets the window), and ask the updater to
+    roll the build back when this start followed its restart."""
+    global _restart_guard_alert_at, _restart_guard_close_armed
+    guard = _restart_guard
+    if guard is None:
+        return
+    build = _installed_sha()
+    restart_guard.write_marker(
+        health_dir() / restart_guard.MARKER_FILE,
+        _boot_btime_id() or "",
+        build=build,
+        since=time.time(),
+        rollback=guard.update or _rollback_requested == build,
+    )
+    if not _restart_guard_close_armed:
+        _restart_guard_close_armed = True
+        fsm.on_next_close(lambda closed: _end_restart_guard("the hold closed on a passing full check"))
+    now = time.monotonic()
+    if _restart_guard_alert_at is None or now - _restart_guard_alert_at >= _hold_bound_sec():
+        _restart_guard_alert_at = now
+        health_event(
+            "restart_guard_hold",
+            context=context,
+            check=check,
+            build=build,
+            update_restart=guard.update,
+            host_at_risk=True,
+            severity="high",
+        )
+    log(
+        f"{context}: the start check failed ({check}) on a device that was healthy before this start, every chip on "
+        f"the bus with its heartbeat advancing — a fault of build {build[:10] or '?'}, not of the chips. No reset, "
+        "ladder, sweep or power cycle; the device stays held until the full check passes"
+    )
+    if guard.update and _rollback_requested != build:
+        _request_update_rollback(build, log)
+
+
+async def _restart_guard_holds(log, *, context: str, check: str) -> bool:
+    """The gate's holds that never reset (fabric no verdict, a frozen eth core) still answer to the guard: when it is
+    live they page, arm the carry-over and ask for the rollback like the hold that replaces a reset. True when it did.
+    """
+    if not await _restart_guard_blocks(log, context=context):
+        return False
+    _restart_guard_hold(context, check, log)
+    return True
+
+
+async def _restart_guard_recheck(log) -> None:
+    """Spec 03 I129, the hold-deadline window: the guard holds, so the full check runs again (the same startup check,
+    which pages again if it fails and lifts the hold if it passes) and no ladder or power cycle follows it."""
+    global _restart_guard_alert_at, _startup_skip_decision
+    task = _startup_verify_task
+    if task is not None and not task.done():
+        return  # the start's own check is still running
+    log("restart guard: the hold reached its window — running the full check again, no reset")
+    _restart_guard_alert_at = None  # the page repeats each window
+    _startup_skip_decision = None
+    await _verify_fabric_on_start()
+
+
+_rollback_requested: str = ""  # the build the updater was already asked to replace
+_rollback_lap_task: Optional["asyncio.Future"] = None
+
+
+def _request_update_rollback(bad_sha: str, log) -> None:
+    """Spec 08 I34: ask the updater to reinstall the previous build and mark this one bad. The request is a file in the
+    broker root the updater reads; the lap is kicked now rather than at the next minute. Never raises."""
+    global _rollback_requested, _rollback_lap_task
+    try:
+        root = Path(_broker_root())
+        tmp = root / "rollback-request.tmp"
+        tmp.write_text(bad_sha + "\n")
+        os.replace(tmp, root / ROLLBACK_REQUEST_FILE)
+    except OSError as e:
+        log(f"update rollback not requested: {e}")
+        return
+    _rollback_requested = bad_sha
+    health_event("update_rollback_requested", build=bad_sha)
+    _rollback_lap_task = asyncio.ensure_future(_run_update_lap())
+
+
 def _decide_startup_skip() -> start_skip.Decision:
     """Spec 03 I127: whether this start may skip the startup fabric check. Decided from the fsm record the last broker
     left (healthy, clean) and the journal, before this start writes a row of its own; any error is doubt."""
@@ -17080,6 +17271,8 @@ async def _verify_fabric_on_start() -> None:
         # Spec 03 I76, report only: the check has ended (passed, held or errored), so fsm.json no
         # longer says it is in progress. Lifts nothing: only the gate's own verdict does that.
         fsm.set_startup_check(None, None, in_progress=False)
+        if fsm.state is ServerState.HEALTHY and not fsm.record.dirty:
+            _end_restart_guard("the start check passed and the device is released")  # spec 03 I129
 
 
 async def _probe_on_per_user_start() -> None:
@@ -17132,9 +17325,16 @@ async def run_startup_tasks() -> None:
     if _startup_tasks_done:
         return
     _startup_tasks_done = True
-    global _startup_skip_decision
+    global _startup_skip_decision, _restart_guard
     # Spec 03 I127, before this start writes a row of its own: read what the last broker left.
     _startup_skip_decision = await asyncio.to_thread(_decide_startup_skip)
+    # Spec 03 I129, from the same record: a failed start check on a device that was healthy before this start is a
+    # fault of this build, and holds the device instead of resetting it.
+    _restart_guard = await asyncio.to_thread(_decide_restart_guard)
+    if logger:
+        logger.info(f"STARTUP {_restart_guard.line()}")
+    if not _restart_guard.active:
+        restart_guard.clear_marker(health_dir() / restart_guard.MARKER_FILE)
     # A dead chip's killed holder still stuck in the kernel keeps its fence and its 120 s clock
     # across this restart, before anything here could reset or re-enumerate (spec 04 I77).
     _restore_dead_chip_stuck()

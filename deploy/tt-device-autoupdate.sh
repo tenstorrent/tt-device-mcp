@@ -256,6 +256,46 @@ fi
 # Read as $(cat) would, without a process: the whole file, less its trailing newlines.
 installed_sha=""; { IFS= read -r -d '' installed_sha < "$STATE"; } 2>/dev/null
 while [ "${installed_sha%$'\n'}" != "$installed_sha" ]; do installed_sha="${installed_sha%$'\n'}"; done
+
+# Rollback of a build whose start check failed (spec 08 I34). The broker, after an update restart onto a
+# device that was healthy with every chip on the bus, holds the device and writes the failing sha to
+# rollback-request instead of resetting anything (spec 03 I129). This lap then reinstalls the build that ran
+# before (previous.sha, written by every restarting apply) and restarts onto it: that build's own start check
+# decides the release (spec 03 I4/I11). The failing head is remembered in bad-head, so the branch's own tip
+# is not applied again until the branch moves past it. The coalescing, the rate limit, the recovery deferral,
+# the queued-job bar and the update window do not wait for this lap: the device is held and nothing runs on
+# it. The device-op bar, a running job and the last look before the restart still do.
+ROLLBACK_REQUEST="$ROOT/rollback-request"
+PREVIOUS_SHA="$ROOT/previous.sha"
+BAD_HEAD="$ROOT/bad-head"
+rollback=0
+bad_sha=""; { read -r bad_sha < "$BAD_HEAD"; } 2>/dev/null || true
+if [ -n "$bad_sha" ] && [ "$bad_sha" != "$remote_sha" ]; then
+    rm -f "$BAD_HEAD" 2>/dev/null || true   # the branch moved past the bad head
+    bad_sha=""
+fi
+if [ -e "$ROLLBACK_REQUEST" ]; then
+    rb_bad=""; { read -r rb_bad < "$ROLLBACK_REQUEST"; } 2>/dev/null || true
+    prev_sha=""; { read -r prev_sha < "$PREVIOUS_SHA"; } 2>/dev/null || true
+    if [ "$rb_bad" != "${installed_sha%$'\n'}" ] || [ -z "$rb_bad" ]; then
+        rm -f "$ROLLBACK_REQUEST" 2>/dev/null || true   # not about the build that is installed now
+    elif [ -z "$prev_sha" ] || [ "$prev_sha" = "$installed_sha" ] || [[ "$prev_sha" == *[!0-9a-f]* ]] \
+            || ! git -C "$CLONE" cat-file -e "${prev_sha}^{commit}" 2>/dev/null; then
+        rm -f "$ROLLBACK_REQUEST" 2>/dev/null || true
+        echo "autoupdate: rollback of ${rb_bad:0:9} requested but no usable previous build is recorded; the device stays held" >&2
+        au_log failed "rollback of ${rb_bad:0:9} requested, no usable previous build recorded"
+    else
+        rollback=1
+        bad_sha="$rb_bad"
+        remote_sha="$prev_sha"
+        WINDOW_ONLY=0
+        echo "autoupdate: rolling back ${rb_bad:0:9} -> ${prev_sha:0:9}: the broker's start check failed on a healthy device" >&2
+    fi
+fi
+if [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
+    echo "autoupdate: head ${remote_sha:0:9} failed its start check and was rolled back; waiting for the branch to move past it" >&2
+    exit 0
+fi
 # Already current. A coalescing record (I21, below) belongs to an unapplied sha: with none left, it goes.
 # Tested first: the rm is the only process an idle lap would start.
 if [ "$installed_sha" = "$remote_sha" ]; then
@@ -362,6 +402,7 @@ APPLY_QUIET="${TTDEV_APPLY_QUIET_SEC:-600}"
 APPLY_BOUND="${TTDEV_APPLY_BOUND_SEC:-3600}"
 APPLY_STAGGER="${TTDEV_APPLY_STAGGER_SEC:-2700}"
 APPLY_STAGGER_OFFSET="${TTDEV_APPLY_STAGGER_OFFSET_SEC:-0}"
+if [ "${rollback:-0}" = 1 ]; then APPLY_QUIET=0; APPLY_STAGGER=0; MIN_APPLY=0; fi
 # The delay for host $2 in a window of $3 s, into the variable named $1: FNV-1a (32 bit) of the
 # name, mod the window. Builtins only, no process.
 au_stagger() {
@@ -484,6 +525,7 @@ restart_needed() {
 }
 # Decided before any reset: restart_needed reads where the clone was left.
 why_restart="$(restart_needed)"
+[ "${rollback:-0}" = 0 ] || why_restart="rolling back ${installed_sha:0:9}, whose start check failed, to ${remote_sha:0:9}"
 changed_paths=""
 if [ -z "$why_restart" ]; then
     # For the event: restart_needed ran in a subshell, so its list is listed again here.
@@ -582,6 +624,7 @@ fi
 # escalation waits on it.
 RECOVERY_DEFER="${TTDEV_RECOVERY_DEFER_SEC:-1200}"
 [ "$RECOVERY_DEFER" -le 1800 ] 2>/dev/null || RECOVERY_DEFER=1800
+[ "${rollback:-0}" = 0 ] || RECOVERY_DEFER=0
 RECOVERY_PENDING="$ROOT/recovery.defer"
 SOCK=/run/tt-device-broker/broker.sock
 broker_hold() {  # prints "<held 0|1> <fsm_state> <held_age_sec, -1 unknown>", nothing if no answer
@@ -759,7 +802,7 @@ busy_gate() {  # <where>
     local running=$(( kids + holders + ${scopes:-0} ))
     handover=0
     if outside_window; then defer_busy "$1" "outside the owner's update window"; fi
-    if [ "$queued" -gt 0 ]; then defer_busy "$1" "a job is queued"; fi
+    if [ "$queued" -gt 0 ] && [ "${rollback:-0}" = 0 ]; then defer_busy "$1" "a job is queued"; fi
     if [ "$running" -eq 0 ]; then
         # Idle. With the window-only setting the idle command still has to pass.
         if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ]; then
@@ -980,6 +1023,14 @@ fi
 recovery_gate || :
 [ -n "$recovery_why" ] \
     && echo "autoupdate: broker recovery began during the install ($recovery_why); restarting, the install has changed the broker's code" >&2
+if [ "${rollback:-0}" = 1 ]; then
+    # Marked before installed.sha moves, so a lap that dies between the two never applies the bad head again.
+    printf '%s\n' "$bad_sha" > "$BAD_HEAD" || echo "autoupdate: warning: could not write $BAD_HEAD" >&2
+    rm -f "$ROLLBACK_REQUEST" 2>/dev/null || true
+elif [[ "$installed_sha" =~ ^[0-9a-f]{7,64}$ ]]; then
+    # The build that ran until this restart, for a rollback if the new one's start check fails.
+    printf '%s\n' "$installed_sha" > "$PREVIOUS_SHA" 2>/dev/null || true
+fi
 echo "$remote_sha" > "$STATE"
 rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
 
