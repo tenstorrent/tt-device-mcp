@@ -184,10 +184,10 @@ ETH_POST_JOB_RETRY_SETTLE_SEC = 2.0
 # milliseconds, and until it is, a holder scan still sees its pid through the driver.
 ETH_REAP_SEC = 2.0
 # The core-state pass the built-in probe runs after the eth sweep on a post-job read (spec 03 I123). Measured on a
-# 32-chip galaxy with the same ttexalens read path, one word per core: 130 cores per chip, 0.2 s per chip typical and
-# up to 1.2 s, so 12.4 s one chip after another; attach plus the pass 18 s. Whether reading several chips at once is
-# faster is not measured, so the pass reads one chip after another (CORE_STATE_WORKERS 1) and the deadline is sized for
-# that: CORE_STATE_POST_JOB_TIMEOUT_SEC is 20 s, 1.6x the serial 32-chip pass, so a healthy pass never reaches it. The
+# 32-chip galaxy, one read per core, 130 cores per chip: 12.4 s one chip after another while ttexalens built every
+# core's memory map to check the address; 1.0 s since only each chip's first core is checked. Reading several chips at
+# once was measured slower (2-26 s), so the pass reads one chip after another (CORE_STATE_WORKERS 1). The deadline
+# stays sized for the old serial pass: CORE_STATE_POST_JOB_TIMEOUT_SEC is 20 s, so a healthy pass never reaches it. The
 # 1 s re-read of a core that looked not done comes on top. What the pass really gets is the smaller of this and what is
 # left of the probe's own bound (ETH_POST_JOB_CORE_TIMEOUT_SEC x 0.9 less the attach, the eth sweep and the re-read). A
 # pass that runs past it is an error, never a release and never a hit: the gate treats it like a hit (reset when

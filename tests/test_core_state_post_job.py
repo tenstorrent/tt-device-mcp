@@ -50,13 +50,14 @@ def _block(layout, v):
 def _words(monkeypatch, per_core, layout="flat112"):
     """read_words_from_device for the layout's go_msg address: ``per_core[loc]`` is a word, or a list read one per call
     (the last one repeats), or an exception to raise. ``seen["reads"]`` counts reads, ``seen["spans"]`` their
-    ``(address, word count)``."""
-    seen = {"reads": 0, "spans": []}
+    ``(address, word count)``, ``seen["safe"]`` their ``(core, safe_mode)``."""
+    seen = {"reads": 0, "spans": [], "safe": []}
 
-    def read(loc, addr, word_count=1, context=None):
+    def read(loc, addr, word_count=1, context=None, safe_mode=None):
         assert (addr, word_count) == probe.CORE_STATE_LAYOUTS[layout], "the go_msg block of the class, read only"
         seen["reads"] += 1
         seen["spans"].append((addr, word_count))
+        seen["safe"].append((loc, safe_mode))
         v = per_core[loc]
         if isinstance(v, list):
             v = v.pop(0) if len(v) > 1 else v[0]
@@ -90,6 +91,17 @@ def test_every_core_done_is_ok_with_no_second_read(monkeypatch, slept):
     f = _fields(_sweep([_Cores(0, ["a", "b"]), _Cores(1, ["c"])]))
     assert (f["chips"], f["cores"], f["not_done"], f["verdict"]) == ("2", "3", "0", "ok")
     assert slept == [] and seen["reads"] == 3, "a clean first read costs no wait and no second read"
+
+
+def test_only_each_chips_first_core_read_is_address_checked(monkeypatch, slept):
+    """ttexalens builds a core's memory map to check a read's address, 12 s of host time for a galaxy. The go_msg words
+    sit in L1, mapped the same on every Tensix core: the first core of each chip is checked, the rest read the same
+    address unchecked, the recheck too."""
+    seen = _words(monkeypatch, {"a": DONE, "b": [GO, DONE], "c": DONE, "d": DONE})
+    f = _fields(_sweep([_Cores(0, ["a", "b"]), _Cores(1, ["c", "d"])]))
+    assert (f["cores"], f["verdict"]) == ("4", "ok")
+    assert seen["safe"] == [("a", None), ("b", False), ("c", None), ("d", False), ("b", False)]
+    assert set(seen["spans"]) == {probe.CORE_STATE_LAYOUTS["flat112"]}, "the same read, checked or not"
 
 
 def test_the_signal_is_the_top_byte_of_the_word(monkeypatch, slept):
@@ -164,7 +176,7 @@ def test_chips_are_read_at_once_and_each_by_one_thread_only(monkeypatch, slept):
 
     together = threading.Barrier(4)
 
-    def read(loc, addr, word_count=1, context=None):
+    def read(loc, addr, word_count=1, context=None, safe_mode=None):
         chip, core = loc
         if chip < 4 and core == 0:
             together.wait(timeout=10)  # the first four chips are in flight at once
@@ -222,7 +234,7 @@ def _main(monkeypatch, per_core_go, devices_cores=("a",), layout="flat112"):
         v = _ETH[addr]
         return v(n["i"]) if callable(v) else v
 
-    def read_go(loc, addr, word_count=1, context=None):
+    def read_go(loc, addr, word_count=1, context=None, safe_mode=None):
         assert layout in probe.CORE_STATE_LAYOUTS, "an unknown layout reads no core"
         assert (addr, word_count) == probe.CORE_STATE_LAYOUTS[layout]
         return _block(layout, per_core_go[loc])
@@ -272,7 +284,7 @@ def test_main_never_reads_the_cores_of_a_chip_whose_eth_reads_came_back_off_bus(
     def read(loc, addr, context=None):
         return probe.OFF_BUS
 
-    def read_go(loc, addr, word_count=1, context=None):
+    def read_go(loc, addr, word_count=1, context=None, safe_mode=None):
         go_reads.append(loc)
         return [DONE] * word_count
 
@@ -324,7 +336,7 @@ def _ring(live=None, **slots):
 def test_the_live_slot_of_a_ring_is_seen_wherever_the_firmware_put_it(monkeypatch, slept, live):
     """The live word is go_messages[go_message_index].slot[launch_msg_rd_ptr % 8] (firmware_common.h:230-232): the
     block read needs neither pointer, so it sees the live signal in any row and slot."""
-    monkeypatch.setattr(probe, "read_words_from_device", lambda loc, addr, word_count=1, context=None: _ring(live))
+    monkeypatch.setattr(probe, "read_words_from_device", lambda loc, addr, word_count=1, context=None, **_: _ring(live))
     assert _fields(_sweep([_Cores(0, ["a"])], layout="ring"))["verdict"] == "hit"
 
 
@@ -334,7 +346,7 @@ def test_the_unused_slots_of_a_ring_never_false_hit(monkeypatch, slept):
     block = _ring(r0s0=0x00FFFFFF, r3s5=0x0001_0203, r8s7=0x00_7F_7F_7F)
     seen = {"reads": 0}
 
-    def read(loc, addr, word_count=1, context=None):
+    def read(loc, addr, word_count=1, context=None, safe_mode=None):
         seen["reads"] += 1
         return block
 
@@ -353,7 +365,7 @@ def test_a_ring_whose_live_slot_is_done_on_the_second_read_is_not_a_hit(monkeypa
 
 @pytest.mark.parametrize("bad", ["short", "offbus", "error"])
 def test_a_ring_block_that_is_short_off_bus_or_fails_is_an_error_never_ok(monkeypatch, slept, bad):
-    def read(loc, addr, word_count=1, context=None):
+    def read(loc, addr, word_count=1, context=None, safe_mode=None):
         if bad == "error":
             raise OSError("gone")
         return [DONE] * 71 if bad == "short" else [DONE] * 71 + [probe.OFF_BUS]
@@ -918,8 +930,9 @@ async def test_an_unknown_core_read_logs_why_the_layout_was_not_known(core_read,
 
 
 def test_the_deadline_is_serial_safe_for_a_full_galaxy():
-    """One reader, so the whole pass is the serial time: 12.4 s measured for 32 chips. The deadline holds it with a
-    margin of half again, and the probe's bound holds the deadline after the attach, the eth sweep and the re-read."""
+    """One reader, measured fastest, so the whole pass is the serial time: 12.4 s for 32 chips before the address check
+    was cut to one core per chip, 1.0 s after. The deadline still holds the old time with a margin of half again, and
+    the probe's bound holds the deadline after the attach, the eth sweep and the re-read."""
     assert constants.CORE_STATE_WORKERS == 1
     assert constants.CORE_STATE_POST_JOB_TIMEOUT_SEC >= 1.5 * 12.4
     assert constants.ETH_POST_JOB_CORE_TIMEOUT_SEC * 0.9 - 6.0 - 2.0 >= constants.CORE_STATE_POST_JOB_TIMEOUT_SEC

@@ -127,11 +127,17 @@ def go_signal(word: int) -> int:
     return (word >> GO_SIGNAL_SHIFT) & 0xFF
 
 
-def _go_word(loc, context, layout: str) -> Optional[list]:
-    """The core's go_msg words for ``layout`` (one read), or ``None`` when the read failed or came back off-bus."""
+def _go_word(loc, context, layout: str, checked: bool = False) -> Optional[list]:
+    """The core's go_msg words for ``layout`` (one read), or ``None`` when the read failed or came back off-bus.
+
+    Unless ``checked``, ttexalens first checks the address against the core's memory map, and builds that map on a
+    core's first read: about 3 ms of host time per core, 12 s for a galaxy. The words sit in L1, which every Tensix
+    core maps the same way and with no condition, so a chip's first core is checked and the rest are ``checked``:
+    the same read, without the map."""
     addr, count = CORE_STATE_LAYOUTS[layout]
     try:
-        words = read_words_from_device(loc, addr, word_count=count, context=context)
+        safe = False if checked else None  # None: the context's own safe mode
+        words = read_words_from_device(loc, addr, word_count=count, context=context, safe_mode=safe)
     except Exception:  # noqa: BLE001 - an unreadable core gives no verdict
         return None
     if len(words) != count or OFF_BUS in words:
@@ -155,7 +161,7 @@ def _chip_cores(device, context, deadline: float, layout: str) -> tuple:
     for loc in device.get_block_locations(block_type="functional_workers"):
         if time.monotonic() > deadline:
             return cores, suspects, True
-        words = _go_word(loc, context, layout)
+        words = _go_word(loc, context, layout, checked=cores > 0)
         if words is None:
             return cores, suspects, True
         cores += 1
@@ -211,7 +217,7 @@ def core_state_sweep(
                 break
             if device.id in failed:
                 continue
-            words = _go_word(loc, context, layout)
+            words = _go_word(loc, context, layout, checked=True)
             if words is None:
                 incomplete = True
                 failed.add(device.id)
