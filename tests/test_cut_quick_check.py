@@ -550,8 +550,11 @@ async def test_the_preempt_watchdog_holds_its_cut_for_a_reset_in_the_jobs_tree(m
     """End to end: a job running a chip reset is not signalled before the reset ends (inside the bound)."""
     _witness(monkeypatch, clean=True, ok=False, why="cannot subscribe to process events")
     monkeypatch.setattr(srv, "PREEMPT_RESET_WAIT_SEC", 20)
-    tool = _fake_tool(tmp_path, "tt_smi_rescan.sh", "sleep 2")
-    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "975", f"bash {tool}; sleep 60", kill_grace=5)
+    started = tmp_path / "reset-started"
+    tool = _fake_tool(tmp_path, "tt_smi_rescan.sh", f"touch {started}; sleep 4")
+    job, sent, gate, dirty, owed = await _preempt(
+        monkeypatch, "975", f"bash {tool}; sleep 60", kill_grace=5, ready=started
+    )
     assert job.cut_in_reset is True, "the broker saw the reset in the job's own tree"
     assert sent and sent[0] is signal.SIGTERM
 
