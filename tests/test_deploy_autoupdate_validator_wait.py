@@ -90,8 +90,9 @@ def _build(vroot, key=_SHA_B, slot="", flipped=True):
 _UNITS = """systemctl() {
     case "$*" in
         restart*) echo "restart" >> $TRACE ;;
-        stop*|start*) echo "$1 $*" >> $TRACE ;;
-        list-units*) [ -z "${OTHER:-}" ] || echo "$OTHER loaded active running x" ;;
+        stop*) echo "$1 $*" >> $TRACE; : > $TRACE.stopped ;;  # OTHER is gone once anything is stopped
+        start*) echo "$1 $*" >> $TRACE ;;
+        list-units*) [ -z "${OTHER:-}" ] || [ -e $TRACE.stopped ] || echo "$OTHER loaded active running x" ;;
         is-active*) return ${ACTIVE:-1} ;;
     esac
 }
