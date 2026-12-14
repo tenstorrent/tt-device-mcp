@@ -285,7 +285,7 @@ def test_the_deferral_touches_no_recovery_switch():
     """It delays the update's restart only; it never turns off or slows a rung (msg: recovery is
     the broker's, in code, and nothing in the updater weakens it)."""
     text = _SCRIPT.read_text()
-    section = text[text.index("# Recovery deferral (spec 08 I23)") : text.index("# Dispatch hold")]
+    section = text[text.index("# Recovery deferral (spec 08 I23)") : text.index("# A pin change (spec 08 I35)")]
     for switch in ("AUTO_REBOOT", "AUTO_POWER_CYCLE", "AUTO_UBB_RESET", "hold-release", "/hold", "POST", "systemctl"):
         assert switch not in section, switch
 

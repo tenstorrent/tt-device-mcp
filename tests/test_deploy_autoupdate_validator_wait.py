@@ -100,11 +100,17 @@ systemd-run() { echo "systemd-run $*" >> $TRACE; return ${START_RC:-0}; }
 """
 
 
+def _abandon():
+    """validator_abandon as the script defines it, ahead of the part the lap tests cut out."""
+    text = (_DEPLOY / "tt-device-autoupdate.sh").read_text()
+    return text[text.index("validator_abandon() {") : text.index("# Already current.")]
+
+
 def _started(trace):
     return [ln for ln in trace if ln.startswith("systemd-run")]
 
 
-def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_ins="", **kw):
+def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_ins="", health=None, **kw):
     vroot = _stage(tmp_path)
     if pending is not None:
         (tmp_path / "root" / "validator.defer").write_text(pending)
@@ -113,7 +119,9 @@ def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_
         f"BAD_HEAD={tmp_path}/bad-head; ROLLBACK_REQUEST={tmp_path}/rollback-request\n"
     )
     env = {"TTDEV_VALIDATOR_ROOT": str(vroot), "TRACE": str(tmp_path / "trace"), **(env or {})}
-    return _apply(tmp_path, health=[_health()], env=env, stand_ins=stand_in + _UNITS + stand_ins, **kw)
+    return _apply(
+        tmp_path, health=health or [_health()], env=env, stand_ins=stand_in + _UNITS + _abandon() + stand_ins, **kw
+    )
 
 
 def _deferred(done, trace, log):
