@@ -19,7 +19,7 @@ from tests.conftest import fsm_dirty, fsm_healthy, patch_health_event
 from tests.test_eth_timeout_retry import ADVANCING, FROZEN, mesh  # noqa: F401 (fixture)
 from tests.test_job_kill_reset import runner_env  # noqa: F401 (fixture)
 from tests.test_kill_reset_deferred import _named, _recording_notes
-from tests.test_preemptable import _ManualClock, _preempt, _witness
+from tests.test_preemptable import _ManualClock, _preempt, _readopted, _recording_dirty, _waiting_job, _witness
 from tt_device_mcp import constants, job_reap
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
@@ -251,6 +251,34 @@ async def test_a_device_that_was_already_held_or_dirty_keeps_the_reset(cut, epis
     assert cut["resets"] or cut["fabric"] or srv.fsm.state is not ServerState.HEALTHY
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, passes",
+    [
+        ({}, True),
+        ({"clean": True}, True),
+        ({"clean": False}, False),
+        ({"in_reset": False}, True),
+        ({"in_reset": True}, False),
+        ({"quick": True}, True),
+        ({"quick": False}, False),
+        ({"episode": "own"}, True),
+        ({"episode": "other"}, False),
+        ({"episode": "hold"}, False),
+    ],
+)
+async def test_each_cut_condition_alone_decides_between_the_quick_check_and_the_reset(cut, kwargs, passes):
+    """Twins: the same healthy mesh and the same job, one condition flipped at a time. The flipped side passes with no
+    reset; the other side takes today's path."""
+    _cut_job(cut, **kwargs)
+    await _gate()
+    assert bool(_named(cut["rows"], "cut_quick_check_passed")) is passes
+    if passes:
+        assert cut["resets"] == [] and cut["fabric"] == [], "no reset and no fabric pass"
+    else:
+        assert cut["resets"] or cut["fabric"], "today's path: the reset, or the deferral's full check"
+
+
 # ---------------------------------------------------------------- (A) where the core-state check is off: today's path
 
 
@@ -268,6 +296,7 @@ async def test_with_the_operators_own_eth_command_the_cut_takes_todays_path(cut,
 
 @pytest.mark.asyncio
 async def test_with_no_core_state_read_asked_for_the_cut_takes_todays_path(cut):
+    assert srv.health_monitor.core_state_enabled() is True
     _cut_job(cut)
     await _gate(core_job=False)
     assert not _named(cut["rows"], "cut_quick_check_passed") and "cut_quick_check_failed" not in cut["events"]
@@ -327,6 +356,7 @@ def _fake_tool(tmp_path, name, body):
         (["tt-smi", "-r", "0,1"], True),
         (["tt-smi", "--reset"], True),
         (["tt-smi", "-glx_reset"], True),
+        (["tt-smi", "-glx_reset_auto"], True),
         (["/usr/bin/tt-smi", "-glx_reset"], True),
         (["/usr/bin/python3", "/home/u/venv/bin/tt-smi", "-r"], True),
         (["bash", "/opt/x/tt_smi_rescan.sh"], True),
@@ -399,7 +429,7 @@ async def test_a_cut_waits_for_the_chip_reset_to_end_and_then_cuts(monkeypatch, 
     that was resetting chips."""
     import logging
 
-    log = logging.getLogger("t4897-wait")
+    log = logging.getLogger("cut-wait")
     monkeypatch.setattr(srv, "logger", log)
     monkeypatch.setattr(srv, "_scope_active", lambda scope: False)
     monkeypatch.setattr(srv, "PREEMPT_KILL_GRACE_SEC", 5)
@@ -431,7 +461,7 @@ async def test_a_cut_waits_for_the_chip_reset_to_end_and_then_cuts(monkeypatch, 
 async def test_a_cut_stops_waiting_at_the_bound_and_kills_as_today(monkeypatch, clear_job_state, tmp_path, caplog):
     import logging
 
-    log = logging.getLogger("t4897-bound")
+    log = logging.getLogger("cut-bound")
     monkeypatch.setattr(srv, "logger", log)
     monkeypatch.setattr(srv, "_scope_active", lambda scope: False)
     monkeypatch.setattr(srv, "PREEMPT_KILL_GRACE_SEC", 5)
@@ -463,7 +493,7 @@ async def test_a_cut_stops_waiting_at_the_bound_and_kills_as_today(monkeypatch, 
 async def test_a_cut_with_no_reset_in_flight_waits_not_at_all(monkeypatch, clear_job_state, caplog):
     import logging
 
-    log = logging.getLogger("t4897-none")
+    log = logging.getLogger("cut-none")
     monkeypatch.setattr(srv, "logger", log)
     monkeypatch.setattr(srv, "_scope_active", lambda scope: False)
     monkeypatch.setattr(srv, "PREEMPT_KILL_GRACE_SEC", 5)
@@ -524,3 +554,26 @@ async def test_the_preempt_watchdog_holds_its_cut_for_a_reset_in_the_jobs_tree(m
     job, sent, gate, dirty, owed = await _preempt(monkeypatch, "975", f"bash {tool}; sleep 60", kill_grace=5)
     assert job.cut_in_reset is True, "the broker saw the reset in the job's own tree"
     assert sent and sent[0] is signal.SIGTERM
+
+
+@pytest.mark.asyncio
+async def test_a_readopted_job_is_cut_with_the_reset_wait_too(monkeypatch, tmp_path, clear_job_state):
+    """A job restored after a broker restart is cut by the same preempt, so it waits for a chip reset in its scope too."""
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_path))
+    monkeypatch.setattr(srv, "_SCOPE_POLL_SEC", 0.01)
+    monkeypatch.setattr(srv, "PREEMPT_GRACE_SEC", 0)
+    _recording_dirty(monkeypatch)
+    active = {"v": True}
+    seen = []
+    monkeypatch.setattr(srv, "_scope_active", lambda scope: active["v"])
+
+    async def fake_kill(job_id, pid, **kw):
+        seen.append((job_id, pid, kw))
+        active["v"] = False
+
+    monkeypatch.setattr(srv, "_preempt_kill", fake_kill)
+    _readopted("031", served_sec=2400, timeout_sec=300)
+    _waiting_job("961")
+
+    await asyncio.wait_for(srv._monitor_readopted_scope("031", "ttdev-job-031.scope"), timeout=5)
+    assert seen == [("031", None, {"reset_wait": True})]

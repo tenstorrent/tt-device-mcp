@@ -978,7 +978,9 @@ cooldown (spec 04 I65) holds longer.
   runs (I123): a preempted job whose kill ended at SIGTERM with no SIGKILL, that had no chip reset in flight at the cut and finds
   the device with no other debt, hold or episode, takes a quick after-cut check in place of the reset (spec 01 I76): every chip
   present with ARC healthy, chip and eth heartbeats advancing, no core running. A pass releases the device with no reset and no fabric
-  pass; any other reading, or a failed read, keeps this debt unchanged. A job that ends itself
+  pass. Any other reading does not pass: a frozen eth heartbeat holds the device with no reset until the idle relift, a missing chip, a
+  bad ARC or a frozen chip heartbeat go to the failed-check ladder, and a core still running or an eth read with no verdict keeps the
+  reset, then the full check. A job that had a chip reset in flight at the cut always keeps the reset first. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.

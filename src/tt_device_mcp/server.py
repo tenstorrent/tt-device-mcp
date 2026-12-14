@@ -14653,7 +14653,7 @@ async def _monitor_readopted_scope(job_id: str, scope: str):
                             f"JOB_RUNNER job_id={job_id} PREEMPTING (re-adopted): "
                             f"{_preempt_waited(job0)}; killing it"
                         )
-                    await _preempt_kill(job_id, None)
+                    await _preempt_kill(job_id, None, reset_wait=True)
                     break
                 if kill_at is not None:
                     poll = min(poll, max(0.0, kill_at - now))

@@ -591,7 +591,7 @@ the queue and a running job outlive the broker process.
   (a) Only where the core-state check runs (spec 03 I123: no `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, and the post-job gate holds the
   finished job's core-state facts), a preempted job whose kill ended at SIGTERM (no SIGKILL, `Job.stopped_clean`, and no process
   of it, killed process, outside holder or off-bus chip left after the spec 03 I89 settle), and which had no chip reset in flight at
-  the cut, gets the quick check in place of the reset. The device must carry no debt, hold or episode but the one this job's own
+  the cut, gets the quick check in place of the reset (on a mesh of 16 or more chips: the size the spec 03 I89 settle covers). The device must carry no debt, hold or episode but the one this job's own
   end opened. The check passes only when every reading is a positive one: all expected chips present with ARC healthy, the chip
   heartbeats advancing, the eth heartbeats advancing (the passive read, not the fabric pass) and no Tensix core still running. A
   pass closes the job's own episode (the one lift that needs no fabric pass: spec 03 I78 guards a hold whose cause the check did

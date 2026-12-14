@@ -1569,7 +1569,7 @@ async def test_a_readopted_preemptable_job_is_killed_a_full_minute_after_a_job_w
     stopped = []
     monkeypatch.setattr(srv, "_scope_active", lambda scope: active["v"])
 
-    async def fake_kill(job_id, pid):
+    async def fake_kill(job_id, pid, **kw):
         stopped.append((job_id, time.monotonic()))
         active["v"] = False
 
@@ -1601,7 +1601,7 @@ async def test_a_readopted_job_whose_waiter_leaves_inside_the_minute_is_left_alo
             waiter.status = srv.JobStatus.KILLED
         return calls["n"] < 200  # ends on its own, well after the minute would have run out
 
-    async def fake_kill(job_id, pid):
+    async def fake_kill(job_id, pid, **kw):
         stopped.append(job_id)
 
     monkeypatch.setattr(srv, "_scope_active", scope_active)
@@ -1627,7 +1627,7 @@ async def test_a_preempted_readopted_job_never_releases_the_device_clean(monkeyp
 
     monkeypatch.setattr(srv, "PREEMPT_GRACE_SEC", 0)
 
-    async def fake_kill(job_id, pid):
+    async def fake_kill(job_id, pid, **kw):
         if rc is not None:
             (tmp_path / f"{job_id}.exit").write_text(rc)
         active["v"] = False
@@ -1944,7 +1944,7 @@ async def test_a_readopted_job_with_a_waiter_from_before_the_restart_still_gets_
     stopped = []
     monkeypatch.setattr(srv, "_scope_active", lambda scope: active["v"])
 
-    async def fake_kill(job_id, pid):
+    async def fake_kill(job_id, pid, **kw):
         stopped.append(time.monotonic())
         active["v"] = False
 
@@ -2370,7 +2370,7 @@ async def test_a_readopted_preemptable_job_is_killed_a_full_minute_after_an_upda
     stopped = []
     monkeypatch.setattr(srv, "_scope_active", lambda scope: active["v"])
 
-    async def fake_kill(job_id, pid):
+    async def fake_kill(job_id, pid, **kw):
         stopped.append((job_id, time.monotonic()))
         active["v"] = False
 
@@ -3027,7 +3027,7 @@ async def test_a_readopted_serving_job_reads_the_idle_verdict_and_is_ended_for_a
     async def fake_idle(cmd):
         return True
 
-    async def fake_kill(job_id, pid):
+    async def fake_kill(job_id, pid, **kw):
         stopped.append((job_id, time.monotonic()))
         active["v"] = False
 

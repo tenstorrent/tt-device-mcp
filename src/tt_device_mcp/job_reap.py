@@ -222,7 +222,7 @@ def job_processes(pid: Optional[int], scope: Optional[str] = None, tag: Optional
 
 
 # A chip reset a job runs itself (spec 01 I76): tt-smi with one of these flags, or the rescan script.
-_RESET_FLAGS = frozenset({"-r", "--reset", "-glx_reset", "--glx_reset"})
+_RESET_FLAGS = frozenset({"-r", "--reset", "-glx_reset", "--glx_reset", "-glx_reset_auto", "-glx_reset_tray"})
 _RESET_RESCAN_SCRIPT = "tt_smi_rescan.sh"
 _INTERPRETERS = ("python", "bash", "sh", "dash")
 
