@@ -29,7 +29,7 @@ start` is the only supported way to bring one up.
   (`python -m tt_device_mcp.server --socket <sock> --no-http --log-dir <state>`) and environment
   and spawns it detached; `daemon start-fg` imports `server.main` and runs it in-process with the
   same argv and environment (`per_user_daemon_env` is the single source for both, so they cannot
-  diverge). `smi`, `timezone`, `lock`/`unlock`, and `refresh-banner` are local-only and contact no
+  diverge). `smi`, `timezone`, `lock`/`unlock`, `refresh-banner` and `link-guard` are local-only and contact no
   server at all.
 - **I2 — Reachability before action.** Every server-touching command probes `GET /health` first
   (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between) and refuses with guidance
@@ -141,6 +141,7 @@ isolation knob).
 | `timezone` | `[City \| ±N \| pacific] [--list [TEXT]]` | none — local file | current zone + source, listing, or the new label | 0; 1 unknown/ambiguous zone, bad offset |
 | `lock` / `unlock` | — (sudo) | none — udev rule, unit edit, self-checks (mechanics: spec 05) | LOCKED/UNLOCKED or self-check verdict | 0 verified; 1 not root / no broker unit / self-check failed or inconclusive |
 | `refresh-banner` | — (sudo, hidden) | none | — | 0; 1 not root |
+| `link-guard` | — (root, its unit) | none — the link guard alone (spec 03 I132) | one line per start, stand-down and resume; removals to its log | 0 stopped; 2 the broker is active |
 | `help` / bare tty | — | none | argparse help | 1 |
 
 Submissions send no owner: the broker derives it (spec 05 I6). `get_owner()` = `$USER` is used

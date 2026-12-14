@@ -38,7 +38,9 @@ job log, so every "installed" claim below is verified, not assumed.
   system broker only when euid is 0 *and* the systemd directory (`/run/systemd/system`,
   overridable as `SYSTEMD_DIR` for tests) exists; a normal user — or root in a container — gets
   the per-user daemon. `--broker`/`--user` force those modes, and an explicit `--broker`
-  without systemd is refused, not degraded. The choice is about process shape and paths only —
+  without systemd is refused, not degraded. `--link-guard` installs only the link guard (spec 03 I132,
+  `deploy/install-link-guard.sh`: its own venv under `/opt/tt-device-link-guard` and
+  `tt-device-link-guard.service`), never picked by inference and refused where the broker is active. The choice is about process shape and paths only —
   what this daemon may do to the device follows from spec 04 I17, not from which arm ran here.
 - **I2 — The system installer builds from THIS tree, not a clone.** It pip-installs the checkout
   the script runs from into `/opt/tt-device-broker/venv` and stages a `--no-deps` wheel of the
@@ -906,7 +908,7 @@ script exists, the claim stands on the script (listed below).
 
 | Claim | Anchors (pytest node ids) |
 |---|---|
-| I1 (mode dispatch: root+systemd → broker; else per-user; no authority flag; `--broker` refused without systemd) | `tests/test_install_modes.py::test_root_on_a_systemd_host_gets_the_full_suite`, `tests/test_install_modes.py::test_root_without_systemd_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_non_root_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_there_is_no_authority_flag_to_pass`, `tests/test_install_modes.py::test_explicit_broker_is_refused_without_systemd`, `tests/test_install_modes.py::test_the_shipped_systemd_path_is_the_real_one`, `tests/test_install_modes.py::test_the_inference_matches_this_host_with_nothing_injected` |
+| I1 (mode dispatch: root+systemd → broker; else per-user; no authority flag; `--broker` refused without systemd) | `tests/test_install_modes.py::test_root_on_a_systemd_host_gets_the_full_suite`, `tests/test_install_modes.py::test_root_without_systemd_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_non_root_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_there_is_no_authority_flag_to_pass`, `tests/test_install_modes.py::test_explicit_broker_is_refused_without_systemd`, `tests/test_install_modes.py::test_the_shipped_systemd_path_is_the_real_one`, `tests/test_install_modes.py::test_the_inference_matches_this_host_with_nothing_injected`, `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 | I3 (/health fail-closed, polled) | `tests/test_deploy_broker_health_failclosed.py::test_broker_health_failure_aborts_with_journal_hint`, `tests/test_deploy_broker_health_failclosed.py::test_broker_health_is_polled_in_a_loop` |
 | I4 (sudoers visudo fail-closed, removed first) | `tests/test_deploy_sudoers_failclosed.py::test_invalid_shipped_sudoers_aborts`, `tests/test_deploy_sudoers_failclosed.py::test_invalid_shipped_sudoers_is_removed_before_aborting` |
 | I5/I6 (timers enabled AND verified active) | `tests/test_deploy_timer_enable_failclosed.py::test_reconcile_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_fabric_validator_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_is_active_check_follows_the_enable` |

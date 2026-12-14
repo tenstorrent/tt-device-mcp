@@ -34,13 +34,14 @@ _BROKER_INSTALL = _ROOT / "deploy" / "install-tt-device-broker.sh"
 def _inferred_mode(uid, systemd, tmp_path, arg=""):
     """Report which installer install.sh chooses, without running one.
 
-    Both `exec` lines are replaced by echoes and the replacements are ASSERTED: unreplaced, this
+    Every `exec` line is replaced by echoes and the replacements are ASSERTED: unreplaced, this
     would run the real installer under the test's cwd — venv rebuild, crontab rewrite and all.
     """
     body = _INSTALL.read_text()
     for target, mode in (
         ('exec "$HERE/deploy/install-tt-device-broker.sh"', "broker"),
         ('exec "$HERE/deploy/install-user.sh" "$HERE"', "user"),
+        ('exec "$HERE/deploy/install-link-guard.sh"', "link-guard"),
     ):
         assert target in body, f"install.sh no longer contains {target!r}; this stub would exec it"
         body = body.replace(target, f"echo MODE={mode}; exit 0")
@@ -87,6 +88,14 @@ def test_explicit_broker_is_refused_without_systemd(tmp_path):
     out = _inferred_mode(0, systemd=False, tmp_path=tmp_path, arg="--broker")
     assert "MODE=broker" not in out
     assert "needs systemd" in out, out
+
+
+def test_the_link_guard_is_installed_only_when_asked_for(tmp_path):
+    """Spec 03 I132: no inference ever picks the link guard; only its own flag does."""
+    for uid in (0, 1000):
+        for systemd in (True, False):
+            assert "MODE=link-guard" not in _inferred_mode(uid, systemd=systemd, tmp_path=tmp_path)
+    assert "MODE=link-guard" in _inferred_mode(0, systemd=True, tmp_path=tmp_path, arg="--link-guard")
 
 
 def test_per_user_install_owns_its_venv_and_never_uses_user_site():
@@ -517,6 +526,7 @@ def test_the_inference_matches_this_host_with_nothing_injected(tmp_path):
     for target, mode in (
         ('exec "$HERE/deploy/install-tt-device-broker.sh"', "broker"),
         ('exec "$HERE/deploy/install-user.sh" "$HERE"', "user"),
+        ('exec "$HERE/deploy/install-link-guard.sh"', "link-guard"),
     ):
         assert target in body
         body = body.replace(target, f"echo MODE={mode}; exit 0")

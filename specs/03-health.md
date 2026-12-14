@@ -2385,6 +2385,27 @@ cooldown (spec 04 I65) holds longer.
   stock-clock one), starts no fabric check, reset or power action and adds no place where a fabric check runs (I12), and
   writes no other clock, power-limit, PCIe or Vmin setting.
 
+- **I132 — On a host whose device the broker must not own, the link guard PCI-removes a chip whose link dropped, and does nothing else to the device.**
+  Some hosts hand the device to others (raw access, their own telemetry readers, their own resets), so the broker
+  cannot run there, yet a dead chip left on the bus can still turn a reader's access into a host machine-check.
+  `tt-device-mcp link-guard` (unit `tt-device-link-guard.service`, installed only by `install.sh --link-guard`,
+  spec 08 I1) runs that containment alone. Every `LINK_WATCH_SEC` (1 s) it lists the chips the kernel has and reads,
+  for each, the port directly above it: Data Link Layer Link Active from the port's own config space
+  (`pcie_quiet.port_link_active`), never a read of the chip. A port that reports the bit clear removes the chip below
+  it (a write of `1` to its sysfs `remove`). Each removal is ONE line in `/var/log/tt-device-link-guard/removals.log`
+  (mode 0644, directory 0755), stamped in UTC and Pacific time, naming the outcome (`removed`, `remove failed (...)`,
+  or `remove still running after 5 s` when the kernel has not returned), the chip's address, its root port, the
+  port's link speed and width, and the trigger. A remove still running is never started twice. While any chip reset
+  runs on the host (a process `job_reap.is_chip_reset_argv` names, from the process table alone, whoever started it;
+  an unreadable process table counts as one) it reads and removes nothing, and it watches again on the next tick after
+  the last one exits, with no settle; a reset seen after a chip's trigger and before its remove stops that remove. It
+  takes no device lock and opens no chip, and it runs no job, health check, fabric check (I12), reset, ladder rung or
+  power action and writes no marker file. It refuses to start (exit 2, which its unit does not restart on) while
+  `tt-device-broker.service` is active, and the installer refuses to install it there. It keeps no state: a chip
+  already off the kernel's bus is simply not listed, so a start never fails on one, and a restart reads every link
+  afresh. A stop ends the run after the current tick, so a remove under way still gets its log line; a removed chip
+  stays removed until the host's own team rescans or resets it.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -3126,6 +3147,7 @@ refuses.
 | I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_probe_chip_count.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 | I129 | `tests/test_restart_guard.py` (all) |
 | I130 | `tests/test_prejob_clock_lift.py` (all), `tests/test_apply_host_config_render.py::test_prejob_clock_lift_set_reaches_the_unit`, `tests/test_apply_host_config_render.py::test_an_unset_knob_renders_no_line` |
+| I132 | `tests/test_link_guard.py` (all), `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

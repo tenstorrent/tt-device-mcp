@@ -1847,6 +1847,12 @@ _HUNG_SILENCE_HELP = (
 )
 
 
+def cmd_link_guard(args) -> int:
+    from tt_device_mcp import link_guard
+
+    return link_guard.main()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="TT Device MCP - Tenstorrent device queue server",
@@ -2038,6 +2044,9 @@ Examples:
         help="List timezone names matching TEXT (e.g. --list bel)",
     )
     subparsers.add_parser("refresh-banner", help=argparse.SUPPRESS)  # internal: reconcile login banner on update
+    subparsers.add_parser(
+        "link-guard", help="[root]  — only PCI-remove chips whose link dropped (no broker on this host; spec 03 I132)"
+    )
     subparsers.add_parser("help", help="  — show this help (same as --help)")
 
     # `smi` forwards everything after it to tt-smi verbatim, including -flags
@@ -2090,6 +2099,7 @@ Examples:
         "unlock": cmd_unlock,
         "timezone": cmd_timezone,
         "refresh-banner": cmd_refresh_banner,
+        "link-guard": cmd_link_guard,
     }
 
     return handlers[args.command](args)
