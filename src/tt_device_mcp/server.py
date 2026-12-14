@@ -954,7 +954,9 @@ class Job:
     preempt_exit_status: Optional[int] = None  # the job's own status, witnessed on a clean preemption
     preempt_yielded: bool = False  # it ended itself under contention (past its limit, a job waiting)
     stopped_clean: bool = False  # the broker's stop ladder saw the whole tree gone before any SIGKILL (03 I69)
-    cut_in_reset: bool = False  # a chip reset in the job's own tree was still running when its cut was sent (spec 01 I76)
+    cut_in_reset: bool = (
+        False  # a chip reset in the job's own tree was still running when its cut was sent (spec 01 I76)
+    )
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     log_file: Optional[str] = None
