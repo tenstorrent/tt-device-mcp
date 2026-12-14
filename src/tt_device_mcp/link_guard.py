@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Spec 03 I132: the link guard, the dead-chip containment alone, for a host whose device the broker must not own.
 
-Every LINK_WATCH_SEC it reads, for each chip the kernel lists, the port directly above it (the port's own config space,
-never the chip) and PCI-removes a chip whose link dropped, so no reader on the host reaches a dead chip. Each removal is
-one line in REMOVAL_LOG. It holds no device lock, opens no chip and runs no job, health or fabric check, reset, ladder
+Every LINK_WATCH_SEC it reads, for each chip the kernel lists, the port directly above it (the port's own config space
+and link speed, never the chip) and PCI-removes a chip that read dead on two ticks in a row, so no reader on the host
+reaches a dead chip: its link dropped, or it trained down to WATCH_SLOW_LINK_GTS and tt-kmd logged an ARC failure for
+it (I131's trigger, with the kernel log as its only heartbeat). Every chip dead in one tick is logged and none removed.
+Each removal is one line in REMOVAL_LOG. It holds no device lock, opens no chip and runs no job, health or fabric check, reset, ladder
 rung or power cycle: the host's own team owns recovery. While any chip reset runs on the host (a process
-``job_reap.is_chip_reset_argv`` names, whoever started it) it reads and removes nothing, and it resumes on the next tick
-after the last one exits. It refuses to start while the broker is active on the host, and stops when one becomes active.
+``is_reset_argv`` names, whoever started it) it reads and removes nothing, and it resumes on the next tick after the
+last one exits. It refuses to start while the broker is active on the host, and stops when one becomes active.
 """
 
 from __future__ import annotations
@@ -25,7 +27,15 @@ from zoneinfo import ZoneInfo
 from tt_device_mcp import job_reap
 from tt_device_mcp.health import pcie_quiet
 from tt_device_mcp.health.monitors import pci
-from tt_device_mcp.telemetry import LINK_WATCH_SEC
+from tt_device_mcp.health.monitors.hostpci import WATCH_SLOW_LINK_GTS, link_below_speed
+from tt_device_mcp.health.recovery import ipmi_guard
+from tt_device_mcp.telemetry import (
+    KMD_ARC_FAILURE,
+    KMD_LOG_LOOKBACK_SEC,
+    KMD_LOG_READ_SEC,
+    LINK_WATCH_SEC,
+    kernel_log_since,
+)
 
 REMOVAL_LOG = "/var/log/tt-device-link-guard/removals.log"
 # How long a removal's log line waits for its remove: one behind a hung endpoint can block in the kernel for good.
@@ -50,6 +60,12 @@ def chip_links() -> dict:
     return out
 
 
+def is_reset_argv(argv: list) -> bool:
+    """Whether ``argv`` resets chips: a tt-smi chip reset, a Galaxy tray reset (a wrapper given the flag too), or an
+    ipmitool BMC UBB reset."""
+    return job_reap.is_chip_reset_argv(argv) or ipmi_guard.is_mesh_reset(argv) or ipmi_guard.is_ubb_reset(argv)
+
+
 def resets_running() -> dict:
     """``{pid: command line}`` of every chip reset running on the host, from the process table alone."""
     try:
@@ -60,16 +76,17 @@ def resets_running() -> dict:
     for name in names:
         if name.isdigit():
             argv = job_reap._proc_argv(int(name))
-            if job_reap.is_chip_reset_argv(argv):
+            if is_reset_argv(argv):
                 out[int(name)] = " ".join(argv)[:200]
     return out
 
 
-def link_trigger(bdf: str, port: str) -> str:
-    """Why the chip at ``bdf`` is dead, from the port above it alone, or ""."""
-    if pcie_quiet.port_link_active(pci.PCI_DEVICES_DIR / port) is False:
-        return "link down (Data Link Layer Link Active clear at the port above it)"
-    return ""
+def link_state(bdf: str, port: str) -> tuple:
+    """``(link active, speed in GT/s)`` of the chip at ``bdf``'s link, read at the port above it alone; None where the
+    port does not tell."""
+    active = pcie_quiet.port_link_active(pci.PCI_DEVICES_DIR / port)
+    speed = link_below_speed(bdf, port)[0] if active else None
+    return active, speed
 
 
 def _attr(bdf: str, name: str) -> str:
@@ -130,6 +147,11 @@ class LinkGuard:
         self._removing: dict = {}  # address -> the thread of its remove
         self._failed: set = set()  # addresses whose last remove failed: retried each tick, logged once
         self._resets: dict = {}
+        self._dead: dict = {}  # address -> its trigger, on the last tick
+        self._all_logged = False
+        self._slow_since: dict = {}  # address -> wall time its link was first seen at WATCH_SLOW_LINK_GTS
+        self._reset_seen = 0.0  # wall time of the last tick that saw a reset: kernel lines before it do not count
+        self._kmd: tuple = (None, 0.0, "")  # (window start, monotonic time read, text) of the last kernel-log read
         self.stop = threading.Event()
 
     def tick(self) -> list:
@@ -139,21 +161,61 @@ class LinkGuard:
             if not self._resets:
                 print(f"link-guard: standing down while a chip reset runs: {resets}", flush=True)
             self._resets = resets
+            self._dead, self._slow_since = {}, {}
+            self._reset_seen = time.time()
             return []
         if self._resets:
             print("link-guard: no chip reset runs; watching again", flush=True)
             self._resets = {}
-        removed = []
+        watched, dead, slow = {}, {}, {}
         for idx, (bdf, port) in sorted(chip_links().items(), key=lambda kv: int(kv[0])):
             busy = self._removing.get(bdf)
             if busy is not None and busy.is_alive():
                 continue
-            trigger = link_trigger(bdf, port)
-            # A reset that started since this tick's scan takes links down itself.
-            if trigger and not resets_running():
-                self._contain(bdf, port, trigger)
+            active, speed = link_state(bdf, port)
+            if active is None:
+                continue
+            watched[bdf] = port
+            if active is False:
+                dead[bdf] = "link down (Data Link Layer Link Active clear at the port above it)"
+            elif speed is not None and speed <= WATCH_SLOW_LINK_GTS:
+                slow[bdf] = speed
+        wall = time.time()
+        self._slow_since = {b: self._slow_since.get(b, wall) for b in slow}
+        for bdf, line in self._kmd_arc_failed().items():
+            dead[bdf] = f"link {slow[bdf]:g} GT/s with tt-kmd logging '{line}' for it"
+        if dead and set(dead) >= set(watched):
+            # Every chip at once is no one chip's link (a host or tray event): the host's own team owns it.
+            if not self._all_logged:
+                self._removals.info(f"none removed: every watched chip read dead in one tick: {dead}")
+            self._all_logged = True
+            self._dead = {}
+            return []
+        self._all_logged = False
+        removed = []
+        for bdf, trigger in dead.items():
+            # Dead on the last tick too, and no reset started since this tick's scan.
+            if bdf in self._dead and not resets_running():
+                self._contain(bdf, watched[bdf], trigger)
                 removed.append(bdf)
+        self._dead = dead
         return removed
+
+    def _kmd_arc_failed(self) -> dict:
+        """``{address: line}`` for each chip at WATCH_SLOW_LINK_GTS that a tt-kmd ARC failure line names, from a
+        kernel-log read at most every KMD_LOG_READ_SEC while one is slow, back to KMD_LOG_LOOKBACK_SEC before it was
+        first seen so (never before the last reset this guard saw)."""
+        if not self._slow_since:
+            return {}
+        since = float(int(max(self._reset_seen, min(self._slow_since.values()) - KMD_LOG_LOOKBACK_SEC)))
+        read_since, read_at, text = self._kmd
+        if read_since != since or time.monotonic() - read_at >= KMD_LOG_READ_SEC:
+            text = kernel_log_since(since)
+            self._kmd = (since, time.monotonic(), text)
+        failed: dict = {}
+        for m in KMD_ARC_FAILURE.finditer(text):
+            failed.setdefault(m.group(1).lower(), m.group(2))
+        return {b: failed[b.lower()] for b in self._slow_since if b.lower() in failed}
 
     def _contain(self, bdf: str, port: str, trigger: str) -> None:
         link = f"{_attr(port, 'current_link_speed')} x{_attr(port, 'current_link_width')}"
@@ -204,9 +266,7 @@ def main(removals: Optional[logging.Logger] = None) -> int:
     guard = LinkGuard(removals or removal_logger())
     signal.signal(signal.SIGTERM, lambda *_: guard.stop.set())
     links = chip_links()
-    blind = sorted(
-        bdf for bdf, port in links.values() if pcie_quiet.port_link_active(pci.PCI_DEVICES_DIR / port) is None
-    )
+    blind = sorted(bdf for bdf, port in links.values() if link_state(bdf, port)[0] is None)
     print(f"link-guard: watching {len(links)} chip(s); removals go to {REMOVAL_LOG}", flush=True)
     if blind:
         print(f"link-guard: the port above {', '.join(blind)} does not report link state; never removed", flush=True)

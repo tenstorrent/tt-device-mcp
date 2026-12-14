@@ -26,6 +26,7 @@ without privsep, where there is no scope.
 import asyncio
 import logging
 import os
+import re
 import signal
 import threading
 import time
@@ -221,10 +222,13 @@ def job_processes(pid: Optional[int], scope: Optional[str] = None, tag: Optional
     return {p: procs[p] for p in members if p not in exclude and procs[p].state != "Z"}
 
 
-# A chip reset a job runs itself (spec 01 I76): tt-smi with one of these flags, or the rescan script.
-_RESET_FLAGS = frozenset({"-r", "--reset", "-glx_reset", "--glx_reset", "-glx_reset_auto", "-glx_reset_tray"})
+# A chip reset a job runs itself (spec 01 I76): tt-smi with one of these flags (bare, ``=value`` or ``-r0,1``), or the
+# rescan script.
+_RESET_FLAG = re.compile(r"(-r|--reset|--?glx_reset|-glx_reset_auto|-glx_reset_tray)(=.*)?|-r[0-9,]+", re.DOTALL)
 _RESET_RESCAN_SCRIPT = "tt_smi_rescan.sh"
-_LAUNCHER_WORDS = 4  # interpreter, its options and the program: tt-smi sits among the first few words
+# Launchers and the program: tt-smi sits among the first few words that are neither an option nor an env assignment.
+_LAUNCHER_WORDS = 6
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def _proc_argv(pid: int) -> list[str]:
@@ -237,16 +241,23 @@ def _proc_argv(pid: int) -> list[str]:
 
 
 def is_chip_reset_argv(argv: list[str]) -> bool:
-    """Whether ``argv`` is a chip reset: tt-smi given -r, --reset or -glx_reset, or tt_smi_rescan.sh. The program is one of
-    the first few words, whatever launches it (``python3 -m tt_smi``, ``python3 -u .../tt-smi``, ``sh -e script``); the
-    words after it are the flags to read, so a shell whose command string merely names tt-smi is not one."""
+    """Whether ``argv`` is a chip reset: tt-smi given -r (``-r0,1`` too), --reset (``--reset=0`` too) or -glx_reset, or
+    tt_smi_rescan.sh. The program is one of the first few words that are neither an option nor an env assignment,
+    whatever launches it (``python3 -m tt_smi``, ``sudo -E env A=1 tt-smi``, ``sh -e script``); the words after it are
+    the flags to read, so a shell whose command string merely names tt-smi is not one."""
     from tt_device_mcp.health.recovery.ipmi_guard import _names_tt_smi  # the guard's own test for a tt-smi word
 
-    for i, word in enumerate(argv[:_LAUNCHER_WORDS]):
+    words = 0
+    for i, word in enumerate(argv):
+        if word.startswith("-") or _ENV_ASSIGNMENT.match(word):
+            continue
         if os.path.basename(word) == _RESET_RESCAN_SCRIPT:
             return True
         if _names_tt_smi(word):
-            return any(a in _RESET_FLAGS for a in argv[i + 1 :])
+            return any(_RESET_FLAG.fullmatch(a) for a in argv[i + 1 :])
+        words += 1
+        if words >= _LAUNCHER_WORDS:
+            break
     return False
 
 

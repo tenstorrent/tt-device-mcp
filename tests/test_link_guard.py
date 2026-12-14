@@ -15,6 +15,7 @@ from tt_device_mcp import job_reap, link_guard
 from tt_device_mcp.health.monitors import pci
 
 ROOT_PORT, CHIP = "0000:80:01.6", "0000:86:00.0"
+OTHER_PORT, OTHER = "0000:80:01.7", "0000:87:00.0"
 
 
 def _port_config(link_up: bool) -> bytes:
@@ -30,23 +31,26 @@ def _port_config(link_up: bool) -> bytes:
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    """A fake host with no reset running: ``add(idx, chip, port, link_up)`` puts a chip below a root port."""
+    """A fake host with no reset running and an empty kernel log: ``add(idx, chip, port, link_up, speed)`` puts a chip
+    below a root port; ``add.kmd`` is the kernel log's text."""
     tree, bus = tmp_path / "devices" / "pci0000:80", tmp_path / "bus"
     bus.mkdir()
     proc = tmp_path / "proc"
     proc.mkdir()
     monkeypatch.setattr(pci, "PCI_DEVICES_DIR", bus)
     monkeypatch.setattr(job_reap, "PROC_DIR", str(proc))
+    monkeypatch.setattr(link_guard, "kernel_log_since", lambda since: add.kmd)
 
-    def add(idx="0", chip=CHIP, port=ROOT_PORT, link_up=True):
+    def add(idx="0", chip=CHIP, port=ROOT_PORT, link_up=True, speed="16.0 GT/s PCIe"):
         pdir = tree / port
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "config").write_bytes(_port_config(link_up))
-        (pdir / "current_link_speed").write_text("2.5 GT/s PCIe\n")
+        (pdir / "current_link_speed").write_text(f"{speed}\n")
         (pdir / "current_link_width").write_text("16\n")
         cdir = pdir / chip
         cdir.mkdir()
         (cdir / "remove").write_text("")
+        (cdir / "device").write_text("0xb140\n")
         for bdf, d in ((port, pdir), (chip, cdir)):
             if not (bus / bdf).exists():
                 (bus / bdf).symlink_to(d)
@@ -61,7 +65,21 @@ def host(tmp_path, monkeypatch):
         return proc / str(pid)
 
     add.reset = reset
+    add.kmd = ""
     return add
+
+
+@pytest.fixture
+def pair(host):
+    """The chip under test beside a healthy one, so it is never every chip: ``pair(link_up, speed)`` -> its dir."""
+
+    def make(link_up=True, speed="16.0 GT/s PCIe"):
+        host("1", chip=OTHER, port=OTHER_PORT)
+        return host("0", link_up=link_up, speed=speed)
+
+    make.reset = host.reset
+    make.host = host
+    return make
 
 
 @pytest.fixture
@@ -73,21 +91,97 @@ def _log(tmp_path) -> str:
     return (tmp_path / "log" / "removals.log").read_text()
 
 
-def test_a_chip_whose_link_dropped_is_removed_and_logged_in_utc_and_pacific_with_its_port_link_and_trigger(
-    host, guard, tmp_path
+def test_a_chip_whose_link_dropped_on_two_ticks_is_removed_and_logged_in_utc_and_pacific_with_its_port_link_and_trigger(
+    pair, guard, tmp_path
 ):
-    cdir = host(link_up=False)
+    cdir = pair(link_up=False)
+    assert guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
     assert guard.tick() == [CHIP]
     assert (cdir / "remove").read_text() == "1"
     line = _log(tmp_path)
     assert re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC / \d\d:\d\d:\d\d P[SD]T \| removed 0000:86:00.0 ", line)
-    assert f"root port {ROOT_PORT}" in line and "link 2.5 GT/s PCIe x16" in line and "link down" in line
+    assert f"root port {ROOT_PORT}" in line and "link 16.0 GT/s PCIe x16" in line and "link down" in line
     assert line.count("\n") == 1
     assert stat.S_IMODE(os.stat(tmp_path / "log" / "removals.log").st_mode) == 0o644
 
 
-def test_a_healthy_chip_is_left_alone_and_nothing_is_logged(host, guard, tmp_path):
-    cdir = host(link_up=True)
+def test_a_link_down_on_one_tick_then_up_is_never_removed(pair, guard):
+    cdir = pair(link_up=False)
+    assert guard.tick() == []
+    (cdir.parent / "config").write_bytes(_port_config(True))
+    assert guard.tick() == []
+    (cdir.parent / "config").write_bytes(_port_config(False))
+    assert guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
+
+
+def test_every_chip_down_in_one_tick_removes_none_and_logs_one_line(host, guard, tmp_path):
+    dirs = [host(str(i), chip=f"0000:{0x86 + i:02x}:00.0", port=f"0000:80:01.{i}", link_up=False) for i in range(4)]
+    for _ in range(3):
+        assert guard.tick() == []
+    assert all((d / "remove").read_text() == "" for d in dirs)
+    assert _log(tmp_path).count("none removed: every watched chip read dead in one tick") == 1
+
+
+def test_a_chip_down_on_a_tick_when_every_chip_was_down_waits_for_a_second_tick_of_its_own(pair, guard):
+    cdir = pair(link_up=False)
+    other = cdir.parent.parent / OTHER_PORT
+    (other / "config").write_bytes(_port_config(False))
+    assert guard.tick() == []
+    (other / "config").write_bytes(_port_config(True))
+    assert guard.tick() == []
+    assert guard.tick() == [CHIP]
+
+
+def test_a_port_that_does_not_report_link_state_is_never_removed(pair, guard):
+    cdir = pair(link_up=False)
+    (cdir.parent / "config").write_bytes(b"")
+    for _ in range(3):
+        assert guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
+
+
+def test_a_link_at_2_5_gts_with_a_kmd_arc_failure_line_is_removed_on_the_second_tick(pair, guard, tmp_path):
+    pair(speed="2.5 GT/s PCIe")
+    pair.host.kmd = "Dec 14 09:00:00 h kernel: tenstorrent 0000:86:00.0: Failed to send ARC message\n"
+    assert guard.tick() == []
+    assert guard.tick() == [CHIP]
+    assert "link 2.5 GT/s with tt-kmd logging 'Failed to send ARC message' for it" in _log(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "speed, kmd",
+    [
+        ("2.5 GT/s PCIe", ""),  # slow, but no ARC failure logged
+        ("2.5 GT/s PCIe", "tenstorrent 0000:87:00.0: Failed to send ARC message"),  # another chip's line
+        ("5.0 GT/s PCIe", "tenstorrent 0000:86:00.0: Failed to set initial power state"),  # above 2.5 GT/s
+        ("Unknown", "tenstorrent 0000:86:00.0: Failed to set initial power state"),  # speed unreadable
+    ],
+)
+def test_a_slow_link_is_removed_only_at_2_5_gts_with_its_own_kmd_line(pair, guard, speed, kmd):
+    cdir = pair(speed=speed)
+    pair.host.kmd = kmd
+    for _ in range(3):
+        assert guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
+
+
+def test_kernel_lines_before_a_reset_the_guard_saw_do_not_count(pair, guard, monkeypatch):
+    pair(speed="2.5 GT/s PCIe")
+    windows = []
+    monkeypatch.setattr(link_guard, "kernel_log_since", lambda since: windows.append(since) or "")
+    pdir = pair.reset(4242, "tt-smi", "-r")
+    guard.tick()
+    (pdir / "cmdline").unlink()
+    pdir.rmdir()
+    guard.tick()
+    assert windows and windows[-1] >= guard._reset_seen - 1
+
+
+def test_a_healthy_chip_is_left_alone_and_nothing_is_logged(pair, guard, tmp_path):
+    cdir = pair(link_up=True)
+    assert guard.tick() == []
     assert guard.tick() == []
     assert (cdir / "remove").read_text() == ""
     assert _log(tmp_path) == ""
@@ -95,63 +189,84 @@ def test_a_healthy_chip_is_left_alone_and_nothing_is_logged(host, guard, tmp_pat
 
 def test_a_chip_already_off_the_kernels_bus_is_absent_and_the_others_are_still_watched(host, guard):
     host("0", link_up=True)
-    gone = host("1", chip="0000:87:00.0", port="0000:80:01.7", link_up=False)
+    gone = host("1", chip=OTHER, port=OTHER_PORT, link_up=False)
     (pci.SYSFS_CLASS_DIR / "tenstorrent!1" / "device").unlink()
     (pci.SYSFS_CLASS_DIR / "tenstorrent!1").rmdir()
     assert set(link_guard.chip_links()) == {"0"}
-    assert guard.tick() == []
+    assert guard.tick() == [] and guard.tick() == []
     assert (gone / "remove").read_text() == ""
 
 
 @pytest.mark.parametrize(
-    "argv", [("tt-smi", "-glx_reset"), ("sudo", "tt-smi", "-r", "0"), ("python3", "-m", "tt_smi", "--reset", "1")]
+    "argv",
+    [
+        ("tt-smi", "-glx_reset"),
+        ("sudo", "tt-smi", "-r", "0"),
+        ("python3", "-m", "tt_smi", "--reset", "1"),
+        ("tt-smi", "--reset=0,1"),
+        ("tt-smi", "-r0"),
+        ("sudo", "-E", "env", "A=1", "tt-smi", "-r"),
+        ("/opt/quad/run-reset.sh", "-glx_reset"),
+        ("ipmitool", "-I", "lanplus", "raw", "0x30", "0x8b", "0xff", "0xff", "0x1"),
+        ("sudo", "/usr/bin/ipmitool", "raw", "48", "139", "0", "0", "0"),
+    ],
 )
-def test_it_stands_down_while_any_chip_reset_runs_and_acts_on_the_next_tick_after_it_exits(host, guard, argv):
-    cdir = host(link_up=False)
-    pdir = host.reset(4242, *argv)
-    assert guard.tick() == []
+def test_it_stands_down_while_any_chip_reset_runs_and_counts_on_two_ticks_after_it_exits(pair, guard, argv):
+    cdir = pair(link_up=False)
+    guard.tick()
+    pdir = pair.reset(4242, *argv)
+    assert guard.tick() == [] and guard.tick() == []
     assert (cdir / "remove").read_text() == ""
     (pdir / "cmdline").unlink()
     pdir.rmdir()
+    assert guard.tick() == []
     assert guard.tick() == [CHIP]
 
 
-def test_a_process_that_only_reads_the_chips_is_no_reset(host, guard):
-    host(link_up=False)
-    host.reset(4242, "tt-smi", "-s")
+@pytest.mark.parametrize(
+    "argv",
+    [("tt-smi", "-s"), ("bash", "-c", "tt-smi -r"), ("ipmitool", "raw", "0x30", "0x8c", "0"), ("ipmitool", "sel")],
+)
+def test_a_process_that_resets_nothing_is_no_reset(pair, guard, argv):
+    pair(link_up=False)
+    pair.reset(4242, *argv)
+    guard.tick()
     assert guard.tick() == [CHIP]
 
 
-def test_a_reset_that_starts_between_the_scan_and_the_remove_stops_the_remove(host, guard, monkeypatch):
-    cdir = host(link_up=False)
-    real = link_guard.link_trigger
+def test_a_reset_that_starts_between_the_scan_and_the_remove_stops_the_remove(pair, guard, monkeypatch):
+    cdir = pair(link_up=False)
+    guard.tick()
+    real = link_guard.link_state
 
-    def trigger_then_reset(bdf, port):
-        host.reset(4242, "tt-smi", "-glx_reset")
+    def state_then_reset(bdf, port):
+        if not (job_reap.PROC_DIR and os.path.exists(os.path.join(job_reap.PROC_DIR, "4242"))):
+            pair.reset(4242, "tt-smi", "-glx_reset")
         return real(bdf, port)
 
-    monkeypatch.setattr(link_guard, "link_trigger", trigger_then_reset)
+    monkeypatch.setattr(link_guard, "link_state", state_then_reset)
     assert guard.tick() == []
     assert (cdir / "remove").read_text() == ""
 
 
-def test_a_failed_remove_is_logged_as_failed(host, guard, tmp_path):
-    cdir = host(link_up=False)
+def test_a_failed_remove_is_logged_as_failed(pair, guard, tmp_path):
+    cdir = pair(link_up=False)
     (cdir / "remove").unlink()
     (cdir / "remove").mkdir()
+    guard.tick()
     guard.tick()
     assert "| remove failed (" in _log(tmp_path)
 
 
 def test_a_remove_blocked_in_the_kernel_is_logged_after_its_wait_and_never_started_twice(
-    host, guard, tmp_path, monkeypatch
+    pair, guard, tmp_path, monkeypatch
 ):
-    cdir = host(link_up=False)
+    cdir = pair(link_up=False)
     (cdir / "remove").unlink()
     os.mkfifo(cdir / "remove")  # a write blocks until a reader opens it
     monkeypatch.setattr(link_guard, "REMOVE_WAIT_SEC", 0.1)
-    guard.tick()
-    guard.tick()
+    for _ in range(4):
+        guard.tick()
     assert _log(tmp_path).count("remove still running after 0.1 s 0000:86:00.0") == 1
     with open(cdir / "remove") as f:  # let the writer go
         assert f.read() == "1"
@@ -208,11 +323,11 @@ def test_the_cli_verb_runs_the_guard_and_returns_its_exit_code(monkeypatch):
     assert cli.main() == 7
 
 
-def test_a_remove_that_keeps_failing_is_logged_once(host, guard, tmp_path):
-    cdir = host(link_up=False)
+def test_a_remove_that_keeps_failing_is_logged_once(pair, guard, tmp_path):
+    cdir = pair(link_up=False)
     (cdir / "remove").unlink()
     (cdir / "remove").mkdir()
-    for _ in range(3):
+    for _ in range(4):
         guard.tick()
     assert _log(tmp_path).count("| remove failed (") == 1
 

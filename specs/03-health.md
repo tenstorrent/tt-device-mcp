@@ -2420,28 +2420,40 @@ cooldown (spec 04 I65) holds longer.
   chip node handles those as I96 and I92 do, with no wait on the scope listing; a slow chip waits for the next tick. The rule adds no place where a fabric
   check runs (I12), no marker file, and no setting.
 
-- **I132 — On a host whose device the broker must not own, the link guard PCI-removes a chip whose link dropped, and does nothing else to the device.**
+- **I132 — On a host whose device the broker must not own, the link guard PCI-removes a chip whose link died, and does nothing else to the device.**
   Some hosts hand the device to others (raw access, their own telemetry readers, their own resets), so the broker
   cannot run there, yet a dead chip left on the bus can still turn a reader's access into a host machine-check.
   `tt-device-mcp link-guard` (unit `tt-device-link-guard.service`, installed only by `install.sh --link-guard`,
   spec 08 I1) runs that containment alone. Every `LINK_WATCH_SEC` (1 s) it lists the chips the kernel has and reads,
-  for each, the port directly above it: Data Link Layer Link Active from the port's own config space
-  (`pcie_quiet.port_link_active`), never a read of the chip. A port that reports the bit clear removes the chip below
-  it (a write of `1` to its sysfs `remove`). Each removal is ONE line in `/var/log/tt-device-link-guard/removals.log`
-  (mode 0644, directory 0755), stamped in UTC and Pacific time, naming the outcome (`removed`, `remove failed (...)`,
-  or `remove still running after 5 s` when the kernel has not returned), the chip's address, its root port, the
-  port's link speed and width, and the trigger. A remove still running is never started twice. While any chip reset
-  runs on the host (a process `job_reap.is_chip_reset_argv` names, from the process table alone, whoever started it;
-  an unreadable process table counts as one) it reads and removes nothing, and it watches again on the next tick after
-  the last one exits, with no settle; a reset seen after a chip's trigger and before its remove stops that remove. It
-  takes no device lock and opens no chip, and it runs no job, health check, fabric check (I12), reset, ladder rung or
-  power action and writes no marker file. It refuses to start (exit 2, which its unit does not restart on) while
-  `tt-device-broker.service` is active, stops with exit 2 when it finds one active later (checked every 10 s), and
-  the installer refuses to install it there. A remove that fails is retried each tick and logged once until it
-  succeeds, and a port that does not report the link bit is named at start: the chip below it is never removed. It keeps no state: a chip
-  already off the kernel's bus is simply not listed, so a start never fails on one, and a restart reads every link
-  afresh. A stop ends the run after the current tick, so a remove under way still gets its log line; a removed chip
-  stays removed until the host's own team rescans or resets it.
+  for each, the port directly above it, never the chip: Data Link Layer Link Active from the port's own config space
+  (`pcie_quiet.port_link_active`) and the link's speed (I131's `link_below_speed`; the chip's device id there is the
+  kernel's cached copy). These are requests the port answers itself (I101), unlike the chip-side reads
+  `WATCH_DLLLA` and `WATCH_CONFIG_CONFIRM` keep off in the broker's watch. A chip reads dead when the port reports the
+  link bit clear, or, as I131 says, when its link trained down to `WATCH_SLOW_LINK_GTS` (2.5 GT/s) or below and its ARC
+  heartbeat stopped; with no sampler here, a tt-kmd ARC failure line naming the chip in the kernel log is the only
+  sign of that (read at most every `KMD_LOG_READ_SEC` while a link is that slow, back to `KMD_LOG_LOOKBACK_SEC` before
+  it was first seen so and never before the last reset the guard saw). A slower link with no such line, a link above
+  2.5 GT/s and an unreadable speed are no trigger. A chip that reads dead on two ticks in a row, with no reset seen on
+  either tick nor just before the write, is removed (a write of `1` to its sysfs `remove`). When every chip whose port
+  reports link state reads dead in one tick, that is a host or tray event, not one chip's link: the guard removes none,
+  writes one line for the episode, and a chip still dead afterwards needs two more ticks of its own. A port that does
+  not report the link bit is named at start and the chip below it is never removed. Each removal is ONE line in
+  `/var/log/tt-device-link-guard/removals.log` (mode 0644, directory 0755), stamped in UTC and Pacific time, naming the
+  outcome (`removed`, `remove failed (...)`, or `remove still running after 5 s` when the kernel has not returned),
+  the chip's address, its root port, the port's link speed and width, and the trigger. A remove still running is
+  never started twice. While any chip reset runs on the host (a process `link_guard.is_reset_argv` names, from the
+  process table alone, whoever started it: a tt-smi chip reset as `job_reap.is_chip_reset_argv` reads it, a Galaxy
+  tray reset flag on any word as `ipmi_guard.is_mesh_reset` reads it, or an ipmitool BMC UBB reset, any op_mode; an
+  unreadable process table counts as one) it reads and removes nothing and forgets each chip's last reading, and it
+  watches again on the next tick after the last one exits, with no settle. It takes no device lock and opens no chip,
+  and it runs no job, health check, fabric check (I12), reset, ladder rung or power action and writes no marker file.
+  It refuses to start (exit 2, which its unit does not restart on) while `tt-device-broker.service` is active, stops
+  with exit 2 when it finds one active later (checked every 10 s), and the installer refuses to install it where the
+  broker is active or enabled. A remove that fails is retried each tick and logged once until it succeeds. It keeps no
+  state on disk: a chip already off the kernel's bus is simply not listed, so a start never fails on one, and a
+  restart reads every link afresh. A stop ends the run after the current tick, so a remove under way still gets its
+  log line; a remove blocked in the kernel leaves the process unkillable, and the unit's stop then ends at its
+  `TimeoutStopSec` with the unit failed. A removed chip stays removed until the host's own team rescans or resets it.
 
 ## Interfaces
 

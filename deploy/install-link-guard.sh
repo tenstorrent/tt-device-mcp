@@ -9,8 +9,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 R=/opt/tt-device-link-guard
 
-if systemctl is-active --quiet tt-device-broker.service; then
-    echo "install-link-guard: tt-device-broker is active here; the guard runs only where no broker does" >&2
+if systemctl is-active --quiet tt-device-broker.service || systemctl is-enabled --quiet tt-device-broker.service; then
+    echo "install-link-guard: tt-device-broker is active or enabled here; the guard runs only where no broker does" >&2
     exit 1
 fi
 

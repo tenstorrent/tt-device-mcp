@@ -40,7 +40,7 @@ job log, so every "installed" claim below is verified, not assumed.
   the per-user daemon. `--broker`/`--user` force those modes, and an explicit `--broker`
   without systemd is refused, not degraded. `--link-guard` installs only the link guard (spec 03 I132,
   `deploy/install-link-guard.sh`: its own venv under `/opt/tt-device-link-guard` and
-  `tt-device-link-guard.service`), never picked by inference and refused where the broker is active. The choice is about process shape and paths only —
+  `tt-device-link-guard.service`), never picked by inference and refused where the broker is active or enabled. The choice is about process shape and paths only —
   what this daemon may do to the device follows from spec 04 I17, not from which arm ran here.
 - **I2 — The system installer builds from THIS tree, not a clone.** It pip-installs the checkout
   the script runs from into `/opt/tt-device-broker/venv` and stages a `--no-deps` wheel of the
