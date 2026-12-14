@@ -281,7 +281,13 @@ from tt_device_mcp.pre_reset_scan import (
     foreign_holders_yielding,
     pid_gap_rows,
 )
-from tt_device_mcp.privsep import privsep_enabled, privsep_prefix_for, privsep_refusal, should_privsep
+from tt_device_mcp.privsep import (
+    make_umd_locks_world_rw,
+    privsep_enabled,
+    privsep_prefix_for,
+    privsep_refusal,
+    should_privsep,
+)
 from tt_device_mcp.socket_transport import (
     PeerCredMiddleware,
     current_peer_uid,
@@ -15056,6 +15062,13 @@ async def _job_runner_loop():
             privsep_prefix = privsep_prefix_for(job.peer_uid, unit=job_scope_unit(job_id))
             await asyncio.to_thread(prepare_job_exit_file, job_id, job.peer_uid if privsep_prefix else os.geteuid())
             await asyncio.to_thread(clear_job_fabric_ok_file, job_id)
+            # Spec 05 I14: a UMD lock file an earlier job (another user, under privsep) created
+            # must not stop this one opening the device. Never fails or holds up the job.
+            try:
+                await asyncio.to_thread(make_umd_locks_world_rw)
+            except Exception as e:
+                if logger:
+                    logger.warning(f"JOB_RUNNER job_id={job_id} UMD lock modes not checked: {e}")
             full_command = f"""
 {_exit_trap_preamble(str(exit_file))}set -e
 {activation_script}
