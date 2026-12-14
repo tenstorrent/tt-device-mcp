@@ -118,9 +118,12 @@ if [ ! -d "$BUILD/.git" ]; then
     git -C "$BUILD" remote add origin "$TTDEV_VALIDATOR_REPO"
 fi
 git -C "$BUILD" fetch -q --depth 1 origin "$SHA"
-# -f: a retry finds the previous attempt's patches applied, and they must apply to a clean tree.
+# A retry finds the previous attempt's patches half applied: modified tracked files, in a submodule
+# too, and files the patches added. Both must go before the patches apply again.
 git -C "$BUILD" checkout -q -f --detach FETCH_HEAD
+git -C "$BUILD" clean -qfd
 git -C "$BUILD" submodule update -q --init --recursive --depth 1
+git -C "$BUILD" submodule foreach -q --recursive 'git checkout -q -f . && git clean -qfd'
 for p in ${PATCHES[@]+"${PATCHES[@]}"}; do
     git -C "$BUILD" apply "$p" || { log "pinned patch $p does not apply to tt-metal $SHA; not building"; exit 1; }
     log "applied $p"
