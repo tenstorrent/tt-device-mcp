@@ -161,7 +161,8 @@ exists from queue time, spec 01 I3 — the CLI reads the file, not a log route).
 status: print status, exit code, runtime, the timeout hint when status is `timeout`, the last `-o
 N` lines if asked, and exit per I4. `wait` is the same loop attached to an existing job; a job
 already finished prints its status and exits 0/1 by the same rule. The CLI does not clamp `-t`;
-the server's `MAX_TIMEOUT_SEC` clamp (spec 01 I2) is the ceiling. The CLI accepts an
+the server's `MAX_TIMEOUT_SEC` clamp (spec 01 I2; `YIELD_MAX_TIMEOUT_SEC` with `--yield-at-once`) is the
+ceiling. The CLI accepts an
 over-ceiling `-t` without comment, so the job header — not the flag you passed — is what says
 what deadline the run actually got.
 

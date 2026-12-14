@@ -28,7 +28,7 @@ if str(src_path) not in sys.path:
 import tt_device_mcp.device_holders as device_holders
 import tt_device_mcp.job_reap as job_reap
 import tt_device_mcp.server as srv
-from tt_device_mcp import pre_reset_scan, privileges
+from tt_device_mcp import pre_reset_scan, privileges, privsep
 from tt_device_mcp.fsm import ServerFsm
 from tt_device_mcp.health import bmc_capture, post_reset
 from tt_device_mcp.health import evidence as health
@@ -74,6 +74,13 @@ def old_host_boot(monkeypatch):
     """Pin this host's boot time to a day ago around every test: the power-cycle cooldown counts from the host's boot
     (spec 04 I65), and a suite run soon after the runner's own reboot must not see every power cycle in cooldown."""
     monkeypatch.setattr(srv, "_boot_btime_id", lambda: str(int(time.time()) - 86400))
+
+
+@pytest.fixture(autouse=True)
+def umd_lock_dir_is_private(monkeypatch, tmp_path_factory):
+    """Every job a test runs passes the runner's UMD lock step (spec 05 I14): point it at an empty temp dir so the
+    suite never changes the modes of the host's real lock files."""
+    monkeypatch.setattr(privsep, "UMD_LOCK_DIR", str(tmp_path_factory.mktemp("umd-locks")))
 
 
 @pytest.fixture(autouse=True, scope="session")
