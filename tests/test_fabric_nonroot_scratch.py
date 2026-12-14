@@ -58,8 +58,7 @@ def test_nonroot_writes_only_under_its_own_state_dir(tmp_path, monkeypatch):
     assert os.path.realpath(os.path.join(root, "tt_metal")) == str(current / "tt_metal")
     gen = os.path.join(root, "generated")
     assert os.path.isdir(gen) and not os.path.islink(gen)
-    assert argv[argv.index("--output-path") + 1].startswith(state)
-    assert argv[0] == str(current / "build/tools/scaleout/run_cluster_validation")
+    assert argv == [str(current / "build/programming_examples/distributed/fabric_open_probe")], "no arguments"
     assert _tree(current) == before
 
 

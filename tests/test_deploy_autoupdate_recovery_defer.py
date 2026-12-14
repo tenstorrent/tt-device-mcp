@@ -50,7 +50,9 @@ def _top():
 
 def _tail():
     text = _SCRIPT.read_text()
-    return text[text.index("# Last look before the restart") :]
+    # The owner's-window and idle-command definitions the last look calls, defined at the top of the script.
+    window = text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")]
+    return window + text[text.index("# Last look before the restart") :]
 
 
 def _run(tmp_path, body, *, health=(), env=None, pending=None, curl_fails=False, stand_ins=""):
@@ -72,8 +74,8 @@ def _run(tmp_path, body, *, health=(), env=None, pending=None, curl_fails=False,
         (root / "recovery.defer").write_text(pending)
     body = body.replace("INHIBIT=/run/tt-device-broker/device-op.lock\n", f"INHIBIT={tmp_path / 'device-op.lock'}\n")
     prelude = f"""set -u
-BR=main; ROOT={root}; VENV={venv}; STATE={root}/installed.sha; src_desc=test
-installed_sha={_OLD}; remote_sha={_NEW}
+BR=main; ROOT={root}; VENV={venv}; STATE={root}/installed.sha; READY={root}/update-ready; src_desc=test
+installed_sha={_OLD}; remote_sha={_NEW}; PREVIOUS_SHA={root}/previous.sha
 echo {_OLD} > "$STATE"
 HOLD={tmp_path}/dispatch-hold
 {_clock(_SCRIPT.read_text())}curl() {{
@@ -283,7 +285,7 @@ def test_the_deferral_touches_no_recovery_switch():
     """It delays the update's restart only; it never turns off or slows a rung (msg: recovery is
     the broker's, in code, and nothing in the updater weakens it)."""
     text = _SCRIPT.read_text()
-    section = text[text.index("# Recovery deferral (spec 08 I23)") : text.index("# Dispatch hold")]
+    section = text[text.index("# Recovery deferral (spec 08 I23)") : text.index("# A pin change (spec 08 I35)")]
     for switch in ("AUTO_REBOOT", "AUTO_POWER_CYCLE", "AUTO_UBB_RESET", "hold-release", "/hold", "POST", "systemctl"):
         assert switch not in section, switch
 
@@ -297,11 +299,13 @@ def _pre_install():
     return text[text.index("\ncount_busy\nbusy_gate") : text.index("trap au_exit EXIT\n")]
 
 
-def _apply(tmp_path, **kw):
+def _apply(tmp_path, busy="handover=0", **kw):
     """The top gate (healthy at first), the idle gate and the check before the install, and the restart tail, with the
     install in between elided (the busy test is an idle stand-in: the idle gate's own tests cover it). /health is asked once at the top, once before the install and once before the restart.
     """
-    body = _top() + "busy_gate() { handover=0; }\n" + _pre_install() + 'trap au_exit EXIT\necho "INSTALLED"\n' + _tail()
+    body = (
+        _top() + "busy_gate() { " + busy + "; }\n" + _pre_install() + 'trap au_exit EXIT\necho "INSTALLED"\n' + _tail()
+    )
     return _run(tmp_path, body, **kw)
 
 
@@ -347,7 +351,8 @@ def test_a_hold_that_began_during_the_install_does_not_stop_the_restart(tmp_path
 
 def test_no_recovery_deferral_comes_after_the_install_starts():
     """Every recovery deferral is decided before pip runs. The only stop after it is the last look
-    (I24): a busy box or a device op at the restart point, which a restart may never cross."""
+    (I24): a busy box, a device op, a closed window or an idle command saying busy at the restart point, which a
+    restart may never cross."""
     text = _SCRIPT.read_text()
     install = text.index('"$VENV/bin/pip" install')
     # The restart path's reset (the last one); a no-restart apply's reset never reaches a restart.
@@ -357,8 +362,13 @@ def test_no_recovery_deferral_comes_after_the_install_starts():
     deferrals = re.findall(r'au_log deferred "([^"]*)"', after)
     assert deferrals == [
         "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; "
-        "no drain, preempt or restart, the next lap retries"
+        "no drain, preempt or restart, the next lap retries",
+        "outside the owner's update window at the restart point; no drain, preempt or restart, the next lap retries",
+        "$idle_why at the restart point; no drain, preempt or restart, the next lap retries"
+        "${idle_verdict:+; idle_verdict=$idle_verdict}",
     ], deferrals
+    # Spec 08 I35: the wait for the pinned validator is decided before the install, never after it.
+    assert "validator_" not in after
 
 
 def test_a_device_op_at_restart_time_is_never_restarted_over_nor_waited_for(tmp_path):

@@ -31,6 +31,11 @@ Abort = Callable[[], str]
 # How often the wait reads ``abort``: a flag read, no I/O.
 ABORT_POLL_SEC = 0.5
 
+# What a timed-out, non-streaming probe still gets to say: the bytes left in its pipe are read for at most this long
+# and this much, never past either.
+TIMEOUT_TAIL_SEC = 0.5
+TIMEOUT_TAIL_MAX = 64 * 1024
+
 
 async def _killpg(pid: int) -> None:
     """Default timeout response when the caller supplies no gentler ladder: SIGKILL the whole
@@ -78,6 +83,26 @@ async def _wait_or_abort(aw: Awaitable, abort: Optional[Abort], timeout: Optiona
         await asyncio.gather(main, watch, return_exceptions=True)
 
 
+async def _read_tail(stdout: asyncio.StreamReader) -> bytes:
+    """What is left in a killed probe's pipe, without blocking: stops at EOF, at :data:`TIMEOUT_TAIL_SEC` or at
+    :data:`TIMEOUT_TAIL_MAX` bytes, whichever comes first."""
+    out = b""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TIMEOUT_TAIL_SEC
+    while len(out) < TIMEOUT_TAIL_MAX:
+        left = deadline - loop.time()
+        if left <= 0:
+            break
+        try:
+            chunk = await aio.wait_for(stdout.read(TIMEOUT_TAIL_MAX - len(out)), timeout=left)
+        except (asyncio.TimeoutError, OSError):
+            break
+        if not chunk:
+            break
+        out += chunk
+    return out
+
+
 async def run_probe(
     argv: list[str],
     *,
@@ -98,10 +123,11 @@ async def run_probe(
     caller cannot mistake "ran out of time" for anything the probe itself returned — and
     ``terminate`` has already been awaited against the process group by the time this returns.
 
-    ``stream=True`` drains stdout line by line as it arrives instead of waiting for EOF via
-    ``communicate()``. The probe most worth reading is the one that times out, and
-    ``communicate()`` yields nothing once the task awaiting it is cancelled — a streaming drain
-    is what lets a caller still see everything printed up to the moment it gave up.
+    ``stream=True`` drains stdout line by line as it arrives. The probe most worth reading is the one that times
+    out, and ``communicate()`` yields nothing once the task awaiting it is cancelled, so both modes collect what
+    is printed as it arrives. Without ``stream``, after a timeout and its ``terminate`` what is left in the pipe
+    is read too (at most :data:`TIMEOUT_TAIL_SEC` and :data:`TIMEOUT_TAIL_MAX` bytes), so a caller sees how far the
+    probe got. The abort path reads no more: its group is stopped, not killed.
 
     ``track`` registers the live process for the caller's dead-chip kill path for exactly the duration of the call, and
     is always cleared again before returning, on every exit path.
@@ -146,9 +172,14 @@ async def run_probe(
             if not why:
                 why, _ = await _wait_or_abort(proc.wait(), abort)
         else:
-            why, res = await _wait_or_abort(proc.communicate(), abort, timeout_sec)
-            if res and res[0]:
-                chunks.append(res[0])
+
+            async def _collect() -> None:
+                assert proc.stdout is not None
+                while chunk := await proc.stdout.read(65536):
+                    chunks.append(chunk)
+                await proc.wait()
+
+            why, _ = await _wait_or_abort(_collect(), abort, timeout_sec)
         if why:
             _stop_group(proc.pid)
             return None, b"".join(chunks)
@@ -177,6 +208,8 @@ async def run_probe(
                     await aio.wait_for(proc.wait(), timeout=reap_sec)
                 except asyncio.TimeoutError:
                     pass  # still exiting (stuck in the driver): a later scan says so
+            if not stream and proc.stdout is not None:
+                chunks.append(await _read_tail(proc.stdout))
         return None, b"".join(chunks)
     finally:
         if proc is not None:

@@ -43,6 +43,16 @@ _CHIP_ATTRS = (
     "tt_card_type",
 )
 
+# The driver's hwmon attributes of each chip, read from the same telemetry table as tt_aiclk, as
+# (file, record key, divisor to the unit in the key): the power draw, the ASIC temperature, and the
+# power (TDP) and current (TDC) limits in force. A file the chip or driver lacks records null.
+_HWMON_ATTRS = (
+    ("power1_input", "power_w", 1_000_000),
+    ("temp1_input", "asic_temp_c", 1000),
+    ("power1_max", "tdp_limit_w", 1_000_000),
+    ("curr1_max", "tdc_limit_a", 1000),
+)
+
 PCI_DEVICES_DIR = Path(os.environ.get("TT_DEVICE_MCP_PCI_DIR", "/sys/bus/pci/devices"))
 
 
@@ -79,9 +89,18 @@ def _read_attr(path: Path) -> str:
     return path.read_text()
 
 
-def chip_snapshot() -> dict:
+def _hwmon_dir(pci: Path) -> Optional[Path]:
+    """The chip's hwmon folder under its PCI device, or None. A directory listing: no chip read."""
+    try:
+        return next((d for d in sorted((pci / "hwmon").iterdir()) if d.name.startswith("hwmon")), None)
+    except OSError:
+        return None
+
+
+def chip_snapshot(hwmon: bool = False) -> dict:
     """Everything the host knows about the chips. The telemetry attributes and link config are PCIe reads of each chip,
-    so a chip confirmed lost is listed without them (spec 03 I66).
+    so a chip confirmed lost is listed without them (spec 03 I66). Only ``hwmon=True`` (the job-end snapshot) adds
+    each chip's power, temperature and power limits, four more reads of the chip.
 
     This is the record that makes a post-mortem possible. When a chip wedges, the
     question is always "what was it doing beforehand" — was it hot, was it throttling,
@@ -133,6 +152,15 @@ def chip_snapshot() -> dict:
                 val = pcie_quiet.read_attr(pci / f, _read_attr)
                 if val is not None:
                     rec[key] = val
+            hdir = _hwmon_dir(pci) if hwmon and not lost else None
+            for f, key, div in _HWMON_ATTRS if hwmon else ():
+                if lost or chip_state.read_blocked(idx):
+                    lost = True
+                    break
+                try:
+                    rec[key] = None if hdir is None else round(int(_read_attr(hdir / f)) / div, 1)
+                except (OSError, ValueError):
+                    rec[key] = None
             for f, key in (
                 ("aer_dev_correctable", "aer_correctable"),
                 ("aer_dev_nonfatal", "aer_nonfatal"),
@@ -149,6 +177,26 @@ def chip_snapshot() -> dict:
     return chips
 
 
+def asic_temps() -> dict:
+    """Each chip's ASIC temperature (deg C, or None) from its hwmon ``temp1_input`` alone: one attribute read per
+    chip, none for a chip confirmed lost or fenced (spec 03 I97), and no telemetry-table or link-config read."""
+    out: dict[str, Optional[float]] = {}
+    try:
+        entries = sorted(SYSFS_CLASS_DIR.iterdir())
+    except OSError:
+        return out
+    for ent in entries:
+        idx = ent.name.rsplit("!", 1)[-1]
+        if not idx.isdigit() or chip_state.read_blocked(idx):
+            continue
+        try:
+            hdir = _hwmon_dir((ent / "device").resolve())
+            out[idx] = None if hdir is None else round(int(_read_attr(hdir / "temp1_input")) / 1000, 1)
+        except (OSError, ValueError):
+            out[idx] = None
+    return out
+
+
 def chip_snapshot_event(event: str, **fields) -> dict:
     """Write a full chip snapshot to its own journal, keyed to what triggered it.
 
@@ -156,7 +204,7 @@ def chip_snapshot_event(event: str, **fields) -> dict:
     would bury the decision log that makes the broker's behaviour auditable at a glance.
     The two are joined on the timestamp.
     """
-    chips = chip_snapshot()
+    chips = chip_snapshot(hwmon=True)
     rec = {
         "ts": time.time(),
         "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -270,13 +318,21 @@ AER_KIND_LABELS = {
 }
 
 
-def _uncorrectable_aer(dev: Path) -> Optional[int]:
-    """The total of :func:`_aer_kinds`, or None when no counter could be read."""
-    kinds = _aer_kinds(dev)
-    return None if kinds is None else sum(kinds.values())
+def _correctable_rows(dev: Path) -> Optional[dict]:
+    """One read of a PCI function's ``aer_dev_correctable``, as ``{row name: count}``; None when it cannot be read."""
+    try:
+        text = (dev / "aer_dev_correctable").read_text()
+    except OSError:
+        return None
+    rows: dict = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            rows[parts[0]] = rows.get(parts[0], 0) + int(parts[1])
+    return rows
 
 
-def _aer_kinds(dev: Path) -> Optional[dict]:
+def _aer_kinds(dev: Path, correctable: Optional[dict]) -> Optional[dict]:
     """Uncorrectable (non-fatal + fatal) AER errors the kernel has counted on one PCI function: its own
     ``aer_dev_nonfatal``/``aer_dev_fatal`` and, on a root port, the ``aer_rootport_total_err_*`` messages it received
     from below, plus the one correctable row that is not link noise (``NonFatalErr`` in ``aer_dev_correctable``: an
@@ -287,17 +343,13 @@ def _aer_kinds(dev: Path) -> Optional[dict]:
     firmware-first, so this row is the earliest kernel signal of it.
 
     Counted per class, ``{"advisory_nonfatal": n, "nonfatal": n, "fatal": n}`` (the keys of AER_KIND_LABELS), so a
-    reason names the class that rose: an Advisory Non-Fatal record is a correctable one, not an uncorrectable one."""
+    reason names the class that rose: an Advisory Non-Fatal record is a correctable one, not an uncorrectable one.
+    ``correctable`` is the function's :func:`_correctable_rows`."""
     kinds = dict.fromkeys(AER_KIND_LABELS, 0)
     seen = False
-    try:
-        for line in (dev / "aer_dev_correctable").read_text().splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0] == "NonFatalErr" and parts[1].isdigit():
-                kinds["advisory_nonfatal"] += int(parts[1])
-                seen = True
-    except OSError:
-        pass
+    if correctable and "NonFatalErr" in correctable:
+        kinds["advisory_nonfatal"] += correctable["NonFatalErr"]
+        seen = True
     for kind in ("nonfatal", "fatal"):
         p = dev / f"aer_dev_{kind}"
         if p.exists():
@@ -313,9 +365,23 @@ def _aer_kinds(dev: Path) -> Optional[dict]:
     return kinds if seen else None
 
 
+_LINK_NOISE_ROWS = frozenset({"RxErr", "BadTLP", "BadDLLP", "Rollover", "Timeout"})
+
+
+def _aer_link_noise(correctable: Optional[dict]) -> Optional[int]:
+    """The routine corrected link-noise records one PCI function counted: the rows of its :func:`_correctable_rows`
+    named in ``_LINK_NOISE_ROWS``, never ``NonFatalErr`` (counted by :func:`_aer_kinds`) or the kernel's total. None
+    when the file could not be read. Kept apart from ``aer``: these rows are routine on a healthy link, so only the
+    fabric check's ramp pause reads them (spec 03 I118), never the stop triggers."""
+    if correctable is None:
+        return None
+    return sum(n for row, n in correctable.items() if row in _LINK_NOISE_ROWS)
+
+
 def link_signals() -> dict:
     """The kernel's own record of PCIe trouble on every chip's path, for the sampler's early off-bus watch (spec 03
-    I79): ``{"chips": [index, ...], "aer": {bdf: total}, "aer_kind": {bdf: {class: count}}, "paths": {...}}``.
+    I79): ``{"chips": [index, ...], "aer": {bdf: total}, "aer_kind": {bdf: {class: count}}, "aer_noise": {bdf: count},
+    "paths": {...}}``.
 
     ``chips`` is the KMD node list; ``aer`` covers each chip's endpoint and every port above it up to the root port,
     keyed by PCI address, so a link drop the port above a chip counted shows even when the chip's own counters did not
@@ -327,11 +393,12 @@ def link_signals() -> dict:
     chips: list = []
     aer: dict = {}
     kind: dict = {}
+    noise: dict = {}
     paths: dict = {}
     try:
         entries = sorted(SYSFS_CLASS_DIR.iterdir())
     except OSError:
-        return {"chips": chips, "aer": aer, "aer_kind": kind, "paths": paths}
+        return {"chips": chips, "aer": aer, "aer_kind": kind, "aer_noise": noise, "paths": paths}
     for ent in entries:
         idx = ent.name.rsplit("!", 1)[-1]
         if not idx.isdigit():
@@ -345,12 +412,16 @@ def link_signals() -> dict:
         while _BDF.match(dev.name):
             path.append(dev.name)
             if dev.name not in aer:
-                kinds = _aer_kinds(dev)
+                rows = _correctable_rows(dev)
+                kinds = _aer_kinds(dev, rows)
                 aer[dev.name] = None if kinds is None else sum(kinds.values())
                 if kinds is not None:
                     kind[dev.name] = kinds
+                n = _aer_link_noise(rows)
+                if n is not None:
+                    noise[dev.name] = n
             dev = dev.parent
-    return {"chips": chips, "aer": aer, "aer_kind": kind, "paths": paths}
+    return {"chips": chips, "aer": aer, "aer_kind": kind, "aer_noise": noise, "paths": paths}
 
 
 def config_vendor_id(bdf: str) -> Optional[int]:
@@ -360,7 +431,7 @@ def config_vendor_id(bdf: str) -> Optional[int]:
 
     Inside the PCIe quiet window (spec 03 I101) the chip is not read: a link its upstream port shows down answers
     0xFFFF, else the last value read outside the window answers."""
-    dev = Path(f"/sys/bus/pci/devices/{bdf}")
+    dev = PCI_DEVICES_DIR / bdf
     if pcie_quiet.active() and pcie_quiet.link_down_quiet(dev):
         return 0xFFFF
     raw = pcie_quiet.read_config(dev / "config", 2)
@@ -395,7 +466,7 @@ def link_active(bdf: str) -> Optional[bool]:
     03 I96). Meant for a chip's root port, never the chip: config reads of the port's own capability list, which the
     port answers itself, so the PCIe quiet window (I101) does not gate them."""
     try:
-        with open(f"/sys/bus/pci/devices/{bdf}/config", "rb", buffering=0) as f:
+        with open(PCI_DEVICES_DIR / bdf / "config", "rb", buffering=0) as f:
             cfg = f.read(256)
     except OSError:
         return None
@@ -489,6 +560,31 @@ def parent_bridge(bdf: Optional[str]) -> Optional[str]:
     except OSError:
         return None
     return bridge if _BDF_RE.fullmatch(bridge) else None
+
+
+_ROOT_COMPLEX_RE = re.compile(r"pci[0-9a-f]{4}:[0-9a-f]{2}")
+
+
+def chip_location(idx) -> str:
+    """Where a chip sits, for a log line: its PCI address and root complex, '0000:88:00.0 (pci0000:80)'.
+    A chip the broker removed is read from its record, as its node is gone; '?' marks a part that cannot
+    be read. Reads sysfs only, writes nothing."""
+    with _REMOVED_LOCK:
+        rec = dict(REMOVED_CHIPS.get(str(idx)) or {})
+    bdf = rec.get("bdf") or chip_pci_bdf(str(idx))
+    bdf = bdf if bdf and _BDF_RE.fullmatch(bdf) else None
+    root = None
+    for node in (bdf, rec.get("bridge")):
+        if not node:
+            continue
+        try:
+            parts = (PCI_DEVICES_DIR / node).resolve().parts
+        except OSError:
+            continue
+        root = next((part for part in parts if _ROOT_COMPLEX_RE.fullmatch(part)), None)
+        if root:
+            break
+    return f"{bdf or '?'} ({root or '?'})"
 
 
 def _boot_id() -> str:

@@ -120,11 +120,12 @@ def _build_peercred_protocol():
     return PeerCredH11Protocol
 
 
-async def serve_unix_socket(app, socket_path: str) -> "object":
+async def serve_unix_socket(app, socket_path: str, on_stop=None) -> "object":
     """Start a uvicorn server bound to a unix domain socket.
 
     Returns the uvicorn Server (already serving via a background task) so the
     caller can keep it alive / shut it down. Removes any stale socket first.
+    ``on_stop(sig)`` runs when the server's stop signal (SIGTERM, SIGINT) arrives, before it shuts down.
     """
     import uvicorn
 
@@ -143,7 +144,14 @@ async def serve_unix_socket(app, socket_path: str) -> "object":
         http=_build_peercred_protocol(),
         log_level="info",
     )
-    server = uvicorn.Server(config)
+
+    class _Server(uvicorn.Server):
+        def handle_exit(self, sig, frame):
+            if on_stop:
+                on_stop(sig)
+            super().handle_exit(sig, frame)
+
+    server = _Server(config)
     # Keep a handle to the serve task so callers/tests can cancel it cleanly.
     server._tt_serve_task = asyncio.ensure_future(server.serve())  # type: ignore[attr-defined]
     logger.info("unix-socket transport listening on %s", socket_path)
