@@ -87,10 +87,10 @@ def is_daemon_running(port: int, host: str = "localhost", *, retries: int = 3, t
 
     Retries with a generous timeout: a busy broker can take seconds to answer, and
     a too-tight probe would falsely report 'not running' while it's just loaded. A
-    genuinely-absent server fails fast (no socket / connection refused), so the
-    retries only cost time when the server is up-but-slow — exactly when patience
-    is warranted. ``wait`` is the connect budget of the first try (see utils.retry_unreachable); a try after a
-    spent budget does not wait again.
+    genuinely-absent server (no socket / connection refused) is waited for once, on
+    the first try, for ``wait`` seconds (default: a broker restart's 60 s budget,
+    see utils.retry_unreachable); the later tries do not wait again, so the retries
+    only cost time when the server is up-but-slow — exactly when patience is warranted.
     """
     for attempt in range(retries):
         result = api_call(port, "/health", method="GET", timeout=timeout, wait=wait if attempt == 0 else 0)
