@@ -387,7 +387,11 @@ async def test_submit_status_and_wait_report_the_dispatch_position(monkeypatch, 
         async def end_wait(_delay):
             srv.jobs[ids[0]].status = srv.JobStatus.COMPLETED
 
+        async def no_log(self, *args, **kwargs):
+            pass
+
         monkeypatch.setattr(Context, "report_progress", progress)
+        monkeypatch.setattr(Context, "info", no_log)
         monkeypatch.setattr(asyncio, "sleep", end_wait)
         await mcp.call_tool("tt_device_job_wait", {"params": {"job_id": ids[0]}})
     finally:
