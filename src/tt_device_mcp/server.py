@@ -7861,7 +7861,6 @@ def _prejob_dispatch_enabled() -> bool:
 # Spec 03 I130: the pre-job clock step. A chip reading an AICLK_ARB_MAX below this stock Blackhole ceiling carries a cap.
 STOCK_AICLK_MHZ = 1350
 CLOCK_LIFT_TIMEOUT_SEC = 120
-CLOCK_CAPPED_ENV = "TT_DEVICE_MCP_CLOCK_CAPPED"
 
 
 def _prejob_clock_lift_enabled() -> bool:
@@ -7940,20 +7939,19 @@ def _chips_text(n: int) -> str:
     return f"{n} chip{'s' if n != 1 else ''}"
 
 
-async def _prejob_clock_lift(job_log_file: Optional[Path], *, yield_at_once: bool) -> Optional[int]:
-    """Pre-job step (spec 03 I130): before a job that is not yield-at-once starts, lift a leftover AICLK cap.
+async def _prejob_clock_lift(job_log_file: Optional[Path], *, skip: bool) -> None:
+    """Pre-job step (spec 03 I130): before a job starts, lift a leftover AICLK cap. ``skip`` is set for a yield-at-once or
+    verification job: no read, no write.
 
     Reads each chip's AICLK_ARB_MAX. A chip below the stock clock carries a cap that a stage which set one did not clear,
     and a timing taken under it is a wrong number nobody notices. The cap is lifted the way that stage lifts its own: the
-    stock-clock ARC message to every chip, read back, and one retry. One line goes in the job record. Returns the lowest
-    MHz still capped after the retry (the caller gives the job ``TT_DEVICE_MCP_CLOCK_CAPPED``), else None. A read that
-    shows every chip at stock writes no line; a chip whose clock cannot be read is named in the line, never taken for
-    stock.
+    stock-clock ARC message to every chip, read back, and one retry. One line goes in the job record. A read that shows
+    every chip at stock writes no line; a chip whose clock cannot be read is named in the line, never taken for stock.
 
     Never sets a cap and sends no message but the stock-clock one; adds no fabric check, reset or power action, and
     touches no other clock, power-limit, PCIe or Vmin setting. Off unless the host opts in. Never raises."""
-    if yield_at_once or not _prejob_clock_lift_enabled():
-        return None
+    if skip or not _prejob_clock_lift_enabled():
+        return
 
     def note(text: str) -> None:
         line = f"pre-job: {text}"
@@ -7969,13 +7967,13 @@ async def _prejob_clock_lift(job_log_file: Optional[Path], *, yield_at_once: boo
         per = await _aiclk_helper("read")
         if per is None:
             note("AICLK clock state not read; any cap is not lifted")
-            return None
+            return
         found = _capped_chips(per)
         unread = f"; clock not read on {_chips_text(n)}" if (n := sum(v is None for v in per.values())) else ""
         if not found:
             if unread:
                 note(f"AICLK cap not ruled out{unread}")
-            return None
+            return
         left = found
         for _ in range(2):  # the restore, then one retry
             left = _still_capped(left, await _aiclk_helper("restore"))
@@ -7984,16 +7982,13 @@ async def _prejob_clock_lift(job_log_file: Optional[Path], *, yield_at_once: boo
         what = f"AICLK cap {_mhz_text(found)} found on {_chips_text(len(found))}"
         if not left:
             note(f"{what}, restored to stock {STOCK_AICLK_MHZ} MHz{unread}")
-            return None
-        lowest = min(left.values())
+            return
         note(
             f"{what}, still capped at {_mhz_text(left)} on {_chips_text(len(left))} after the restore and one retry"
-            f"{unread}; the job starts capped ({CLOCK_CAPPED_ENV}={lowest})"
+            f"{unread}; the job starts capped"
         )
-        return lowest
     except Exception as e:  # noqa: BLE001 - a step that fails must never stop the job
         note(f"AICLK clock step failed ({type(e).__name__}); any cap is not lifted")
-        return None
 
 
 async def _dispatch_probe_ok(job_log_file: "Optional[Path]" = None) -> bool:
@@ -15092,6 +15087,11 @@ async def _job_runner_loop():
             get_job_queue().task_done()
             continue
 
+        # Spec 03 I130: a cap below stock a stage left on the chips is lifted before the job. It runs while the job is
+        # still QUEUED, ahead of the hold check so that check stays the last step, and a kill during it is caught below.
+        # Off unless the host opts in; a yield-at-once or verification job skips it. A readmitted job runs it again.
+        await _prejob_clock_lift(job_log_file, skip=job.yield_at_once or bool(job.verification))
+
         # Last step before RUNNING (spec 01 I18): an auto-update that judged the box idle is about
         # to restart the broker, and a job started now would lose its output to that restart. On
         # restart the job is still QUEUED, its spec still on disk, and the next broker runs it.
@@ -15109,12 +15109,6 @@ async def _job_runner_loop():
                 logger.info(f"JOB_RUNNER job_id={job_id} the dispatch hold ended; admitting it again")
             readmit = job_id
             continue
-
-        # Spec 03 I130: a cap below stock a stage left on the chips is lifted before the job; one still there is named
-        # in the job's environment. It runs while the job is still QUEUED, so a kill during it is caught by the check
-        # below and the job never spawns. Off unless the host opts in; a yield-at-once job skips it.
-        clock_capped = await _prejob_clock_lift(job_log_file, yield_at_once=job.yield_at_once)
-        clock_capped_export = f"\nexport {CLOCK_CAPPED_ENV}={clock_capped}" if clock_capped is not None else ""
 
         # Update job state under lock. Check KILLED again inside it: a kill queued on the lock ahead of us cancels the
         # job and replies "cancelled" before we get it, and RUNNING must not overwrite that.
@@ -15185,7 +15179,7 @@ async def _job_runner_loop():
 {_exit_trap_preamble(str(exit_file))}set -e
 {activation_script}
 export {JOB_TAG_ENV}={job_tag}
-export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}{clock_capped_export}
+export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
 {job.command}
 """
 

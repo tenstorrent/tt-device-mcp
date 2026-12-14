@@ -233,7 +233,6 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_AUTO_FABRIC` | unset (automatic fabric pass on) | `0` turns the automatic fabric pass off: every check the broker starts runs PCI, ARC heartbeat and telemetry only; an explicit fabric request runs on an idle box only (spec 03 I119, spec 01 I72, spec 08 I32) | 03 |
 | `TT_DEVICE_MCP_PREJOB_DISPATCH` | 0 | Opt-in pre-job single-kernel dispatch proof | 03 |
 | `TT_DEVICE_MCP_PREJOB_CLOCK_LIFT` | 0 | Opt-in pre-job step that lifts a leftover AICLK cap below stock (enable-only) | 03 I130 |
-| `TT_DEVICE_MCP_CLOCK_CAPPED` | unset | Set by the broker in a job's environment to the lowest MHz still capped after the lift; never read by the broker | 03 I130 |
 | `TT_DEVICE_MCP_DISPATCH_BIN` | validator's `metal_example_add_2_integers_in_compute` | Pre-job dispatch probe binary | 03 |
 | `TT_DEVICE_MCP_DISPATCH_TIMEOUT_SEC` | 90 | Pre-job dispatch probe timeout | 03 |
 | `TT_DEVICE_MCP_SELFHEAL_RELIFT` | 1 | Idle relift of a self-healed hold | 03 |
