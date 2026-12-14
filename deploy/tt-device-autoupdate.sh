@@ -708,7 +708,7 @@ pin_key() {  # <sha>: the pin key of that commit's deploy tree, nothing if unrea
     if git -C "${clone:-}" archive "$1" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
         inst="$d/deploy/install-fabric-validator.sh"
         { [ -f "$inst" ] && grep -q -e '= --key ]' "$inst"; } || inst="$ROOT/install-fabric-validator.sh"
-        key="$(bash "$inst" "$d/deploy/fabric-validator.pin" --key 2>/dev/null)"
+        key="$(command bash "$inst" "$d/deploy/fabric-validator.pin" --key 2>/dev/null)"
     fi
     rm -rf "$d"
     printf '%s' "$key"
@@ -724,7 +724,7 @@ validator_ready() {  # <key>, the new pin's: `current` is in either build slot o
     if git -C "${clone:-}" archive "${remote_sha:-}" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
         inst="$d/deploy/install-fabric-validator.sh"
         { [ -f "$inst" ] && grep -q -e '--no-flip' "$inst"; } \
-            && TTDEV_VALIDATOR_ROOT="$vroot" bash "$inst" "$d/deploy/fabric-validator.pin" --built 2>/dev/null && rc=0
+            && TTDEV_VALIDATOR_ROOT="$vroot" command bash "$inst" "$d/deploy/fabric-validator.pin" --built 2>/dev/null && rc=0
     fi
     rm -rf "$d"
     return $rc
@@ -1195,7 +1195,7 @@ rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the 
 # finds the key built and may flip first, a few seconds earlier in this same pass.
 if [ "${rollback:-0}" = 0 ] && [ -n "${new_key:-}" ] && [ -n "${old_key:-}" ] && [ "$new_key" != "$old_key" ]; then
     { grep -q -e '--flip' "$ROOT/install-fabric-validator.sh" \
-        && bash "$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --flip 2>/dev/null; } \
+        && command bash "$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --flip 2>/dev/null; } \
         || echo "autoupdate: pinned fabric validator $new_key not built; current stays on the previous tool" >&2
 fi
 date +%s > "$LAST_APPLY" 2>/dev/null || true   # I21: the rate limit counts from this restart

@@ -90,7 +90,7 @@ def _build(vroot, key=_SHA_B, slot="", flipped=True):
 # The build's start and the unit lookup, recorded in the trace; START_RC and ACTIVE steer them.
 _UNITS = """systemctl() {
     case "$*" in
-        restart*) echo "restart" >> $TRACE; readlink -f "$TTDEV_VALIDATOR_ROOT/current" > $TRACE.current 2>/dev/null ;;
+        restart*) echo "restart" >> $TRACE; readlink -f "$TTDEV_VALIDATOR_ROOT/current" > $TRACE.current 2>/dev/null; return 0 ;;
         stop*) echo "$1 $*" >> $TRACE; : > $TRACE.stopped ;;  # OTHER is gone once anything is stopped
         start*) echo "$1 $*" >> $TRACE ;;
         list-units*) [ -z "${OTHER:-}" ] || [ -e $TRACE.stopped ] || echo "$OTHER loaded active running x" ;;
@@ -113,6 +113,7 @@ def _started(trace):
 
 def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_ins="", health=None, staged=None, **kw):
     vroot = _stage(tmp_path)
+    (tmp_path / "trace").unlink(missing_ok=True)  # each lap's own trace
     if staged is not None:  # the installed commit's installer, as it stands on the box
         (tmp_path / "root" / "install-fabric-validator.sh").write_text(staged)
     if pending is not None:
