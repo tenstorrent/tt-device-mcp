@@ -2436,16 +2436,22 @@ cooldown (spec 04 I65) holds longer.
   2.5 GT/s and an unreadable speed are no trigger. A chip that reads dead on two ticks in a row, with no reset seen on
   either tick nor just before the write, is removed (a write of `1` to its sysfs `remove`). When every chip whose port
   reports link state reads dead in one tick, that is a host or tray event, not one chip's link: the guard removes none,
-  writes one line for the episode, and a chip still dead afterwards needs two more ticks of its own. A port that does
+  writes one line for the episode, and a chip still dead afterwards needs two more ticks of its own. So a host with
+  one watched chip, or the last chip left on the bus, never has a chip removed (as the broker's own rule in I131). A port that does
   not report the link bit is named at start and the chip below it is never removed. Each removal is ONE line in
   `/var/log/tt-device-link-guard/removals.log` (mode 0644, directory 0755), stamped in UTC and Pacific time, naming the
   outcome (`removed`, `remove failed (...)`, or `remove still running after 5 s` when the kernel has not returned),
   the chip's address, its root port, the port's link speed and width, and the trigger. A remove still running is
   never started twice. While any chip reset runs on the host (a process `link_guard.is_reset_argv` names, from the
   process table alone, whoever started it: a tt-smi chip reset as `job_reap.is_chip_reset_argv` reads it, a Galaxy
-  tray reset flag on any word as `ipmi_guard.is_mesh_reset` reads it, or an ipmitool BMC UBB reset, any op_mode; an
-  unreadable process table counts as one) it reads and removes nothing and forgets each chip's last reading, and it
-  watches again on the next tick after the last one exits, with no settle. It takes no device lock and opens no chip,
+  tray reset flag on any option word as `ipmi_guard.is_mesh_reset` reads it, so a wrapper given the flag counts and a
+  file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one)
+  it reads and removes nothing and forgets each chip's last reading, and it watches again on the next tick after the
+  last one exits, with no settle except after a UBB reset: ipmitool returns while the BMC still holds the tray's
+  links down, so nothing is removed for `UBB_RESET_SETTLE_SEC` (90 s) after it was last seen. A reset the recheck
+  before a remove finds stands it down the same way, so neither tick around it counts. A UBB reset sent from another
+  host never shows in this host's process table; a whole-mesh one is covered by the every-chip rule, a tray-mask one
+  is not. It takes no device lock and opens no chip,
   and it runs no job, health check, fabric check (I12), reset, ladder rung or power action and writes no marker file.
   It refuses to start (exit 2, which its unit does not restart on) while `tt-device-broker.service` is active, stops
   with exit 2 when it finds one active later (checked every 10 s), and the installer refuses to install it where the

@@ -206,9 +206,7 @@ def test_a_chip_already_off_the_kernels_bus_is_absent_and_the_others_are_still_w
         ("tt-smi", "--reset=0,1"),
         ("tt-smi", "-r0"),
         ("sudo", "-E", "env", "A=1", "tt-smi", "-r"),
-        ("/opt/quad/run-reset.sh", "-glx_reset"),
-        ("ipmitool", "-I", "lanplus", "raw", "0x30", "0x8b", "0xff", "0xff", "0x1"),
-        ("sudo", "/usr/bin/ipmitool", "raw", "48", "139", "0", "0", "0"),
+        ("/opt/lab/run-reset.sh", "-glx_reset"),
     ],
 )
 def test_it_stands_down_while_any_chip_reset_runs_and_counts_on_two_ticks_after_it_exits(pair, guard, argv):
@@ -225,7 +223,37 @@ def test_it_stands_down_while_any_chip_reset_runs_and_counts_on_two_ticks_after_
 
 @pytest.mark.parametrize(
     "argv",
-    [("tt-smi", "-s"), ("bash", "-c", "tt-smi -r"), ("ipmitool", "raw", "0x30", "0x8c", "0"), ("ipmitool", "sel")],
+    [
+        ("ipmitool", "-I", "lanplus", "raw", "0x30", "0x8b", "0xff", "0xff", "0x1"),
+        ("sudo", "/usr/bin/ipmitool", "raw", "48", "139", "0", "0", "0"),
+    ],
+)
+def test_after_a_ubb_reset_exits_nothing_is_removed_until_its_settle_ends(pair, guard, monkeypatch, argv):
+    clock = [1000.0]
+    monkeypatch.setattr(link_guard.time, "monotonic", lambda: clock[0])
+    cdir = pair(link_up=False)
+    guard.tick()
+    pdir = pair.reset(4242, *argv)
+    assert guard.tick() == []
+    (pdir / "cmdline").unlink()
+    pdir.rmdir()
+    clock[0] += link_guard.UBB_RESET_SETTLE_SEC - 1
+    assert guard.tick() == [] and guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
+    clock[0] += 1
+    assert guard.tick() == []
+    assert guard.tick() == [CHIP]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("tt-smi", "-s"),
+        ("bash", "-c", "tt-smi -r"),
+        ("ipmitool", "raw", "0x30", "0x8c", "0"),
+        ("ipmitool", "sel"),
+        ("tail", "-f", "/var/log/glx_reset.log"),
+    ],
 )
 def test_a_process_that_resets_nothing_is_no_reset(pair, guard, argv):
     pair(link_up=False)
@@ -247,6 +275,12 @@ def test_a_reset_that_starts_between_the_scan_and_the_remove_stops_the_remove(pa
     monkeypatch.setattr(link_guard, "link_state", state_then_reset)
     assert guard.tick() == []
     assert (cdir / "remove").read_text() == ""
+    monkeypatch.setattr(link_guard, "link_state", real)
+    pdir = os.path.join(job_reap.PROC_DIR, "4242")
+    os.unlink(os.path.join(pdir, "cmdline"))
+    os.rmdir(pdir)
+    assert guard.tick() == []  # neither tick around the reset counts
+    assert guard.tick() == [CHIP]
 
 
 def test_a_failed_remove_is_logged_as_failed(pair, guard, tmp_path):

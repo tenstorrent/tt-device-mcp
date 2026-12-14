@@ -38,6 +38,8 @@ from tt_device_mcp.telemetry import (
 )
 
 REMOVAL_LOG = "/var/log/tt-device-link-guard/removals.log"
+# An ipmitool UBB reset returns while the BMC still holds the tray's links down: no removal until this long after it.
+UBB_RESET_SETTLE_SEC = 90.0
 # How long a removal's log line waits for its remove: one behind a hung endpoint can block in the kernel for good.
 REMOVE_WAIT_SEC = 5.0
 BROKER_UNIT = "tt-device-broker.service"
@@ -61,23 +63,24 @@ def chip_links() -> dict:
 
 
 def is_reset_argv(argv: list) -> bool:
-    """Whether ``argv`` resets chips: a tt-smi chip reset, a Galaxy tray reset (a wrapper given the flag too), or an
-    ipmitool BMC UBB reset."""
-    return job_reap.is_chip_reset_argv(argv) or ipmi_guard.is_mesh_reset(argv) or ipmi_guard.is_ubb_reset(argv)
+    """Whether ``argv`` resets chips: a tt-smi chip reset, a Galaxy tray reset (a wrapper given the flag too; only an
+    option counts, so a file named for it does not), or an ipmitool BMC UBB reset."""
+    options = [a for a in argv if str(a).startswith("-")]
+    return job_reap.is_chip_reset_argv(argv) or ipmi_guard.is_mesh_reset(options) or ipmi_guard.is_ubb_reset(argv)
 
 
 def resets_running() -> dict:
-    """``{pid: command line}`` of every chip reset running on the host, from the process table alone."""
+    """``{pid: argv}`` of every chip reset running on the host, from the process table alone."""
     try:
         names = os.listdir(job_reap.PROC_DIR)
     except OSError:
-        return {0: "process table unreadable"}
+        return {0: ["process table unreadable"]}
     out = {}
     for name in names:
         if name.isdigit():
             argv = job_reap._proc_argv(int(name))
             if is_reset_argv(argv):
-                out[int(name)] = " ".join(argv)[:200]
+                out[int(name)] = argv
     return out
 
 
@@ -152,21 +155,20 @@ class LinkGuard:
         self._slow_since: dict = {}  # address -> wall time its link was first seen at WATCH_SLOW_LINK_GTS
         self._reset_seen = 0.0  # wall time of the last tick that saw a reset: kernel lines before it do not count
         self._kmd: tuple = (None, 0.0, "")  # (window start, monotonic time read, text) of the last kernel-log read
+        self._settle_until = 0.0  # monotonic time before which nothing is removed, after a UBB reset
         self.stop = threading.Event()
 
     def tick(self) -> list:
         """One read. Returns the addresses it removed."""
         resets = resets_running()
         if resets:
-            if not self._resets:
-                print(f"link-guard: standing down while a chip reset runs: {resets}", flush=True)
-            self._resets = resets
-            self._dead, self._slow_since = {}, {}
-            self._reset_seen = time.time()
+            self._stand_down(resets)
             return []
         if self._resets:
             print("link-guard: no chip reset runs; watching again", flush=True)
             self._resets = {}
+        if time.monotonic() < self._settle_until:
+            return []
         watched, dead, slow = {}, {}, {}
         for idx, (bdf, port) in sorted(chip_links().items(), key=lambda kv: int(kv[0])):
             busy = self._removing.get(bdf)
@@ -194,12 +196,28 @@ class LinkGuard:
         self._all_logged = False
         removed = []
         for bdf, trigger in dead.items():
-            # Dead on the last tick too, and no reset started since this tick's scan.
-            if bdf in self._dead and not resets_running():
-                self._contain(bdf, watched[bdf], trigger)
-                removed.append(bdf)
+            if bdf not in self._dead:  # dead on the last tick too
+                continue
+            # A reset that started since this tick's scan takes links down itself: neither tick counts.
+            late = resets_running()
+            if late:
+                self._stand_down(late)
+                return removed
+            self._contain(bdf, watched[bdf], trigger)
+            removed.append(bdf)
         self._dead = dead
         return removed
+
+    def _stand_down(self, resets: dict) -> None:
+        """A chip reset runs: forget every chip's last reading, and after a UBB reset remove nothing for a while."""
+        if not self._resets:
+            shown = {pid: " ".join(argv)[:200] for pid, argv in resets.items()}
+            print(f"link-guard: standing down while a chip reset runs: {shown}", flush=True)
+        self._resets = resets
+        self._dead, self._slow_since = {}, {}
+        self._reset_seen = time.time()
+        if any(ipmi_guard.is_ubb_reset(argv) for argv in resets.values()):
+            self._settle_until = time.monotonic() + UBB_RESET_SETTLE_SEC
 
     def _kmd_arc_failed(self) -> dict:
         """``{address: line}`` for each chip at WATCH_SLOW_LINK_GTS that a tt-kmd ARC failure line names, from a
