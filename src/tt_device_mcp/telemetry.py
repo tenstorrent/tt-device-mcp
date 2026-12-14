@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
+import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -130,6 +132,22 @@ INFLIGHT_DETACH_TIMEOUT_SEC = 15.0
 # root port (0). Both reach config space, so both stay off until a device proof shows them safe on a dying link.
 WATCH_CONFIG_CONFIRM = False
 WATCH_DLLLA = False
+# Spec 03 I131: a chip whose link runs below the speed host-pci expects (read at the port above it, never at the chip)
+# and whose ARC heartbeat stopped is dead like a dropped link. The heartbeat is the sampler's (frozen over its last two
+# samples since the newest step ended, or not read on its latest) or, when the sampler has nothing since then, a tt-kmd
+# kernel line naming the chip's address. The kernel log is read on its own thread, at most every KMD_LOG_READ_SEC while a
+# link stays slow, from KMD_LOG_LOOKBACK_SEC before it was first seen slow (never before the newest reset's start or the
+# broker's start); the watch waits KMD_LOG_WAIT_SEC for it and uses a slower read on a later tick.
+KMD_ARC_FAILURE = re.compile(
+    r"tenstorrent ([0-9a-fA-F:.]+): (Failed to send ARC message|Failed to set initial power state)"
+)
+KMD_LOG_READ_SEC = 5.0
+KMD_LOG_WAIT_SEC = 0.2
+KMD_LOG_TIMEOUT_SEC = 10.0
+KMD_LOG_LOOKBACK_SEC = 900.0
+# The window's start moves by a second at most between ticks (wall against monotonic): within this, the same window.
+KMD_WINDOW_SLACK_SEC = 2.0
+SLOW_LINK_REASON = "link below speed with its ARC heartbeat stopped on chip(s)"
 # Latency budget, counted from the trigger read (spec 03 I96, I99): every user of the chip SIGSTOPped within
 # WATCH_STOP_BUDGET_SEC, the PCI remove done within WATCH_REMOVE_BUDGET_SEC typically and never later than
 # WATCH_HARD_BOUND_SEC after the trigger (a remove still running then latches PCI-wedged and asks for the power cycle).
@@ -1708,6 +1726,18 @@ class TelemetrySampler:
             )
 
 
+def kernel_log_since(since: float) -> str:
+    """The kernel log since ``since`` (epoch seconds), from journald, bounded by KMD_LOG_TIMEOUT_SEC; "" when unread."""
+    argv = ["journalctl", "-k", f"--since=@{max(0, int(since))}", "--no-pager", "-q", "-o", "short"]
+    try:
+        out = subprocess.run(
+            argv, capture_output=True, text=True, timeout=KMD_LOG_TIMEOUT_SEC, stdin=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (out.stdout or "") if out.returncode == 0 else ""
+
+
 class CheckAerWatch:
     """Spec 03 I92, I94, I96: the always-on dead-chip watch, off the event loop.
 
@@ -1758,11 +1788,22 @@ class CheckAerWatch:
         # first hit SIGSTOPs the open's process group, a burst past the budget or while already paused aborts
         # the run. {"why": str, "at": clock}
         self.ramp_pause: Optional[dict] = None
-        # The confirm reads, one each per trigger chip (I96); replaced in tests.
-        from tt_device_mcp.health import config_vendor_id, link_active
+        # Spec 03 I131: each chip whose link is below speed, with the wall time it was first seen so (the episode), and
+        # the ones of those already logged with a live heartbeat. The kernel-log read: its thread, when it started
+        # (watch clock), and its result as (since, text).
+        self._slow_since: dict = {}
+        self._slow_logged: set = set()
+        self._kmd_thread: Optional[threading.Thread] = None
+        self._kmd_started: Optional[float] = None
+        self._kmd_result: tuple = (None, "")
+        # The confirm reads, one each per trigger chip (I96), and I131's port speed and kernel-log reads; replaced in tests.
+        from tt_device_mcp.health import config_vendor_id, link_active, link_below_speed, load_link_baseline
 
         self.config_vendor_id = config_vendor_id
         self.link_active = link_active
+        self.link_below_speed = link_below_speed
+        self.link_baseline = load_link_baseline
+        self.kernel_log_since = kernel_log_since
 
     def start(self) -> None:
         if self.thread is None or not self.thread.is_alive():
@@ -1803,9 +1844,13 @@ class CheckAerWatch:
             except Exception:  # noqa: BLE001 - the watch must outlive any one bad read
                 continue
 
+    def _owned(self) -> bool:
+        """A reset or recovery step owns the chips now (I66)."""
+        return bool(self._mechanism.reset_in_flight or self._sampler.scope_seen or chip_state.recovering())
+
     def _excused(self, now: float) -> bool:
         """A reset or recovery step owns the chips, or ended under POST_STEP_AER_QUIET_SEC ago (I66)."""
-        if self._mechanism.reset_in_flight or self._sampler.scope_seen or chip_state.recovering():
+        if self._owned():
             self._step_seen_at = now
             return True
         return self._step_seen_at is not None and now - self._step_seen_at <= POST_STEP_AER_QUIET_SEC
@@ -1937,7 +1982,18 @@ class CheckAerWatch:
             self._reads.append((now, sig.get("aer") or {}, sig.get("aer_kind") or {}, sig.get("aer_noise") or {}))
             self._nodes = nodes
             self._paths.update(sig.get("paths") or {})
-            return None
+            if self._owned():
+                return None
+            # The step has ended: its first tick is I131's read right after the reset, before the settle.
+            slow = self._slow_silent(nodes, self._clock())
+            if not slow or self._scope_running():
+                return None
+            trigger = self._slow_trigger(slow)
+            readers_fn = getattr(self._deps, "broker_check_readers", None)
+            stop = getattr(self._deps, "stop_check_readers_on_aer", None)
+            checking = bool(readers_fn is not None and stop is not None and readers_fn())
+            self._contain(sorted(slow, key=int), [], trigger, read_at, checking, stop)
+            return trigger
         vanished = self._vanished(nodes)
         known = (self._nodes or set()) | nodes
         self._nodes = nodes
@@ -1965,32 +2021,31 @@ class CheckAerWatch:
         # A vanished chip's path is read from before it went (its sysfs link is gone with it).
         pci = {c: (self._paths.get(c) or [None])[0] for c in vanished}
         self._paths.update(sig.get("paths") or {})
-        if reason is None and not vanished:
+        # Spec 03 I131: the port speed reads, on every tick outside a step.
+        slow = self._slow_silent(nodes, now)
+        # A burst or a vanished chip is handled first, with no wait on a scope listing; a slow chip waits a tick.
+        if slow and (reason or vanished or self._scope_running()):
+            slow = {}
+        if reason is None and not vanished and not slow:
             return None
-        trigger = reason or f"chip node(s) {', '.join(vanished)} vanished from the driver"
+        if reason:
+            trigger = reason
+        elif vanished:
+            trigger = f"chip node(s) {', '.join(vanished)} vanished from the driver"
+        else:
+            trigger = self._slow_trigger(slow)
         chips = list(self.last_chips) if reason else []
         offbus, all_ones = self._sampler.aer_stop_offbus(chips)
         dead = set(offbus) | set(vanished) | set(self._confirmed([c for c in chips if c not in offbus]))
+        # Every chip off the bus is the blackout for the direct power cycle; a slow link is not off the bus, so a
+        # slow, silent chip is contained here even when every chip is one.
         blackout = bool(dead) and dead >= known
+        dead |= set(slow)
         if dead and not blackout:
             # Contained here, on this thread (I96): stop, remove, kill, hold, record.
-            stopped = stop(trigger, kill=False) if checking else None
-            self._hold(stopped)
-            try:
-                row = self._sampler.contain_on_thread(
-                    sorted(dead, key=int),
-                    sorted(set(all_ones) | dead, key=int),
-                    trigger,
-                    trigger_at=read_at,
-                    vanished=tuple(vanished),
-                    readers=stopped,
-                    pci=pci,
-                )
-            finally:
-                self._release(stopped)
-                self._release(vanished_pend)
-            stopped = stopped if stopped is not None else (row or {}).get("readers_stopped") or []
-            contained = (row or {}).get("chips") or []
+            stopped, contained = self._contain(
+                sorted(dead, key=int), all_ones, trigger, read_at, checking, stop, vanished, pci, vanished_pend
+            )
         elif checking and reason:
             # No dead chip (or the blackout the gate takes to the power cycle): the broker's own check readers only
             # (I92); no tenant is touched. SIGSTOP, and SIGKILL only once no burst chip is attached: a killed reader's
@@ -2034,6 +2089,162 @@ class CheckAerWatch:
             if not flushed:
                 log.error(f"AER WATCH stop record not on disk within {AER_STOP_JOURNAL_WAIT_SEC:g}s")
         return trigger
+
+    def _contain(
+        self,
+        dead: list,
+        all_ones: list,
+        trigger: str,
+        read_at: float,
+        checking: bool,
+        stop,
+        vanished: tuple = (),
+        pci: Optional[dict] = None,
+        vanished_pend: Optional[list] = None,
+    ) -> tuple:
+        """Stop, remove, kill, hold, record (I96): the readers stopped and the chips contained."""
+        stopped = stop(trigger, kill=False) if checking else None
+        self._hold(stopped)
+        try:
+            row = self._sampler.contain_on_thread(
+                dead,
+                sorted(set(all_ones) | set(dead), key=int),
+                trigger,
+                trigger_at=read_at,
+                vanished=tuple(vanished),
+                readers=stopped,
+                pci=pci or {},
+            )
+        finally:
+            self._release(stopped)
+            self._release(vanished_pend or [])
+        stopped = stopped if stopped is not None else (row or {}).get("readers_stopped") or []
+        return stopped, (row or {}).get("chips") or []
+
+    @staticmethod
+    def _slow_trigger(slow: dict) -> str:
+        chips = sorted(slow, key=int)
+        return f"{SLOW_LINK_REASON} {', '.join(chips)} ({'; '.join(f'{c}: {slow[c]}' for c in chips)})"
+
+    def _scope_running(self) -> bool:
+        """A reset scope still cycles the chips after the broker stopped waiting for it (``reset_in_flight`` already
+        clear, ``scope_seen`` not yet set): no slow chip is contained under it."""
+        try:
+            return bool(self._mechanism.scope_active())
+        except Exception:  # noqa: BLE001 - the next tick asks again
+            return True
+
+    def _slow_silent(self, nodes: set, now: float) -> dict:
+        """Spec 03 I131: ``{chip: why}`` for every chip whose link runs below speed and whose ARC heartbeat stopped.
+        Reads only the port above each chip and kernel memory. A slow link with a live heartbeat is logged once per
+        episode and never contained. Never raises: a failed read leaves the tick's other triggers to run."""
+        try:
+            return self._judge_slow(nodes, now)
+        except Exception:  # noqa: BLE001 - the watch's AER and node triggers must still run this tick
+            return {}
+
+    def _judge_slow(self, nodes: set, now: float) -> dict:
+        try:
+            banked = self.link_baseline()
+        except Exception:  # noqa: BLE001 - a missing bank leaves the port's caps to judge
+            banked = {}
+        slow: dict = {}
+        for c in sorted(nodes, key=int):
+            path = self._paths.get(c) or []
+            # A fenced chip is unread on purpose (its readings are placeholders, no decision rests on them): the AER
+            # stop or the off-bus rule owns it.
+            if len(path) < 2 or chip_state.is_lost(c) or chip_state.is_fenced(c):
+                continue
+            try:
+                why = self.link_below_speed(path[0], path[1], banked)
+            except Exception:  # noqa: BLE001 - an unreadable port is no evidence
+                why = ""
+            if why:
+                slow[c] = why
+        for c in [c for c in self._slow_since if c not in slow]:
+            del self._slow_since[c]
+            self._slow_logged.discard(c)
+        if not slow:
+            return {}
+        wall = time.time()
+        for c in slow:
+            self._slow_since.setdefault(c, wall)
+        ended = chip_state.step_ended_at()
+        since_step = wall - (time.monotonic() - ended) if ended is not None else 0.0
+        beats = {c: self._beat_stopped(c, since_step) for c in slow}
+        # The kernel log speaks only for a chip the sampler has no two samples of since the step ended: a heartbeat the
+        # sampler sees advancing beats any driver line from while the ARC was still starting.
+        unsampled = {c: self._paths[c][0] for c in slow if beats[c] is None}
+        kmd = self._kmd_arc_failed(unsampled, wall, now) if unsampled else {}
+        out: dict = {}
+        alive: dict = {}
+        for c, why in slow.items():
+            silent = beats[c] or kmd.get(c, "")
+            if silent:
+                out[c] = f"link {why}, {silent}"
+            elif c not in self._slow_logged:
+                alive[c] = why
+        if alive:
+            self._slow_logged |= set(alive)
+            emit = getattr(self._deps, "health_event_detached", None)
+            if emit is not None:
+                try:
+                    emit("chip_link_slow", chips=sorted(alive, key=int), why=alive, contained=False)
+                except Exception:  # noqa: BLE001 - a record must not stop the watch
+                    pass
+            log = self._deps.logger()
+            if log:
+                log.warning(f"LINK WATCH link below speed, heartbeat still advancing (not contained): {alive}")
+        return out
+
+    def _beat_stopped(self, chip: str, since: float) -> Optional[str]:
+        """What the sampler's last two samples of ``chip`` since ``since`` (wall) show: why its ARC heartbeat stopped
+        (not read on both, or the same value on both), "" when it advanced, None with fewer than two samples."""
+        beats = []
+        for row in list(self._sampler.ring):
+            vals = (row.get("chips") or {}).get(chip)
+            if (row.get("ts") or 0.0) > since and vals is not None:
+                beats.append(vals[0] if vals else None)
+        if len(beats) < 2:
+            return None
+        if all(not isinstance(b, int) or b == ALL_ONES for b in beats[-2:]):
+            return "its heartbeat not read on the sampler's last two samples"
+        if beats[-2] == beats[-1]:
+            return f"its heartbeat stood at {beats[-1]} on the sampler's last two samples"
+        return ""
+
+    def _kmd_arc_failed(self, bdfs: dict, wall: float, now: float) -> dict:
+        """``{chip: why}`` for the chips in ``bdfs`` (``{chip: address}``) a tt-kmd ARC failure line names, from the
+        newest kernel-log read covering this episode. Starts a read on its own thread when none runs and the last
+        started KMD_LOG_READ_SEC ago or covered another window, and waits at most KMD_LOG_WAIT_SEC for it."""
+        from tt_device_mcp.health import LAST_ENDED
+
+        mono = time.monotonic()
+        anchor = wall - (mono - max(LAST_ENDED.reset_start, LAST_ENDED.broker_start))
+        since = float(int(max(anchor, min(self._slow_since[c] for c in bdfs) - KMD_LOG_LOOKBACK_SEC)))
+        running = self._kmd_thread is not None and self._kmd_thread.is_alive()
+        stale = self._kmd_started is None or now - self._kmd_started >= KMD_LOG_READ_SEC
+        same = self._kmd_result[0] is not None and abs(self._kmd_result[0] - since) <= KMD_WINDOW_SLACK_SEC
+        if not running and (stale or not same):
+            self._kmd_started = now
+            self._kmd_thread = threading.Thread(
+                target=self._kmd_read, args=(since,), name="link-watch-kmd", daemon=True
+            )
+            self._kmd_thread.start()
+            self._kmd_thread.join(KMD_LOG_WAIT_SEC)
+        read_since, text = self._kmd_result
+        if read_since is None or abs(read_since - since) > KMD_WINDOW_SLACK_SEC:
+            return {}
+        failed: dict = {}
+        for m in KMD_ARC_FAILURE.finditer(text):
+            failed.setdefault(m.group(1).lower(), m.group(2))
+        return {c: f"tt-kmd logged '{failed[b.lower()]}' for it" for c, b in bdfs.items() if b.lower() in failed}
+
+    def _kmd_read(self, since: float) -> None:
+        try:
+            self._kmd_result = (since, self.kernel_log_since(since) or "")
+        except Exception:  # noqa: BLE001 - a failed read is no evidence
+            self._kmd_result = (since, "")
 
     def _journal_flushed(self, kind: str, **fields) -> bool:
         return self._sampler._journal_now(kind, **fields)
