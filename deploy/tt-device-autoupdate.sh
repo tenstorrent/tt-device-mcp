@@ -296,12 +296,22 @@ if [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
     echo "autoupdate: head ${remote_sha:0:9} failed its start check and was rolled back; waiting for the branch to move past it" >&2
     exit 0
 fi
+# A recorded validator wait that no lap will finish (spec 08 I35): its build is stopped, the validator timer that
+# the build start stopped runs again, and the record goes.
+validator_abandon() {
+    local k=""
+    read -r k _ < "$ROOT/validator.defer" 2>/dev/null || true
+    rm -f "$ROOT/validator.defer" 2>/dev/null || true
+    [[ "$k" =~ ^[0-9a-f-]+$ ]] || return 0
+    systemctl stop "tt-device-fabric-validator-$k.service" 2>/dev/null || true
+    systemctl start tt-device-fabric-validator.timer 2>/dev/null || true
+}
 # Already current. A coalescing record (I21, below) belongs to an unapplied sha: with none left, it goes.
 # Tested first: the rm is the only process an idle lap would start.
 if [ "$installed_sha" = "$remote_sha" ]; then
     if [ -e "$ROOT/pending-head" ] || [ -L "$ROOT/pending-head" ]; then rm -f "$ROOT/pending-head" 2>/dev/null; fi
     if [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null; fi
-    if [ -e "$ROOT/validator.defer" ]; then rm -f "$ROOT/validator.defer" 2>/dev/null; fi
+    if [ -e "$ROOT/validator.defer" ]; then validator_abandon; fi
     exit 0
 fi
 
@@ -753,19 +763,34 @@ validator_build() {  # <unit>: a build of $remote_sha's pin is running or starte
             -p RuntimeMaxSec=7200 \
             "$ROOT/install-fabric-validator.sh" "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin"
 }
+validator_other_build() {  # prints a validator build unit that is running, other than this key's
+    systemctl list-units --state=active,activating --no-legend --plain 'tt-device-fabric-validator*.service' 2>/dev/null \
+        | while read -r u _; do [ "$u" = "$(validator_unit).service" ] || { echo "$u"; break; }; done
+}
 validator_start() {
-    local v_waited now unit
-    validator_unbuilt || return 0
+    local v_waited now unit v_key="" other
+    [ ! -e "$VALIDATOR_PENDING" ] || read -r v_key _ < "$VALIDATOR_PENDING" 2>/dev/null || true
+    if ! validator_unbuilt; then  # a wait recorded for a build this lap will not wait for ends with it
+        [ -z "$v_key" ] || { [ "$v_key" = "${new_key:-}" ] && validator_live "$v_key"; } || validator_abandon
+        return 0
+    fi
+    [ -z "$v_key" ] || [ "$v_key" = "$new_key" ] || validator_abandon  # the branch moved to another pin
     unit="$(validator_unit)"
     if validator_waited; then  # an earlier lap recorded the wait
         if [ "$v_waited" -ge "$VALIDATOR_WAIT_SEC" ]; then
             echo "autoupdate: pinned fabric validator $new_key still not built after ${v_waited}s (bound ${VALIDATOR_WAIT_SEC}s); installing" >&2
+        elif au_cap other validator_other_build && [ -n "$other" ]; then
+            validator_defer "another validator build runs ($other); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
         elif validator_build "$unit" 2>/dev/null; then  # its build ended without landing: again, same clock
             validator_defer "build restarted ($unit); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
         else
             echo "autoupdate: pinned fabric validator $new_key build did not restart; installing" >&2
         fi
         return 0
+    fi
+    # One build at a time (the installer's lock): a second would end at once and be taken for a failed start.
+    if au_cap other validator_other_build && [ -n "$other" ]; then
+        validator_defer "another validator build runs ($other); not started"
     fi
     au_now now
     # A start that cannot be recorded would restart the clock every lap: install instead of waiting for ever.
@@ -996,7 +1021,7 @@ fi
 # its own meanwhile. Nothing is installed yet. From the install on, pip and apply-host-config change
 # the broker's venv, units and timer, and a lap that stopped after them would leave the old broker
 # running on the new code (it imports some modules lazily, at a fault's onset) until a later lap.
-# So a lap defers here or not at all, and one that defers drops the dispatch hold and leaves the
+# So a lap defers for recovery here or not at all (the validator wait below ends before the install too), and one that defers drops the dispatch hold and leaves the
 # tree and installed.sha alone.
 if recovery_gate; then
     rm -f "$HOLD" 2>/dev/null || true

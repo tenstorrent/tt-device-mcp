@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_deploy_autoupdate_recovery_defer import _apply, _health, _tail  # noqa: F401
+from tests.test_deploy_autoupdate_recovery_defer import _apply, _health, _run, _tail  # noqa: F401
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
 pytestmark = pytest.mark.xdist_group("forks")
@@ -90,7 +90,8 @@ def _build(vroot, key=_SHA_B, slot="", flipped=True):
 _UNITS = """systemctl() {
     case "$*" in
         restart*) echo "restart" >> $TRACE ;;
-        stop*) echo "stop $*" >> $TRACE ;;
+        stop*|start*) echo "$1 $*" >> $TRACE ;;
+        list-units*) [ -z "${OTHER:-}" ] || echo "$OTHER loaded active running x" ;;
         is-active*) return ${ACTIVE:-1} ;;
     esac
 }
@@ -283,10 +284,30 @@ def test_an_old_commits_own_installer_is_never_run(tmp_path):
     assert not (tmp_path / "ran").exists()
 
 
-def test_a_lap_that_finds_the_box_current_drops_the_clock():
+def _current_lap(tmp_path, *, record):
+    """The script's "already current" branch, cut out and run with the box on the commit it pulled."""
     text = (_DEPLOY / "tt-device-autoupdate.sh").read_text()
-    current = text[text.index('if [ "$installed_sha" = "$remote_sha" ]; then') :][:600]
-    assert 'rm -f "$ROOT/validator.defer"' in current
+    body = text[text.index("validator_abandon() {") : text.index('echo "autoupdate: $BR ')]
+    if record is not None:
+        (tmp_path / "root").mkdir(exist_ok=True)
+        (tmp_path / "root" / "validator.defer").write_text(record)
+    stand_ins = f"installed_sha={_SHA_B}; remote_sha={_SHA_B}\n" + _UNITS
+    return _run(tmp_path, body + "echo FELL_THROUGH\n", stand_ins=stand_ins, env={"TRACE": str(tmp_path / "trace")})
+
+
+def test_a_lap_that_finds_the_box_current_ends_the_wait(tmp_path):
+    done, trace, _ = _current_lap(tmp_path, record=f"{_SHA_B} 5\n")
+    assert done.returncode == 0 and "FELL_THROUGH" not in done.stdout, done.stderr
+    assert not (tmp_path / "root" / "validator.defer").exists()
+    assert trace == [
+        f"stop stop tt-device-fabric-validator-{_SHA_B}.service",
+        "start start tt-device-fabric-validator.timer",
+    ]
+
+
+def test_a_current_box_with_no_wait_starts_and_stops_nothing(tmp_path):
+    done, trace, _ = _current_lap(tmp_path, record=None)
+    assert done.returncode == 0 and "FELL_THROUGH" not in done.stdout and trace == [], (done.stderr, trace)
 
 
 def test_the_defer_starts_and_stops_nothing():
@@ -332,6 +353,47 @@ def test_a_build_that_cannot_start_installs_instead_of_waiting(tmp_path):
     _applied(done, trace, log, tmp_path, b)
     assert "build did not start" in done.stderr
     assert not (tmp_path / "root" / "validator.defer").exists()
+
+
+def test_no_build_starts_while_another_validator_unit_runs(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    env = {"OTHER": "tt-device-fabric-validator-cccc.service"}
+    done, trace, log = _lap(tmp_path, repo, a, b, env=env)
+    _deferred(done, trace, log)
+    assert not _started(trace) and "another validator build runs" in log[-1], (trace, log)
+    assert not (tmp_path / "root" / "validator.defer").exists(), "no wait is recorded for a build never started"
+    assert not (tmp_path / "root" / "validator-pin").exists(), "the running build's pin files are not replaced"
+    # With a wait recorded and that key's build ended, the same: the clock keeps its start.
+    since = int(time.time()) - 100
+    done, trace, log = _lap(tmp_path, repo, a, b, env=env, pending=f"{_SHA_B} {since}\n")
+    _deferred(done, trace, log)
+    assert not _started(trace) and (tmp_path / "root" / "validator.defer").read_text().split() == [_SHA_B, str(since)]
+
+
+def test_a_wait_for_another_key_is_ended_with_its_build_stopped(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    done, trace, log = _lap(
+        tmp_path, repo, a, b, pending=f"{_SHA_A} 1\n", env={"OTHER": f"tt-device-fabric-validator-{_SHA_A}.service"}
+    )
+    _deferred(done, trace, log)
+    stop = trace.index(f"stop stop tt-device-fabric-validator-{_SHA_A}.service")
+    assert stop < trace.index("start start tt-device-fabric-validator.timer") < trace.index(_started(trace)[0]), trace
+
+
+def test_a_wait_for_a_pin_the_update_no_longer_changes_is_ended(tmp_path):
+    repo, (_, b, c) = _clone(tmp_path)
+    done, trace, log = _lap(tmp_path, repo, b, c, pending=f"{_SHA_A} 5\n")
+    _applied(done, trace, log, tmp_path, c)
+    assert f"stop stop tt-device-fabric-validator-{_SHA_A}.service" in trace and not _started(trace), trace
+    assert "start start tt-device-fabric-validator.timer" in trace
+
+
+def test_a_build_that_landed_is_left_alone(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    _build(_stage(tmp_path))
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} 5\n")
+    _applied(done, trace, log, tmp_path, b)
+    assert not any(ln.startswith("stop") for ln in trace), "its unit may still be finishing"
 
 
 def test_a_build_that_ended_without_landing_is_restarted_on_an_idle_lap_with_the_same_clock(tmp_path):
