@@ -891,7 +891,8 @@ cooldown (spec 04 I65) holds longer.
   chips. A present chip that hangs (its heartbeat frozen, config space still answering) gets no PCI
   remove: tt-kmd's remove runs its MMIO cleanup on any chip whose vendor ID reads, the access a hung
   endpoint never completes. Its heartbeat frozen on two samples in a row holds the device instead
-  (`chip_hung_held`, `removed: false`, hold why `heartbeat`), once per episode; the hold's ladder
+  (`chip_hung_held`, `removed: false`, hold why `heartbeat`), once per episode (a hung chip on a 2.5 GT/s link is
+  removed instead, I131); the hold's ladder
   heals it, and only a full check with fabric on every cabled link lifts it (I78). A whole-mesh
   stall (the re-init blip), a reset step or a reset scope still cycling the chips does not count.
   The sampler still reads a hung chip's heartbeat: that read is the detector. While a reset step owns the chips (`reset_in_flight`, or a reset
@@ -1824,7 +1825,7 @@ cooldown (spec 04 I65) holds longer.
   fsync that failed (the writer never raises) is not a flush; either way the watch logs that the
   stop record is not on disk, and nothing else changes (signals, `FABRIC_DEBT` owed, the hold).
 - **I96 — An always-on watch contains a dead chip on its own thread before anything reads it
-  again.** A chip that drops off PCIe or stops answering must never become a host machine check
+  again.** (Its slow-link trigger: I131.) A chip that drops off PCIe or stops answering must never become a host machine check
   through a later read of it. `telemetry.CheckAerWatch` runs on its own thread every
   `LINK_WATCH_SEC`, whatever runs (idle, a tenant's job, the broker's own check), never on the event
   loop, and reads kernel memory only (`link_signals()`: the AER counters on every chip's path and
@@ -2392,6 +2393,40 @@ cooldown (spec 04 I65) holds longer.
   writes one line saying so, lifts nothing and starts the job. The step never sets a cap (its one message is the
   stock-clock one), starts no fabric check, reset or power action and adds no place where a fabric check runs (I12), and
   writes no other clock, power-limit, PCIe or Vmin setting.
+- **I131 — Outside a reset, a chip whose link has trained down to 2.5 GT/s and whose ARC heartbeat stopped is
+  contained by the I96 watch like a dropped link.**
+  A chip that came back on a slow link with its ARC silent is dead to every reader, and the next reader that opens it can
+  turn it into a host machine check. The I96 watch judges it on every tick, and on the first tick after a step ends
+  (inside the post-step AER quiet, so before the 90 s settle), whenever no step owns the chips: not while
+  `reset_in_flight` (a ladder rung, glx_reset, a bridge reset, a tray re-power and its cooldown), a reset scope is still
+  cycling the chips (`scope_seen`, or a reset scope still listed as running after the broker stopped waiting), or a
+  recovery step is running (I66). A host power cycle restarts the broker, so
+  the watch runs again only after it. A chip lost or fenced is not judged: its readings are placeholders and the off-bus
+  rule or the AER stop owns it. Both conditions must hold:
+  - **The link is slow.** Read in the root-port config space only, from the port directly above the chip
+    (`current_link_speed` in sysfs), never from the chip, and only for a chip whose device id host-pci judges by speed.
+    Slow means 2.5 GT/s or lower. An unreadable speed is no evidence.
+  - **The ARC heartbeat stopped.** Neither signal reads the chip. With two or more sampler samples of the chip taken
+    since the last step ended and within the last three sample intervals, the sampler's ring decides alone: stopped when
+    the heartbeat stood still on the last two, or neither of them read it (the sampler's own reads, so the idle chip is
+    covered at any time). Older samples are no evidence either way: a ring the sampler stopped filling never reads as a
+    stopped heartbeat. With fewer, the tt-kmd
+    kernel log decides: a `Failed to send ARC message` or `Failed to set initial power state` line naming the chip's
+    address since the latest reset or broker start (the driver's own record, so the window right after a reset, before
+    the sampler's samples, is covered too). A heartbeat the sampler sees advancing outweighs any such line. The log is
+    read on its own thread, only then, at most every 5 s and bounded by 10 s, so a slow read never delays the tick.
+  A 2.5 GT/s link whose heartbeat still advances or is unknown, and a link above 2.5 GT/s but below the speed host-pci
+  expects (the speed banked on an earlier passing check on the same port, else the port's own cap, `max_link_speed`
+  capped by its target speed when that is honoured), are logged once per episode (`chip_link_slow`, `contained: false`)
+  and never contained. A chip above 2.5 GT/s is never contained by this rule, whatever its heartbeat (an ARC still
+  starting after a reset, or a box whose links train below the port's cap by design). When both hold the containment is I96's dropped-link path, with its trigger naming the speed and the signal:
+  readers stopped, the chip marked lost and PCI-removed, the device held, and the bounded recovery after; only a full
+  check with fabric that has just passed lifts the hold (I78). This is the one case where a chip whose heartbeat stopped
+  is removed rather than only held (I66). A tick on which every chip meets both conditions contains none: it logs one
+  line per episode and leaves the chips to the sampler and the post-job and full-check gate, as I96 does for every chip
+  dead, and a whole-tray or all-chips-off drop keeps its direct power cycle. A tick with an AER burst or a vanished
+  chip node handles those as I96 and I92 do, with no wait on the scope listing; a slow chip waits for the next tick. The rule adds no place where a fabric
+  check runs (I12), no marker file, and no setting.
 
 ## Interfaces
 
@@ -3136,6 +3171,7 @@ refuses.
 | I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_probe_chip_count.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 | I129 | `tests/test_restart_guard.py` (all) |
 | I130 | `tests/test_prejob_clock_lift.py` (all), `tests/test_apply_host_config_render.py::test_prejob_clock_lift_set_reaches_the_unit`, `tests/test_apply_host_config_render.py::test_an_unset_knob_renders_no_line` |
+| I131 | `tests/test_slow_link_contain.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

@@ -85,12 +85,17 @@ from tt_device_mcp.health.monitors.heartbeat import (
 # preflight can assert them without spawning anything or touching a device.
 from tt_device_mcp.health.monitors.hostpci import (
     CONFIG_UNREADABLE,
+    WATCH_SLOW_LINK_GTS,
     host_pci_verdict,
     hugepages_counts,
     hugepages_shortfall,
+    link_below_speed,
     link_down,
     version_floor_warnings,
 )
+
+# The dead-chip watch's slow-link judge (03 I131) reads the bank the passing checks keep.
+from tt_device_mcp.health.monitors.hostpci import _load_link_baseline as load_link_baseline
 
 # The tt-smi/sysfs telemetry-sampler primitives server.py's own polling loop runs directly.
 from tt_device_mcp.health.monitors.pci import (
@@ -262,6 +267,9 @@ __all__ = [
     "enodata_presence",
     "CONFIG_UNREADABLE",
     "link_down",
+    "link_below_speed",  # spec 03 I131: the dead-chip watch's slow-link judge and its bank
+    "load_link_baseline",
+    "WATCH_SLOW_LINK_GTS",
     "offbus_chip_ids",
     "offbus_count",
     "returned_chips",
