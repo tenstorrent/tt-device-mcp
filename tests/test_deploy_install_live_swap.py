@@ -499,6 +499,91 @@ def test_validator_patch_that_does_not_apply_fails_the_build(tmp_path, text):
     assert not os.path.lexists(tmp_path / "validator" / "current")
 
 
+def _real_git(cwd: Path, *args: str) -> str:
+    env = dict(
+        os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"
+    )
+    cfg = ["-c", "protocol.file.allow=always"]
+    return subprocess.run(["git", *cfg, *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
+
+
+def test_validator_retry_after_an_interrupted_build_applies_the_patches_again(tmp_path):
+    """A build that died after its patches applied leaves a patched submodule file and a patch-added
+    directory; the retry must reset both, or `git apply` refuses the patches."""
+    sub, up = tmp_path / "umd-src", tmp_path / "metal-src"
+    for d in (sub, up):
+        d.mkdir()
+        _real_git(d, "init", "-q")
+    (sub / "cluster.cpp").write_text("int a;\n")
+    _real_git(sub, "add", ".")
+    _real_git(sub, "commit", "-qm", "umd")
+    (up / "cmake").mkdir()
+    (up / "cmake/tc.cmake").write_text("# stock\n")
+    (up / "tt_metal/hw").mkdir(parents=True)
+    (up / "tt_metal/hw/CMakeLists.txt").write_text("set(ARCHS\n    blackhole\n)\n")
+    _real_git(up, "submodule", "add", "-q", f"file://{sub}", "umd")
+    _real_git(up, "add", ".")
+    _real_git(up, "commit", "-qm", "metal")
+    sha = _real_git(up, "rev-parse", "HEAD").strip()
+    patch = (
+        "--- a/cmake/tc.cmake\n+++ b/cmake/tc.cmake\n@@ -1 +1,2 @@\n # stock\n+# patched\n"
+        "diff --git a/probe/main.cpp b/probe/main.cpp\nnew file mode 100644\n--- /dev/null\n+++ b/probe/main.cpp\n"
+        "@@ -0,0 +1 @@\n+int main;\n"
+    )
+    name = _patch(tmp_path, "p.patch", patch)
+
+    bindir = tmp_path / "rstubs"
+    bindir.mkdir()
+    _stub(bindir, "ninja", "#!/bin/sh\n")
+    bins = " ".join(_BINS)
+    _stub(
+        bindir,
+        "cmake",
+        "#!/bin/bash\n"
+        'if [ "$1" = --build ]; then\n'
+        '  [ -e "$FAIL_BUILD" ] && exit 1\n'
+        '  p="${2%/*}"\n'
+        f'  for b in {bins}; do mkdir -p "$p/${{b%/*}}"; printf "#!/bin/sh\\n" >"$p/$b"; chmod 755 "$p/$b"; done\n'
+        "else\n"
+        '  while [ $# -gt 0 ]; do [ "$1" = -B ] && mkdir -p "$2"; shift; done\n'
+        "fi\n",
+    )
+    env = _env(tmp_path, bindir, [])
+    env.update(
+        TTDEV_VALIDATOR_ROOT=str(tmp_path / "validator"),
+        FAIL_BUILD=str(tmp_path / "fail-build"),
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="protocol.file.allow",
+        GIT_CONFIG_VALUE_0="always",
+    )
+    pin = tmp_path / "pin"
+    pin.write_text(
+        _pin(tmp_path, sha, name).read_text().replace("https://example.invalid/tt-metal.git", f"file://{up}")
+    )
+
+    def run():
+        return subprocess.run(["bash", str(_VALIDATOR), str(pin)], env=env, capture_output=True, text=True, timeout=120)
+
+    (tmp_path / "fail-build").touch()
+    first = run()
+    assert first.returncode != 0 and "applied" in first.stderr, first.stderr
+    build = tmp_path / "validator" / _key(sha, patch)
+    # What the interrupted attempt left: a patched file in the submodule and the patch-added directory.
+    (build / "umd" / "cluster.cpp").write_text("int a;\nint patched;\n")
+    (build / "probe").mkdir(exist_ok=True)
+    (build / "probe" / "main.cpp").write_text("int main;\n")
+    (build / "tt_metal" / "left-over").mkdir()
+    (build / "tt_metal" / "left-over" / "f").write_text("x\n")
+
+    (tmp_path / "fail-build").unlink()
+    retry = run()
+    assert retry.returncode == 0, retry.stderr
+    assert _built(tmp_path / "validator" / "current")
+    assert (build / "cmake/tc.cmake").read_text() == "# stock\n# patched\n"
+    assert (build / "umd" / "cluster.cpp").read_text() == "int a;\n", "the submodule is reset to its pinned file"
+    assert not (build / "tt_metal" / "left-over").exists()
+
+
 def test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one(tmp_path):
     root = tmp_path / "validator"
     _prefix(root, "aaa")  # the stock build of the same pin, live
