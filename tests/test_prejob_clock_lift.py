@@ -85,9 +85,7 @@ async def test_a_yield_at_once_job_is_skipped_with_no_read_and_no_write(monkeypa
     assert chips.calls == []
 
 
-async def test_a_restore_that_fails_twice_starts_the_job_capped_and_the_line_says_so(
-    monkeypatch, tmp_path, opted_in
-):
+async def test_a_restore_that_fails_twice_starts_the_job_capped_and_the_line_says_so(monkeypatch, tmp_path, opted_in):
     chips = _Chips({0: 1200, 1: 1000}, restore_works=False)
     text = await _step(monkeypatch, tmp_path, chips)
     assert chips.verbs() == ["read", "restore", "restore"], "one restore and one retry, no more"
