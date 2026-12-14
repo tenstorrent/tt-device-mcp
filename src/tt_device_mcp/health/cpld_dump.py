@@ -587,9 +587,9 @@ def take_dump(trigger: str, episode: str, log: Callable[[str], None]) -> dict:
     elif s:
         rec["summary"] = f"{s.group(1)}/{s.group(2)} failed"
     else:
-        rec[
-            "summary"
-        ] = f"no DIAG summary (rc {rc}): {tail.strip().splitlines()[-1][:120] if tail.strip() else 'no output'}"
+        rec["summary"] = (
+            f"no DIAG summary (rc {rc}): {tail.strip().splitlines()[-1][:120] if tail.strip() else 'no output'}"
+        )
     unrestored = [b for b, v in rec["index_0x50"].items() if v["before"] is not None and not v["restored"]]
     if unrestored:
         rec["summary"] += f"; index 0x50 NOT restored on {','.join(unrestored)}"
