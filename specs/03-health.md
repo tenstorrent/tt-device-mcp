@@ -2354,6 +2354,27 @@ cooldown (spec 04 I65) holds longer.
   stopped (or short of the expected count, or a read that cannot run), when the hold closes on a passing full check, and
   on a boot, a power cycle or a start whose record is missing or not green. Every other start keeps today's behaviour.
   No setting turns it on or off.
+- **I130 — With the host opted in, a job that is neither yield-at-once nor a verification job starts only after a leftover AICLK cap below stock is lifted, and one line in the job record says so.**
+  A cap on the chip clock that nothing cleared (it lives in firmware RAM until a chip reset) makes every later timing a
+  wrong number nobody notices. `TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1` (from `TTDEV_PREJOB_CLOCK_LIFT` in
+  `/etc/default/tt-device-broker`, spec 08) arms a step in the job runner, run while the job is still queued, just before
+  the dispatch-hold check (01 I18) so that check stays the last step before RUNNING, and a kill during it ends the job
+  without a spawn. A job readmitted after a hold runs it again; a read at stock writes nothing. Unset or anything
+  but `1`, the step does nothing: no chip call, no line. A yield-at-once job and a verification job (a job that passes a
+  fabric_unverified hold, 01 I21) skip it (no read, no write), so nothing delays the check that lifts that hold.
+  Each helper call is bounded by 120 s, so the step takes at most 3 x 120 s (the read and two restores). Otherwise it
+  reads every chip's AICLK_ARB_MAX (telemetry tag, low 16 bits, MHz) in a bounded helper run by the broker's own
+  interpreter (`python -I -m tt_device_mcp.aiclk_cap read`). A chip below the stock clock (1350 MHz, the Blackhole
+  value: the step is for Blackhole hosts) carries a cap. When no chip does, nothing more is sent and no line is written,
+  except that a chip whose clock could not be read is named in one line (it is never taken for stock). Otherwise the
+  helper sends ARC message 0x23 SET_ASIC_HOST_FMAX with args `[0, 1]` (stock clock) to every chip, waits for the
+  telemetry, and reads every chip back; a chip still below stock, or not read back, gets one more restore and readback.
+  Before the job starts the step writes ONE line to its log, `pre-job: AICLK cap <MHz> found on <n> chips, restored to
+  stock 1350 MHz`. A cap still there after the retry starts the job anyway and the line says so (`still capped at <MHz>
+  ...`): a job is never started silently capped. A clock that cannot be read at all (no helper, a timeout, an error)
+  writes one line saying so, lifts nothing and starts the job. The step never sets a cap (its one message is the
+  stock-clock one), starts no fabric check, reset or power action and adds no place where a fabric check runs (I12), and
+  writes no other clock, power-limit, PCIe or Vmin setting.
 
 ## Interfaces
 
@@ -3094,6 +3115,7 @@ refuses.
 | I127 | `tests/test_startup_check_skip.py` (all) |
 | I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_probe_chip_count.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 | I129 | `tests/test_restart_guard.py` (all) |
+| I130 | `tests/test_prejob_clock_lift.py` (all), `tests/test_apply_host_config_render.py::test_prejob_clock_lift_set_reaches_the_unit`, `tests/test_apply_host_config_render.py::test_an_unset_knob_renders_no_line` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

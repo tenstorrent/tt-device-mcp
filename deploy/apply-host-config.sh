@@ -138,6 +138,12 @@ AUTO_POWER_CYCLE="${TTDEV_AUTO_POWER_CYCLE:-}"
 # never drops an opt-in an operator already made.
 PREJOB_DISPATCH="${TTDEV_PREJOB_DISPATCH:-}"
 [ -z "$PREJOB_DISPATCH" ] && [ -r "$UNIT" ] && PREJOB_DISPATCH="$(sed -n 's/^Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=//p' "$UNIT" 2>/dev/null | head -1)"
+# The pre-job clock step opt-in (spec 03 I130). server.py reads TT_DEVICE_MCP_PREJOB_CLOCK_LIFT ("1" arms it),
+# default OFF: before a job that is neither yield-at-once nor a verification job the broker reads each chip's AICLK max and lifts a cap
+# below stock back to stock. Enable-only: the step never sets a cap and touches no other setting. The
+# unit-read fallback keeps an opt-in an operator already made across an update re-render.
+PREJOB_CLOCK_LIFT="${TTDEV_PREJOB_CLOCK_LIFT:-}"
+[ -z "$PREJOB_CLOCK_LIFT" ] && [ -r "$UNIT" ] && PREJOB_CLOCK_LIFT="$(sed -n 's/^Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=//p' "$UNIT" 2>/dev/null | head -1)"
 # The opt-in that turns the broker's own automatic fabric pass off (spec 08 I32). server.py reads
 # TT_DEVICE_MCP_AUTO_FABRIC ("0" skips the pass in every check the broker starts itself; unset or
 # anything else leaves it on). Rendering it here puts it in the unit before the restart this run ends
@@ -179,6 +185,7 @@ relift_env=""; [ -n "$RELIFT" ] && relift_env="Environment=TT_DEVICE_MCP_SELFHEA
 expected_env=""; [ -n "$EXPECTED_CHIPS" ] && expected_env="Environment=TT_DEVICE_MCP_EXPECTED_CHIPS=$EXPECTED_CHIPS"
 autopc_env=""; [ -n "$AUTO_POWER_CYCLE" ] && autopc_env="Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=$AUTO_POWER_CYCLE"
 prejobdispatch_env=""; [ -n "$PREJOB_DISPATCH" ] && prejobdispatch_env="Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=$PREJOB_DISPATCH"
+prejobclock_env=""; [ -n "$PREJOB_CLOCK_LIFT" ] && prejobclock_env="Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=$PREJOB_CLOCK_LIFT"
 autofabric_env=""; [ -n "$AUTO_FABRIC" ] && autofabric_env="Environment=TT_DEVICE_MCP_AUTO_FABRIC=$AUTO_FABRIC"
 guestidle_env=""
 if [ -n "$GUEST_IDLE" ]; then
@@ -218,6 +225,7 @@ if [ -z "$RENDER_ONLY" ]; then
     sed -i '/^TTDEV_AUTO_REBOOT=/d' /etc/default/tt-device-broker 2>/dev/null || true
     ensure_default TTDEV_AUTO_POWER_CYCLE "$AUTO_POWER_CYCLE"
     ensure_default TTDEV_PREJOB_DISPATCH "$PREJOB_DISPATCH"
+    ensure_default TTDEV_PREJOB_CLOCK_LIFT "$PREJOB_CLOCK_LIFT"
     ensure_default TTDEV_ETH_CHECK_PYTHON "$ETH_PYTHON"
     ensure_default TTDEV_POLLER_SERVICES "$POLLER_SERVICES"
     ensure_default TTDEV_AUTO_FABRIC "$AUTO_FABRIC"
@@ -279,6 +287,7 @@ $relift_env
 $expected_env
 $autopc_env
 $prejobdispatch_env
+$prejobclock_env
 $autofabric_env
 $guestidle_env
 $pollers_env
