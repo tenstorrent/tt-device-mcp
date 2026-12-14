@@ -18,6 +18,7 @@ broker host (system unit installed) only the system broker is used: no per-user 
 import asyncio
 import os
 import sys
+import time
 
 import anyio
 import httpx2
@@ -113,8 +114,8 @@ def _quiet_teardown_handler(loop, context):
 # Reconnect budget for a broker that's briefly gone (e.g. a systemd restart):
 # retry the upstream connection so the broker bouncing only blips the shim's
 # link, never tears down the stdio session Claude is attached to.
-_RECONNECT_TRIES = 12
-_RECONNECT_BACKOFF = 1.0  # seconds; ~12s covers a service restart window
+_RECONNECT_WAIT_SEC = 60.0  # covers an install's restart window (the socket gone up to ~20 s)
+_RECONNECT_BACKOFF = 1.0  # seconds
 
 
 async def _call_upstream(url: str, client_factory, op, resend_safe: bool = True):
@@ -125,7 +126,9 @@ async def _call_upstream(url: str, client_factory, op, resend_safe: bool = True)
     phase, a refused connect, a session the broker does not know. Past that the broker may already be running it (a job
     submit, a reset), so a stream cut is reported to the caller, never re-sent."""
     last_exc = None
-    for attempt in range(_RECONNECT_TRIES):
+    deadline = time.monotonic() + _RECONNECT_WAIT_SEC
+    logged = False
+    while True:
         sent = False
         answer = failure = None
         try:
@@ -149,9 +152,12 @@ async def _call_upstream(url: str, client_factory, op, resend_safe: bool = True)
             _log(f"broker connection lost after the call was sent ({_describe(failure)}); not re-sending")
             return _lost_call_result(failure)
         last_exc = failure
-        _log(f"broker unavailable ({type(failure).__name__}); retry {attempt + 1}/{_RECONNECT_TRIES}")
+        if time.monotonic() + _RECONNECT_BACKOFF > deadline:
+            raise RuntimeError(f"broker unreachable after {_RECONNECT_WAIT_SEC:g} s of retries: {last_exc!r}")
+        if not logged:
+            logged = True
+            _log(f"broker unavailable ({type(failure).__name__}); retrying for up to {_RECONNECT_WAIT_SEC:g} s")
         await anyio.sleep(_RECONNECT_BACKOFF)
-    raise RuntimeError(f"broker unreachable after {_RECONNECT_TRIES} retries: {last_exc!r}")
 
 
 def _leaves(exc: BaseException) -> list:

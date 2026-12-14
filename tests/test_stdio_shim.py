@@ -211,6 +211,19 @@ async def test_a_call_made_while_the_broker_is_down_is_sent_once_it_is_back(tmp_
     assert not result.is_error, result
 
 
+@pytest.mark.asyncio
+async def test_a_broker_gone_for_the_whole_budget_raises_on_that_call_only(tmp_path, monkeypatch):
+    """The connect retry stops at its time budget: the call raises, the shim's session stays up."""
+    sock = tmp_path / "broker.sock"
+    sock.write_text("")
+    handlers = await _shim_handlers(monkeypatch, *stdio_shim.resolve_upstream(cli_socket=str(sock)))
+    sock.unlink()
+    monkeypatch.setattr(stdio_shim, "_RECONNECT_WAIT_SEC", 0.5)
+
+    with pytest.raises(RuntimeError, match="broker unreachable after 0.5 s"):
+        await asyncio.wait_for(handlers["call_tool"](None, _call_params("slow_reset")), timeout=10)
+
+
 def _scripted_session(monkeypatch, replies: list) -> list:
     """Stand in for the upstream session: each attempt's tools/call takes the next reply (raised if
     it is an exception). Returns the list of calls the fake broker saw."""

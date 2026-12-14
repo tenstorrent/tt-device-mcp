@@ -32,7 +32,8 @@ start` is the only supported way to bring one up.
   diverge). `smi`, `timezone`, `lock`/`unlock`, `refresh-banner` and `link-guard` are local-only and contact no
   server at all.
 - **I2 — Reachability before action.** Every server-touching command probes `GET /health` first
-  (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between) and refuses with guidance
+  (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between; the first waits up to 60 s
+  for a missing socket or a refused connect, a broker restart, the daemon commands 5 s) and refuses with guidance
   when no server answers. `status: "degraded"` counts as reachable — a held device leaves the
   broker up and serving. The refusal distinguishes a wedged server (its socket exists: retry /
   ask an admin to restart) from an absent one (start the broker, or `daemon start` on a reserved
@@ -151,7 +152,8 @@ peercred identity overrides it anyway.
 ## Behavior
 
 **Reachability probe.** `is_daemon_running` retries `/health` with a generous timeout because a
-busy broker can take seconds to answer while a genuinely absent one fails fast; only `ok` and
+busy broker can take seconds to answer, and its first try waits out a restart's missing socket
+(60 s; 5 s for the standalone daemon's own commands), the later tries not again; only `ok` and
 `degraded` count. On failure, `_server_down_message` checks whether the resolved socket path
 exists on disk to pick the wedged-vs-absent wording (I2).
 

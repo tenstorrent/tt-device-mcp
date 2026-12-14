@@ -114,6 +114,16 @@ def test_is_daemon_running_treats_a_degraded_broker_as_reachable(monkeypatch):
     assert cli.is_daemon_running(1234) is True
 
 
+def test_is_daemon_running_spends_the_connect_wait_once(monkeypatch):
+    """A probe retry after a spent connect budget must not wait the budget again."""
+    cli = _load_cli()
+    waits = []
+    monkeypatch.setattr(cli, "api_call", lambda *a, **k: waits.append(k.get("wait")) or {"error": "down"})
+    monkeypatch.setattr(cli.time, "sleep", lambda d: None)
+    assert cli.is_daemon_running(1234, wait=cli.DAEMON_PROBE_WAIT_SEC) is False
+    assert waits == [cli.DAEMON_PROBE_WAIT_SEC, 0, 0]
+
+
 def test_install_smi_ro_wrapper_creates_wrapper_and_sudoers(tmp_path, monkeypatch):
     """`_install_smi_ro_wrapper` writes the root-only (0700) wrapper and a visudo-checked
     owner-only (0400) sudoers entry. chown/visudo are stubbed so the test needs no root."""
