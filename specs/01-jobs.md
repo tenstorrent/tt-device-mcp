@@ -604,8 +604,8 @@ the queue and a running job outlive the broker process.
   owed a reset or was held, a settle that found a survivor, and a host where the core-state check is off, all keep today's path
   unchanged (spec 03 I69); where the core-state check runs, a job whose chip reset was still running when the cut was sent never takes the
   full-check-first deferral either: the reset comes first. (b) At the preempt instant the broker looks at the job's own scope or process tree, and only there: it
-  reads no job-side marker, socket or API. If a chip reset runs in it (tt-smi given `-r`, `--reset` or `-glx_reset`, or
-  `tt_smi_rescan.sh`), it holds the SIGTERM and the scope stop until that process has exited, for `PREEMPT_RESET_WAIT_SEC` at most
+  reads no job-side marker, socket or API. If a chip reset runs in it (tt-smi given `-r`, `-r0,1`, `--reset`, `--reset=0,1` or `-glx_reset`, behind any launcher such as
+  `sudo -E env A=1`, or `tt_smi_rescan.sh`; a shell that only names tt-smi in its command string is none), it holds the SIGTERM and the scope stop until that process has exited, for `PREEMPT_RESET_WAIT_SEC` at most
   (60 s), and logs when the wait starts and when it ends. A reset that
   ends inside the bound is followed by the cut, and the quick check (a) decides; one still running at the bound is cut and
   the job counts as one that was resetting chips (a): reset as before. Reason: every cut

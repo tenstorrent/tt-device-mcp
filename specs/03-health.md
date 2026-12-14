@@ -2428,6 +2428,50 @@ cooldown (spec 04 I65) holds longer.
   chip node handles those as I96 and I92 do, with no wait on the scope listing; a slow chip waits for the next tick. The rule adds no place where a fabric
   check runs (I12), no marker file, and no setting.
 
+- **I132 — On a host whose device the broker must not own, the link guard PCI-removes a chip whose link died, and does nothing else to the device.**
+  Some hosts hand the device to others (raw access, their own telemetry readers, their own resets), so the broker
+  cannot run there, yet a dead chip left on the bus can still turn a reader's access into a host machine-check.
+  `tt-device-mcp link-guard` (unit `tt-device-link-guard.service`, installed only by `install.sh --link-guard`,
+  spec 08 I1) runs that containment alone. Every `LINK_WATCH_SEC` (1 s) it lists the chips the kernel has and reads,
+  for each, the port directly above it, never the chip: Data Link Layer Link Active from the port's own config space
+  (`pcie_quiet.port_link_active`) and the link's speed (I131's `link_below_speed`; the chip's device id there is the
+  kernel's cached copy). These are requests the port answers itself (I101), unlike the chip-side reads
+  `WATCH_DLLLA` and `WATCH_CONFIG_CONFIRM` keep off in the broker's watch. A chip reads dead when the port reports the
+  link bit clear, or, as I131 says, when its link trained down to `WATCH_SLOW_LINK_GTS` (2.5 GT/s) or below and its ARC
+  heartbeat stopped; with no sampler here, a tt-kmd ARC failure line naming the chip in the kernel log is the only
+  sign of that (`KmdArcReads`, as in I131's watch: a read on its own thread at most every `KMD_LOG_READ_SEC` while a link is that
+  slow, waited for at most `KMD_LOG_WAIT_SEC`, so a slow journal never stalls the 1 s watch; back to
+  `KMD_LOG_LOOKBACK_SEC` before it was first seen so, never before the guard started or the last reset it saw). A slower link with no such line, a link above
+  2.5 GT/s and an unreadable speed are no trigger. A chip that reads dead on two ticks in a row, with no reset seen on
+  either tick nor just before the write, is removed (a write of `1` to its sysfs `remove`). When every chip whose port
+  reports link state reads dead in one tick, that is a host or tray event, not one chip's link: the guard removes none,
+  writes one line for the episode, and a chip still dead afterwards needs two more ticks of its own. So a host with
+  one watched chip, or the last chip left on the bus, never has a chip removed (as the broker's own rule in I131). A port that does
+  not report the link bit is named at start and the chip below it is never removed. Each removal is ONE line in
+  `/var/log/tt-device-link-guard/removals.log` (mode 0644, directory 0755), stamped in UTC and Pacific time, naming the
+  outcome (`removed`, `remove failed (...)`, or `remove still running after 5 s` when the kernel has not returned),
+  the chip's address, its root port, the port's link speed and width, and the trigger. A remove still running is
+  never started twice. While any chip reset runs on the host (a process `link_guard.is_reset_argv` names, from the
+  process table alone, whoever started it: a tt-smi chip reset as `job_reap.is_chip_reset_argv` reads it, a Galaxy
+  tray reset flag on any option word as `ipmi_guard.is_mesh_reset` reads it, so a wrapper given the flag counts and a
+  file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one)
+  it reads and removes nothing and forgets each chip's last reading, and it watches again on the next tick after the
+  last one exits, with no settle except after a bare UBB reset: an ipmitool seen with no other reset running returns
+  while the BMC still holds the tray's links down, so nothing is removed for `UBB_RESET_SETTLE_SEC` (90 s) after it
+  was last seen. One seen beside a tt-smi or wrapper reset (the ipmitool that `tt-smi -glx_reset` runs) adds no
+  settle: the guard resumes on the tick after the last reset process exits. A reset the recheck
+  before a remove finds stands it down the same way, so neither tick around it counts. A UBB reset sent from another
+  host never shows in this host's process table; a whole-mesh one is covered by the every-chip rule, a tray-mask one
+  is not. It takes no device lock and opens no chip,
+  and it runs no job, health check, fabric check (I12), reset, ladder rung or power action and writes no marker file.
+  It refuses to start (exit 2, which its unit does not restart on) while `tt-device-broker.service` is active, stops
+  with exit 2 when it finds one active later (checked every 10 s), and the installer refuses to install it where the
+  broker is active or enabled. A remove that fails is retried each tick and logged once until it succeeds. It keeps no
+  state on disk: a chip already off the kernel's bus is simply not listed, so a start never fails on one, and a
+  restart reads every link afresh. A stop ends the run after the current tick, so a remove under way still gets its
+  log line; a remove blocked in the kernel leaves the process unkillable, and the unit's stop then ends at its
+  `TimeoutStopSec` with the unit failed. A removed chip stays removed until the host's own team rescans or resets it.
+
 ## Interfaces
 
 **What the main loop consumes.** `server.py` owns the job runner and the gate; it drives the
@@ -3172,6 +3216,7 @@ refuses.
 | I129 | `tests/test_restart_guard.py` (all) |
 | I130 | `tests/test_prejob_clock_lift.py` (all), `tests/test_apply_host_config_render.py::test_prejob_clock_lift_set_reaches_the_unit`, `tests/test_apply_host_config_render.py::test_an_unset_knob_renders_no_line` |
 | I131 | `tests/test_slow_link_contain.py` (all) |
+| I132 | `tests/test_link_guard.py` (all), `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,
