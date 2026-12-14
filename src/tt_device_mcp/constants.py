@@ -87,6 +87,11 @@ HUNG_IO_CAP_SEC = 1800
 # gets a reset and the full check.
 PREEMPT_KILL_GRACE_SEC = 10
 
+# A cut waits at most this long for a chip reset already running in the job's own tree (tt-smi -r, --reset or -glx_reset,
+# tt_smi_rescan.sh) to finish before it sends SIGTERM: a reset cut half-way leaves the mesh needing the broker's own reset
+# (about 2.5 min), and a healthy one ends well inside a minute. At the bound the job is killed as before (spec 01 I76).
+PREEMPT_RESET_WAIT_SEC = 60
+
 # After a blackout of every chip ends a running job (spec 04 I121), how long the broker waits for the job to leave
 # RUNNING before it asks for the power cycle anyway. SIGKILL has landed by then, so this only covers the runner's own
 # bookkeeping; a tree stuck in the kernel is left to the leftover-holder rung.
