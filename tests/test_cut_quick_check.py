@@ -348,7 +348,8 @@ async def test_a_hold_opened_between_the_cut_check_and_the_release_stays_held(cu
     assert srv._cut_episode_release == ""
 
 
-def test_the_cut_exemption_lifts_no_episode_but_the_cut_jobs_own(cut):
+def test_the_cut_exemption_lifts_no_episode_but_the_cut_jobs_own(cut, monkeypatch):
+    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "/opt/x/fabric-check")  # a host where the fabric pass runs
     fsm_dirty(srv, "job 1 ended killed", job={"id": "1"})
     assert srv._release_cut_episode("9") is False, "another job's episode is no cut's own"
     assert srv.fsm.state is not ServerState.HEALTHY
