@@ -6,7 +6,7 @@
 # and publish it under /opt, so every host validates its fabric with identical code.
 #
 # Idempotent and SHA-keyed: each pin gets its own prefix (and a second slot beside it for a
-# repair under a live `current`), and `current` flips to it only once the build succeeds. Re-running for an already-built pin is a no-op, so the reconcile
+# repair under a live `current`), and `current` flips to it only once the build succeeds (`--no-flip` leaves it). Re-running for an already-built pin is a no-op, so the reconcile
 # timer can call this freely.
 #
 # Runs OUT OF BAND (a systemd oneshot), never inside the health gate or the auto-updater:
@@ -68,6 +68,9 @@ case "${2:-}" in
         # No lock and no build: a finished slot is complete, and the flip is one atomic rename.
         CUR_NOW="$(readlink -f -- "$CURRENT" 2>/dev/null)" || CUR_NOW=""
         for slot in "$PREFIX" "$PREFIX.build"; do
+            if [ "$CUR_NOW" = "$(readlink -m -- "$slot")" ] && built "$slot"; then exit 0; fi  # already live
+        done
+        for slot in "$PREFIX" "$PREFIX.build"; do
             built "$slot" || continue
             [ "$2" = --built ] || [ "$CUR_NOW" = "$(readlink -m -- "$slot")" ] || flip "$slot"
             exit 0
@@ -128,7 +131,7 @@ case "$CUR_REAL" in
         ;;
 esac
 
-log "building validator from tt-metal $SHA in $BUILD (this takes tens of minutes; the fabric check reports CANNOT CHECK until it lands)"
+log "building validator from tt-metal $SHA in $BUILD (this takes tens of minutes; until it lands and `current` points at it, the fabric check uses the previous tool, or reports CANNOT CHECK if there is none)"
 
 if [ ! -d "$BUILD/.git" ]; then
     rm -rf "$BUILD"

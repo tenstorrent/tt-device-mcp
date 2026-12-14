@@ -707,8 +707,8 @@ pin_key() {  # <sha>: the pin key of that commit's deploy tree, nothing if unrea
     d="$(mktemp -d)" || return 0
     if git -C "${clone:-}" archive "$1" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
         inst="$d/deploy/install-fabric-validator.sh"
-        { [ -x "$inst" ] && grep -q -e '= --key ]' "$inst"; } || inst="$ROOT/install-fabric-validator.sh"
-        key="$("$inst" "$d/deploy/fabric-validator.pin" --key 2>/dev/null)"
+        { [ -f "$inst" ] && grep -q -e '= --key ]' "$inst"; } || inst="$ROOT/install-fabric-validator.sh"
+        key="$(bash "$inst" "$d/deploy/fabric-validator.pin" --key 2>/dev/null)"
     fi
     rm -rf "$d"
     printf '%s' "$key"
@@ -723,8 +723,8 @@ validator_ready() {  # <key>, the new pin's: `current` is in either build slot o
     d="$(mktemp -d)" || return 1
     if git -C "${clone:-}" archive "${remote_sha:-}" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
         inst="$d/deploy/install-fabric-validator.sh"
-        { [ -x "$inst" ] && grep -q -e '--no-flip' "$inst"; } \
-            && TTDEV_VALIDATOR_ROOT="$vroot" "$inst" "$d/deploy/fabric-validator.pin" --built 2>/dev/null && rc=0
+        { [ -f "$inst" ] && grep -q -e '--no-flip' "$inst"; } \
+            && TTDEV_VALIDATOR_ROOT="$vroot" bash "$inst" "$d/deploy/fabric-validator.pin" --built 2>/dev/null && rc=0
     fi
     rm -rf "$d"
     return $rc
@@ -751,7 +751,7 @@ validator_defer() {  # <why>: the lap ends here, installing and restarting nothi
 validator_unit() { printf 'tt-device-fabric-validator-%s' "$new_key"; }
 # Once a lap has recorded the wait, a later one waits before the busy gates, so it takes no dispatch hold and
 # preempts nothing. It waits only while that key's build runs: a build that ended without landing falls
-# through to the gates, and validator_start restarts it on an idle lap.
+# through to the gates, and validator_start restarts it on an idle or handover lap.
 validator_wait() {
     local v_waited
     validator_unbuilt || return 0
@@ -762,7 +762,7 @@ validator_wait() {
 }
 [ ! -e "$VALIDATOR_PENDING" ] || validator_wait
 
-# The build's start, run on an idle lap only, after every deferral and before the install. The pulled tree's
+# The build's start, run on an idle lap, or on a handover lap before it hands over (below), and in either case before the install. The pulled tree's
 # deploy files are extracted beside the build, which outlives the lap (the pin finds its patches next to
 # itself), and its own installer runs the build: the staged one belongs to the installed commit and may not
 # read the new pin. It builds in its own slot and leaves `current` on the old key (`--no-flip`), as the old
@@ -781,7 +781,7 @@ validator_build() {  # <unit>: a build of $remote_sha's pin is running or starte
     systemd-run --quiet --no-block --collect --unit="$1" \
             -p Nice=19 -p CPUSchedulingPolicy=idle -p IOSchedulingClass=idle -p CPUWeight=1 -p IOWeight=1 \
             -p RuntimeMaxSec=7200 \
-            "$VALIDATOR_PIN_DIR/deploy/install-fabric-validator.sh" "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin" --no-flip
+            bash "$VALIDATOR_PIN_DIR/deploy/install-fabric-validator.sh" "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin" --no-flip
 }
 validator_other_build() {  # prints a validator build unit that is running, other than this key's
     systemctl list-units --state=active,activating --no-legend --plain 'tt-device-fabric-validator*.service' 2>/dev/null \
@@ -1054,7 +1054,7 @@ if recovery_gate; then
 fi
 [ -n "$recovery_why" ] && echo "autoupdate: broker recovery past the deferral bound ($recovery_why); applying" >&2
 
-# A pin change whose validator is not live starts its build and ends the lap here, before the install (spec 08 I35).
+# A pin change whose validator is not built starts its build and ends the lap here, before the install (spec 08 I35).
 validator_start
 
 echo "autoupdate: applying ${remote_sha:0:9}" >&2
@@ -1188,11 +1188,14 @@ fi
 echo "$remote_sha" > "$STATE"
 rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
 
-# A pin change moves `current` to the key the build left beside it, here and nowhere earlier (spec 08 I35): the
-# old broker kept the old tool until now, and the one that starts next finds the new one. Nothing is built; a key
-# that is not built (the wait ran out) leaves `current` on the old tool, as before.
+# A pin change moves `current` to the key the build left beside it (spec 08 I35): the old broker kept the old tool
+# through the wait, and the one that starts next finds the new one. Nothing is built, and only an installer that
+# knows `--flip` is run (an older one would build inline); a key that is not built (the wait ran out) leaves
+# `current` on the old tool, as before. The install's apply-host-config re-arms the validator timer, whose run
+# finds the key built and may flip first, a few seconds earlier in this same pass.
 if [ "${rollback:-0}" = 0 ] && [ -n "${new_key:-}" ] && [ -n "${old_key:-}" ] && [ "$new_key" != "$old_key" ]; then
-    "$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --flip 2>/dev/null \
+    { grep -q -e '--flip' "$ROOT/install-fabric-validator.sh" \
+        && bash "$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --flip 2>/dev/null; } \
         || echo "autoupdate: pinned fabric validator $new_key not built; current stays on the previous tool" >&2
 fi
 date +%s > "$LAST_APPLY" 2>/dev/null || true   # I21: the rate limit counts from this restart

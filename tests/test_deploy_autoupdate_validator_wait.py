@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Autoupdate does not restart into a build whose pinned validator is not built yet (spec 08 I35).
 
-A pin change restarts the broker onto a startup fabric check that runs the tool under validator/current,
-which the build moves only when it has finished. So the lap defers until `current` is in a build slot of the
-new key, bounded, never on a rollback, and never when the pin did not change; a lap after the one that
-started the build defers before the busy gates. The gates and the restart tail run for real, cut from the
-script, with a real clone of commits and the real install-fabric-validator.sh answering `--key`.
+A pin change restarts the broker onto a startup fabric check that runs the tool under validator/current. So the
+lap defers until the new key is built in either slot (the build leaves `current` on the old key; the install pass
+moves it right before the restart), bounded, never on a rollback, and never when the pin did not change; a lap after
+the one that started the build defers before the busy gates, and a handover lap starts the build too. The gates and
+the restart tail run for real, cut from the script, with a real clone of commits and the real
+install-fabric-validator.sh (committed 0644, as the pulled tree has it) answering `--key`, `--built` and `--flip`.
 """
 
 import re
@@ -373,6 +374,53 @@ def test_a_key_that_cannot_be_read_does_not_wait(tmp_path):
 def test_an_installed_build_that_is_not_in_the_clone_does_not_wait(tmp_path):
     repo, (_, b, _) = _clone(tmp_path)
     _applied(*_lap(tmp_path, repo, "f" * 40, b), tmp_path, b)
+
+
+def test_a_pulled_installer_without_the_no_flip_mode_starts_no_build_and_no_old_flip(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    # A pulled commit older than `--no-flip` (the branch moved back): its installer would flip, so no build runs
+    # through it; and a staged installer without `--flip` would build inline, so it is not asked to flip.
+    _git(repo, "checkout", "-q", "-b", "older", b)
+    (repo / "deploy" / "install-fabric-validator.sh").write_text(
+        f'#!/bin/bash\n[ "$2" = --key ] && echo {_SHA_B}  # = --key ]\n'
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "older")
+    older = _git(repo, "rev-parse", "HEAD")
+    staged = f'#!/bin/bash\necho "RAN $*" >> {tmp_path}/ran\n'
+    done, trace, log = _lap(tmp_path, repo, a, older, staged=staged)
+    _applied(done, trace, log, tmp_path, older)
+    assert not _started(trace) and "build did not start" in done.stderr
+    assert "current stays on the previous tool" in done.stderr and not (tmp_path / "ran").exists()
+
+
+def test_a_handover_lap_with_the_key_built_beside_current_hands_over(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    vroot = _stage(tmp_path)
+    _build(vroot, key=_SHA_A)
+    _build(vroot, slot=".build", flipped=False)
+    done, trace, log = _lap(tmp_path, repo, a, b, **_HANDOVER)
+    assert "HANDOVER" in done.stdout and "INSTALLED" in done.stdout and not _started(trace), done.stdout
+
+
+def test_a_handover_lap_waits_for_another_validator_build(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    env = {"OTHER": "tt-device-fabric-validator-cccc.service"}
+    done, trace, log = _lap(tmp_path, repo, a, b, env=env, **_HANDOVER)
+    _deferred(done, trace, log)
+    assert "HANDOVER" not in done.stdout and not _started(trace)
+
+
+def test_the_installer_prefers_the_live_slot_when_both_are_built(tmp_path):
+    vroot = tmp_path / "validator"
+    _stage(tmp_path)
+    pin = tmp_path / "root" / "fabric-validator.pin"
+    _build(vroot, slot=".build", flipped=False)
+    _build(vroot)  # both slots built, `current` in the first
+    _build(vroot, slot=".build")  # ... and now in the second
+    env = {"TTDEV_VALIDATOR_ROOT": str(vroot), "PATH": "/usr/bin:/bin"}
+    done = subprocess.run(["bash", str(_INSTALL), str(pin), "--flip"], capture_output=True, env=env, timeout=60)
+    assert done.returncode == 0 and _current(tmp_path) == vroot / f"{_SHA_B}.build"
 
 
 def test_the_staged_installer_is_not_run_on_the_new_pin(tmp_path):
