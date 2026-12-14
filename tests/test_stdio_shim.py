@@ -17,7 +17,7 @@ import pytest
 from mcp.shared.exceptions import MCPError
 
 import tt_device_mcp.constants as constants
-from tests.test_socket_transport import _start_unix_socket_server
+from tests.test_socket_transport import _start_unix_socket_server, _stop_server_and_runner
 from tt_device_mcp import stdio_shim
 
 
@@ -162,7 +162,7 @@ async def test_a_broker_restart_mid_call_does_not_re_send_the_call(tmp_path, mon
     call = asyncio.ensure_future(handlers["call_tool"](None, _call_params("slow_reset")))
     await asyncio.wait_for(broker.entered.wait(), timeout=10)
     await broker.stop(first)
-    second = await broker.start()  # back well inside the shim's reconnect budget
+    second = await broker.start()  # a broker it could re-send to: the shim must not
     try:
         result = await asyncio.wait_for(call, timeout=20)
     finally:
@@ -311,7 +311,6 @@ async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(
 
     from tt_device_mcp import server
     from tt_device_mcp.device_holders import HolderScan
-    from tt_device_mcp.socket_transport import serve_unix_socket
 
     read_timeout = 4.0
     monkeypatch.setattr(stdio_shim, "_SSE_READ_TIMEOUT_SEC", read_timeout)
@@ -331,12 +330,7 @@ async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(
     monkeypatch.setattr(server.recovery_mechanism, "reset_with_quiesce", slow_reset)
 
     socket_path = str(tmp_path / "broker.sock")
-    uv_server = await serve_unix_socket(server.build_asgi_app(server.create_mcp_server()), socket_path)
-    for _ in range(400):  # up to 20 s: a loaded host starts uvicorn slowly
-        if uv_server.started:
-            break
-        await asyncio.sleep(0.05)
-    assert uv_server.started, "unix-socket server did not start"
+    uv_server = await _start_unix_socket_server(server.build_asgi_app(server.create_mcp_server()), socket_path)
 
     url, factory = stdio_shim.resolve_upstream(cli_socket=socket_path)
     try:
@@ -350,13 +344,7 @@ async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(
                     )
                     elapsed = time.monotonic() - t0
     finally:
-        uv_server.should_exit = True
-        task = getattr(uv_server, "_tt_serve_task", None)
-        if task is not None:
-            try:
-                await asyncio.wait_for(task, timeout=5)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                task.cancel()
+        await _stop_server_and_runner(uv_server)
 
     assert not result.is_error, result
     payload = result.structured_content or json.loads(result.content[0].text)
