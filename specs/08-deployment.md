@@ -549,8 +549,9 @@ job log, so every "installed" claim below is verified, not assumed.
   `RuntimeMaxSec=7200`), stops the validator timer (its run of the old pin would flip `current` back once the new build
   has landed; the install's host config enables it again), records the wait (`validator.defer`), drops the dispatch
   hold and ends, with no pip, staging or host-config step run. A build that is already running for the key is waited
-  for, not started again, and no build starts while another validator unit is running (the installer takes one
-  build at a time): the lap defers, writing no record and leaving a recorded start time as it is. The build starts only on such a lap: never under a job or a stream hold, and a lap that would
+  for, not started again (the lap records the wait if none is recorded), and no build starts while another validator
+  unit is running (the installer takes one build at a time): that lap defers, writing no record and leaving a recorded
+  start time as it is. The build starts only on such a lap: never under a job or a stream hold, and a lap that would
   hand a preemptable job over (I24) defers instead while the new key is not live. Later laps, once the wait is
   recorded, look before the idle gates and defer while that key's build unit runs, so they take no dispatch hold and
   preempt nothing; the lap that finds `current` on the new key installs and restarts in one pass. A build that ended
@@ -558,7 +559,7 @@ job log, so every "installed" claim below is verified, not assumed.
   deferral drains, preempts and ends nothing and opens no update window. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
   timeout), counted from the lap that started the build (`validator.defer`); past it the lap logs that and installs and
   restarts as it would without this invariant. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
-  one, or a rollback) ends
+  one, a rollback, or a key that can no longer be read) ends
   with its build unit stopped and the validator timer started again. A rollback lap (I34), a pin that did not change and a key (either one)
   that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
   future starts the count over; a start or a record that cannot be written does not wait (the lap installs). The

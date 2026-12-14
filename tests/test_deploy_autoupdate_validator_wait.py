@@ -319,11 +319,12 @@ def test_a_current_box_with_no_wait_starts_and_stops_nothing(tmp_path):
     assert done.returncode == 0 and "FELL_THROUGH" not in done.stdout and trace == [], (done.stderr, trace)
 
 
-def test_the_defer_starts_and_stops_nothing():
+def test_the_defer_and_the_early_look_start_and_stop_nothing():
     text = (_DEPLOY / "tt-device-autoupdate.sh").read_text()
-    gate = text[text.index("# A pin change (spec 08 I35)") : text.index("# Once a lap has recorded the wait")]
-    code = "\n".join(ln for ln in gate.splitlines() if not ln.lstrip().startswith("#"))
-    for word in ("fabric-check", "systemctl", "kill", "hold_write", "reset"):
+    defer = text[text.index("validator_defer() {") : text.index("validator_unit() {")]
+    wait = text[text.index("validator_wait() {") : text.index('[ ! -e "$VALIDATOR_PENDING" ] || validator_wait')]
+    code = "\n".join(ln for ln in (defer + wait).splitlines() if not ln.lstrip().startswith("#"))
+    for word in ("fabric-check", "kill", "hold_write", "reset", "systemd-run", "systemctl stop", "systemctl start"):
         assert word not in code, word
 
 
@@ -440,6 +441,10 @@ def test_a_busy_lap_starts_no_build(tmp_path):
     # A handover lap (a preemptable job running) defers first and starts none either.
     done, trace, log = _lap(tmp_path, repo, a, b, **_HANDOVER)
     assert "DEFER before the handover" in done.stdout and not _started(trace), trace
+    # The same lap on an idle box starts it.
+    idle = tmp_path / "idle"
+    idle.mkdir()
+    assert len(_started(_lap(idle, repo, a, b)[1])) == 1
 
 
 def test_a_recovery_hold_starts_no_build(tmp_path):
@@ -447,6 +452,9 @@ def test_a_recovery_hold_starts_no_build(tmp_path):
     held = _health(held=True, state="recovering", age=20)
     done, trace, log = _lap(tmp_path, repo, a, b, health=[_health(), held])
     assert "before the install" in log[-1] and not _started(trace), (trace, log)
+    idle = tmp_path / "idle"
+    idle.mkdir()
+    assert len(_started(_lap(idle, repo, a, b)[1])) == 1
 
 
 def test_no_validator_decision_comes_after_the_install_starts():
