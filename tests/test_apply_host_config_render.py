@@ -192,6 +192,8 @@ def test_a_stale_reboot_setting_renders_no_line(tmp_path):
         # seam cannot start arming an untimed probe by accident — an untimed probe that runs slow reads as
         # a false wedge and holds the box, the reboot-class failure the opt-in default exists to prevent.
         "TT_DEVICE_MCP_PREJOB_DISPATCH",
+        # Default: no line, so no job start reads or lifts the AICLK cap (spec 03 I130).
+        "TT_DEVICE_MCP_PREJOB_CLOCK_LIFT",
         # Default: no line, so server.py's built-in poller list (no clock-cap keeper) rules.
         "TT_DEVICE_MCP_POLLER_SERVICES",
         "TTDEV_ETH_CHECK_PYTHON",
@@ -234,6 +236,15 @@ def test_prejob_dispatch_set_reaches_the_unit(tmp_path):
     opted = dict(_GALAXY, TTDEV_PREJOB_DISPATCH="1")
     unit = _render(tmp_path, opted)
     line = "Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=1"
+    assert line in unit
+    assert unit.index(line) < unit.index("ExecStart=")
+
+
+def test_prejob_clock_lift_set_reaches_the_unit(tmp_path):
+    # TTDEV_PREJOB_CLOCK_LIFT=1 in /etc/default is the only on switch for the pre-job AICLK step (spec 03 I130):
+    # it must reach the unit before ExecStart, under the name _prejob_clock_lift_enabled() reads.
+    unit = _render(tmp_path, dict(_GALAXY, TTDEV_PREJOB_CLOCK_LIFT="1"))
+    line = "Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1"
     assert line in unit
     assert unit.index(line) < unit.index("ExecStart=")
 

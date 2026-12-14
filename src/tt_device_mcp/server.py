@@ -7858,6 +7858,126 @@ def _prejob_dispatch_enabled() -> bool:
     return os.environ.get("TT_DEVICE_MCP_PREJOB_DISPATCH", "0").strip() == "1"
 
 
+# Spec 03 I130: the pre-job clock step. A chip reading an AICLK_ARB_MAX below this stock Blackhole ceiling carries a cap.
+STOCK_AICLK_MHZ = 1350
+CLOCK_LIFT_TIMEOUT_SEC = 120
+CLOCK_CAPPED_ENV = "TT_DEVICE_MCP_CLOCK_CAPPED"
+
+
+def _prejob_clock_lift_enabled() -> bool:
+    """Whether a job that is not yield-at-once starts with a leftover AICLK cap lifted first (spec 03 I130). OFF unless
+    ``TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1`` (set from ``TTDEV_PREJOB_CLOCK_LIFT`` in /etc/default/tt-device-broker)."""
+    return os.environ.get("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", "0").strip() == "1"
+
+
+async def _aiclk_helper(*args: str) -> Optional[dict]:
+    """Run ``python -m tt_device_mcp.aiclk_cap <args>`` with the broker's interpreter, bounded, and return the
+    AICLK_ARB_MAX it printed per chip index (``None`` for an unread chip); ``None`` when it could not run, timed out or
+    failed. Never raises."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "tt_device_mcp.aiclk_cap",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            out, _ = await aio.wait_for(proc.communicate(), CLOCK_LIFT_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    per: dict = {}
+    for ln in (out or b"").decode("utf-8", "replace").splitlines():
+        f = ln.split()
+        if len(f) == 4 and f[0].isdigit() and f[2] == "arb":
+            per[int(f[0])] = int(f[3]) if f[3].isdigit() else None
+    return per or None
+
+
+def _capped_chips(per: Optional[dict]) -> dict:
+    """The chips of a read that carry a cap: index -> MHz, for every chip reading below the stock clock."""
+    return {i: v for i, v in (per or {}).items() if v is not None and v < STOCK_AICLK_MHZ}
+
+
+def _still_capped(targets: dict, per: Optional[dict]) -> dict:
+    """Which of the ``targets`` (index -> MHz found) a read after the restore leaves capped. A chip that reads below stock
+    is capped at that value; a chip (or a whole read) that is not read is not shown lifted, so it stays capped at the
+    value found."""
+    out = {}
+    for i, was in targets.items():
+        now = (per or {}).get(i)
+        if now is None:
+            out[i] = was
+        elif now < STOCK_AICLK_MHZ:
+            out[i] = now
+    return out
+
+
+def _mhz_text(caps: dict) -> str:
+    """'1200 MHz', or '1000/1200 MHz' when the chips carry different caps."""
+    return "/".join(str(v) for v in sorted(set(caps.values()))) + " MHz"
+
+
+async def _prejob_clock_lift(job_log_file: Optional[Path], *, yield_at_once: bool) -> Optional[int]:
+    """Pre-job step (spec 03 I130): before a job that is not yield-at-once starts, lift a leftover AICLK cap.
+
+    Reads each chip's AICLK_ARB_MAX. A chip below the stock clock carries a cap that a stage which set one did not clear,
+    and a timing taken under it is a wrong number nobody notices. The cap is lifted the way that stage lifts its own: the
+    stock-clock ARC message to the capped chips, read back, and one retry. One line goes in the job record. Returns the
+    lowest MHz still capped after the retry (the caller gives the job ``TT_DEVICE_MCP_CLOCK_CAPPED``), else None. A read
+    that shows no cap writes no line; a read that cannot be made writes one line and lifts nothing.
+
+    Never sets a cap and sends no message but the stock-clock one; adds no fabric check, reset or power action, and
+    touches no other clock, power-limit, PCIe or Vmin setting. Off unless the host opts in. Never raises."""
+    if yield_at_once or not _prejob_clock_lift_enabled():
+        return None
+
+    def note(text: str) -> None:
+        line = f"pre-job: {text}"
+        if logger:
+            logger.info(line)
+        if job_log_file:
+            try:
+                append_job_log(job_log_file, "broker", f"{line}\n")
+            except OSError:
+                pass
+
+    try:
+        per = await _aiclk_helper("read")
+        if per is None:
+            note("AICLK clock state not read; any cap is not lifted")
+            return None
+        found = _capped_chips(per)
+        if not found:
+            return None
+        left = found
+        for _ in range(2):  # the restore, then one retry
+            per = await _aiclk_helper("restore")
+            left = _still_capped(left, per)
+            if not left:
+                break
+        what = f"AICLK cap {_mhz_text(found)} found on {len(found)} chip{'s' if len(found) != 1 else ''}"
+        if not left:
+            note(f"{what}, restored to stock {STOCK_AICLK_MHZ} MHz")
+            return None
+        lowest = min(left.values())
+        note(
+            f"{what}, still capped at {_mhz_text(left)} on {len(left)} after the restore and one retry; "
+            f"the job starts capped ({CLOCK_CAPPED_ENV}={lowest})"
+        )
+        return lowest
+    except Exception as e:  # noqa: BLE001 - a step that fails must never stop the job
+        note(f"AICLK clock step failed ({type(e).__name__}); any cap is not lifted")
+        return None
+
+
 async def _dispatch_probe_ok(job_log_file: "Optional[Path]" = None) -> bool:
     """PRE-job gate predicate: may a tenant be admitted, as far as dispatch is concerned?
 
@@ -15037,11 +15157,15 @@ async def _job_runner_loop():
             privsep_prefix = privsep_prefix_for(job.peer_uid, unit=job_scope_unit(job_id))
             await asyncio.to_thread(prepare_job_exit_file, job_id, job.peer_uid if privsep_prefix else os.geteuid())
             await asyncio.to_thread(clear_job_fabric_ok_file, job_id)
+            # Spec 03 I130: a cap below stock a stage left on the chips is lifted before the job; one still there
+            # is named in the job's environment. Off unless the host opts in; a yield-at-once job skips it.
+            clock_capped = await _prejob_clock_lift(job_log_file, yield_at_once=job.yield_at_once)
+            clock_capped_export = f"\nexport {CLOCK_CAPPED_ENV}={clock_capped}" if clock_capped else ""
             full_command = f"""
 {_exit_trap_preamble(str(exit_file))}set -e
 {activation_script}
 export {JOB_TAG_ENV}={job_tag}
-export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
+export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}{clock_capped_export}
 {job.command}
 """
 

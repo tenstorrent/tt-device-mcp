@@ -1,0 +1,293 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""The pre-job clock step lifts a leftover AICLK cap before a job (spec 03 I130).
+
+A stage that capped the clock and did not clear it leaves every later timing wrong. With the host opted in, a job that
+is not yield-at-once starts only after each chip's AICLK max is read: a cap below stock is lifted back to stock and read
+back (one retry), one line goes in the job record, and a cap that stays is named in the job's environment. The step is
+a read plus the stock-clock message: it never sets a cap, and it is off unless the host sets the switch.
+"""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+import tt_device_mcp.server as srv
+from tests.test_restart_drain import _job, _quiet_runner, _run_until_done
+from tt_device_mcp import aiclk_cap
+
+
+class _Chips:
+    """A stand-in for the helper subprocess: chips with an AICLK max, a restore that works or not."""
+
+    def __init__(self, arb: dict, *, restore_works: bool = True, lifts_on_try: int = 1):
+        self.arb = dict(arb)
+        self.restore_works = restore_works
+        self.lifts_on_try = lifts_on_try
+        self.calls: list = []
+
+    async def __call__(self, *args):
+        self.calls.append(args)
+        if args[0] == "restore":
+            tries = sum(c[0] == "restore" for c in self.calls)
+            if self.restore_works and tries >= self.lifts_on_try:
+                self.arb = {i: srv.STOCK_AICLK_MHZ for i in self.arb}
+        return dict(self.arb)
+
+    def verbs(self) -> list:
+        return [c[0] for c in self.calls]
+
+
+@pytest.fixture
+def opted_in(monkeypatch):
+    monkeypatch.setenv("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", "1")
+
+
+async def _step(monkeypatch, tmp_path, chips, **kw):
+    monkeypatch.setattr(srv, "_aiclk_helper", chips)
+    log = tmp_path / "job.log"
+    log.write_text("")
+    return await srv._prejob_clock_lift(log, yield_at_once=kw.get("yield_at_once", False)), log.read_text()
+
+
+async def test_a_cap_found_is_restored_read_back_and_named_in_one_line(monkeypatch, tmp_path, opted_in):
+    chips = _Chips({0: 1200, 1: 1200, 2: 1350})
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None
+    assert text.count("\n") == 1, text
+    assert "pre-job: AICLK cap 1200 MHz found on 2 chips, restored to stock 1350 MHz" in text
+    # One read, one restore (every chip); the restore's own readback is the proof.
+    assert chips.calls == [("read",), ("restore",)]
+    assert chips.arb == {0: 1350, 1: 1350, 2: 1350}
+
+
+async def test_a_retry_that_lifts_the_cap_is_still_one_line(monkeypatch, tmp_path, opted_in):
+    chips = _Chips({0: 1200}, lifts_on_try=2)
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None
+    assert chips.verbs() == ["read", "restore", "restore"]
+    assert text.count("\n") == 1 and "found on 1 chip, restored to stock 1350 MHz" in text, text
+
+
+async def test_no_cap_means_no_restore_and_no_line(monkeypatch, tmp_path, opted_in):
+    chips = _Chips({0: 1350, 1: 1350})
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None and text == ""
+    assert chips.verbs() == ["read"], "a clean clock got a write"
+
+
+async def test_a_yield_at_once_job_is_skipped_with_no_read_and_no_write(monkeypatch, tmp_path, opted_in):
+    chips = _Chips({0: 1200})
+    capped, text = await _step(monkeypatch, tmp_path, chips, yield_at_once=True)
+    assert capped is None and text == ""
+    assert chips.calls == []
+
+
+async def test_a_restore_that_fails_twice_starts_the_job_capped_with_the_flag_and_the_line(
+    monkeypatch, tmp_path, opted_in
+):
+    chips = _Chips({0: 1200, 1: 1000}, restore_works=False)
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped == 1000, "the flag is the lowest MHz still capped"
+    assert chips.verbs() == ["read", "restore", "restore"], "one restore and one retry, no more"
+    assert text.count("\n") == 1, text
+    assert "AICLK cap 1000/1200 MHz found on 2 chips, still capped at 1000/1200 MHz on 2" in text
+    assert "TT_DEVICE_MCP_CLOCK_CAPPED=1000" in text
+
+
+async def test_a_restore_that_cannot_be_read_back_is_not_shown_lifted(monkeypatch, tmp_path, opted_in):
+    calls = []
+
+    async def helper(*args):
+        calls.append(args)
+        return {0: 1200} if args[0] == "read" else None
+
+    capped, text = await _step(monkeypatch, tmp_path, helper)
+    assert capped == 1200 and "still capped at 1200 MHz" in text, text
+    assert [c[0] for c in calls] == ["read", "restore", "restore"]
+
+
+async def test_a_clock_that_cannot_be_read_says_so_and_lifts_nothing(monkeypatch, tmp_path, opted_in):
+    calls = []
+
+    async def helper(*args):
+        calls.append(args)
+
+    capped, text = await _step(monkeypatch, tmp_path, helper)
+    assert capped is None and text.count("\n") == 1 and "AICLK clock state not read" in text, text
+    assert calls == [("read",)]
+
+
+async def test_the_step_is_off_by_default_and_makes_no_chip_call(monkeypatch, tmp_path):
+    monkeypatch.delenv("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", raising=False)
+    chips = _Chips({0: 1200})
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None and text == "" and chips.calls == []
+    monkeypatch.setenv("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", "0")
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None and text == "" and chips.calls == []
+
+
+async def test_a_helper_that_raises_never_stops_the_job(monkeypatch, tmp_path, opted_in):
+    async def helper(*args):
+        raise RuntimeError("boom")
+
+    capped, text = await _step(monkeypatch, tmp_path, helper)
+    assert capped is None and "AICLK clock step failed (RuntimeError)" in text
+
+
+async def test_the_helper_subprocess_is_the_brokers_interpreter_and_parses_its_lines(monkeypatch):
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"0 0000:01:00.0 arb 1200\n1 0000:02:00.0 arb unread\nreadback 1/2\n", b""
+
+    async def spawn(*argv, **kw):
+        seen["argv"] = argv
+        return _Proc()
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_exec", spawn)
+    per = await srv._aiclk_helper("restore")
+    assert per == {0: 1200, 1: None}
+    assert seen["argv"] == (sys.executable, "-m", "tt_device_mcp.aiclk_cap", "restore")
+
+
+async def test_a_helper_that_exits_nonzero_reads_as_not_read(monkeypatch):
+    class _Proc:
+        returncode = 3
+
+        async def communicate(self):
+            return b"0 0000:01:00.0 arb 1200\n", b""
+
+    async def spawn(*argv, **kw):
+        return _Proc()
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_exec", spawn)
+    assert await srv._aiclk_helper("read") is None
+
+
+# --- the runner: the flag reaches the job, a yield-at-once job is left alone -------------------------
+
+
+async def test_a_job_that_starts_capped_gets_the_flag_and_the_log_line(
+    monkeypatch, tmp_path, clear_job_state, opted_in
+):
+    ws = _quiet_runner(monkeypatch, tmp_path)
+    chips = _Chips({0: 1200}, restore_works=False)
+    monkeypatch.setattr(srv, "_aiclk_helper", chips)
+    job = _job(tmp_path, ws, "973", 'test "$TT_DEVICE_MCP_CLOCK_CAPPED" = 1200 || exit 7; exit 3')
+    await srv.get_job_queue().put("973")
+    await _run_until_done(job)
+    assert job.exit_code == 3, f"the job did not get TT_DEVICE_MCP_CLOCK_CAPPED=1200 (exit {job.exit_code})"
+    log = Path(job.log_file).read_text()
+    assert log.count("pre-job: AICLK cap") == 1 and "TT_DEVICE_MCP_CLOCK_CAPPED=1200" in log, log
+    assert log.index("[Started at") < log.index("pre-job: AICLK cap")
+
+
+async def test_a_job_whose_cap_was_lifted_gets_no_flag(monkeypatch, tmp_path, clear_job_state, opted_in):
+    ws = _quiet_runner(monkeypatch, tmp_path)
+    monkeypatch.setattr(srv, "_aiclk_helper", _Chips({0: 1200}))
+    job = _job(tmp_path, ws, "974", 'test -z "${TT_DEVICE_MCP_CLOCK_CAPPED:-}" || exit 7; exit 3')
+    await srv.get_job_queue().put("974")
+    await _run_until_done(job)
+    assert job.exit_code == 3, f"a lifted cap still flagged the job (exit {job.exit_code})"
+    assert "restored to stock 1350 MHz" in Path(job.log_file).read_text()
+
+
+async def test_a_yield_at_once_job_makes_no_chip_call_in_the_runner(monkeypatch, tmp_path, clear_job_state, opted_in):
+    ws = _quiet_runner(monkeypatch, tmp_path)
+    chips = _Chips({0: 1200})
+    monkeypatch.setattr(srv, "_aiclk_helper", chips)
+    job = _job(tmp_path, ws, "975", "exit 3")
+    job.yield_at_once = True
+    await srv.get_job_queue().put("975")
+    await _run_until_done(job)
+    assert chips.calls == [] and "pre-job: AICLK" not in Path(job.log_file).read_text()
+
+
+# --- the helper module: its only message is the stock-clock one ----------------------------------
+
+
+class _Dev:
+    def __init__(self, umd, i):
+        self.umd, self.i = umd, i
+
+    def init_tt_device(self):
+        pass
+
+    def arc_msg(self, msg, wait, args, timeout):
+        self.umd.msgs.append((self.i, msg, wait, list(args), timeout))
+        if args == [0, 1]:
+            self.umd.arb[self.i] = 1350
+        return [0]
+
+    def get_arc_telemetry_reader(self):
+        return self.umd.reader(self.i)
+
+
+class _FakeUmd:
+    class TelemetryTag:
+        AICLK_ARB_MAX = "aiclk_arb_max"
+
+    def __init__(self, arb):
+        self.arb = dict(arb)
+        self.msgs: list = []
+        self.TTDevice = type("TTDevice", (), {"create": staticmethod(lambda i: _Dev(self, i))})
+
+    def reader(self, i):
+        umd = self
+
+        class _Reader:
+            def is_entry_available(self, tag):
+                return umd.arb[i] is not None
+
+            def read_entry(self, tag):
+                return 0xABCD0000 | umd.arb[i]  # the high half is not the clock
+
+        return _Reader()
+
+
+def _run_helper(monkeypatch, capsys, umd, *argv):
+    monkeypatch.setitem(sys.modules, "tt_umd", umd)
+    monkeypatch.setattr(aiclk_cap, "_chip_ids", lambda: {0: "0000:01:00.0", 1: "0000:02:00.0", 2: "0000:03:00.0"})
+    monkeypatch.setattr(aiclk_cap, "TELEMETRY_SETTLE_SEC", 0)
+    rc = aiclk_cap.main(list(argv))
+    return rc, capsys.readouterr().out
+
+
+def test_the_helper_read_sends_no_message(monkeypatch, capsys):
+    umd = _FakeUmd({0: 1200, 1: 1350, 2: None})
+    rc, out = _run_helper(monkeypatch, capsys, umd, "read")
+    assert rc == 0 and umd.msgs == []
+    assert out.splitlines() == ["0 0000:01:00.0 arb 1200", "1 0000:02:00.0 arb 1350", "2 0000:03:00.0 arb unread"]
+
+
+def test_the_helper_restore_sends_only_the_stock_clock_message_to_every_chip(monkeypatch, capsys):
+    umd = _FakeUmd({0: 1200, 1: 1350, 2: 1000})
+    rc, out = _run_helper(monkeypatch, capsys, umd, "restore")
+    assert rc == 0
+    assert umd.msgs == [(i, 0x23, True, [0, 1], 1000) for i in (0, 1, 2)]
+    assert out.splitlines()[:3] == ["0 0000:01:00.0 arb 1350", "1 0000:02:00.0 arb 1350", "2 0000:03:00.0 arb 1350"]
+    assert out.splitlines()[-1] == "readback 3/3"
+
+
+def test_the_helper_has_no_way_to_set_a_cap():
+    import inspect
+
+    src = inspect.getsource(aiclk_cap)
+    assert "[0, 1]" in src and src.count("arc_msg(") == 1
+    assert aiclk_cap.main.__code__.co_argcount == 1
+    with pytest.raises(SystemExit):
+        aiclk_cap.main(["1200"])  # a cap in MHz is not an action
+
+
+def test_the_helper_without_umd_exits_3_and_prints_no_chip_lines(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "tt_umd", None)
+    monkeypatch.setattr(aiclk_cap, "_chip_ids", lambda: {0: "0000:01:00.0"})
+    assert aiclk_cap.main(["read"]) == 3
+    assert capsys.readouterr().out == ""
