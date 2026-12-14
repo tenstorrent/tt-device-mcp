@@ -304,18 +304,17 @@ async def test_with_no_core_state_read_asked_for_the_cut_takes_todays_path(cut):
 
 
 @pytest.mark.asyncio
-async def test_a_cut_in_a_chip_reset_gets_the_reset_first_where_the_check_runs_and_todays_deferral_where_it_is_off(
-    cut, monkeypatch
-):
+async def test_a_cut_in_a_chip_reset_gets_the_reset_first_where_the_check_runs(cut):
     _cut_job(cut, in_reset=True)
     await _gate()
     assert cut["resets"] and not _named(cut["rows"], "kill_reset_deferred"), "the reset comes first"
-    cut["resets"].clear()
-    cut["fabric"].clear()
-    cut["rows"].clear()
+
+
+@pytest.mark.asyncio
+async def test_a_cut_in_a_chip_reset_keeps_todays_deferral_where_the_check_is_off(cut, monkeypatch):
     monkeypatch.setenv("TT_DEVICE_MCP_ETH_HEARTBEAT_CMD", "/opt/x/eth-heartbeat")
     assert srv.health_monitor.core_state_enabled() is False
-    _cut_job(cut, job_id="10", in_reset=True)
+    _cut_job(cut, in_reset=True)
     await _gate()
     assert len(_named(cut["rows"], "kill_reset_deferred")) == 1, "check off: nothing changes, the full check goes first"
 
