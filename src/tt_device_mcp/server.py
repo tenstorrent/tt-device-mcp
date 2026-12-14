@@ -4612,7 +4612,8 @@ _cut_episode_release = ""  # the job whose cut's own episode is being released a
 
 def _only_cut_episode_open(job_id: str) -> bool:
     """Spec 01 I76: nothing is open but the episode ``job_id``'s own end marked (``job_killed`` naming that job), or
-    nothing at all. Anything else, an older episode, another job's or any hold, is a doubt the quick check does not cover."""
+    nothing at all. Anything else (an older episode, another job's, any hold) is a doubt the quick check does not cover.
+    """
     rec = fsm.record
     return fsm.state is ServerState.HEALTHY or (
         rec.dirty and rec.why == "job_killed" and (rec.job or {}).get("id") == job_id
