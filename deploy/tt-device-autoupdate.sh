@@ -788,6 +788,7 @@ validator_other_build() {  # prints a validator build unit that is running, othe
         | while read -r u _; do [ "$u" = "$(validator_unit).service" ] || { echo "$u"; break; }; done
 }
 VALIDATOR_DECIDED=0
+VALIDATOR_STOP=0  # set where the lap decided to install past a recorded wait; the install's start stops that build (below)
 validator_start() {
     local v_waited now unit v_key="" other
     [ "$VALIDATOR_DECIDED" = 0 ] || return 0  # the handover look below has decided it: never a second decision after a preempt
@@ -801,14 +802,14 @@ validator_start() {
     unit="$(validator_unit)"
     if validator_waited; then  # an earlier lap recorded the wait
         if [ "$v_waited" -ge "$VALIDATOR_WAIT_SEC" ]; then
-            validator_abandon  # the install's own flipping build owns the slot, so this --no-flip build ends first
+            VALIDATOR_STOP=1
             echo "autoupdate: pinned fabric validator $new_key still not built after ${v_waited}s (bound ${VALIDATOR_WAIT_SEC}s); installing" >&2
         elif au_cap other validator_other_build && [ -n "$other" ]; then
             validator_defer "another validator build runs ($other); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
         elif validator_build "$unit" 2>/dev/null; then  # its build ended without landing: again, same clock
             validator_defer "build restarted ($unit); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
         else
-            validator_abandon
+            VALIDATOR_STOP=1
             echo "autoupdate: pinned fabric validator $new_key build did not restart; installing" >&2
         fi
         return 0
@@ -1058,6 +1059,9 @@ fi
 
 # A pin change whose validator is not built starts its build and ends the lap here, before the install (spec 08 I35).
 validator_start
+# From here the lap installs: the install's own flipping build owns the slot, so this key's --no-flip build ends first
+# (a lap that deferred above kept it and its record).
+[ "$VALIDATOR_STOP" = 0 ] || validator_abandon
 
 echo "autoupdate: applying ${remote_sha:0:9}" >&2
 trap au_exit EXIT

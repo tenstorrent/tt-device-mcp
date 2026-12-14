@@ -292,6 +292,8 @@ def test_every_path_that_installs_after_a_build_started_stops_that_keys_build_fi
     )
     _applied(done, trace, log, tmp_path, b)
     assert "INSTALLED" in done.stdout and not _started(trace), (done.stdout, trace)
+    # The install pass then owns `current`: its own --flip step runs, and the unbuilt key leaves it on the old tool.
+    assert f"pinned fabric validator {_SHA_B} not built; current stays on the previous tool" in done.stderr, done.stderr
     assert (
         trace.index(unit) < trace.index("start start tt-device-fabric-validator.timer") < trace.index("restart")
     ), trace
@@ -364,6 +366,18 @@ def test_handover_laps_on_a_pin_change_end_in_a_handover_within_the_bound(tmp_pa
     done, trace, log = _lap(tmp_path, repo, a, b, env=env, **_HANDOVER)
     assert "HANDOVER" in done.stdout and "INSTALLED" in done.stdout and "restart" in trace, (done.stdout, done.stderr)
     assert not _started(trace) and "still not built after" in done.stderr
+    assert f"stop stop tt-device-fabric-validator-{_SHA_B}.service" in trace and trace.index(
+        f"stop stop tt-device-fabric-validator-{_SHA_B}.service"
+    ) < trace.index("restart")
+    # A handover that then ends the lap installs nothing: the build and the recorded wait stay.
+    (tmp_path / "root" / "validator.defer").write_text(f"{_SHA_B} 1\n")
+    ends = {
+        **_HANDOVER,
+        "stand_ins": 'defer_busy() { echo "DEFER $*"; exit 0; }\nawait_handover() { echo HANDOVER; exit 0; }',
+    }
+    done, trace, log = _lap(tmp_path, repo, a, b, env=env, **ends)
+    assert "HANDOVER" in done.stdout and "INSTALLED" not in done.stdout and not any(t.startswith("stop") for t in trace)
+    assert (tmp_path / "root" / "validator.defer").read_text().split() == [_SHA_B, "1"]
 
 
 def test_a_handover_lap_whose_build_cannot_start_hands_over_once(tmp_path):
