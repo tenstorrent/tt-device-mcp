@@ -66,6 +66,7 @@ from tt_device_mcp import (
 )
 from tt_device_mcp.constants import (
     CLASS_C_PREEMPT_EXIT_WAIT_SEC,
+    DEFAULT_JOB_CLASS,
     DEFAULT_PORT,
     DEVICE_RESET_DETAIL_PREFIX,
     FABRIC_CHECK_CANNOT_CHECK_RC,
@@ -76,6 +77,7 @@ from tt_device_mcp.constants import (
     HUNG_SIGINT_GRACE_SEC,
     HUNG_SILENCE_MAX_SEC,
     HUNG_SILENCE_MIN_SEC,
+    JOB_CLASSES,
     JOB_RETENTION_SEC,
     POST_KILL_POLL_SEC,
     POST_KILL_REAP_WAIT_SEC,
@@ -438,7 +440,7 @@ class JobSubmitInput(BaseModel):
         description=(
             "No timeout except on contention. timeout_sec is the job's time limit, but while no other "
             "job is waiting the job is never stopped for time, before or after that limit. Once the "
-            "limit has passed and another job is waiting, the job has "
+            "limit has passed (or at any time, for a waiting job of a higher job_class) and another job is waiting, the job has "
             f"{PREEMPT_GRACE_SEC}s to see the waiter and end itself; the broker sends no signal in "
             "that time. If a job is still waiting when it runs out, the broker kills the job's whole "
             f"process tree (SIGTERM, then SIGKILL {PREEMPT_KILL_GRACE_SEC}s later at the latest). If "
@@ -458,6 +460,16 @@ class JobSubmitInput(BaseModel):
             "wants the device. As soon as a job that is not itself yield_at_once is queued, the broker ends "
             f"this one (SIGTERM, then SIGKILL {PREEMPT_KILL_GRACE_SEC}s later at the latest). Have the job "
             "end itself on SIGTERM. Anyone using this MUST watch the broker. Default: false."
+        ),
+    )
+    job_class: str = Field(
+        DEFAULT_JOB_CLASS,
+        pattern="^(" + "|".join(JOB_CLASSES) + ")$",
+        description=(
+            f"The job's queue class, one of {', '.join(JOB_CLASSES)}: a queued job goes ahead of every queued job of "
+            "a lower class, first in, first out within a class. A running preemptable job is ended by a queued job of "
+            f"a higher class, {PREEMPT_GRACE_SEC}s after it queues (or after this job began, if later), also inside its time limit. A yield-at-once "
+            f"job ranks below every class. Default: {DEFAULT_JOB_CLASS}."
         ),
     )
     hung_silence_sec: Optional[int] = Field(
@@ -905,6 +917,7 @@ class Job:
     doomed_monotonic: Optional[float] = None  # first sight of an unrecoverable-device line, if any
     preemptable: bool = False  # no timeout except on contention: timeout_sec is enforced only while another job waits
     yield_at_once: bool = False  # preemptable with no limit and no grace: ended when a non-yielding job queues (I73)
+    job_class: str = DEFAULT_JOB_CLASS  # orders the queue; a higher class ends a preemptable job early (I75)
     hung_silence_sec: Optional[int] = None  # the job's own silence limit; None = HUNG_SILENCE_SEC
     # Preemption state, all on time.monotonic() and in memory only (a restart re-derives it):
     queued_monotonic: Optional[float] = None  # time.monotonic() at queueing: the preemption clock's arrival
@@ -2942,9 +2955,23 @@ def _set_device_op_detail(detail: str) -> None:
     device_op_stage_started_at = datetime.now().isoformat()
 
 
+def _valid_job_class(value) -> str:
+    """A job class read back from a spool spec or a job log: the default for anything that is not one (I75)."""
+    return value if value in JOB_CLASSES else DEFAULT_JOB_CLASS
+
+
+def _job_rank(job_id) -> int:
+    """A queued or running job's place in the class order (spec 01 I75): its index in JOB_CLASSES, and below all of
+    them (-1) for a yield-at-once job (I73)."""
+    job = jobs.get(job_id)
+    if getattr(job, "yield_at_once", False):
+        return -1
+    return JOB_CLASSES.index(_valid_job_class(getattr(job, "job_class", DEFAULT_JOB_CLASS)))
+
+
 class JobQueue(asyncio.Queue):
-    """The job queue: FIFO, except that an operator verification job goes to the head, ahead of
-    every tenant job and FIFO among its own kind (spec 01 I21).
+    """The job queue: FIFO within a job class, a higher class ahead of a lower one (spec 01 I75), and an operator
+    verification job at the head, ahead of every tenant job and FIFO among its own kind (spec 01 I21).
 
     A held queue is where that matters: a fabric_unverified hold can only be lifted by a fabric
     pass, and the operator's own run of that pass sat behind the tenant jobs the hold was holding.
@@ -2961,7 +2988,7 @@ class JobQueue(asyncio.Queue):
         self.put_nowait(item)
 
     def put_back_nowait(self, item) -> None:
-        """Hand a dequeued tenant job back: first among the tenant jobs, behind the head."""
+        """Hand a dequeued tenant job back: first of its class (a yield-at-once job: first of all), behind the head."""
         self._back.add(item)
         self.put_nowait(item)
 
@@ -2969,18 +2996,23 @@ class JobQueue(asyncio.Queue):
         n = 0
         while n < len(self._queue) and self._queue[n] in self._head:
             n += 1
-        if item in self._head or item in self._back:
-            self._back.discard(item)
+        back = item in self._back
+        self._back.discard(item)
+        if item in self._head:
             self._queue.insert(n, item)
-        else:
-            if not getattr(jobs.get(item), "yield_at_once", False):
-                # An ordinary job goes ahead of queued yield-at-once jobs, so one that ends a running
-                # yield-at-once job is not made to wait behind more of them (spec 01 I73).
-                for k, queued in enumerate(self._queue):
-                    if queued not in self._head and getattr(jobs.get(queued), "yield_at_once", False):
-                        self._queue.insert(k, item)
-                        return
-            self._queue.append(item)
+            return
+        # Ahead of every queued job of a lower class (a handed-back job also of its own), a yield-at-once job last of
+        # all: an ordinary job that ends a running yield-at-once job is not made to wait behind more of them (spec 01
+        # I73, I75).
+        rank = _job_rank(item)
+        if back and rank < 0:
+            self._queue.insert(n, item)  # a handed-back yield-at-once job stays first among the tenant jobs (I21)
+            return
+        for k in range(n, len(self._queue)):
+            if _job_rank(self._queue[k]) < rank + back:
+                self._queue.insert(k, item)
+                return
+        self._queue.append(item)
 
     def _get(self):
         item = self._queue.popleft()
@@ -2990,6 +3022,18 @@ class JobQueue(asyncio.Queue):
     def verification_waiting(self) -> bool:
         """A verification job is queued (it sits at the head)."""
         return bool(self._queue) and self._queue[0] in self._head
+
+    def queued_in_order(self) -> list:
+        """Every QUEUED Job in dispatch order, so a reported position is the real one (spec 01 I75): the job the runner
+        has taken off the queue and still holds back (cooldown, gate, hold) first, then the queue's own order."""
+        listed = set(self._queue)
+        held = [j for i, j in jobs.items() if j.status == JobStatus.QUEUED and i not in listed]
+        return held + [jobs[i] for i in self._queue if i in jobs and jobs[i].status == JobStatus.QUEUED]
+
+
+def _queue_position(job_id) -> int:
+    """1-based place of queued ``job_id`` in dispatch order, 0 when it is not queued."""
+    return next((i + 1 for i, j in enumerate(get_job_queue().queued_in_order()) if j.id == job_id), 0)
 
 
 def get_job_queue() -> "JobQueue":
@@ -3001,7 +3045,7 @@ def get_job_queue() -> "JobQueue":
 
 
 async def _enqueue_job(job: "Job") -> None:
-    """Put a job on the queue: a verification job at the head, every other job at the tail."""
+    """Put a job on the queue: a verification job at the head, every other job by class (JobQueue._put)."""
     queue = get_job_queue()
     if job.verification and isinstance(queue, JobQueue):
         queue.put_head_nowait(job.id)
@@ -11645,7 +11689,8 @@ def _preempted_exit0_needs_no_check(job: "Job") -> bool:
     missing or unclear witness included, is False and keeps its gate, and so is a device already
     held or owing a reset for another reason: that hold still lifts only on a passing full check."""
     if job.status == JobStatus.COMPLETED:
-        exit0 = job.preempt_yielded and job.exit_code == 0
+        # A job that ended on its own while only a higher-class job waited (I75) may not have yielded: it keeps its check.
+        exit0 = job.preempt_yielded and job.exit_code == 0 and not _class_waiter_queued(job)
     elif job.status == JobStatus.PREEMPTED:
         exit0 = job.preempt_clean and job.preempt_exit_status == 0
     else:
@@ -11701,16 +11746,20 @@ def _preempt_waiters(job: "Job", now: Optional[float] = None, past_limit: bool =
     """The waiters that make running preemptable ``job`` end, by id with their arrival (time.monotonic). Past its limit:
     every queued job, an update and a hold bound included. A yield-at-once ``job`` leaves out other yield-at-once jobs
     (I73). A queued yield-at-once guest counts against any other preemptable job only while the operator idle command
-    says its holder is idle (_guest_idle_ok); it then counts before the limit too, never an ordinary waiter."""
+    says its holder is idle (_guest_idle_ok); it then counts before the limit too. So does a queued job of a higher
+    class than ``job``'s (I75), the only ordinary waiter that does."""
     now = time.monotonic() if now is None else now
     if job.yield_at_once:
         return _waiter_arrivals(now, skip_yielders=True) if past_limit else {}
     idle = _guest_idle_ok()
     if past_limit:
         return _waiter_arrivals(now, skip_yielders=not idle)
-    if idle:
-        return {k: v for k, v in _waiter_arrivals(now, update=False).items() if jobs[k].yield_at_once}
-    return {}
+    rank = _job_rank(job.id)
+    return {
+        k: v
+        for k, v in _waiter_arrivals(now, update=False).items()
+        if _job_rank(k) > rank or (idle and jobs[k].yield_at_once)
+    }
 
 
 def _preempt_grace_sec(job: "Job") -> int:
@@ -11718,27 +11767,49 @@ def _preempt_grace_sec(job: "Job") -> int:
     return 0 if job.yield_at_once else PREEMPT_GRACE_SEC
 
 
+def _class_waiter_queued(job: "Job") -> bool:
+    """A queued job of a higher class than ``job`` is waiting now (I75). A yield-at-once job has no class contention:
+    any ordinary waiter ends it (I73)."""
+    if job.yield_at_once:
+        return False
+    rank = _job_rank(job.id)
+    return any(_job_rank(k) > rank for k in _waiter_arrivals(update=False))
+
+
+def _outranked(job: "Job") -> bool:
+    """A queued job of a higher class than ``job`` was among the waiters that counted against it (I75)."""
+    rank = _job_rank(job.id)
+    return any(w in jobs and _job_rank(w) > rank for w in job.contention_waiters)
+
+
 def _preempt_waited(job: "Job") -> str:
     """The cause a preempted job's log and note give: the minute a waiter lasted past its limit, or for a
-    yield-at-once job (I73) that a job wanted the device."""
+    yield-at-once job (I73) that a job wanted the device, or for a kill begun inside the limit that a job waited."""
     if job.yield_at_once:
         return "a job queued for the device"
+    began = job.preempt_killed_monotonic
+    if began is not None and began < (job.preempt_limit_monotonic or 0) and _outranked(job):
+        return f"a job waited {PREEMPT_GRACE_SEC}s inside the {job.timeout_sec}s limit"
     return f"a job waited {PREEMPT_GRACE_SEC}s past the {job.timeout_sec}s limit"
 
 
 def _preempt_contended(limit_end: float, job: "Job") -> bool:
     """Contention for a job whose limit ends at ``limit_end`` (time.monotonic): past it AND at
-    least one job waiting (for a yield-at-once ``job``, one that does not yield itself). Reads only; the
+    least one job waiting (for a yield-at-once ``job``, one that does not yield itself), or a queued job
+    of a higher class at any time (I75). Reads only; the
     grace minute's clock is _preempt_kill_at's."""
     return bool(_preempt_waiters(job, past_limit=time.monotonic() >= limit_end))
 
 
-def _preempt_kill_at(job: "Job", limit_end: float, now: Optional[float] = None) -> Optional[float]:
+def _preempt_kill_at(
+    job: "Job", limit_end: float, now: Optional[float] = None, started: float = 0.0
+) -> Optional[float]:
     """Advance ``job``'s contention clock and return the instant (time.monotonic) its grace minute ends, or None while
     there is no contention.
 
-    Contention = past its time limit (``limit_end``, monotonic) AND at least one job waiting. It starts at the later of
-    the limit and the earliest current waiter's arrival. When every waiter leaves, contention ends and the minute is
+    Contention = past its time limit (``limit_end``, monotonic) AND at least one job waiting, or, inside the limit, a
+    queued job of a higher class (I75). It starts at the later of the limit (inside it: ``started``, when the job began
+    or was re-adopted, so a waiter queued before that never cuts the grace) and the earliest current waiter's arrival. When every waiter leaves, contention ends and the minute is
     forgotten; a later waiter starts a fresh one. If none of the waiters seen at the last poll is still there, a gap may
     have fallen between polls, so the minute restarts too: an unsure case gives the running job more time, never less.
     Everything is on time.monotonic(), so a wall-clock step or a DST change moves nothing."""
@@ -11755,7 +11826,7 @@ def _preempt_kill_at(job: "Job", limit_end: float, now: Optional[float] = None) 
             now if getattr(jobs.get(k), "yield_at_once", False) and not job.yield_at_once else v
             for k, v in waiters.items()
         ]
-        job.contention_since_monotonic = max(limit_end if now >= limit_end else 0.0, min(arrivals))
+        job.contention_since_monotonic = max(limit_end if now >= limit_end else started, min(arrivals))
     job.contention_waiters = frozenset(waiters)
     return job.contention_since_monotonic + _preempt_grace_sec(job)
 
@@ -13452,7 +13523,7 @@ def _get_queue_status() -> dict:
     "[broker]" and the test that should have caught it passed against the other one.
     """
     running = [j for j in jobs.values() if j.status == JobStatus.RUNNING]
-    queued = [j for j in jobs.values() if j.status == JobStatus.QUEUED]
+    queued = get_job_queue().queued_in_order()
     rows = [
         {
             "id": j.id,
@@ -14150,6 +14221,7 @@ def _job_from_log(job_id: str) -> Optional["Job"]:
         timeout_sec=readopted_timeout,
         preemptable=hdr.get("PREEMPTABLE", "").lower() == "yes",
         yield_at_once=hdr.get("YIELD AT ONCE", "").lower() == "yes",
+        job_class=_valid_job_class(hdr.get("CLASS", "")),
         peer_uid=peer_uid,
     )
     job.log_file = str(path)
@@ -14266,12 +14338,13 @@ async def _monitor_readopted_scope(job_id: str, scope: str):
             preempt_limit = time.monotonic()
         if job0 is not None:
             job0.preempt_limit_monotonic = preempt_limit
+        adopted_at = time.monotonic()
         while await asyncio.to_thread(_scope_active, scope):
             poll = _SCOPE_POLL_SEC
             if preempt_limit is not None and job0.preemptable:
                 await _refresh_guest_idle(job0)
                 now = time.monotonic()
-                kill_at = _preempt_kill_at(job0, preempt_limit, now)
+                kill_at = _preempt_kill_at(job0, preempt_limit, now, started=adopted_at)
                 if kill_at is not None and now >= kill_at:
                     # Contention (one restored from the queue, or new) lasted the full minute: the
                     # same bounded kill the runner gives a no-timeout-except-on-contention job.
@@ -15273,9 +15346,10 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                     spared = job.preemptable and not _waiter_arrivals(
                         update=False, skip_yielders=job.yield_at_once or not _guest_idle_ok()
                     )
-                    # Past its limit with a job waiting, the preemption owns the stop: its grace minute sends no signal
-                    # and its kill is bounded (PREEMPT_GRACE_SEC, then PREEMPT_KILL_GRACE_SEC). A reap here would signal
-                    # the job inside the minute it was promised. Before the limit a silent job is still reaped.
+                    # Under contention (past its limit with a job waiting, or a higher-class waiter, I75) the
+                    # preemption owns the stop: its grace minute sends no signal and its kill is bounded
+                    # (PREEMPT_GRACE_SEC, then PREEMPT_KILL_GRACE_SEC). A reap here would signal the job inside the
+                    # minute it was promised.
                     preempt_owns_stop = job.preemptable and (
                         preempting or job.preempt_killed_monotonic is not None or _preempt_contended(limit_end, job)
                     )
@@ -15342,19 +15416,20 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
 
             async def preempt_watchdog():
                 # No timeout except on contention: past its limit the job runs on for as long as nobody is waiting.
-                # Contention (past the limit AND a job waiting) must then last a full PREEMPT_GRACE_SEC, unbroken,
+                # Contention (past the limit AND a job waiting, or a queued job of a higher class, I75) must then last a full PREEMPT_GRACE_SEC, unbroken,
                 # before the broker touches the job: no signal inside that minute, so the job can see the waiter and end
                 # itself. When the minute runs out the whole tree is killed (_preempt_kill, bounded) and the job ends
                 # PREEMPTED. If every process exited through its own code on SIGTERM the normal fast post-job gate
                 # follows; otherwise (a wedge-risk exit that owes the reset, spec 03 I69) the device is reset and passes
                 # the full post-job gate, fabric included, before the waiting job is dispatched.
                 nonlocal preempting
+                started = limit_end - (0 if job.yield_at_once else job.timeout_sec)
                 announced = False
                 contended = False
                 while True:
                     await _refresh_guest_idle(job)
                     now = time.monotonic()
-                    kill_at = _preempt_kill_at(job, limit_end, now)
+                    kill_at = _preempt_kill_at(job, limit_end, now, started=started)
                     if kill_at is not None and now >= kill_at:
                         break
                     if not announced and now >= limit_end:
@@ -15379,6 +15454,8 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                                     f"PREEMPTING: the device hold's 10-min recovery bound is waiting past the limit; "
                                     f"end within {left}s or be killed"
                                 )
+                            elif now < limit_end and _outranked(job):
+                                note(f"PREEMPTING: a job is waiting inside the limit; end within {left}s or be killed")
                             else:
                                 note(f"PREEMPTING: a job is waiting past the limit; end within {left}s or be killed")
                         else:
@@ -15946,6 +16023,7 @@ def _persist_queued_job(job: "Job") -> None:
                     "timeout_sec": job.timeout_sec,
                     "preemptable": job.preemptable,
                     "yield_at_once": job.yield_at_once,
+                    "job_class": job.job_class,
                     "hung_silence_sec": job.hung_silence_sec,
                     "log_file": job.log_file,
                     # The host boot it was queued in: a restart in another boot expires it (I6).
@@ -16165,6 +16243,7 @@ async def _restore_queued_jobs() -> None:
                 timeout_sec=int(spec.get("timeout_sec", DEFAULT_TIMEOUT_SEC)),
                 preemptable=bool(spec.get("preemptable", False)),
                 yield_at_once=bool(spec.get("yield_at_once", False)),
+                job_class=_valid_job_class(spec.get("job_class")),
                 hung_silence_sec=_bounded_hung_silence(spec.get("hung_silence_sec")),
                 log_file=spec.get("log_file"),
             )
@@ -17543,6 +17622,7 @@ def create_mcp_server() -> MCPServer:
             preemptable=bool(data.get("no_timeout_except_on_contention", data.get("preemptable", False))),
             yield_at_once=bool(data.get("yield_at_once", False)),
             hung_silence_sec=data.get("hung_silence_sec"),
+            job_class=data.get("job_class", DEFAULT_JOB_CLASS),
         )
         return JSONResponse(result)
 
@@ -17920,6 +18000,8 @@ def create_mcp_server() -> MCPServer:
             result["idle_total_sec"] = job.idle_total_sec
         if job.hung_silence_sec:
             result["hung_silence_sec"] = job.hung_silence_sec
+        if job.job_class != DEFAULT_JOB_CLASS:
+            result["job_class"] = job.job_class
         if job_id in readopted_scopes:
             result["readopted"] = True
             # Spec 03 I76: the broker's startup hold waits on this job; it is not a fault.
@@ -18056,6 +18138,7 @@ def create_mcp_server() -> MCPServer:
         hung_silence_sec: Optional[int] = None,
         yield_at_once: bool = False,
         on_registered: Optional[Callable[["Job"], None]] = None,
+        job_class: str = DEFAULT_JOB_CLASS,
     ) -> dict:
         """Internal helper to queue a job.
 
@@ -18074,6 +18157,8 @@ def create_mcp_server() -> MCPServer:
         timeout_sec = max(1, min(int(timeout_sec), MAX_TIMEOUT_SEC))
         # A yield-at-once job is a preemptable one (spec 01 I73).
         preemptable = bool(preemptable or yield_at_once)
+        if job_class not in JOB_CLASSES:
+            return {"error": f"job_class must be one of {', '.join(JOB_CLASSES)}, got {job_class!r}"}
         # Same funnel, same reason: the REST route passes the per-job hung limit through raw.
         try:
             hung_silence_sec = _bounded_hung_silence(hung_silence_sec)
@@ -18176,6 +18261,8 @@ def create_mcp_server() -> MCPServer:
                     f.write("PREEMPTABLE: yes\n")
                 if yield_at_once:
                     f.write("YIELD AT ONCE: yes\n")
+                if job_class != DEFAULT_JOB_CLASS:
+                    f.write(f"CLASS:       {job_class}\n")
                 if hung_silence_sec:
                     f.write(f"HUNG LIMIT:  {hung_silence_sec}s\n")
                 f.write(f"QUEUED:      {queued_at}\n")
@@ -18198,6 +18285,7 @@ def create_mcp_server() -> MCPServer:
             timeout_sec=timeout_sec,
             preemptable=bool(preemptable),
             yield_at_once=yield_at_once,
+            job_class=job_class,
             hung_silence_sec=hung_silence_sec,
             log_file=job_log_file,
             queued_monotonic=time.monotonic(),
@@ -18238,10 +18326,10 @@ def create_mcp_server() -> MCPServer:
 
         if running_jobs:
             # Device busy - job is queued
-            queue_position = queue_size  # Position in queue (1 = next after current)
+            queue_position = _queue_position(job_id) or queue_size  # 1 = next after current
             status_msg = f"queued (position {queue_position} - waiting for {running_jobs[0].id})"
         elif blocked:
-            queue_position = queue_size
+            queue_position = _queue_position(job_id) or queue_size
             status_msg = f"queued (waiting for the device: {blocked})"
         else:
             # Device idle - job will start immediately
@@ -18304,6 +18392,7 @@ def create_mcp_server() -> MCPServer:
             params.no_timeout_except_on_contention,
             params.hung_silence_sec,
             yield_at_once=params.yield_at_once,
+            job_class=params.job_class,
         )
 
     @mcp.tool(
@@ -18355,6 +18444,7 @@ def create_mcp_server() -> MCPServer:
                 params.hung_silence_sec,
                 yield_at_once=params.yield_at_once,
                 on_registered=registered.append,
+                job_class=params.job_class,
             )
             if "error" in result:
                 return result
@@ -18499,11 +18589,7 @@ def create_mcp_server() -> MCPServer:
             if job.status == JobStatus.QUEUED:
                 # Find queue position
                 running_job = next((j for j in jobs.values() if j.status == JobStatus.RUNNING), None)
-                queued_jobs = [j for j in jobs.values() if j.status == JobStatus.QUEUED]
-                try:
-                    position = next(i + 1 for i, j in enumerate(queued_jobs) if j.id == job_id)
-                except StopIteration:
-                    position = len(queued_jobs)
+                position = _queue_position(job_id) or len(get_job_queue().queued_in_order())
 
                 if running_job:
                     msg = f"Queued (position {position}, waiting for {running_job.id})"

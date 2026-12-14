@@ -39,11 +39,13 @@ from typing import Optional
 from tt_device_mcp import __version__, device_lock
 from tt_device_mcp.constants import (
     BROKER_UNIT_PATH,
+    DEFAULT_JOB_CLASS,
     DEFAULT_PORT,
     DEFAULT_SOCKET,
     HUNG_IO_CAP_SEC,
     HUNG_SILENCE_MAX_SEC,
     HUNG_SILENCE_MIN_SEC,
+    JOB_CLASSES,
     POST_STEP_DEADLINE_DEFAULT_SEC,
     POST_STEP_DEADLINE_ENV,
     PRE_STEP_DEADLINE_DEFAULT_SEC,
@@ -351,6 +353,7 @@ def cmd_run(args) -> int:
             "timeout_sec": timeout,
             "no_timeout_except_on_contention": bool(getattr(args, "preemptable", False)),
             "yield_at_once": bool(getattr(args, "yield_at_once", False)),
+            "job_class": getattr(args, "job_class", DEFAULT_JOB_CLASS),
             "hung_silence_sec": getattr(args, "hung_silence", None),
         },
     )
@@ -439,6 +442,7 @@ def cmd_run_bg(args) -> int:
             "timeout_sec": timeout,
             "no_timeout_except_on_contention": bool(getattr(args, "preemptable", False)),
             "yield_at_once": bool(getattr(args, "yield_at_once", False)),
+            "job_class": getattr(args, "job_class", DEFAULT_JOB_CLASS),
             "hung_silence_sec": getattr(args, "hung_silence", None),
         },
     )
@@ -1818,9 +1822,17 @@ _YIELD_AT_ONCE_HELP = (
     f"{PREEMPT_KILL_GRACE_SEC}s later at the latest; have it end itself on SIGTERM. You MUST watch the broker."
 )
 
+_JOB_CLASS_HELP = (
+    f"Queue class, lowest first: {', '.join(JOB_CLASSES)} (default {DEFAULT_JOB_CLASS}). A queued job goes ahead of every "
+    f"queued job of a lower class, first in, first out within a class. A --preemptable job is also ended by a queued "
+    f"job of a higher class, {PREEMPT_GRACE_SEC}s after that queues or this job began (the later), inside its -t as well. --yield-at-once ranks "
+    f"below all classes."
+)
+
 _NO_TIMEOUT_HELP = (
     f"No timeout except on contention: -t is the time limit, but while no other job waits the job "
-    f"is never stopped for time. Once the limit has passed and a job is waiting, it has "
+    f"is never stopped for time. Once the limit has passed and a job is waiting (a job of a higher --class: "
+    f"at any time), it has "
     f"{PREEMPT_GRACE_SEC}s to end itself (no signal is sent), then it gets SIGTERM and, "
     f"{PREEMPT_KILL_GRACE_SEC}s later, SIGKILL. Returning 0 (on its own or on SIGTERM) means no "
     f"check and no reset; ending cleanly on SIGTERM with another status gets the fast check; a "
@@ -1885,6 +1897,13 @@ Examples:
         action="store_true",
         help=_YIELD_AT_ONCE_HELP,
     )
+    run_parser.add_argument(
+        "--class",
+        dest="job_class",
+        choices=JOB_CLASSES,
+        default=DEFAULT_JOB_CLASS,
+        help=_JOB_CLASS_HELP,
+    )
     run_parser.add_argument("--hung-silence", type=int, default=None, metavar="SEC", help=_HUNG_SILENCE_HELP)
     run_parser.add_argument(
         "-o", "--output-lines", type=int, default=0, help="Show last N lines summary at end (default: 0 = no summary)"
@@ -1922,6 +1941,13 @@ Examples:
         dest="yield_at_once",
         action="store_true",
         help=_YIELD_AT_ONCE_HELP,
+    )
+    run_bg_parser.add_argument(
+        "--class",
+        dest="job_class",
+        choices=JOB_CLASSES,
+        default=DEFAULT_JOB_CLASS,
+        help=_JOB_CLASS_HELP,
     )
     run_bg_parser.add_argument("--hung-silence", type=int, default=None, metavar="SEC", help=_HUNG_SILENCE_HELP)
 

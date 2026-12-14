@@ -66,6 +66,10 @@ HOLDER_RELEASE_WAIT_SEC = 30
 # is expected to see the waiter in the queue and end itself. No signal is sent inside it.
 PREEMPT_GRACE_SEC = 60
 
+# A job's queue class, lowest first (spec 01 I75). A yield-at-once job ranks below all of them.
+JOB_CLASSES = ("low", "normal", "high", "serving")
+DEFAULT_JOB_CLASS = "normal"
+
 # A job may ask for its own silence limit at submit (hung_silence_sec), within these bounds. The
 # upper one keeps a wedged job that asked for a long limit from holding the device for more than
 # an hour; the lower one keeps a job from being reaped (and the device reset) on a normal pause.

@@ -254,8 +254,8 @@ the queue and a running job outlive the broker process.
   `--no-timeout-except-on-contention`, alias `--preemptable`; `Job.preemptable`) has no
   timeout except on contention. `timeout_sec` (x) is its time limit: while no other job is
   queued it is never stopped for time or for silence (I10), before or after x, and a job
-  queued before x does not preempt it. Contention means x has passed AND at least one job is
-  queued. A pending broker update is contention too: while the auto-updater holds dispatch (I18,
+  queued before x does not preempt it, unless it is of a higher class (I75). Contention means x has passed AND at least one job is
+  queued; a queued job of a higher class (I75) is contention from its arrival, inside x too. A pending broker update is contention too: while the auto-updater holds dispatch (I18,
   spec 08 I18/I20; a hold naming a live pid and not overdue under `DISPATCH_HOLD_MAX_SEC`), it
   counts as one more waiter (`_dispatch_hold_waiter`, id `dispatch-hold:<pid>`), arriving when the
   broker first sees that pid's hold, never earlier (the file's epoch is only its last refresh).
@@ -279,7 +279,7 @@ the queue and a running job outlive the broker process.
   the broker's own preempt ends that job (spec 08 I18, I20). The broker sends the job no signal and takes no action until contention has lasted
   `PREEMPT_GRACE_SEC` (60 s) unbroken: that minute is for the job to see the waiter in the
   queue and end itself. The minute starts at the later of x and the earliest current waiter's
-  arrival (`_preempt_kill_at`, `Job.contention_since_monotonic`). When every waiter leaves,
+  arrival (for a higher-class waiter inside x, of the job's start or re-adoption and that arrival; `_preempt_kill_at`, `Job.contention_since_monotonic`). When every waiter leaves,
   contention ends and the minute is forgotten; a later waiter starts a fresh one. If none of the
   waiters seen at the last poll (`PREEMPT_POLL_SEC`) is still there, a gap may have fallen
   between polls and the minute restarts too: an unsure case gives the running job more time,
@@ -342,8 +342,8 @@ the queue and a running job outlive the broker process.
   child, so its exits are never witnessed, and it has no post-job gate: its preemption marks the device dirty whatever its exit status: the reset + full
   check, fabric included, passes before the waiting job is dispatched. Preemption adds no wait,
   gate or cooldown to any reset, hold or recovery path. Anyone using the option MUST watch the
-  broker (queue status, or the job's own status): once a job queues after the limit, they shut
-  down gracefully within one minute or are killed.
+  broker (queue status, or the job's own status): once a job queues after the limit (a job of a
+  higher class: at any time), they shut down gracefully within one minute or are killed.
 - **I21** — An operator verification job runs first and is the one job a fabric-only hold
   admits. A job is one when its submitter is root or a uid in `TT_DEVICE_MCP_OPERATOR_UIDS`
   (comma- or space-separated) and its command runs exactly one broker-shipped check under the
@@ -351,12 +351,12 @@ the queue and a running job outlive the broker process.
   `fabric`) or `eth-heartbeat-probe.py` (kind `eth`), directly or through an interpreter
   installed under that root, with no shell metacharacters. The kind is derived from command and
   submitter on submit and on restore, never read from a spec. Such a job is queued at the head,
-  FIFO among its own kind; tenant jobs stay FIFO behind it. It is dispatched through a hold only
+  FIFO among its own kind; tenant jobs stay behind it, by class and FIFO inside a class (I75). It is dispatched through a hold only
   when the hold is fabric-only: no broker device op running, the FSM RECOVERING or DOWN with
   `why=fabric_unverified`, nothing dirty, no runtime-reported fault and no chip off the bus now;
   the hold stays latched (`verification_passes_hold`). Every other hold holds it like any job. A
   tenant job held on a fabric-only hold while a verification job waits hands the runner back
-  (`HOLD_YIELDED_TO_VERIFICATION`) and goes back first among the tenant jobs, its hold clock
+  (`HOLD_YIELDED_TO_VERIFICATION`) and goes back first of its class among the tenant jobs (a yield-at-once job: first among them), its hold clock
   carried over (it is per episode, I19). After the job, before the post-job gate, a `fabric` job
   that COMPLETED with exit 0, ran the check with no arguments, while the hold was still
   fabric-only, and with the broker's own `TTDEV_*` environment (the broker's environment plus the
@@ -508,12 +508,12 @@ the queue and a running job outlive the broker process.
   `TTDEV_GUEST_IDLE_CMD` (run as root through `bash`, 15 s limit, asked at most every 5 s and
   only while such a guest is queued behind such a job; exit 0 = idle; unset, non-zero, a timeout
   or a verdict older than 10 s = busy). While idle, the guest is contention for that job even
-  inside its limit (an ordinary waiter still is only past it) and the job keeps its
+  inside its limit (an ordinary waiter is still only past it, unless of a higher class, I75) and the job keeps its
   `PREEMPT_GRACE_SEC` to end itself, counted from the idle verdict that let the guest count
   (never from the guest's older arrival; busy again ends it, the next idle verdict starts a
   fresh one). A guest therefore never evicts a worker that is serving. When every waiter leaves before the kill begins, nothing happens. Only
   a yield-at-once job is shortened: an ordinary job or a plain preemptable one keeps its limit
-  and its minute, so a long-lived serving job is never stopped sooner than before, and no job
+  and its minute, so a long-lived serving job is never stopped sooner than before, except for a queued job of a higher class (I75), and no job
   that is not preemptable is ever stopped for a waiter. What follows a kill is I20's, unchanged:
   a job that ends itself with 0, or whose clean end on SIGTERM the exit witness proves to be 0,
   gets no post-job check or reset; any other end keeps its check path (I69, spec 03). Status
@@ -523,6 +523,32 @@ the queue and a running job outlive the broker process.
   not made to wait behind the others. Reason: other projects may use a serving
   box between its own jobs, but the box must go back to its own work at once, not after the
   limit and a minute.
+
+- **I75 — A job carries a priority class; a queued higher class runs first, and may end a
+  running lower-class preemptable job early.** A job is submitted with a class: `low`, `normal`,
+  `high` or `serving` (CLI `--class`, `job_class` in the REST and MCP submit; `Job.job_class`;
+  default `normal`; any other value is refused at submit with an error naming the four). The
+  class is the order an operator sets for one box: serving above a high-priority run above an
+  ordinary one above a low one, and a yield-at-once job (I73) below all of them. (1) Queue
+  order: verification jobs stay at the head (I21); then queued jobs run by class, highest
+  first, and first in, first out inside a class; a job handed back to the runner (I21) is the first of its class, and a
+  yield-at-once one first among the tenant jobs, as before. A queued yield-at-once job ranks below `low`, whatever its
+  class. With no `--class` every job is `normal` and the order is the one it always was. The
+  class is written to the log header (`CLASS: <class>`, only when not `normal`) and to the
+  queued-spec spool (`job_class`), read back after a broker restart (re-adoption and restore, I6) and
+  shown in the job status when not `normal`; a missing or unknown value reads as `normal`.
+  (2) Early end: a queued job of a higher class than a running preemptable job (I20) counts as
+  contention for it from its arrival, even inside the job's `timeout_sec`, with the same
+  `PREEMPT_GRACE_SEC` to end itself, counted from the later of that arrival and the job's start (or its
+  re-adoption), then I20's SIGTERM and SIGKILL. A job of the same or a
+  lower class is a waiter only past the limit, as before. A job that is not preemptable is
+  never ended for a waiter, whatever the class. What follows a kill or a self-yield is I20's, except that a job that ends itself with 0 while a
+  higher-class job waits keeps its post-job check (it may not have yielded). Under class contention
+  the preemption owns the stop, as past x: its grace minute sends no signal and the silence reaper
+  (I10) waits. The class is declared by the
+  submitter, like `--preemptable`; the broker does not authorize it. Reason: a box runs a
+  serving worker, a high-priority run and benches side by side, and the operator needs the
+  more important job to go first without an ad hoc order from outside the broker.
 
 - **I74 — A pending update gets its lap at a natural job end, and the next dispatch waits for it,
   for a bounded time.** A worker that resubmits within seconds of each job end leaves no idle moment
@@ -653,7 +679,7 @@ flowchart LR
 
 ### Queueing and dispatch
 
-- The queue is FIFO (`asyncio.Queue` of job ids). Each queued job's spec is persisted as
+- The queue is first in, first out inside a priority class (I75; `asyncio.Queue` of job ids). Each queued job's spec is persisted as
   `<log_dir>/queued/<id>.json` (I6) and forgotten only after its process is live — a
   broker dying between dispatch and spawn must not lose the job; one dying after spawn
   must not run it twice. A spawn that fails with an error is terminal (FAILED) and
@@ -855,6 +881,7 @@ flowchart LR
 | I71 (status, logs and wait answer from the log after a restart or the retention purge; running-at-restart reads lost; a truncated or binary log reads; newest log per recycled id; SIGNAL in the footer; retention by count and size spares tracked and fresh logs) | `tests/test_job_log_store.py::test_status_and_logs_of_a_job_from_before_the_restart`, `tests/test_job_log_store.py::test_job_wait_returns_the_final_record_of_a_pre_restart_job`, `tests/test_job_log_store.py::test_a_job_purged_after_retention_still_answers`, `tests/test_job_log_store.py::test_a_job_running_when_the_broker_stopped_reads_lost`, `tests/test_job_log_store.py::test_the_journals_cause_beats_the_generic_lost`, `tests/test_job_log_store.py::test_a_queued_job_never_started_reads_abandoned_not_lost`, `tests/test_job_log_store.py::test_a_truncated_or_unflushed_log_still_reads`, `tests/test_job_log_store.py::test_an_in_memory_job_with_binary_output_reads_too`, `tests/test_job_log_store.py::test_a_recycled_id_answers_with_its_newest_log`, `tests/test_job_log_store.py::test_an_older_log_with_a_recycled_id_never_reads_live`, `tests/test_job_log_store.py::test_an_unknown_id_is_still_not_found`, `tests/test_job_log_store.py::test_the_footer_names_the_signal_and_is_parsed_back`, `tests/test_job_log_store.py::test_retention_keeps_the_newest_n`, `tests/test_job_log_store.py::test_retention_bounds_bytes_and_keeps_only_the_newest`, `tests/test_job_log_store.py::test_retention_never_prunes_a_tracked_or_fresh_log` |
 | I72 | `tests/test_auto_fabric_setting.py::test_idle_box_runs_the_explicit_fabric_pass`, `tests/test_auto_fabric_setting.py::test_a_queued_job_refuses_the_explicit_fabric_pass`, `tests/test_auto_fabric_setting.py::test_the_busy_check_ignores_every_job_with_the_setting_on_and_non_fabric_jobs`, `tests/test_auto_fabric_setting.py::test_a_refused_fabric_request_fails_the_job_and_changes_nothing_else` |
 | I73 | `tests/test_preemptable.py::test_a_yield_at_once_job_is_ended_when_a_job_queues_inside_its_limit_and_with_no_minute`, `tests/test_preemptable.py::test_a_yield_at_once_job_is_not_ended_by_another_yield_at_once_job`, `tests/test_preemptable.py::test_only_a_yield_at_once_job_is_shortened`, `tests/test_preemptable.py::test_the_label_of_a_yield_at_once_job_counts_down_from_no_minute`, `tests/test_preemptable.py::test_yield_at_once_implies_preemptable_in_the_queue`, `tests/test_preemptable.py::test_the_cli_flag_reads_yield_at_once`, `tests/test_preemptable.py::test_an_ordinary_job_queues_ahead_of_yield_at_once_jobs`, `tests/test_preemptable.py::test_a_waiting_guest_counts_against_a_serving_job_only_while_its_holder_is_idle`, `tests/test_preemptable.py::test_the_idle_command_runs_only_for_a_queued_guest_behind_a_serving_job`, `tests/test_preemptable.py::test_the_idle_command_is_idle_only_on_exit_0_inside_its_limit`, `tests/test_preemptable.py::test_a_guest_ends_a_serving_job_only_when_the_holder_is_idle`, `tests/test_preemptable.py::test_a_serving_job_gets_its_full_minute_from_the_first_idle_verdict_whatever_the_guest_waited`, `tests/test_preemptable.py::test_a_readopted_serving_job_reads_the_idle_verdict_and_is_ended_for_a_guest_a_minute_later` |
+| I75 | `tests/test_job_classes.py::test_queue_order_follows_the_class_then_arrival`, `tests/test_job_classes.py::test_a_verification_job_stays_ahead_of_every_class`, `tests/test_job_classes.py::test_no_class_orders_the_queue_as_before`, `tests/test_job_classes.py::test_a_handed_back_job_is_first_of_its_class`, `tests/test_job_classes.py::test_the_class_round_trips_through_the_header_and_the_spool`, `tests/test_job_classes.py::test_an_unknown_class_is_refused_and_a_stored_one_reads_as_normal`, `tests/test_job_classes.py::test_the_cli_flag_carries_the_class`, `tests/test_job_classes.py::test_a_higher_class_waiter_ends_a_preemptable_job_inside_its_limit`, `tests/test_job_classes.py::test_a_same_or_lower_class_waiter_waits_for_the_limit`, `tests/test_job_classes.py::test_a_waiter_queued_before_the_job_began_never_cuts_its_grace`, `tests/test_job_classes.py::test_the_runner_ends_a_preemptable_job_inside_its_limit_for_a_higher_class_after_the_grace`, `tests/test_job_classes.py::test_a_same_or_lower_class_waiter_never_ends_a_job_inside_its_limit`, `tests/test_job_classes.py::test_a_job_that_is_not_preemptable_is_never_ended_early`, `tests/test_job_classes.py::test_a_restored_spool_keeps_each_jobs_class_and_order`, `tests/test_job_classes.py::test_a_reported_position_is_the_dispatch_position`, `tests/test_job_classes.py::test_a_clean_end_while_only_a_higher_class_waits_keeps_its_post_job_check` |
 | I74 | `tests/test_update_job_end_hold.py::test_a_pending_update_and_a_natural_job_end_hold_dispatch_and_start_the_lap`, `tests/test_update_job_end_hold.py::test_no_pending_update_means_no_hold`, `tests/test_update_job_end_hold.py::test_a_killed_or_preempted_job_end_starts_no_hold`, `tests/test_update_job_end_hold.py::test_the_hold_lifts_at_the_bound`, `tests/test_update_job_end_hold.py::test_the_hold_lifts_when_the_install_finishes`, `tests/test_update_job_end_hold.py::test_a_job_queued_under_the_hold_survives_a_restart`, `tests/test_update_job_end_hold.py::test_setting_zero_turns_the_hold_off`, `tests/test_update_job_end_hold.py::test_a_failed_lap_lifts_the_hold_and_logs_why`, `tests/test_update_job_end_hold.py::test_the_next_job_waits_out_the_hold_then_runs` |
 | I68 | `tests/test_job_preflight.py::test_a_root_owned_existing_dir_is_refused_with_its_owner_and_mode`, `tests/test_job_preflight.py::test_a_writable_dir_passes`, `tests/test_job_preflight.py::test_a_missing_dir_with_a_writable_parent_passes_and_is_not_created`, `tests/test_job_preflight.py::test_a_missing_dir_with_an_unwritable_parent_is_refused_naming_the_parent`, `tests/test_job_preflight.py::test_tt_metal_logs_path_overrides_the_workspace`, `tests/test_job_preflight.py::test_a_missing_workspace_is_left_to_the_job_not_called_an_output_dir_problem`, `tests/test_job_preflight.py::test_the_override_is_what_gets_checked`, `tests/test_job_preflight.py::test_the_runner_fails_the_job_at_the_door_and_spawns_nothing`, `tests/test_job_preflight.py::test_the_runner_checks_as_the_privsep_submitter_with_only_its_env`, `tests/test_job_preflight.py::test_a_preflight_that_errors_or_hangs_lets_the_job_through` |
 | B-Submission (burst cap) | `tests/test_device_safety.py::test_an_armed_burst_cap_refuses_one_owners_flood_but_not_another`, `tests/test_device_safety.py::test_the_default_off_burst_cap_admits_every_submit`, `tests/test_device_safety.py::test_job_burst_decision_prunes_the_window_and_gates_on_the_cap[2-60.0-recent2-110.0-False-50.0-expect_kept2]` |
