@@ -35,6 +35,7 @@ from tt_device_mcp.health import (
     PCI_WRITER,
     SAMPLE_INTERVAL_SEC,
     SAMPLE_RING_SIZE,
+    WATCH_SLOW_LINK_GTS,
     PciWedged,
     chip_state,
 )
@@ -132,12 +133,13 @@ INFLIGHT_DETACH_TIMEOUT_SEC = 15.0
 # root port (0). Both reach config space, so both stay off until a device proof shows them safe on a dying link.
 WATCH_CONFIG_CONFIRM = False
 WATCH_DLLLA = False
-# Spec 03 I131: a chip whose link runs below the speed host-pci expects (read at the port above it, never at the chip)
-# and whose ARC heartbeat stopped is dead like a dropped link. The heartbeat is the sampler's (frozen over its last two
-# samples since the newest step ended, or not read on its latest) or, when the sampler has nothing since then, a tt-kmd
-# kernel line naming the chip's address. The kernel log is read on its own thread, at most every KMD_LOG_READ_SEC while a
-# link stays slow, from KMD_LOG_LOOKBACK_SEC before it was first seen slow (never before the newest reset's start or the
-# broker's start); the watch waits KMD_LOG_WAIT_SEC for it and uses a slower read on a later tick.
+# Spec 03 I131: a chip whose link trained down to WATCH_SLOW_LINK_GTS (read at the port above it, never at the chip) and
+# whose ARC heartbeat stopped is dead like a dropped link. The heartbeat is the sampler's (frozen over its last two
+# samples since the newest step ended and inside BEAT_FRESH_SEC, or not read on both) or, when the sampler has no two
+# such samples, a tt-kmd kernel line naming the chip's address. The kernel log is read on its own thread, at most every
+# KMD_LOG_READ_SEC while a link stays slow, from KMD_LOG_LOOKBACK_SEC before it was first seen slow (never before the
+# newest reset's start or the broker's start); the watch waits KMD_LOG_WAIT_SEC for it and uses a slower read on a later
+# tick.
 KMD_ARC_FAILURE = re.compile(
     r"tenstorrent ([0-9a-fA-F:.]+): (Failed to send ARC message|Failed to set initial power state)"
 )
@@ -147,6 +149,7 @@ KMD_LOG_TIMEOUT_SEC = 10.0
 KMD_LOG_LOOKBACK_SEC = 900.0
 # The window's start moves by a second at most between ticks (wall against monotonic): within this, the same window.
 KMD_WINDOW_SLACK_SEC = 2.0
+BEAT_FRESH_SEC = 3 * SAMPLE_INTERVAL_SEC
 SLOW_LINK_REASON = "link below speed with its ARC heartbeat stopped on chip(s)"
 # Latency budget, counted from the trigger read (spec 03 I96, I99): every user of the chip SIGSTOPped within
 # WATCH_STOP_BUDGET_SEC, the PCI remove done within WATCH_REMOVE_BUDGET_SEC typically and never later than
@@ -1789,10 +1792,11 @@ class CheckAerWatch:
         # the run. {"why": str, "at": clock}
         self.ramp_pause: Optional[dict] = None
         # Spec 03 I131: each chip whose link is below speed, with the wall time it was first seen so (the episode), and
-        # the ones of those already logged with a live heartbeat. The kernel-log read: its thread, when it started
+        # the ones of those already logged as not contained. The kernel-log read: its thread, when it started
         # (watch clock), and its result as (since, text).
         self._slow_since: dict = {}
         self._slow_logged: set = set()
+        self._all_slow_logged = False
         self._kmd_thread: Optional[threading.Thread] = None
         self._kmd_started: Optional[float] = None
         self._kmd_result: tuple = (None, "")
@@ -2037,8 +2041,7 @@ class CheckAerWatch:
         chips = list(self.last_chips) if reason else []
         offbus, all_ones = self._sampler.aer_stop_offbus(chips)
         dead = set(offbus) | set(vanished) | set(self._confirmed([c for c in chips if c not in offbus]))
-        # Every chip off the bus is the blackout for the direct power cycle; a slow link is not off the bus, so a
-        # slow, silent chip is contained here even when every chip is one.
+        # Every chip off the bus is the blackout for the direct power cycle (I131 never names every chip).
         blackout = bool(dead) and dead >= known
         dead |= set(slow)
         if dead and not blackout:
@@ -2135,9 +2138,10 @@ class CheckAerWatch:
             return True
 
     def _slow_silent(self, nodes: set, now: float) -> dict:
-        """Spec 03 I131: ``{chip: why}`` for every chip whose link runs below speed and whose ARC heartbeat stopped.
-        Reads only the port above each chip and kernel memory. A slow link with a live heartbeat is logged once per
-        episode and never contained. Never raises: a failed read leaves the tick's other triggers to run."""
+        """Spec 03 I131: ``{chip: why}`` for every chip whose link trained down to WATCH_SLOW_LINK_GTS and whose ARC
+        heartbeat stopped, or {} when that is every chip. Reads only the port above each chip and kernel memory. Any
+        other slow link is logged once per episode and never contained. Never raises: a failed read leaves the tick's
+        other triggers to run."""
         try:
             return self._judge_slow(nodes, now)
         except Exception:  # noqa: BLE001 - the watch's AER and node triggers must still run this tick
@@ -2149,6 +2153,7 @@ class CheckAerWatch:
         except Exception:  # noqa: BLE001 - a missing bank leaves the port's caps to judge
             banked = {}
         slow: dict = {}
+        gen1: set = set()
         for c in sorted(nodes, key=int):
             path = self._paths.get(c) or []
             # A fenced chip is unread on purpose (its readings are placeholders, no decision rests on them): the AER
@@ -2156,34 +2161,48 @@ class CheckAerWatch:
             if len(path) < 2 or chip_state.is_lost(c) or chip_state.is_fenced(c):
                 continue
             try:
-                why = self.link_below_speed(path[0], path[1], banked)
+                speed, why = self.link_below_speed(path[0], path[1], banked)
             except Exception:  # noqa: BLE001 - an unreadable port is no evidence
-                why = ""
+                speed, why = None, ""
             if why:
                 slow[c] = why
+                if speed <= WATCH_SLOW_LINK_GTS:
+                    gen1.add(c)
         for c in [c for c in self._slow_since if c not in slow]:
             del self._slow_since[c]
             self._slow_logged.discard(c)
         if not slow:
+            self._all_slow_logged = False
             return {}
         wall = time.time()
         for c in slow:
             self._slow_since.setdefault(c, wall)
         ended = chip_state.step_ended_at()
-        since_step = wall - (time.monotonic() - ended) if ended is not None else 0.0
-        beats = {c: self._beat_stopped(c, since_step) for c in slow}
-        # The kernel log speaks only for a chip the sampler has no two samples of since the step ended: a heartbeat the
-        # sampler sees advancing beats any driver line from while the ARC was still starting.
-        unsampled = {c: self._paths[c][0] for c in slow if beats[c] is None}
+        # Only samples inside the window speak: a ring the sampler stopped filling is no evidence either way.
+        since = max(wall - BEAT_FRESH_SEC, wall - (time.monotonic() - ended) if ended is not None else 0.0)
+        beats = {c: self._beat_stopped(c, since) for c in gen1}
+        # The kernel log speaks only for a chip the sampler has no two fresh samples of: a heartbeat the sampler sees
+        # advancing beats any driver line from while the ARC was still starting.
+        unsampled = {c: self._paths[c][0] for c in gen1 if beats[c] is None}
         kmd = self._kmd_arc_failed(unsampled, wall, now) if unsampled else {}
         out: dict = {}
         alive: dict = {}
         for c, why in slow.items():
-            silent = beats[c] or kmd.get(c, "")
+            silent = c in gen1 and (beats[c] or kmd.get(c, ""))
             if silent:
                 out[c] = f"link {why}, {silent}"
             elif c not in self._slow_logged:
                 alive[c] = why
+        log = self._deps.logger()
+        if out and set(out) >= nodes:
+            # Every chip at once is no one chip's link: the sampler and the gate own it, and a whole-tray or all-chips
+            # drop its direct power cycle.
+            if not self._all_slow_logged and log:
+                log.warning(f"LINK WATCH every chip's link slow with its heartbeat stopped (none contained): {out}")
+            self._all_slow_logged = True
+            out = {}
+        else:
+            self._all_slow_logged = False
         if alive:
             self._slow_logged |= set(alive)
             emit = getattr(self._deps, "health_event_detached", None)
@@ -2192,9 +2211,8 @@ class CheckAerWatch:
                     emit("chip_link_slow", chips=sorted(alive, key=int), why=alive, contained=False)
                 except Exception:  # noqa: BLE001 - a record must not stop the watch
                     pass
-            log = self._deps.logger()
             if log:
-                log.warning(f"LINK WATCH link below speed, heartbeat still advancing (not contained): {alive}")
+                log.warning(f"LINK WATCH link below speed, not contained: {alive}")
         return out
 
     def _beat_stopped(self, chip: str, since: float) -> Optional[str]:

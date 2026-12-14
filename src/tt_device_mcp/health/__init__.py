@@ -85,6 +85,7 @@ from tt_device_mcp.health.monitors.heartbeat import (
 # preflight can assert them without spawning anything or touching a device.
 from tt_device_mcp.health.monitors.hostpci import (
     CONFIG_UNREADABLE,
+    WATCH_SLOW_LINK_GTS,
     host_pci_verdict,
     hugepages_counts,
     hugepages_shortfall,
@@ -268,6 +269,7 @@ __all__ = [
     "link_down",
     "link_below_speed",  # spec 03 I131: the dead-chip watch's slow-link judge and its bank
     "load_link_baseline",
+    "WATCH_SLOW_LINK_GTS",
     "offbus_chip_ids",
     "offbus_count",
     "returned_chips",

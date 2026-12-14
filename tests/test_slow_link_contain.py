@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Spec 03 I131: outside a reset, a chip whose link runs below the speed host-pci expects and whose ARC heartbeat stopped
-is contained by the dead-chip watch like a dropped link: removed, the device held, the bounded recovery after.
+"""Spec 03 I131: outside a reset, a chip whose link trained down to 2.5 GT/s and whose ARC heartbeat stopped is
+contained by the dead-chip watch like a dropped link: removed, the device held, the bounded recovery after.
 
 The link speed is read at the port above the chip (a fake sysfs tree), the heartbeat from the sampler's ring, and the
 tt-kmd lines from a fake kernel log. No device is touched and no process is spawned: the remove and every signal are
@@ -11,6 +11,7 @@ stubbed by the valve fixture.
 
 import time
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 
@@ -115,21 +116,51 @@ def test_a_gen1_link_whose_heartbeat_stopped_is_contained(rig, beats):
     assert read_health_events(kinds={"chip_contained"})[-1]["chips"] == ["13"]
 
 
-def test_a_link_below_the_ports_cap_whose_heartbeat_stopped_is_contained(rig):
+@pytest.mark.parametrize(
+    "speed, bank, why",
+    [
+        ("16.0 GT/s PCIe", None, "16 GT/s (expected 32 GT/s)"),
+        ("8.0 GT/s PCIe", {"speed_cap": 32.0, "speed": 32.0}, "8 GT/s (32 GT/s on an earlier passing check)"),
+    ],
+    ids=["below_the_ports_cap", "below_its_banked_speed"],
+)
+def test_a_slow_link_above_gen1_whose_heartbeat_stopped_is_logged_once_and_not_contained(rig, speed, bank, why):
+    """Links that train below the port's cap by design would all read slow: only Gen1 is the trigger."""
     w, log = rig
-    _link(w.root, "13", "16.0 GT/s PCIe")
-    _beats([7, 7])
-    assert "expected 32 GT/s" in (_tick(w) or "")
-    _contained(log)
+    _link(w.root, "13", speed)
+    if bank:
+        w.link_baseline = lambda: {EP["13"]: {"port": PORT["13"], "speed_target": None, **bank}}
+    _beats([7, 7, 7])
+    w.klog[0] = KMD_LINE
+    assert _tick(w) is None
+    assert _tick(w) is None
+    _not_contained(log)
+    rows = read_health_events(kinds={"chip_link_slow"})
+    assert len(rows) == 1 and rows[0]["why"] == {"13": why} and rows[0]["contained"] is False, rows
 
 
-def test_a_link_below_its_banked_speed_whose_heartbeat_stopped_is_contained(rig):
+def test_a_gen1_link_whose_heartbeat_samples_are_stale_is_not_contained(rig):
+    """The sampler stopped filling the ring: two frozen samples from minutes ago say nothing about the ARC now."""
     w, log = rig
-    _link(w.root, "13", "8.0 GT/s PCIe")
-    w.link_baseline = lambda: {EP["13"]: {"port": PORT["13"], "speed_target": None, "speed_cap": 32.0, "speed": 32.0}}
-    _beats([7, 7])
-    assert "earlier passing check" in (_tick(w) or "")
-    _contained(log)
+    _link(w.root, "13", "2.5 GT/s PCIe")
+    _beats([100, 100, None], age=300.0)
+    assert _tick(w) is None
+    assert w.klog_reads, "with no fresh samples the kernel log is asked"
+    _not_contained(log)
+
+
+def test_every_chip_on_gen1_with_its_heartbeat_stopped_in_one_tick_contains_none(rig, monkeypatch):
+    w, log = rig
+    warnings: list = []
+    monkeypatch.setattr(srv, "logger", SimpleNamespace(warning=warnings.append))
+    for chip in EP:
+        _link(w.root, chip, "2.5 GT/s PCIe")
+    _beats([7, 7], chip14=9)
+    assert _tick(w) is None
+    assert _tick(w) is None
+    assert not [e for e in log if e[0] == "detach"], log
+    assert not chip_state.is_lost("13") and not chip_state.is_lost("14")
+    assert len([m for m in warnings if "every chip" in m]) == 1, warnings
 
 
 def test_a_link_at_its_banked_speed_below_the_ports_cap_is_not_slow(rig):
@@ -304,13 +335,13 @@ def test_a_trigger_mid_reset_waits_for_the_reset_to_end_then_is_contained(rig, m
 def test_link_below_speed_reads_only_the_port_and_kernel_memory(monkeypatch, tmp_path):
     monkeypatch.setattr(pci, "PCI_DEVICES_DIR", tmp_path)
     _link(tmp_path, "13", "32.0 GT/s PCIe")
-    assert hostpci.link_below_speed(EP["13"], PORT["13"]) == ""
+    assert hostpci.link_below_speed(EP["13"], PORT["13"]) == (32.0, "")
     _link(tmp_path, "13", "2.5 GT/s PCIe")
-    assert hostpci.link_below_speed(EP["13"], PORT["13"]) == "2.5 GT/s"
+    assert hostpci.link_below_speed(EP["13"], PORT["13"]) == (2.5, "2.5 GT/s")
     # A bank taken on another port is not this link's mark: the port's cap judges.
     _link(tmp_path, "13", "16.0 GT/s PCIe", port_max="16.0 GT/s PCIe")
     other = {EP["13"]: {"port": "0000:00:09.0", "speed_cap": 32.0, "speed": 32.0}}
-    assert hostpci.link_below_speed(EP["13"], PORT["13"], other) == ""
+    assert hostpci.link_below_speed(EP["13"], PORT["13"], other) == (16.0, "")
     # An unreadable port speed is no evidence.
     (tmp_path / PORT["13"] / "current_link_speed").unlink()
-    assert hostpci.link_below_speed(EP["13"], PORT["13"]) == ""
+    assert hostpci.link_below_speed(EP["13"], PORT["13"]) == (None, "")

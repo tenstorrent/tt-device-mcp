@@ -883,7 +883,7 @@ cooldown (spec 04 I65) holds longer.
   chips. A present chip that hangs (its heartbeat frozen, config space still answering) gets no PCI
   remove: tt-kmd's remove runs its MMIO cleanup on any chip whose vendor ID reads, the access a hung
   endpoint never completes. Its heartbeat frozen on two samples in a row holds the device instead
-  (`chip_hung_held`, `removed: false`, hold why `heartbeat`), once per episode (a hung chip on a slow link is
+  (`chip_hung_held`, `removed: false`, hold why `heartbeat`), once per episode (a hung chip on a 2.5 GT/s link is
   removed instead, I131); the hold's ladder
   heals it, and only a full check with fabric on every cabled link lifts it (I78). A whole-mesh
   stall (the re-init blip), a reset step or a reset scope still cycling the chips does not count.
@@ -2385,7 +2385,7 @@ cooldown (spec 04 I65) holds longer.
   writes one line saying so, lifts nothing and starts the job. The step never sets a cap (its one message is the
   stock-clock one), starts no fabric check, reset or power action and adds no place where a fabric check runs (I12), and
   writes no other clock, power-limit, PCIe or Vmin setting.
-- **I131 — Outside a reset, a chip whose link runs below its expected speed and whose ARC heartbeat stopped is
+- **I131 — Outside a reset, a chip whose link has trained down to 2.5 GT/s and whose ARC heartbeat stopped is
   contained by the I96 watch like a dropped link.**
   A chip that came back on a slow link with its ARC silent is dead to every reader, and the next reader that opens it can
   turn it into a host machine check. The I96 watch judges it on every tick, and on the first tick after a step ends
@@ -2397,23 +2397,26 @@ cooldown (spec 04 I65) holds longer.
   rule or the AER stop owns it. Both conditions must hold:
   - **The link is slow.** Read in the root-port config space only, from the port directly above the chip
     (`current_link_speed` in sysfs), never from the chip, and only for a chip whose device id host-pci judges by speed.
-    Slow means 2.5 GT/s, or below the speed host-pci expects: the speed banked on an earlier passing check on the same
-    port, else the port's own cap (`max_link_speed`, capped by its target speed when that is honoured). An unreadable
-    speed is no evidence.
+    Slow means 2.5 GT/s or lower. An unreadable speed is no evidence.
   - **The ARC heartbeat stopped.** Neither signal reads the chip. With two or more sampler samples of the chip taken
-    since the last step ended, the sampler's ring decides alone: stopped when the heartbeat stood still on the last two,
-    or neither of them read it (the sampler's own reads, so the idle chip is covered at any time). With fewer, the tt-kmd
+    since the last step ended and within the last three sample intervals, the sampler's ring decides alone: stopped when
+    the heartbeat stood still on the last two, or neither of them read it (the sampler's own reads, so the idle chip is
+    covered at any time). Older samples are no evidence either way: a ring the sampler stopped filling never reads as a
+    stopped heartbeat. With fewer, the tt-kmd
     kernel log decides: a `Failed to send ARC message` or `Failed to set initial power state` line naming the chip's
     address since the latest reset or broker start (the driver's own record, so the window right after a reset, before
     the sampler's samples, is covered too). A heartbeat the sampler sees advancing outweighs any such line. The log is
     read on its own thread, only then, at most every 5 s and bounded by 10 s, so a slow read never delays the tick.
-  A slow link whose heartbeat still advances is logged once per episode (`chip_link_slow`, `contained: false`) and never
-  contained. A chip at full speed is never contained by this rule, whatever its heartbeat (an ARC still starting after a
-  reset). When both hold the containment is I96's dropped-link path, with its trigger naming the speed and the signal:
+  A 2.5 GT/s link whose heartbeat still advances or is unknown, and a link above 2.5 GT/s but below the speed host-pci
+  expects (the speed banked on an earlier passing check on the same port, else the port's own cap, `max_link_speed`
+  capped by its target speed when that is honoured), are logged once per episode (`chip_link_slow`, `contained: false`)
+  and never contained. A chip above 2.5 GT/s is never contained by this rule, whatever its heartbeat (an ARC still
+  starting after a reset, or a box whose links train below the port's cap by design). When both hold the containment is I96's dropped-link path, with its trigger naming the speed and the signal:
   readers stopped, the chip marked lost and PCI-removed, the device held, and the bounded recovery after; only a full
   check with fabric that has just passed lifts the hold (I78). This is the one case where a chip whose heartbeat stopped
-  is removed rather than only held (I66). A watch tick that finds every chip dead leaves it to the sampler and the gate,
-  as I96 does, and a whole-tray or all-chips-off drop keeps its direct power cycle. A tick with an AER burst or a vanished
+  is removed rather than only held (I66). A tick on which every chip meets both conditions contains none: it logs one
+  line per episode and leaves the chips to the sampler and the post-job and full-check gate, as I96 does for every chip
+  dead, and a whole-tray or all-chips-off drop keeps its direct power cycle. A tick with an AER burst or a vanished
   chip node handles those as I96 and I92 do, with no wait on the scope listing; a slow chip waits for the next tick. The rule adds no place where a fabric
   check runs (I12), no marker file, and no setting.
 

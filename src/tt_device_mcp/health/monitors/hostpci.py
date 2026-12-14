@@ -240,27 +240,28 @@ def _cap(*values: Optional[float]) -> Optional[float]:
 
 
 # Spec 03 I131: the dead-chip watch's own speed read. A link at or below this has trained down to Gen1, whatever the
-# bank or the port's caps say.
+# bank or the port's caps say, and only such a link is contained; a slower link above it is only logged.
 WATCH_SLOW_LINK_GTS = 2.5
 
 
-def link_below_speed(bdf: str, port_bdf: str, banked: Optional[dict] = None) -> str:
-    """Why chip ``bdf``'s link to the port directly above it (``port_bdf``) runs below the speed host-pci expects, or "".
+def link_below_speed(bdf: str, port_bdf: str, banked: Optional[dict] = None) -> tuple[Optional[float], str]:
+    """The speed of chip ``bdf``'s link to the port directly above it (``port_bdf``), and why it runs below the speed
+    host-pci expects, or "".
 
     For the dead-chip watch, every second (spec 03 I131), so nothing here reaches the chip: the negotiated speed is the
     port's ``current_link_speed`` and the caps are the port's own (config reads the port answers itself, spec 03 I101),
     and the chip's device id is the kernel's copy from enumeration. Only ids in SPEED_JUDGED_DEVICE_IDS are judged.
     ``WATCH_SLOW_LINK_GTS`` or lower is always below speed. Otherwise expected is the best speed this link showed on a
     passing check (``banked``, the :func:`_load_link_baseline` bank, when its mark was taken on this port), else the
-    port's cap lowered to the speed it is set to train to. An unreadable speed is no evidence."""
+    port's cap lowered to the speed it is set to train to. An unreadable speed is no evidence: ``(None, "")``."""
     dev, port = pci.PCI_DEVICES_DIR / bdf, pci.PCI_DEVICES_DIR / port_bdf
     if _read(dev / "device") not in SPEED_JUDGED_DEVICE_IDS:
-        return ""
+        return None, ""
     speed = _link_speed(_read(port / "current_link_speed"))
     if speed is None:
-        return ""
+        return None, ""
     if speed <= WATCH_SLOW_LINK_GTS:
-        return f"{speed:g} GT/s"
+        return speed, f"{speed:g} GT/s"
     port_max = _link_speed(_read(port / "max_link_speed"))
     target = _link_speed(_port_target_link_speed(port))
     if target is not None and target < MIN_HONOURED_PORT_TARGET_GTS:
@@ -278,10 +279,10 @@ def link_below_speed(bdf: str, port_bdf: str, banked: Optional[dict] = None) -> 
         )
     ):
         best = max((v for v in (mark.get("speed_cap"), mark.get("speed")) if isinstance(v, (int, float))), default=None)
-        return (
+        return speed, (
             f"{speed:g} GT/s ({best:g} GT/s on an earlier passing check)" if best is not None and speed < best else ""
         )
-    return f"{speed:g} GT/s (expected {expected:g} GT/s)" if expected is not None and speed < expected else ""
+    return speed, f"{speed:g} GT/s (expected {expected:g} GT/s)" if expected is not None and speed < expected else ""
 
 
 def _load_link_baseline() -> dict:
