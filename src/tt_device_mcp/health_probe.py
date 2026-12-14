@@ -147,7 +147,7 @@ class Probe:
     def health(self) -> Optional[dict]:
         # No connect retry: a refused connect means the broker is down, and the probe must
         # see that at once rather than wait out the client's broker-restart retries.
-        return _uds_api_call(DEFAULT_SOCKET, "/health", "GET", None, 5, retries=0)
+        return _uds_api_call(DEFAULT_SOCKET, "/health", "GET", None, 5, wait=0)
 
     def systemctl(self, *args: str) -> str:
         try:

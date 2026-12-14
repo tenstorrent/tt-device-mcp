@@ -78,17 +78,22 @@ def get_owner() -> str:
     return os.environ.get("USER", "unknown")
 
 
-def is_daemon_running(port: int, host: str = "localhost", *, retries: int = 3, timeout: int = 10) -> bool:
+# The standalone daemon's own lifecycle commands wait this long for a socket, not a broker restart's full budget.
+DAEMON_PROBE_WAIT_SEC = 5.0
+
+
+def is_daemon_running(port: int, host: str = "localhost", *, retries: int = 3, timeout: int = 10, wait=None) -> bool:
     """Reachable if /health answers ok, over the broker (or per-user) socket.
 
     Retries with a generous timeout: a busy broker can take seconds to answer, and
     a too-tight probe would falsely report 'not running' while it's just loaded. A
     genuinely-absent server fails fast (no socket / connection refused), so the
     retries only cost time when the server is up-but-slow — exactly when patience
-    is warranted.
+    is warranted. ``wait`` is the connect budget of the first try (see utils.retry_unreachable); a try after a
+    spent budget does not wait again.
     """
     for attempt in range(retries):
-        result = api_call(port, "/health", method="GET", timeout=timeout)
+        result = api_call(port, "/health", method="GET", timeout=timeout, wait=wait if attempt == 0 else 0)
         # 'degraded' means the device is held, not that the broker is down — it is up and
         # serving, so a held box stays reachable (a tenant job queues and waits behind the hold).
         if isinstance(result, dict) and result.get("status") in ("ok", "degraded"):
@@ -222,7 +227,7 @@ def cmd_daemon_start(args) -> int:
         )
         return 1
     if not args.log_dir and os.path.exists(DEFAULT_SOCKET):
-        if is_daemon_running(args.port, retries=1):
+        if is_daemon_running(args.port, retries=1, wait=DAEMON_PROBE_WAIT_SEC):
             print(
                 f"A system broker is already running at {DEFAULT_SOCKET}; it serves "
                 f"all users here and the CLI uses it automatically. No per-user "
@@ -237,7 +242,7 @@ def cmd_daemon_start(args) -> int:
         return 1
     sock = _daemon_socket(args.log_dir)
     os.environ["TT_DEVICE_MCP_SOCKET"] = sock  # target this daemon for health
-    if is_daemon_running(args.port):
+    if is_daemon_running(args.port, wait=DAEMON_PROBE_WAIT_SEC):
         print(f"Already running (socket {sock})")
         return 0
     state = _daemon_state_dir(args.log_dir)
@@ -256,7 +261,7 @@ def cmd_daemon_start(args) -> int:
         except ProcessLookupError:
             print(f"Failed to start. Check {log_file}")
             return 1
-        if is_daemon_running(args.port):
+        if is_daemon_running(args.port, wait=DAEMON_PROBE_WAIT_SEC):
             print(f"Started (PID {proc.pid}) on {sock}")
             return 0
     print(f"Failed to start (timeout). Check {log_file}")
@@ -304,7 +309,7 @@ def cmd_daemon_status(args) -> int:
     """Health of this user's standalone daemon."""
     sock = _daemon_socket(args.log_dir)
     os.environ["TT_DEVICE_MCP_SOCKET"] = sock
-    if is_daemon_running(args.port):
+    if is_daemon_running(args.port, wait=DAEMON_PROBE_WAIT_SEC):
         print(f"Running (socket {sock})")
         return 0
     print("Not running")
