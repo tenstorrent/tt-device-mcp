@@ -331,6 +331,37 @@ async def test_a_passing_cut_check_releases_through_the_ordinary_release_and_a_p
     assert srv._cut_episode_release == "", "the exemption lasts only inside the release"
 
 
+@pytest.mark.asyncio
+async def test_a_hold_opened_between_the_cut_check_and_the_release_stays_held(cut, monkeypatch):
+    release = srv._release_cut_episode
+
+    def release_after_another_hold_opened(job_id):
+        fsm_dirty(srv, "fabric could not run", why="fabric_unverified", dirty=False)
+        return release(job_id)
+
+    monkeypatch.setattr(srv, "_release_cut_episode", release_after_another_hold_opened)
+    _cut_job(cut)
+    await _gate()
+    assert srv.fsm.state is not ServerState.HEALTHY and srv.fsm.record.why == "fabric_unverified"
+    assert not _named(cut["rows"], "cut_quick_check_passed")
+    assert "CLEAN-GATE job 9 cut: after-cut check passed" not in cut["log"].text()
+    assert srv._cut_episode_release == ""
+
+
+def test_the_cut_exemption_lifts_no_episode_but_the_cut_jobs_own(cut):
+    fsm_dirty(srv, "job 1 ended killed", job={"id": "1"})
+    assert srv._release_cut_episode("9") is False, "another job's episode is no cut's own"
+    assert srv.fsm.state is not ServerState.HEALTHY
+    srv._cut_episode_release = "9"
+    try:
+        assert srv._hold_lift_unproven(), "with the exemption set for job 9, job 1's episode still needs the full pass"
+        assert srv._clear_device_dirty(verified=True, why="test") is False
+    finally:
+        srv._cut_episode_release = ""
+    assert srv.fsm.record.why == "job_killed" and srv.fsm.state is not ServerState.HEALTHY
+    assert _named(cut["rows"], "hold_lift_refused")
+
+
 # ---------------------------------------------------------------- the runner's verdict on a cut
 
 

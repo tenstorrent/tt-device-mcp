@@ -4610,13 +4610,24 @@ def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
 _cut_episode_release = ""  # the job whose cut's own episode is being released after its quick check (spec 01 I76)
 
 
+def _only_cut_episode_open(job_id: str) -> bool:
+    """Spec 01 I76: nothing is open but the episode ``job_id``'s own end marked (``job_killed`` naming that job), or
+    nothing at all. Anything else, an older episode, another job's or any hold, is a doubt the quick check does not cover."""
+    rec = fsm.record
+    return fsm.state is ServerState.HEALTHY or (
+        rec.dirty and rec.why == "job_killed" and (rec.job or {}).get("id") == job_id
+    )
+
+
 def _hold_lift_unproven() -> str:
     """Why the open hold may not lift now, or "" when it may (spec 03 I78): the one test every lift passes, whatever the
     hold's class or latch. A hold lifts only when the full health check, fabric included, has just passed
     (``_fresh_full_pass_unproven``); the one episode that lifts without it is a cut's own, after its quick check
     (``_release_cut_episode``, spec 01 I76). Nothing to lift (HEALTHY) and a host where no fabric pass can run (a single chip,
     no fabric check configured) leave it to the caller's own verified check."""
-    if fsm.state is ServerState.HEALTHY or health_monitor is None or _cut_episode_release:
+    if fsm.state is ServerState.HEALTHY or health_monitor is None:
+        return ""
+    if _cut_episode_release and _only_cut_episode_open(_cut_episode_release):
         return ""
     if not FABRIC_DEBT.runs_here(health_monitor.expected(len(_present_chip_indices()))):
         return ""
@@ -5733,11 +5744,7 @@ def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
         return None
     if q["killed"] or q["job_left"] or q["holders"] or q["off"]:
         return None
-    # The only episode open may be the one this job's own end marked: anything older is a doubt the check does not cover.
-    rec = fsm.record
-    if fsm.state is not ServerState.HEALTHY and not (
-        rec.dirty and rec.why == "job_killed" and (rec.job or {}).get("id") == j.id
-    ):
+    if not _only_cut_episode_open(j.id):
         return None
     return {"job": job.get("job_id"), "end": job.get("end")}
 
@@ -5748,6 +5755,8 @@ def _release_cut_episode(job_id: str) -> bool:
     fabric pass (03 I78): the episode's only cause was the cut, and the check just read every chip, ARC, the chip and
     eth heartbeats and the cores. Returns whether the device was released."""
     global _cut_episode_release
+    if not _only_cut_episode_open(job_id):
+        return False
     _cut_episode_release = job_id
     try:
         return _clear_device_dirty(verified=True, why=f"job {job_id} cut: after-cut check passed")

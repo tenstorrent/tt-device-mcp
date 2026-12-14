@@ -1392,7 +1392,7 @@ cooldown (spec 04 I65) holds longer.
 - **I78 — A fabric hold on a missing or broken link lifts only on a passing full fabric check.** No
   path lifts or clears an open hold, whatever its class or latch, or gives the device back to the
   queue, unless the full health check, fabric included, has just passed (one episode excepted: a preempted job's own cut, once
-  its quick after-cut check has passed, spec 01 I76). One test enforces it for
+  its quick after-cut check has passed, spec 01 I76; only while the open record is that job's own `job_killed` episode). One test enforces it for
   every caller, in the release funnel (`_clear_device_dirty(verified=True)`) and in the ladder's
   outcome fold: the gate, the idle relift and its self-heal, foreign-holder (I43) and off-bus (I52)
   lifts, the operator reset's verify (spec 04 I13), the verification job, the I40 bound and the
@@ -1406,7 +1406,7 @@ cooldown (spec 04 I65) holds longer.
   cooldown). The idle lifts run the full check themselves (`_full_check_gate`: it waits for the 1G
   hugepage pool, then runs enum+ARC and the fabric pass). Exempt: a HEALTHY device (the light
   between-jobs check is unchanged), the one episode a preempted job's own cut opened when its quick after-cut check
-  passed (spec 01 I76: it read every chip, ARC, both heartbeats and the cores, and nothing else is open), a host where no fabric pass can run (one chip, no fabric check
+  passed (spec 01 I76: it read every chip, ARC, both heartbeats and the cores, and the record is still that job's own `job_killed` episode; any other hold keeps the full pass), a host where no fabric pass can run (one chip, no fabric check
   configured, a per-user daemon: its own verify is all it can prove) and the config-off clears
   (health checks off, no device nodes). An operator reset whose release the funnel refuses reports
   the reset unverified, never OK. Time to recover: a foreign-holder or eth_frozen hold whose
