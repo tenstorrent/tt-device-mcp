@@ -351,6 +351,51 @@ def test_a_reported_position_is_the_dispatch_position(monkeypatch, clear_job_sta
     assert [j.id for j in q.queued_in_order()] == ["4", "1", "2", "3"]
 
 
+@pytest.mark.asyncio
+async def test_submit_status_and_wait_report_the_dispatch_position(monkeypatch, clear_job_state, tmp_path):
+    """I75: behind a running job, jobs of mixed classes are told the place they will run in: the submit reply, the
+    queue status and a waiting job_wait all agree with the queue's own order, never with arrival."""
+    from mcp.server.mcpserver import Context
+
+    from tt_device_mcp.socket_transport import current_peer_uid, current_via_mcp
+
+    _app(monkeypatch, tmp_path)
+    _running("0")
+    mcp = srv.create_mcp_server()
+    submitted = {}
+    tok, via = current_peer_uid.set(4242), current_via_mcp.set(False)
+    try:
+        for cls in ("normal", "normal", "serving", "high", "low"):
+            params = {"workspace": "/tmp", "command": "true", "job_class": cls}
+            reply = json.loads((await mcp.call_tool("tt_device_job_run_bg", {"params": params})).content[0].text)
+            submitted[reply["job_id"]] = reply
+        ids = list(submitted)
+        order = [ids[2], ids[3], ids[0], ids[1], ids[4]]  # serving, high, normal, normal, low
+        assert [j.id for j in srv.get_job_queue().queued_in_order()] == order
+        # Told at submit time, each job's place counts the jobs ahead of it then.
+        assert [submitted[i]["position"] for i in ids] == [1, 2, 1, 2, 5]
+        assert f"position {submitted[ids[2]]['position']} " in submitted[ids[2]]["message"]
+
+        queued = json.loads((await mcp.call_tool("tt_device_queue_status", {})).content[0].text)["queued"]
+        assert [(r["id"], r["position"]) for r in queued] == [(i, n + 1) for n, i in enumerate(order)]
+
+        seen = []
+
+        async def progress(self, progress, total=None, message=None):
+            seen.append(message)
+
+        async def end_wait(_delay):
+            srv.jobs[ids[0]].status = srv.JobStatus.COMPLETED
+
+        monkeypatch.setattr(Context, "report_progress", progress)
+        monkeypatch.setattr(asyncio, "sleep", end_wait)
+        await mcp.call_tool("tt_device_job_wait", {"params": {"job_id": ids[0]}})
+    finally:
+        current_via_mcp.reset(via)
+        current_peer_uid.reset(tok)
+    assert seen[0].startswith("Queued (position 3, waiting for 0)"), seen
+
+
 def test_a_clean_end_while_only_a_higher_class_waits_keeps_its_post_job_check(monkeypatch, clear_job_state):
     """I75: a job that ends with 0 on its own while only a higher-class job waits may not have yielded, so it keeps
     its post-job check; with nobody waiting, I20's self-yield skip is as before."""
