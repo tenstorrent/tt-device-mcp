@@ -163,7 +163,9 @@ async def test_a_second_hang_keeps_the_rung_off_and_the_next_full_check_paced(mo
     fsm_healthy(srv)
     await srv._startup_eth_selftest()
     await srv._rearm_eth_before_check()
-    assert srv._eth_selftest_runs == 2 and srv.eth_check_armed is False, "the owed retry did not run, or armed on a hang"
+    assert (
+        srv._eth_selftest_runs == 2 and srv.eth_check_armed is False
+    ), "the owed retry did not run, or armed on a hang"
     assert srv._eth_full_check_retry_owed is False, "a second hang left a debt that unpaces every later full check"
 
     monkeypatch.setenv("TT_DEVICE_MCP_ETH_HEARTBEAT_CMD", "exit 0")
