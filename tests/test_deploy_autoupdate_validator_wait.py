@@ -10,6 +10,7 @@ started the build defers before the busy gates. The gates and the restart tail r
 script, with a real clone of commits and the real install-fabric-validator.sh answering `--key`.
 """
 
+import re
 import shutil
 import subprocess
 import time
@@ -56,6 +57,7 @@ def _clone(tmp_path):
         shutil.copy(_INSTALL, repo / "deploy" / "install-fabric-validator.sh")
         (repo / "deploy" / "fabric-validator.pin").write_text(_pin(pin_sha))
         (repo / "deploy" / "other").write_text(extra)
+        (repo / "deploy" / "fabric-validator-x.patch").write_text(f"patch {pin_sha[0]}\n")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "-m", "c")
         shas.append(_git(repo, "rev-parse", "HEAD"))
@@ -84,6 +86,21 @@ def _build(vroot, key=_SHA_B, slot="", flipped=True):
         (vroot / "current").symlink_to(vroot / (key + slot))
 
 
+# The build's start and the unit lookup, recorded in the trace; START_RC and ACTIVE steer them.
+_UNITS = """systemctl() {
+    case "$*" in
+        restart*) echo "restart" >> $TRACE ;;
+        is-active*) return ${ACTIVE:-1} ;;
+    esac
+}
+systemd-run() { echo "systemd-run $*" >> $TRACE; return ${START_RC:-0}; }
+"""
+
+
+def _started(trace):
+    return [ln for ln in trace if ln.startswith("systemd-run")]
+
+
 def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_ins="", **kw):
     vroot = _stage(tmp_path)
     if pending is not None:
@@ -92,13 +109,14 @@ def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_
         f"clone={repo}\ninstalled_sha={old}; remote_sha={new}; rollback={rollback}; bad_sha=\n"
         f"BAD_HEAD={tmp_path}/bad-head; ROLLBACK_REQUEST={tmp_path}/rollback-request\n"
     )
-    env = {"TTDEV_VALIDATOR_ROOT": str(vroot), **(env or {})}
-    return _apply(tmp_path, health=[_health()], env=env, stand_ins=stand_in + stand_ins, **kw)
+    env = {"TTDEV_VALIDATOR_ROOT": str(vroot), "TRACE": str(tmp_path / "trace"), **(env or {})}
+    return _apply(tmp_path, health=[_health()], env=env, stand_ins=stand_in + _UNITS + stand_ins, **kw)
 
 
 def _deferred(done, trace, log):
     assert done.returncode == 0, done.stderr
     assert "restart" not in trace
+    assert "INSTALLED" not in done.stdout, "a deferral for the validator comes before the install"
     assert "pinned fabric validator not built yet" in done.stderr
     assert "decision=deferred" in log[-1] and "pinned fabric validator not built yet" in log[-1], log
     assert "no drain, preempt or restart" in log[-1]
@@ -119,6 +137,7 @@ def test_a_pin_change_defers_until_the_binary_appears_then_applies(tmp_path):
     assert (tmp_path / "root" / "installed.sha").read_text().strip() == "1" * 40, "not marked current"
     assert not (tmp_path / "dispatch-hold").exists() and not (tmp_path / "root" / "update-ready").exists()
     assert (tmp_path / "root" / "validator.defer").read_text().split()[0] == _SHA_B
+    assert len(_started(trace)) == 1 and f"--unit=tt-device-fabric-validator-{_SHA_B}" in trace[0], trace
     # The build lands: the next lap restarts and clears the clock.
     _build(tmp_path / "validator")
     done, trace, log = _lap(tmp_path, repo, a, b)
@@ -142,13 +161,10 @@ def test_a_build_that_has_not_moved_current_is_not_built_yet(tmp_path):
 
 def test_a_lap_after_the_build_started_defers_before_any_gate(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
-    done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} {int(time.time())}\n")
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} {int(time.time())}\n", busy="echo GATE; exit 0")
     _deferred(done, trace, log)
-    assert "INSTALLED" not in done.stdout, "the install ran under a hold the lap then dropped"
-    (tmp_path / "root" / "validator.defer").unlink()
-    done, trace, log = _lap(tmp_path, repo, a, b)
-    assert "INSTALLED" in done.stdout, "the first lap installs, which starts the build"
-    _deferred(done, trace, log)
+    assert "GATE" not in done.stdout, "the busy gates ran, and took a dispatch hold the lap then dropped"
+    assert not _started(trace), "a build is started once"
 
 
 @pytest.mark.parametrize(
@@ -180,6 +196,8 @@ def test_the_bound_applies_past_the_wait(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
     done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} 1\n", env={"TTDEV_VALIDATOR_WAIT_SEC": "600"})
     _applied(done, trace, log, tmp_path, b)
+    assert not _started(trace), "past the bound the lap installs; it does not start another build"
+    assert "still not built after" in done.stderr
     assert "still not built after" in done.stderr
     assert not (tmp_path / "root" / "validator.defer").exists()
 
@@ -275,3 +293,77 @@ def test_the_defer_starts_and_stops_nothing():
     code = "\n".join(ln for ln in gate.splitlines() if not ln.lstrip().startswith("#"))
     for word in ("fabric-check", "systemctl", "kill", "hold_write", "reset"):
         assert word not in code, word
+
+
+def test_the_build_starts_from_the_pulled_trees_pin_at_idle_priority(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    done, trace, log = _lap(tmp_path, repo, a, b)
+    _deferred(done, trace, log)
+    (call,) = _started(trace)
+    pin = tmp_path / "root" / "validator-pin"
+    assert "--no-block" in call and f"{tmp_path}/root/install-fabric-validator.sh {pin}/fabric-validator.pin" in call
+    assert f"TTDEV_VALIDATOR_SHA={_SHA_B}" in (pin / "fabric-validator.pin").read_text()
+    assert (pin / "fabric-validator-x.patch").read_text() == "patch b\n", "the pin's patches come with it"
+    # The same scheduling as the validator unit's own, so the build never competes with serving.
+    unit = (_DEPLOY / "tt-device-fabric-validator.service").read_text()
+    for prop in ("Nice", "CPUSchedulingPolicy", "IOSchedulingClass", "CPUWeight", "IOWeight", "TimeoutStartSec"):
+        (value,) = re.findall(rf"^{prop}=(.*)$", unit, re.M)
+        assert f"-p {prop}={value}" in call, prop
+
+
+def test_a_build_that_is_already_running_is_waited_for_not_started_again(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    done, trace, log = _lap(tmp_path, repo, a, b, env={"ACTIVE": "0"})
+    _deferred(done, trace, log)
+    assert not _started(trace)
+    assert (tmp_path / "root" / "validator.defer").read_text().split()[0] == _SHA_B
+
+
+def test_a_build_that_cannot_start_installs_instead_of_waiting(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    done, trace, log = _lap(tmp_path, repo, a, b, env={"START_RC": "1"})
+    _applied(done, trace, log, tmp_path, b)
+    assert "build did not start" in done.stderr
+    assert not (tmp_path / "root" / "validator.defer").exists()
+
+
+def test_a_busy_lap_starts_no_build(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    done, trace, log = _lap(tmp_path, repo, a, b, busy="echo BUSY; exit 0")
+    assert "BUSY" in done.stdout and not _started(trace), trace
+    assert not (tmp_path / "root" / "validator.defer").exists()
+    # A handover lap (a preemptable job running) defers first and starts none either.
+    done, trace, log = _lap(tmp_path, repo, a, b, **_HANDOVER)
+    assert "DEFER before the handover" in done.stdout and not _started(trace), trace
+
+
+def test_a_recovery_hold_starts_no_build(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    held = _health(held=True, state="recovering", age=20)
+    done, trace, log = _lap(tmp_path, repo, a, b, health=[_health(), held])
+    assert "before the install" in log[-1] and not _started(trace), (trace, log)
+
+
+def test_no_validator_decision_comes_after_the_install_starts():
+    """The wait is decided on the lap before the install: no look at the validator follows the first step that
+    changes the broker's code, and the build starts only after every idle, window and recovery deferral."""
+    text = (_DEPLOY / "tt-device-autoupdate.sh").read_text()
+    start = text.index("\nvalidator_start\n")
+    for step in (
+        "trap au_exit EXIT\n",
+        "REQUIRED_STAGES=(",
+        '"$VENV/bin/pip" install',
+        'bash "$clone/deploy/apply-host-config.sh"',
+    ):
+        assert start < text.index(step), step
+    for gate in ('busy_gate "under the dispatch hold"', "await_handover\n", "if recovery_gate; then"):
+        assert text.index(gate) < start, gate
+    after = text[start + len("\nvalidator_start\n") :]
+    for call in ("validator_wait", "validator_start", "validator_defer", "validator_build"):
+        assert call not in after, call
+
+
+def test_only_the_start_runs_a_build():
+    text = (_DEPLOY / "tt-device-autoupdate.sh").read_text()
+    assert text.count("systemd-run ") == 1
+    assert text.index("systemd-run ") < text.index("validator_start() {")

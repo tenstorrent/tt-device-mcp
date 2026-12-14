@@ -541,20 +541,23 @@ job log, so every "installed" claim below is verified, not assumed.
   `validator/current`, which the build moves only when it has finished (I27). When the pulled tree's validator pin key
   (`install-fabric-validator.sh <pin> --key`) differs from the installed build's and `current` does not point into either
   build slot of the new key, a restart would leave that check on the previous pin's tool, or on none (exit 77, the device
-  held for the whole build). The lap then defers, with the log reason `pinned fabric validator not built yet`: at the
-  restart point beside the busy and window deferrals, and, once a lap has recorded the wait, before the idle gates, so a
-  later lap takes no dispatch hold and preempts nothing. The build is the one the apply starts (`--no-block`, I27) when
-  the tool is missing from both slots; the apply runs only after the lap's idle gates (I18, I20) passed, the build unit
-  runs at idle CPU and IO priority, and the restart point still defers on a job or stream hold. The deferral drains,
-  preempts and ends nothing and opens no update window: a lap that would hand a preemptable job over (I24) defers
-  instead while the new key is not live. The validator timer (hourly, as before this invariant, not idle-gated) retries
-  a build that failed, and flips `current` to a key that is built in a slot the apply did not start. The wait is
-  bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's timeout),
-  counted from the lap that first deferred this key (`validator.defer` in the broker root); past it the lap logs that and
-  restarts as it would without this invariant. A rollback lap (I34), a pin that did not change and a key (either one) that
-  cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
-  future starts the count over; one that cannot be written does not wait. The restart, and a lap that finds the box
-  current, remove `validator.defer`.
+  held for the whole build). The wait is decided before the install (I23), never after it: a broker left running on
+  a new venv and scripts until the build lands would be a split version. A lap that passed every deferral (the idle gates,
+  I18 and I20, and the recovery check) with the new key not live therefore does only this: it starts the new key's build
+  from the pulled tree's pin and patches (copied to `validator-pin` in the broker root; the staged installer, as a
+  transient unit with `--no-block` and the idle CPU and IO scheduling of the validator unit), records the wait
+  (`validator.defer`), drops the dispatch hold and ends, with no pip, staging or host-config step run. A build that is
+  already running for the key is waited for, not started again. The build starts only on such a lap: never under a job
+  or a stream hold, and a lap that would hand a preemptable job over (I24) defers instead while the new key is not live.
+  Later laps, once the wait is recorded, defer before the idle gates, so they take no dispatch hold and preempt nothing,
+  until `current` is on the new key; the lap that finds it there installs and restarts in one pass. The deferral drains,
+  preempts and ends nothing and opens no update window. The validator timer (hourly, not idle-gated) retries a build
+  of its own pin only. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
+  timeout), counted from the lap that started the build (`validator.defer`); past it the lap logs that and installs and
+  restarts as it would without this invariant. A rollback lap (I34), a pin that did not change and a key (either one)
+  that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
+  future starts the count over; a start or a record that cannot be written does not wait (the lap installs). The
+  restart, and a lap that finds the box current, remove `validator.defer`.
   Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
   the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
 

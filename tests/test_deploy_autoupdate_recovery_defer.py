@@ -367,8 +367,8 @@ def test_no_recovery_deferral_comes_after_the_install_starts():
         "$idle_why at the restart point; no drain, preempt or restart, the next lap retries"
         "${idle_verdict:+; idle_verdict=$idle_verdict}",
     ], deferrals
-    # Spec 08 I35: the wait for the build the apply started (bounded by its own timeout) is the last look.
-    assert "\nvalidator_wait late\n" in after
+    # Spec 08 I35: the wait for the pinned validator is decided before the install, never after it.
+    assert "validator_" not in after
 
 
 def test_a_device_op_at_restart_time_is_never_restarted_over_nor_waited_for(tmp_path):
