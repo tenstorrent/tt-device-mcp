@@ -1391,7 +1391,8 @@ cooldown (spec 04 I65) holds longer.
 
 - **I78 — A fabric hold on a missing or broken link lifts only on a passing full fabric check.** No
   path lifts or clears an open hold, whatever its class or latch, or gives the device back to the
-  queue, unless the full health check, fabric included, has just passed. One test enforces it for
+  queue, unless the full health check, fabric included, has just passed (one episode excepted: a preempted job's own cut, once
+  its quick after-cut check has passed, spec 01 I76). One test enforces it for
   every caller, in the release funnel (`_clear_device_dirty(verified=True)`) and in the ladder's
   outcome fold: the gate, the idle relift and its self-heal, foreign-holder (I43) and off-bus (I52)
   lifts, the operator reset's verify (spec 04 I13), the verification job, the I40 bound and the

@@ -4607,13 +4607,16 @@ def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
     return ""
 
 
+_cut_episode_release = ""  # the job whose cut's own episode is being released after its quick check (spec 01 I76)
+
+
 def _hold_lift_unproven() -> str:
     """Why the open hold may not lift now, or "" when it may (spec 03 I78): the one test every lift passes, whatever the
     hold's class or latch. A hold lifts only when the full health check, fabric included, has just passed
-    (``_fresh_full_pass_unproven``); the one episode that closes without it is a cut's own, after its quick check
+    (``_fresh_full_pass_unproven``); the one episode that lifts without it is a cut's own, after its quick check
     (``_release_cut_episode``, spec 01 I76). Nothing to lift (HEALTHY) and a host where no fabric pass can run (a single chip,
     no fabric check configured) leave it to the caller's own verified check."""
-    if fsm.state is ServerState.HEALTHY or health_monitor is None:
+    if fsm.state is ServerState.HEALTHY or health_monitor is None or _cut_episode_release:
         return ""
     if not FABRIC_DEBT.runs_here(health_monitor.expected(len(_present_chip_indices()))):
         return ""
@@ -4630,7 +4633,7 @@ def _clear_device_dirty(*, verified: bool = False, why: str = "unrecorded") -> b
     Every verified release funnels through here, so this is where no reset may release a mesh no fabric pass has passed
     on since (spec 04 I32): with that debt open, the device is held fabric-unverified instead, and the fabric relift or
     the bounded escalation settles it. Nor does any hold lift here unless the full check, fabric included, has just
-    passed (spec 03 I78; the passing quick after-cut check of 01 I76 closes its own episode without this funnel): the hold stays exactly as it is, its episode and clock untouched, for a path that runs the
+    passed (spec 03 I78, except a cut's own episode after its passing quick check, 01 I76): the hold stays exactly as it is, its episode and clock untouched, for a path that runs the
     full check or the bounded ladder (spec 04 I76). Returns whether the device was released (always True for an
     unverified clear)."""
     if verified:
@@ -5057,7 +5060,9 @@ async def selftest_eth_heartbeat() -> str:
                 + (
                     f" (retried every {ETH_CHECK_REARM_INTERVAL_SEC:.0f}s, idle or at a full health check)"
                     if eth_rearm_no_reader
-                    else " (retried at the next full health check or reset)" if eth_rearm_retryable else ""
+                    else " (retried at the next full health check or reset)"
+                    if eth_rearm_retryable
+                    else ""
                 )
                 + ", so a frozen core is left to the traffic pass, which can knock it off the PCIe bus "
                 "instead of naming it."
@@ -5695,13 +5700,18 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     """Spec 03 I69: whether the open debt may run the full check before its reset, and why. Only a preempted or
     cancelled job (never a timeout, a hang or a runtime-init fault) whose stop ladder saw the whole tree gone before any
     SIGKILL, and whose post-kill wait (I89) then found no process of it left, none killed at the bound, no outside
-    holder and every chip readable after the settle. A job whose chip reset was still running when it was cut (01 I76)
-    keeps the reset first, whatever the check says. Anything else keeps the reset first."""
+    holder and every chip readable after the settle. Where the core-state check runs, a job whose chip reset was still
+    running when it was cut (01 I76) keeps the reset first, whatever the check says. Anything else keeps the reset first.
+    """
     job = _kill_reset_job
     if q is None or not job.get("stop_requested"):
         return None
     j = jobs.get(job.get("job_id") or "")
-    if j is None or not j.stopped_clean or j.cut_in_reset:
+    if (
+        j is None
+        or not j.stopped_clean
+        or (j.cut_in_reset and health_monitor is not None and health_monitor.core_state_enabled())
+    ):
         return None
     if q["killed"] or q["job_left"] or q["holders"] or q["off"]:
         return None
@@ -5734,14 +5744,17 @@ def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
     return {"job": job.get("job_id"), "end": job.get("end")}
 
 
-def _release_cut_episode(job_id: str) -> None:
-    """Spec 01 I76: close the episode the cut job's own end opened once the quick after-cut check passed. It is the one
-    lift that needs no fabric pass (03 I78): the episode's only cause was the cut, and the check just read every chip, ARC,
-    the chip and eth heartbeats and the cores."""
-    if fsm.state is ServerState.HEALTHY:
-        return
-    _journal_fsm_transition(f"job {job_id} cut: after-cut check passed", verified=True)
-    fsm.on_readings(_healthy_reading())
+def _release_cut_episode(job_id: str) -> bool:
+    """Spec 01 I76: close the episode the cut job's own end opened once the quick after-cut check passed, through the
+    ordinary verified release (a post-reset debt and the PCI-wedged latch still refuse it). The one lift that needs no
+    fabric pass (03 I78): the episode's only cause was the cut, and the check just read every chip, ARC, the chip and
+    eth heartbeats and the cores. Returns whether the device was released."""
+    global _cut_episode_release
+    _cut_episode_release = job_id
+    try:
+        return _clear_device_dirty(verified=True, why=f"job {job_id} cut: after-cut check passed")
+    finally:
+        _cut_episode_release = ""
 
 
 def _cut_quick_failed(state, expected: int) -> str:
@@ -8672,15 +8685,14 @@ async def device_health_gate(
             )
         if kill_reset or plain_shortcut:
             _clear_kill_reset_debt()
-        if cut_passed:
-            _release_cut_episode(cut_quick["job"])
+        if cut_passed and _release_cut_episode(cut_quick["job"]):
             dirty = False
             _log(
                 f"CLEAN-GATE job {cut_quick['job']} cut: after-cut check passed ({expected} chips, heartbeats, eth "
                 f"heartbeats, cores idle): no reset"
             )
             health_event("cut_quick_check_passed", phase=phase, expected=expected, job=cut_quick["job"])
-        elif cut_quick is not None:
+        elif cut_quick is not None and not cut_passed:
             if healthy:
                 _log(
                     f"{kill_debt}: the after-cut check did not pass ({cut_failed or 'the device owed a reset'}) — one "
@@ -10443,7 +10455,9 @@ def _note_tenant_gate_verdict(reason: str) -> None:
         cont = (
             {"continues_episode": device_hold_episode_since, "prior_reason": str(carry.get("reason") or "")}
             if carry
-            else {"carry_deferred": str(deferred.get("since") or "")} if isinstance(deferred, dict) else {}
+            else {"carry_deferred": str(deferred.get("since") or "")}
+            if isinstance(deferred, dict)
+            else {}
         )
         if carried is not None:
             health_event("device_held", reason=reason, carried_from=carried.get("iso") or carried.get("ts"), **cont)
@@ -12173,12 +12187,10 @@ async def _preempt_kill(
     death). Then nothing was cut mid-flight, the debt is dropped, and this returns True. The job's own exit status as
     witnessed (ExitWitness.exit_status, None when unproven) goes on its Job: 0 there means no post-job check at all,
     anything else the fast one. Any other end, or any doubt, returns False and keeps the debt."""
-    preempt_forced_job_ids.add(job_id)
     scope = job_scope_unit(job_id)
     scoped = await asyncio.to_thread(_scope_active, scope)
-    if reset_wait:
-        # Before the witness subscribes, so the reset's own exit is not read as part of the cut.
-        await _wait_out_chip_reset(job_id, pid, scope if scoped else None, tag)
+    if not reset_wait:
+        preempt_forced_job_ids.add(job_id)
 
     async def _send(sig: signal.Signals) -> None:
         # SIGTERM goes to each process once: to the live scope's cgroup (it holds the whole group and anything that left
@@ -12210,6 +12222,14 @@ async def _preempt_kill(
             except (ProcessLookupError, OSError):
                 pass
         return not (scoped and await asyncio.to_thread(_scope_active, scope))
+
+    if reset_wait:
+        # Before the witness subscribes, so the reset's own exit is not read as part of the cut. The debt is taken only
+        # after it: a job that ended itself while the wait ran was never cut (spec 01 I20, I76).
+        await _wait_out_chip_reset(job_id, pid, scope if scoped else None, tag)
+        if await _gone():
+            return False
+        preempt_forced_job_ids.add(job_id)
 
     stopped = " and ".join(([f"unit {scope}"] if scoped else []) + ([f"pgid {pid}"] if pid else []))
     stopped = f"stopped {stopped}" if stopped else "stopped nothing (no live scope or pid)"

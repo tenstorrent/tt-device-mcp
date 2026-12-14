@@ -224,7 +224,7 @@ def job_processes(pid: Optional[int], scope: Optional[str] = None, tag: Optional
 # A chip reset a job runs itself (spec 01 I76): tt-smi with one of these flags, or the rescan script.
 _RESET_FLAGS = frozenset({"-r", "--reset", "-glx_reset", "--glx_reset", "-glx_reset_auto", "-glx_reset_tray"})
 _RESET_RESCAN_SCRIPT = "tt_smi_rescan.sh"
-_INTERPRETERS = ("python", "bash", "sh", "dash")
+_LAUNCHER_WORDS = 4  # interpreter, its options and the program: tt-smi sits among the first few words
 
 
 def _proc_argv(pid: int) -> list[str]:
@@ -237,16 +237,17 @@ def _proc_argv(pid: int) -> list[str]:
 
 
 def is_chip_reset_argv(argv: list[str]) -> bool:
-    """Whether ``argv`` is a chip reset: tt-smi given -r, --reset or -glx_reset, or tt_smi_rescan.sh. The program is
-    argv[0], or argv[1] behind an interpreter (tt-smi is a Python script). Words after it are only flags to read, so a
-    shell whose command string merely names tt-smi is not one."""
-    if not argv:
-        return False
-    head = 1 if os.path.basename(argv[0]).startswith(_INTERPRETERS) and len(argv) > 1 else 0
-    prog = os.path.basename(argv[head])
-    if prog == _RESET_RESCAN_SCRIPT:
-        return True
-    return prog == "tt-smi" and any(a in _RESET_FLAGS for a in argv[head + 1 :])
+    """Whether ``argv`` is a chip reset: tt-smi given -r, --reset or -glx_reset, or tt_smi_rescan.sh. The program is one of
+    the first few words, whatever launches it (``python3 -m tt_smi``, ``python3 -u .../tt-smi``, ``sh -e script``); the
+    words after it are the flags to read, so a shell whose command string merely names tt-smi is not one."""
+    from tt_device_mcp.health.recovery.ipmi_guard import _names_tt_smi  # the guard's own test for a tt-smi word
+
+    for i, word in enumerate(argv[:_LAUNCHER_WORDS]):
+        if os.path.basename(word) == _RESET_RESCAN_SCRIPT:
+            return True
+        if _names_tt_smi(word):
+            return any(a in _RESET_FLAGS for a in argv[i + 1 :])
+    return False
 
 
 def chip_resets_in_flight(pid: Optional[int], scope: Optional[str] = None, tag: Optional[str] = None) -> dict[int, str]:

@@ -303,6 +303,35 @@ async def test_with_no_core_state_read_asked_for_the_cut_takes_todays_path(cut):
     assert cut["fabric"] == [0], "today's deferral ran its full check"
 
 
+@pytest.mark.asyncio
+async def test_a_cut_in_a_chip_reset_gets_the_reset_first_where_the_check_runs_and_todays_deferral_where_it_is_off(
+    cut, monkeypatch
+):
+    _cut_job(cut, in_reset=True)
+    await _gate()
+    assert cut["resets"] and not _named(cut["rows"], "kill_reset_deferred"), "the reset comes first"
+    cut["resets"].clear()
+    cut["fabric"].clear()
+    cut["rows"].clear()
+    monkeypatch.setenv("TT_DEVICE_MCP_ETH_HEARTBEAT_CMD", "/opt/x/eth-heartbeat")
+    assert srv.health_monitor.core_state_enabled() is False
+    _cut_job(cut, job_id="10", in_reset=True)
+    await _gate()
+    assert len(_named(cut["rows"], "kill_reset_deferred")) == 1, "check off: nothing changes, the full check goes first"
+
+
+@pytest.mark.asyncio
+async def test_a_passing_cut_check_releases_through_the_ordinary_release_and_a_pci_latch_refuses_it(cut, monkeypatch):
+    latch = types.SimpleNamespace(latched=True, clear=lambda why: False, pending=lambda: "write to 0000:01:00.0")
+    monkeypatch.setattr(srv, "PCI_WRITER", latch)
+    _cut_job(cut)
+    await _gate()
+    assert srv.fsm.state is not ServerState.HEALTHY, "a blocked PCI write still holds the device"
+    assert not _named(cut["rows"], "cut_quick_check_passed") and not _failed(cut)
+    assert cut["resets"] == [] and "CLEAN-GATE job 9 cut: after-cut check passed" not in cut["log"].text()
+    assert srv._cut_episode_release == "", "the exemption lasts only inside the release"
+
+
 # ---------------------------------------------------------------- the runner's verdict on a cut
 
 
@@ -360,6 +389,10 @@ def _fake_tool(tmp_path, name, body):
         (["/usr/bin/tt-smi", "-glx_reset"], True),
         (["/usr/bin/python3", "/home/u/venv/bin/tt-smi", "-r"], True),
         (["bash", "/opt/x/tt_smi_rescan.sh"], True),
+        (["python3", "-m", "tt_smi", "-glx_reset"], True),
+        (["python3", "-u", "/venv/bin/tt-smi", "-r"], True),
+        (["python3", "/opt/tt_smi.py", "-r"], True),
+        (["sh", "-e", "/opt/x/tt_smi_rescan.sh"], True),
         (["/opt/x/tt_smi_rescan.sh"], True),
         (["tt-smi"], False),
         (["tt-smi", "-s"], False),
@@ -447,6 +480,7 @@ async def test_a_cut_waits_for_the_chip_reset_to_end_and_then_cuts(monkeypatch, 
         assert p.returncode == 0, "the reset ran to its end: nothing signalled it"
         assert all(t - began >= 1.4 for t, _ in sent), f"a signal went out while the reset ran: {sent}"
         assert job.cut_in_reset is False, "the reset ended inside the bound: the after-cut check decides"
+        assert "971" not in srv.preempt_forced_job_ids, "the job ended itself while the wait ran: no debt"
         text = "\n".join(r.getMessage() for r in caplog.records)
         assert "a chip reset is running in the job" in text and "holding the cut up to 20s" in text
         assert "the chip reset ended after" in text and "cutting the job" in text

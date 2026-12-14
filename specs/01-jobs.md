@@ -602,8 +602,8 @@ the queue and a running job outlive the broker process.
   missing, ARC bad or a frozen chip heartbeat leaves the pass unhealthy, so the failed-check ladder takes the device (its own
   rung, not the present-mesh reset), and a frozen eth core keeps its hold with no reset (spec 03 I28). A kill that needed SIGKILL, a job whose chip reset was still running when the cut was sent (b), a device that already
   owed a reset or was held, a settle that found a survivor, and a host where the core-state check is off, all keep today's path
-  unchanged (spec 03 I69); a job whose chip reset was still running when the cut was sent never takes the full-check-first deferral either: the reset
-  comes first. (b) At the preempt instant the broker looks at the job's own scope or process tree, and only there: it
+  unchanged (spec 03 I69); where the core-state check runs, a job whose chip reset was still running when the cut was sent never takes the
+  full-check-first deferral either: the reset comes first. (b) At the preempt instant the broker looks at the job's own scope or process tree, and only there: it
   reads no job-side marker, socket or API. If a chip reset runs in it (tt-smi given `-r`, `--reset` or `-glx_reset`, or
   `tt_smi_rescan.sh`), it holds the SIGTERM and the scope stop until that process has exited, for `PREEMPT_RESET_WAIT_SEC` at most
   (60 s), and logs when the wait starts and when it ends. A reset that
