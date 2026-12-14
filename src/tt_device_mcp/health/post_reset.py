@@ -25,10 +25,11 @@ The debt also keeps when its newest reset happened, so the gate can let a multi-
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitors import fabric
@@ -37,6 +38,23 @@ from tt_device_mcp.health.monitors import fabric
 # (spec 04 I32). Full checks started 20-40 s after a mesh reset lost a chip (AER burst, ARC dead
 # behind a live link) that only a power cycle brought back; no check started 60 s or more after one did.
 POST_RESET_SETTLE_SEC = 90.0
+
+# Spec 03 I120: the idle gap the broker's first fabric pass waits for after its start-up reads closed the chips
+# (the eth self-test, the ``tt-smi -s`` snapshot, the eth heartbeat read). A chip reopened within seconds of that
+# close fell off the bus at the pass's first open; a full open ~2 min after the last close lost none in ~970. The
+# gap counts from the last close, so a start already idle that long waits for nothing. ``TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC``
+# overrides it (0 turns the wait off).
+FABRIC_START_SETTLE_SEC = 60.0
+FABRIC_START_SETTLE_ENV = "TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC"
+
+
+def fabric_start_settle_sec() -> float:
+    """The configured start-up idle gap, read at use: the env value when it is a number >= 0, else the default."""
+    raw = os.environ.get(FABRIC_START_SETTLE_ENV, "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else FABRIC_START_SETTLE_SEC
+    except ValueError:
+        return FABRIC_START_SETTLE_SEC
 
 
 class FabricDebt:
@@ -60,6 +78,7 @@ class FabricDebt:
         # fabric-ok marker is judged against (spec 04 I32).
         self.tenant_job: str = ""
         self.tenant_wall: float = 0.0
+        self._carry_kept: bool = False
         # Run on every settle (owed -> clear): see add_settle_listener.
         self._settle_listeners: "list[Callable[[], None]]" = []
 
@@ -76,13 +95,19 @@ class FabricDebt:
         journal: Optional[Callable[..., None]] = None,
         at: Optional[float] = None,
         tenant_job: str = "",
+        stamp: bool = True,
     ) -> None:
         """A reset (or a broker start) happened: the fabric is unproven until a pass clears it.
         Journaled on the transition only; a newer reset while owed just renames it. ``journal``
         replaces the synchronous append (spec 03 I92 passes the detached writer). ``at`` is when the
         reset happened (time.monotonic(); default now, 0.0 unknown); the latest one is kept. ``tenant_job`` names
-        the running job that reset its own chips: the debt stays that job's only while every reset behind it is."""
+        the running job that reset its own chips: the debt stays that job's only while every reset behind it is. ``stamp`` False leaves the checks' context log
+        alone: the funnel stamps the reset where it actually starts, after its refusals."""
         at = time.monotonic() if at is None else at
+        if at > 0.0:
+            DEVICE_CLOSE_CLOCK.spend()  # a real reset has its own settle (I32): the start-up gap is not added to it
+            if stamp:
+                LAST_ENDED.note_reset_started(what, at)
         was, self.owed = self.owed, what
         if tenant_job and (not was or self.tenant_job == tenant_job):
             self.tenant_job, self.tenant_wall = tenant_job, time.time()
@@ -91,6 +116,12 @@ class FabricDebt:
         self.reset_monotonic = max(self.reset_monotonic, at) if was else at
         if not was:
             (journal or health_event)("post_reset_fabric_owed", reset=what)
+
+    def note_reset_ended(self) -> None:
+        """The newest reset behind the open debt has just finished: its settle counts from now, not from its start
+        (a mesh reset runs ~30-60s). A debt with no reset time (a broker start, a killed pass) stays without one."""
+        if self.owed and self.reset_monotonic > 0.0:
+            self.reset_monotonic = time.monotonic()
 
     def settle_left(self, settle_sec: float, now: Optional[float] = None) -> float:
         """Seconds the newest owed reset still has to settle before the full check runs: 0 when
@@ -128,6 +159,37 @@ class FabricDebt:
                 except Exception:  # noqa: BLE001 - a settle hook must never break the verdict
                     logging.getLogger(__name__).exception("fabric settle listener failed")
 
+    @contextlib.contextmanager
+    def carried_pass(self) -> Iterator[bool]:
+        """Spec 03 I127: stand the last full pass in for the one a start would run, for one hold lift.
+
+        Yields whether the open debt is only the broker start's own (any other owed reset keeps its
+        debt, the pass clock stays as it is, and the caller must not lift). While the block runs the
+        debt is clear and the pass clock reads fresh. The caller calls ``keep_carry`` once the lift
+        happened: only then does the debt stay settled (one ``carried`` row); otherwise it is owed
+        again. The pass clock is cleared on the way out, so the freshness rule of every later lift is
+        unchanged."""
+        only_start = self.owed == "broker start"
+        saved = (self.owed, self.tenant_job, self.tenant_wall)
+        self._carry_kept = False
+        if only_start:
+            self.owed = self.tenant_job = ""
+            self.tenant_wall = 0.0
+            self.pass_monotonic = time.monotonic()
+        try:
+            yield only_start
+        finally:
+            if only_start:
+                self.pass_monotonic = 0.0
+            if only_start and self._carry_kept:
+                health_event("post_reset_fabric_settled", reset=saved[0], carried=True)
+            elif only_start and not self.owed:
+                self.owed, self.tenant_job, self.tenant_wall = saved
+
+    def keep_carry(self) -> None:
+        """The lift inside ``carried_pass`` happened: the start's debt stays settled."""
+        self._carry_kept = True
+
     def note_evidence(self, evidence: Optional[dict]) -> None:
         """Fold the fabric verdict of a verify pass's evidence in, when that pass ran one."""
         fab = (evidence or {}).get("fabric")
@@ -143,14 +205,106 @@ class FabricDebt:
     @staticmethod
     def runs_here(expected: int) -> bool:
         """Whether a fabric pass can run on this host at all: a mesh (more than one chip) with a fabric
-        check configured."""
-        return expected > 1 and _fabric_check_configured()
+        check configured, and the automatic pass not switched off (spec 03 I119)."""
+        return expected > 1 and fabric.auto_enabled() and fabric_check_configured()
 
 
-def _fabric_check_configured() -> bool:
+def fabric_check_configured() -> bool:
     """Whether a fabric pass can run here at all: ``fabric.build_command`` is not None, read without
     the cache directories that builds as a side effect."""
     return bool(os.environ.get("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "").strip()) or fabric.validator_missing() is None
 
 
 FABRIC_DEBT = FabricDebt()
+
+
+class DeviceCloseClock:
+    """When the broker last closed the chips, and whether the first fabric pass of this start still waits on it.
+
+    ``note_close`` stamps every close of a broker-side device reader (the eth self-test, the ``tt-smi -s`` snapshot, the
+    eth heartbeat read). ``arm`` (once, at broker start) makes the next fabric pass wait out ``startup_wait_left``;
+    ``spend`` ends that for the rest of the process, so a pass after a job or a reset never waits here (a reset has its
+    own settle, ``POST_RESET_SETTLE_SEC``)."""
+
+    def __init__(self) -> None:
+        self.last_close: float = 0.0
+        self.armed: bool = False
+
+    def note_close(self) -> None:
+        self.last_close = time.monotonic()
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def spend(self) -> None:
+        self.armed = False
+
+    def startup_wait_left(self, gap_sec: float, now: Optional[float] = None) -> float:
+        """Seconds still to wait before the first fabric pass: ``gap_sec`` since the last close, 0 when disarmed, when
+        nothing closed yet, or when the box has been idle that long."""
+        if not self.armed or self.last_close <= 0.0 or gap_sec <= 0.0:
+            return 0.0
+        now = time.monotonic() if now is None else now
+        return max(0.0, gap_sec - (now - self.last_close))
+
+
+DEVICE_CLOSE_CLOCK = DeviceCloseClock()
+
+
+class LastEnded:
+    """What ended last before a fabric check, for the context every check logs (spec 03 I126): the newest job and the
+    newest reset with the moment each ended, and when this broker started. Read-only bookkeeping: nothing decides on it.
+
+    All times are ``time.monotonic()``. A reset's start is stamped where the reset funnel starts it (``note_reset`` with
+    ``stamp=False`` only marks the debt) and its end where the funnel returns; a reset with a start and no later end (a bridge reset, a PCI rescan)
+    reports no end, never a guessed one, and still counts as what ran last from its start. ``FABRIC_DEBT`` cannot serve
+    here: it clears ``owed`` when a pass settles it and keeps only the newest reset's start, never a job's end."""
+
+    def __init__(self) -> None:
+        self.broker_start: float = time.monotonic()
+        self.job: str = ""
+        self.job_chips: Optional[int] = None
+        self.job_end: float = 0.0
+        self.reset: str = ""
+        self.reset_start: float = 0.0
+        self.reset_end: float = 0.0
+
+    def note_job_ended(self, job: str, chips: Optional[int] = None, at: Optional[float] = None) -> None:
+        """The job's process stopped (before the gate's check): ``chips`` is how many chips were enumerated then."""
+        self.job, self.job_chips = job, chips
+        self.job_end = time.monotonic() if at is None else at
+
+    def note_reset_started(self, what: str, at: float) -> None:
+        self.reset, self.reset_start = what, at
+
+    def note_reset_ended(self, at: Optional[float] = None) -> None:
+        """The newest reset has just finished (its funnel returned); a funnel exit that started none ends nothing."""
+        if self.reset_start > self.reset_end:
+            self.reset_end = time.monotonic() if at is None else at
+
+    def snapshot(self, now: Optional[float] = None) -> dict:
+        """``last`` ("job", "reset" or "broker start": whichever ended last), the job and the reset with the seconds since
+        each ended (None when unknown), and the seconds since the chips were last closed (None before any close)."""
+        now = time.monotonic() if now is None else now
+
+        def ago(then: float) -> Optional[float]:
+            return round(now - then, 1) if then > 0.0 else None
+
+        reset_end = self.reset_end if self.reset_end >= self.reset_start else 0.0
+        newest = max(
+            (self.job_end, "job"), (reset_end or self.reset_start, "reset"), (self.broker_start, "broker start")
+        )
+        return {
+            "last": newest[1],
+            "job": self.job or None,
+            "job_chips": self.job_chips,
+            "since_job_end_s": ago(self.job_end),
+            "reset": self.reset or None,
+            "since_reset_end_s": ago(reset_end),
+            "since_reset_start_s": ago(self.reset_start),
+            "since_broker_start_s": ago(self.broker_start),
+            "since_close_s": ago(DEVICE_CLOSE_CLOCK.last_close),
+        }
+
+
+LAST_ENDED = LastEnded()

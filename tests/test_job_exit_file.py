@@ -178,6 +178,25 @@ async def test_the_runner_starts_every_job_on_a_fresh_exit_file_its_trap_writes(
 
 
 @pytest.mark.asyncio
+async def test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log(
+    monkeypatch, tmp_path, clear_job_state
+):
+    """Spec 03 I126: a fabric check after a job logs which job ended before it and how long ago."""
+    from tt_device_mcp.health.post_reset import LAST_ENDED
+
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_path / "exit"))
+    (tmp_path / "exit").mkdir()
+    ws = _quiet_runner(monkeypatch, tmp_path)
+    monkeypatch.setattr(srv, "_present_chip_indices", lambda: ["0", "1", "2"])
+    job = _job(tmp_path, ws, "972", "exit 0")
+    await srv.get_job_queue().put("972")
+    await _run_until_done(job)
+    snap = LAST_ENDED.snapshot()
+    assert (snap["last"], snap["job"], snap["job_chips"]) == ("job", "972", 3)
+    assert snap["since_job_end_s"] is not None and snap["since_job_end_s"] < 60
+
+
+@pytest.mark.asyncio
 async def test_the_runner_gives_every_job_a_fabric_ok_path_and_clears_a_stale_marker(
     monkeypatch, tmp_path, clear_job_state
 ):

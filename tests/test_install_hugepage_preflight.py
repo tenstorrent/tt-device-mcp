@@ -18,7 +18,8 @@ from pathlib import Path
 import pytest
 
 from tests.deploy_helpers import _statements
-from tests.test_fabric_check_reason import _pci_with_pool, _run_wrapper
+from tests.test_fabric_check_reason import _pci_with_pool
+from tests.test_fabric_open_tool import run_wrapper
 from tt_device_mcp.constants import FABRIC_CHECK_CANNOT_CHECK_RC
 from tt_device_mcp.health.monitors import hostpci, pci
 
@@ -114,7 +115,7 @@ def test_the_preflight_the_broker_and_the_wrapper_count_the_same_pages(tmp_path,
     short = hostpci.hugepages_shortfall()
     assert short == ((pages, need) if pages < need else None)
     assert (hostpci.hugepages_install_warning() is not None) == (short is not None)
-    r = _run_wrapper(tmp_path, "ran\n", 0, **env)
+    r, _ = run_wrapper(tmp_path, "echo ran", extra_env=env)
     if short is None:
         assert r.returncode == 0, r.stderr
     else:

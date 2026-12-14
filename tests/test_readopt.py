@@ -638,7 +638,7 @@ async def test_a_failed_per_user_start_reopens_once_the_device_reads_healthy(mon
 
     passes = _probe(monkeypatch, healthy=True)
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped (no eth reader)"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_unconfigured)
