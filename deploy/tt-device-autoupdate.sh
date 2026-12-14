@@ -296,11 +296,22 @@ if [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
     echo "autoupdate: head ${remote_sha:0:9} failed its start check and was rolled back; waiting for the branch to move past it" >&2
     exit 0
 fi
+# A recorded validator wait that no lap will finish (spec 08 I35): its build is stopped, the validator timer that
+# the build start stopped runs again, and the record goes.
+validator_abandon() {
+    local k=""
+    read -r k _ < "$ROOT/validator.defer" 2>/dev/null || true
+    rm -f "$ROOT/validator.defer" 2>/dev/null || true
+    [[ "$k" =~ ^[0-9a-f-]+$ ]] || return 0
+    systemctl stop "tt-device-fabric-validator-$k.service" 2>/dev/null || true
+    systemctl start tt-device-fabric-validator.timer 2>/dev/null || true
+}
 # Already current. A coalescing record (I21, below) belongs to an unapplied sha: with none left, it goes.
 # Tested first: the rm is the only process an idle lap would start.
 if [ "$installed_sha" = "$remote_sha" ]; then
     if [ -e "$ROOT/pending-head" ] || [ -L "$ROOT/pending-head" ]; then rm -f "$ROOT/pending-head" 2>/dev/null; fi
     if [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null; fi
+    if [ -e "$ROOT/validator.defer" ]; then validator_abandon; fi
     exit 0
 fi
 
@@ -626,6 +637,9 @@ RECOVERY_DEFER="${TTDEV_RECOVERY_DEFER_SEC:-1200}"
 [ "$RECOVERY_DEFER" -le 1800 ] 2>/dev/null || RECOVERY_DEFER=1800
 [ "${rollback:-0}" = 0 ] || RECOVERY_DEFER=0
 RECOVERY_PENDING="$ROOT/recovery.defer"
+VALIDATOR_PENDING="$ROOT/validator.defer"  # spec 08 I35: "<key> <epoch>", written by the lap that starts the build
+VALIDATOR_WAIT_SEC="${TTDEV_VALIDATOR_WAIT_SEC:-7200}"
+[ "$VALIDATOR_WAIT_SEC" -le 7200 ] 2>/dev/null || VALIDATOR_WAIT_SEC=7200  # the build unit's own timeout
 SOCK=/run/tt-device-broker/broker.sock
 broker_hold() {  # prints "<held 0|1> <fsm_state> <held_age_sec, -1 unknown>", nothing if no answer
     curl -fsS --max-time 5 --unix-socket "$SOCK" http://localhost/health 2>/dev/null \
@@ -676,6 +690,142 @@ au_exit() {
     rm -f "$HOLD" "$HOLD.$$" 2>/dev/null || true
     [ "$rc" -eq 0 ] || [ "$au_logged" -eq 1 ] \
         || au_log failed "apply stopped before the restart (exit $rc); installed.sha unchanged, the next lap retries"
+}
+
+# A pin change (spec 08 I35): the new broker's startup check runs the tool under validator/current, and the
+# build of the new key takes a long while. Restarting before it has landed leaves the check on the previous
+# pin's tool, or on none (exit 77, the device held for the whole build). So the build starts first, from the
+# pulled tree and with its own installer, without moving `current` (the broker still running keeps its tool),
+# and the lap that starts it installs nothing: it records the wait and ends. The install and the restart come
+# in one pass on the first lap that finds the key built in either slot, and `current` moves inside that pass,
+# right before the restart. Nothing is drained or preempted, and past VALIDATOR_WAIT_SEC the lap installs and
+# restarts anyway.
+pin_key() {  # <sha>: the pin key of that commit's deploy tree, nothing if unreadable
+    # The commit's own installer names its key, so the key waited for is the key it builds; the staged one
+    # only where the commit's lacks `--key` (an older one would run as an install).
+    local d key="" inst
+    d="$(mktemp -d)" || return 0
+    if git -C "${clone:-}" archive "$1" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
+        inst="$d/deploy/install-fabric-validator.sh"
+        { [ -f "$inst" ] && grep -q -e '= --key ]' "$inst"; } || inst="$ROOT/install-fabric-validator.sh"
+        key="$(command bash "$inst" "$d/deploy/fabric-validator.pin" --key 2>/dev/null)"
+    fi
+    rm -rf "$d"
+    printf '%s' "$key"
+}
+validator_ready() {  # <key>, the new pin's: `current` is in either build slot of it, or the key is built beside `current`
+    local vroot="${TTDEV_VALIDATOR_ROOT:-/opt/tt-device-broker/validator}" cur d rc=1 inst
+    cur="$(readlink -f "$vroot/current" 2>/dev/null)" || cur=""
+    if [ -n "$cur" ] && { [ "$cur" = "$(readlink -f "$vroot/$1")" ] || [ "$cur" = "$(readlink -f "$vroot/$1.build")" ]; }; then
+        return 0
+    fi
+    # The build leaves `current` alone (--no-flip); the pulled tree's installer, which knows it, says if the slot is done.
+    d="$(mktemp -d)" || return 1
+    if git -C "${clone:-}" archive "${remote_sha:-}" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
+        inst="$d/deploy/install-fabric-validator.sh"
+        { [ -f "$inst" ] && grep -q -e '--no-flip' "$inst"; } \
+            && TTDEV_VALIDATOR_ROOT="$vroot" command bash "$inst" "$d/deploy/fabric-validator.pin" --built 2>/dev/null && rc=0
+    fi
+    rm -rf "$d"
+    return $rc
+}
+validator_unbuilt() {  # succeeds, naming $new_key, when this update changes the pin and the new key is not ready
+    [ "${rollback:-0}" = 0 ] || return 1
+    au_cap new_key pin_key "${remote_sha:-}"
+    au_cap old_key pin_key "${installed_sha:-}"
+    [ -n "$new_key" ] && [ -n "$old_key" ] && [ "$new_key" != "$old_key" ] && ! validator_ready "$new_key"
+}
+validator_waited() {  # sets $v_waited to the seconds this key's build has been awaited; fails if no usable record
+    local v_key="" v_since="" now
+    [ -f "$VALIDATOR_PENDING" ] && read -r v_key v_since < "$VALIDATOR_PENDING" 2>/dev/null
+    au_now now
+    [ "$v_key" = "$new_key" ] && [[ "$v_since" =~ ^[1-9][0-9]{0,14}$ ]] && [ "$v_since" -le "$now" ] || return 1
+    v_waited=$(( now - v_since ))
+}
+validator_defer() {  # <why>: the lap ends here, installing and restarting nothing
+    rm -f "$HOLD" "$READY" 2>/dev/null || true
+    echo "autoupdate: not restarting, not marking current (pinned fabric validator not built yet)" >&2
+    au_log deferred "pinned fabric validator not built yet ($new_key); $1; no drain, preempt or restart, the next lap retries"
+    exit 0
+}
+validator_unit() { printf 'tt-device-fabric-validator-%s' "$new_key"; }
+# Once a lap has recorded the wait, a later one waits before the busy gates, so it takes no dispatch hold and
+# preempts nothing. It waits only while that key's build runs: a build that ended without landing falls
+# through to the gates, and validator_start restarts it on an idle or handover lap.
+validator_wait() {
+    local v_waited
+    validator_unbuilt || return 0
+    validator_waited && [ "$v_waited" -lt "$VALIDATOR_WAIT_SEC" ] \
+        && systemctl is-active --quiet "$(validator_unit).service" 2>/dev/null \
+        && validator_defer "waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
+    return 0
+}
+[ ! -e "$VALIDATOR_PENDING" ] || validator_wait
+
+# The build's start, run on an idle lap, or on a handover lap before it hands over (below), and in either case before the install. The pulled tree's
+# deploy files are extracted beside the build, which outlives the lap (the pin finds its patches next to
+# itself), and its own installer runs the build: the staged one belongs to the installed commit and may not
+# read the new pin. It builds in its own slot and leaves `current` on the old key (`--no-flip`), as the old
+# broker, the fabric check and the dispatch probe still use it. The unit runs at the priority of
+# tt-device-fabric-validator.service and is bounded by its timeout. The old pin's hourly timer is stopped
+# meanwhile, so no second run of the installer competes for the build lock. The install's apply-host-config
+# enables it again.
+VALIDATOR_PIN_DIR="$ROOT/validator-pin"
+validator_build() {  # <unit>: a build of $remote_sha's pin is running or started; fails if it could not start
+    systemctl is-active --quiet "$1.service" && return 0
+    rm -rf "$VALIDATOR_PIN_DIR" && mkdir "$VALIDATOR_PIN_DIR" \
+        && git -C "$clone" archive "$remote_sha" deploy | tar -x -C "$VALIDATOR_PIN_DIR" \
+        && [ -f "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin" ] \
+        && grep -q -e '--no-flip' "$VALIDATOR_PIN_DIR/deploy/install-fabric-validator.sh" || return 1
+    systemctl stop tt-device-fabric-validator.timer 2>/dev/null || true
+    systemd-run --quiet --no-block --collect --unit="$1" \
+            -p Nice=19 -p CPUSchedulingPolicy=idle -p IOSchedulingClass=idle -p CPUWeight=1 -p IOWeight=1 \
+            -p RuntimeMaxSec=7200 \
+            bash "$VALIDATOR_PIN_DIR/deploy/install-fabric-validator.sh" "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin" --no-flip
+}
+validator_other_build() {  # prints a validator build unit that is running, other than this key's
+    systemctl list-units --state=active,activating --no-legend --plain 'tt-device-fabric-validator*.service' 2>/dev/null \
+        | while read -r u _; do [ "$u" = "$(validator_unit).service" ] || { echo "$u"; break; }; done
+}
+VALIDATOR_DECIDED=0
+VALIDATOR_STOP=0  # set where the lap decided to install past a recorded wait; the install's start stops that build (below)
+validator_start() {
+    local v_waited now unit v_key="" other
+    [ "$VALIDATOR_DECIDED" = 0 ] || return 0  # the handover look below has decided it: never a second decision after a preempt
+    VALIDATOR_DECIDED=1
+    [ ! -e "$VALIDATOR_PENDING" ] || read -r v_key _ < "$VALIDATOR_PENDING" 2>/dev/null || true
+    if ! validator_unbuilt; then  # a wait recorded for a build this lap will not wait for ends with it
+        [ -z "$v_key" ] || { [ "$v_key" = "${new_key:-}" ] && validator_ready "$v_key"; } || validator_abandon
+        return 0
+    fi
+    [ -z "$v_key" ] || [ "$v_key" = "$new_key" ] || validator_abandon  # the branch moved to another pin
+    unit="$(validator_unit)"
+    if validator_waited; then  # an earlier lap recorded the wait
+        if [ "$v_waited" -ge "$VALIDATOR_WAIT_SEC" ]; then
+            VALIDATOR_STOP=1
+            echo "autoupdate: pinned fabric validator $new_key still not built after ${v_waited}s (bound ${VALIDATOR_WAIT_SEC}s); installing" >&2
+        elif au_cap other validator_other_build && [ -n "$other" ]; then
+            validator_defer "another validator build runs ($other); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
+        elif validator_build "$unit" 2>/dev/null; then  # its build ended without landing: again, same clock
+            validator_defer "build restarted ($unit); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
+        else
+            VALIDATOR_STOP=1
+            echo "autoupdate: pinned fabric validator $new_key build did not restart; installing" >&2
+        fi
+        return 0
+    fi
+    # One build at a time (the installer's lock): a second would end at once and be taken for a failed start.
+    if au_cap other validator_other_build && [ -n "$other" ]; then
+        validator_defer "another validator build runs ($other); not started"
+    fi
+    au_now now
+    # A start that cannot be recorded would restart the clock every lap: install instead of waiting for ever.
+    if echo "$new_key $now" > "$VALIDATOR_PENDING" 2>/dev/null && validator_build "$unit" 2>/dev/null; then
+        validator_defer "build started ($unit); waited=0s bound=${VALIDATOR_WAIT_SEC}s"
+    fi
+    validator_abandon
+    echo "autoupdate: pinned fabric validator $new_key build did not start; installing" >&2
+    return 0
 }
 
 # Dispatch hold (spec 08 I18, spec 01 I18), taken only once the box has been seen idle. An applying
@@ -887,13 +1037,17 @@ hold_write
 sleep "${TTDEV_HOLD_SETTLE_SEC:-2}"
 count_busy
 busy_gate "under the dispatch hold"
+# A handover preempts a job, and a pin change whose validator is not ready would then wait behind it. The window is
+# open and the holder's idle command says idle, so this lap decides the wait as an idle lap does (spec 08 I35): it
+# records the wait and starts the build, or, past the bound, goes on to the handover.
+if [ "$handover" -ne 0 ]; then validator_start; fi
 [ "$handover" -eq 0 ] || await_handover
 
 # The recovery deferral once more, and for the last time (spec 08 I23): the broker starts holds on
 # its own meanwhile. Nothing is installed yet. From the install on, pip and apply-host-config change
 # the broker's venv, units and timer, and a lap that stopped after them would leave the old broker
 # running on the new code (it imports some modules lazily, at a fault's onset) until a later lap.
-# So a lap defers here or not at all, and one that defers drops the dispatch hold and leaves the
+# So a lap defers for recovery here or not at all (the validator wait below ends before the install too), and one that defers drops the dispatch hold and leaves the
 # tree and installed.sha alone.
 if recovery_gate; then
     rm -f "$HOLD" 2>/dev/null || true
@@ -902,6 +1056,12 @@ if recovery_gate; then
     exit 0
 fi
 [ -n "$recovery_why" ] && echo "autoupdate: broker recovery past the deferral bound ($recovery_why); applying" >&2
+
+# A pin change whose validator is not built starts its build and ends the lap here, before the install (spec 08 I35).
+validator_start
+# From here the lap installs: the install's own flipping build owns the slot, so this key's --no-flip build ends first
+# (a lap that deferred above kept it and its record).
+[ "$VALIDATOR_STOP" = 0 ] || validator_abandon
 
 echo "autoupdate: applying ${remote_sha:0:9}" >&2
 trap au_exit EXIT
@@ -1034,10 +1194,20 @@ fi
 echo "$remote_sha" > "$STATE"
 rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
 
+# A pin change moves `current` to the key the build left beside it (spec 08 I35): the old broker kept the old tool
+# through the wait, and the one that starts next finds the new one. Nothing is built, and only an installer that
+# knows `--flip` is run (an older one would build inline); a key that is not built (the wait ran out) leaves
+# `current` on the old tool, as before. The install's apply-host-config re-arms the validator timer, whose run
+# finds the key built and may flip first, a few seconds earlier in this same pass.
+if [ "${rollback:-0}" = 0 ] && [ -n "${new_key:-}" ] && [ -n "${old_key:-}" ] && [ "$new_key" != "$old_key" ]; then
+    { grep -q -e '--flip' "$ROOT/install-fabric-validator.sh" \
+        && command bash "$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --flip 2>/dev/null; } \
+        || echo "autoupdate: pinned fabric validator $new_key not built; current stays on the previous tool" >&2
+fi
 date +%s > "$LAST_APPLY" 2>/dev/null || true   # I21: the rate limit counts from this restart
 systemctl restart tt-device-broker
 restart_rc=$?
-rm -f "$RECOVERY_PENDING" 2>/dev/null || true
+rm -f "$RECOVERY_PENDING" "${VALIDATOR_PENDING:-}" 2>/dev/null || true
 # I21: the crash-loop baseline, read after the restart (an explicit restart may zero NRestarts).
 systemctl show tt-device-broker -p NRestarts --value > "$LAST_APPLY_NRESTARTS" 2>/dev/null || true
 if [ "$restart_rc" -eq 0 ]; then

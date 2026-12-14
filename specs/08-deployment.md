@@ -537,6 +537,54 @@ job log, so every "installed" claim below is verified, not assumed.
   head differs the mark is removed and the new head applies as any update does. The files are the broker's and the updater's
   only; no setting turns the rollback on or off.
 
+- **I35 — A pin change does not restart the broker before its validator is built, and does not move `current` early.**
+  The startup check runs the tool under `validator/current` (I27). When the pulled tree's validator pin key
+  (`install-fabric-validator.sh <pin> --key`, answered by the pulled tree's own installer where it has `--key`, else the
+  staged one) differs from the installed build's and the new key is not built in either of its slots, a restart would
+  leave that check on the previous pin's tool, or on none (exit 77, the device held for the whole build). The wait is
+  decided before the install (I23), never after it: a broker left running on a new venv and scripts until the build lands
+  would be a split version. The same goes for `current`: the broker still running, the staged fabric check, the health
+  monitor's validator paths and the pre-job dispatch probe all read it, so the pre-install build (`--no-flip`) never moves it. A lap that passed every deferral (the idle gates,
+  I18 and I20, and the recovery check) with the new key not built therefore does only this: it starts the new key's build
+  from the pulled tree (its `deploy/` copied to `validator-pin` in the broker root) with that tree's own installer, never the
+  staged one (the installed commit's, which may not read the new pin), as `<pin> --no-flip` in a transient unit with
+  `--no-block`, the idle CPU and IO scheduling of the validator unit and `RuntimeMaxSec=7200`. The installer builds in
+  the key's slot and leaves `current` on the old key. The lap stops the validator timer (no second run of
+  the installer while the build lasts; the install's host config enables it again), records the wait (`validator.defer`), drops
+  the dispatch hold and ends, with no pip, staging or host-config step run. The key is ready once it is built in
+  either slot (`--built`) or `current` already points into one. A build that is already running for the key is waited
+  for, not started again (the lap records the wait if none is recorded), and no build starts while another validator
+  unit is running (the installer takes one build at a time): that lap defers, writing no record and leaving a recorded
+  start time as it is. The build starts only on an idle lap or on a lap whose only job is a preemptable one that the idle gate would hand over
+  (I24; the holder's idle command and the owner's window have already said yes, and the job keeps running), never under any other job or a stream hold. On a handover lap the decision comes
+  before `await_handover`, after the idle gates and the first recovery check but before the second one, so it starts the build or waits for it exactly as an idle lap does and
+  preempts nothing until the key is built or the bound has passed. Later laps, once the wait is
+  recorded, look before the idle gates and defer while that key's build unit runs, so they take no dispatch hold and
+  preempt nothing; the lap that finds the key built installs and restarts in one pass, and inside that pass, right before
+  the restart and after the last look, `install-fabric-validator.sh <pin> --flip` (run only if the installer knows it) moves `current` to the built slot (it builds nothing; a key that is not built
+  leaves `current` alone and the lap says so). The install's host config re-arms the validator timer, whose run may find the key built and flip
+  it a few seconds earlier in the same pass. A build that ended
+  without landing is started again by the first idle or handover lap that passes the gates, with the same start time. The
+  deferral drains, preempts and ends nothing and opens no update window. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
+  timeout), counted from the first lap that decided it (`validator.defer`), a handover lap included; past it the lap logs that and installs and
+  restarts, handing a job over under I24, as it would without this invariant. Every path that installs after a build was started
+  (the bound reached, a build that cannot be started again, on an idle or a handover lap) first stops this key's `--no-flip` build unit, as the abandoned wait does, and
+  starts the validator timer again, at the install's start (after the handover and the last recovery check; a lap that ends there keeps the build and the record):
+  the install's own flipping build is then the only build, and `current` moves only through it. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
+  one, a rollback, or a key that can no longer be read) ends
+  with its build unit stopped and the validator timer started again. A rollback lap (I34), a pin that did not change and a key (either one)
+  that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
+  future starts the count over; a start or a record that cannot be written does not wait (the lap installs), nor does a
+  pulled installer that has no `--no-flip`. The restart, and a lap that finds the box current, remove `validator.defer`.
+  Time to recover, fabric and health-check failure class: unchanged from a restart without a pin change when the key was built within the wait.
+  The new broker's startup check then finds its tool built and `current` on it, so the update adds no hold, and the old broker keeps
+  the built old tool for its own checks during the wait. A wait that ran out unbuilt restarts as before this invariant (a hold for the build, over the
+  15-minute budget). Accepted gap: a build that outlasts the bound loses its progress and restarts under the install, so the new broker may hold on
+  exit 77 until that build lands; the broker's hold escalation and recovery ladder apply. Time to recover, fabric and health-check class (budget 15 minutes):
+  the length of that build, over the budget. No fabric-check call site is added.
+  Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
+  the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
+
 ## Interfaces
 
 **`/etc/default/tt-device-broker`** — written by the installer, sourced by `apply-host-config.sh`,
@@ -907,6 +955,7 @@ script exists, the claim stands on the script (listed below).
 | I32 | `tests/test_apply_host_config_render.py::test_auto_fabric_key_already_in_etc_default_reaches_the_unit_before_the_first_start`, `tests/test_apply_host_config_render.py::test_auto_fabric_in_the_existing_unit_survives_a_re_render`, `tests/test_auto_fabric_setting.py::test_the_installer_reads_the_key_before_it_rewrites_etc_default_and_writes_it_back` |
 | I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built`, `tests/test_fabric_open_stagger_patch.py` (all), `tests/test_fabric_rtprof_terminate_patch.py` (all) |
 | I34 | `tests/test_deploy_autoupdate_rollback.py` (all) |
+| I35 | `tests/test_deploy_autoupdate_validator_wait.py` (all) |
 | I33 | `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_under_a_live_job_end_mark_do_not_defer_the_lap`, `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_with_a_dead_or_stale_job_end_mark_still_defer`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_running_job_still_defers_under_a_live_job_end_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_mark_is_read_again_under_the_lap_s_own_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_busy_deferral_says_the_update_is_ready_and_the_install_clears_it`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_only_the_lap_is_excused_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_lap_child_is_counted_without_a_live_mark`, `tests/test_deploy_autoupdate_coalesce.py::test_a_coalescing_lap_says_when_it_applies_and_logs_its_deferral` |
 | I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_retry_after_an_interrupted_build_applies_the_patches_again`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | Autoupdate flow: one `autoupdate_apply` event per apply (`ts`, `iso`, `kind`, `from_sha`, `to_sha`, `restart_rc`), in the broker's journal dir and schema; `restart_rc` records a failed restart; a failed write only warns | `tests/test_deploy_autoupdate_idle_gate.py::test_apply_appends_one_autoupdate_apply_event_in_the_broker_schema`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_restart_is_recorded_as_failed`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_event_goes_to_the_brokers_journal_dir`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_event_write_only_warns`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_obsolete_pending_defer_marker_is_removed_once` |

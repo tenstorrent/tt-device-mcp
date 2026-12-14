@@ -285,7 +285,7 @@ def test_the_deferral_touches_no_recovery_switch():
     """It delays the update's restart only; it never turns off or slows a rung (msg: recovery is
     the broker's, in code, and nothing in the updater weakens it)."""
     text = _SCRIPT.read_text()
-    section = text[text.index("# Recovery deferral (spec 08 I23)") : text.index("# Dispatch hold")]
+    section = text[text.index("# Recovery deferral (spec 08 I23)") : text.index("# A pin change (spec 08 I35)")]
     for switch in ("AUTO_REBOOT", "AUTO_POWER_CYCLE", "AUTO_UBB_RESET", "hold-release", "/hold", "POST", "systemctl"):
         assert switch not in section, switch
 
@@ -299,11 +299,13 @@ def _pre_install():
     return text[text.index("\ncount_busy\nbusy_gate") : text.index("trap au_exit EXIT\n")]
 
 
-def _apply(tmp_path, **kw):
+def _apply(tmp_path, busy="handover=0", **kw):
     """The top gate (healthy at first), the idle gate and the check before the install, and the restart tail, with the
     install in between elided (the busy test is an idle stand-in: the idle gate's own tests cover it). /health is asked once at the top, once before the install and once before the restart.
     """
-    body = _top() + "busy_gate() { handover=0; }\n" + _pre_install() + 'trap au_exit EXIT\necho "INSTALLED"\n' + _tail()
+    body = (
+        _top() + "busy_gate() { " + busy + "; }\n" + _pre_install() + 'trap au_exit EXIT\necho "INSTALLED"\n' + _tail()
+    )
     return _run(tmp_path, body, **kw)
 
 
@@ -365,6 +367,8 @@ def test_no_recovery_deferral_comes_after_the_install_starts():
         "$idle_why at the restart point; no drain, preempt or restart, the next lap retries"
         "${idle_verdict:+; idle_verdict=$idle_verdict}",
     ], deferrals
+    # Spec 08 I35: the wait for the pinned validator is decided before the install, never after it.
+    assert "validator_" not in after
 
 
 def test_a_device_op_at_restart_time_is_never_restarted_over_nor_waited_for(tmp_path):
