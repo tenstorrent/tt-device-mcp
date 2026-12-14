@@ -221,6 +221,45 @@ def job_processes(pid: Optional[int], scope: Optional[str] = None, tag: Optional
     return {p: procs[p] for p in members if p not in exclude and procs[p].state != "Z"}
 
 
+# A chip reset a job runs itself (spec 01 I76): tt-smi with one of these flags, or the rescan script.
+_RESET_FLAGS = frozenset({"-r", "--reset", "-glx_reset", "--glx_reset"})
+_RESET_RESCAN_SCRIPT = "tt_smi_rescan.sh"
+_INTERPRETERS = ("python", "bash", "sh", "dash")
+
+
+def _argv(pid: int) -> list[str]:
+    try:
+        with open(f"{PROC_DIR}/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def is_chip_reset_argv(argv: list[str]) -> bool:
+    """Whether ``argv`` is a chip reset: tt-smi given -r, --reset or -glx_reset, or tt_smi_rescan.sh. The program is
+    argv[0], or argv[1] behind an interpreter (tt-smi is a Python script). Words after it are only flags to read, so a
+    shell whose command string merely names tt-smi is not one."""
+    if not argv:
+        return False
+    head = 1 if os.path.basename(argv[0]).startswith(_INTERPRETERS) and len(argv) > 1 else 0
+    prog = os.path.basename(argv[head])
+    if prog == _RESET_RESCAN_SCRIPT:
+        return True
+    return prog == "tt-smi" and any(a in _RESET_FLAGS for a in argv[head + 1 :])
+
+
+def chip_resets_in_flight(pid: Optional[int], scope: Optional[str] = None, tag: Optional[str] = None) -> dict[int, str]:
+    """pid -> command line of every chip reset running in the job's own tree (same membership as ``job_processes``).
+    The broker's own view only: nothing the job writes or says is read."""
+    out = {}
+    for p in job_processes(pid, scope, tag):
+        argv = _argv(p)
+        if is_chip_reset_argv(argv):
+            out[p] = " ".join(argv)[:200]
+    return out
+
+
 def _read_io_bytes(pid: int) -> Optional[int]:
     """read_bytes + write_bytes from /proc/<pid>/io: what the process sent to or fetched from
     storage, page-cache hits excluded. None when the file cannot be read (gone, or not ours)."""

@@ -857,6 +857,12 @@ class HealthMonitor:
         is genuinely unhealthy. Its stdout is never interpreted; only its exit code is."""
         return os.environ.get("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "").strip()
 
+    def core_state_enabled(self) -> bool:
+        """Whether the post-job read also runs the core-state check (TTDEV_CORE_STATE_CHECK=1 in the probe's env, spec 03
+        I123): the built-in probe does, an operator's own heartbeat command (TT_DEVICE_MCP_ETH_HEARTBEAT_CMD) does not.
+        """
+        return not self._eth_heartbeat_cmd()
+
     def _eth_heartbeat_cmd(self) -> str:
         """The operator's own non-perturbing eth-core heartbeat check. Empty => not overridden;
         ``verify_eth_heartbeat`` falls to the built-in probe instead (see ``health.monitors.eth``).
