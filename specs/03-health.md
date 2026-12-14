@@ -975,12 +975,12 @@ cooldown (spec 04 I65) holds longer.
   is a proven 0 (`Job.preempt_exit_status`), no post-job check runs at all, on a HEALTHY device
   with no other debt open (spec 01 I20). A SIGKILL, any signal death or an
   unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. One narrow exception, only where the core-state check
-  runs (I123): a preempted job whose kill ended at SIGTERM with no SIGKILL, that had no chip reset in flight at the cut and finds
+  runs (I123): a preempted job whose kill ended at SIGTERM with no SIGKILL, whose chip reset, if any, ended before the cut and that finds
   the device with no other debt, hold or episode, takes a quick after-cut check in place of the reset (spec 01 I76): every chip
   present with ARC healthy, chip and eth heartbeats advancing, no core running. A pass releases the device with no reset and no fabric
   pass. Any other reading does not pass: a frozen eth heartbeat holds the device with no reset until the idle relift, a missing chip, a
   bad ARC or a frozen chip heartbeat go to the failed-check ladder, and a core still running or an eth read with no verdict keeps the
-  reset, then the full check. A job that had a chip reset in flight at the cut always keeps the reset first. A job that ends itself
+  reset, then the full check. A job whose chip reset was still running at the bound of the cut's wait (spec 01 I76) always keeps the reset first. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.
@@ -1404,7 +1404,8 @@ cooldown (spec 04 I65) holds longer.
   and, when the full check after it still has no pass, the power cycle (spec 04 I76, after the I65
   cooldown). The idle lifts run the full check themselves (`_full_check_gate`: it waits for the 1G
   hugepage pool, then runs enum+ARC and the fabric pass). Exempt: a HEALTHY device (the light
-  between-jobs check is unchanged), a host where no fabric pass can run (one chip, no fabric check
+  between-jobs check is unchanged), the one episode a preempted job's own cut opened when its quick after-cut check
+  passed (spec 01 I76: it read every chip, ARC, both heartbeats and the cores, and nothing else is open), a host where no fabric pass can run (one chip, no fabric check
   configured, a per-user daemon: its own verify is all it can prove) and the config-off clears
   (health checks off, no device nodes). An operator reset whose release the funnel refuses reports
   the reset unverified, never OK. Time to recover: a foreign-holder or eth_frozen hold whose

@@ -590,8 +590,8 @@ the queue and a running job outlive the broker process.
   `PREEMPT_RESET_WAIT_SEC` (60 s) for a chip reset running in the job's own tree.**
   (a) Only where the core-state check runs (spec 03 I123: no `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, and the post-job gate holds the
   finished job's core-state facts), a preempted job whose kill ended at SIGTERM (no SIGKILL, `Job.stopped_clean`, and no process
-  of it, killed process, outside holder or off-bus chip left after the spec 03 I89 settle), and which had no chip reset in flight at
-  the cut, gets the quick check in place of the reset (on a mesh of 16 or more chips: the size the spec 03 I89 settle covers). The device must carry no debt, hold or episode but the one this job's own
+  of it, killed process, outside holder or off-bus chip left after the spec 03 I89 settle), and whose chip reset, if it was running one, had ended
+  before the cut (b), gets the quick check in place of the reset (on a mesh of 16 or more chips: the size the spec 03 I89 settle covers). The device must carry no debt, hold or episode but the one this job's own
   end opened. The check passes only when every reading is a positive one: all expected chips present with ARC healthy, the chip
   heartbeats advancing, the eth heartbeats advancing (the passive read, not the fabric pass) and no Tensix core still running. A
   pass closes the job's own episode (the one lift that needs no fabric pass: spec 03 I78 guards a hold whose cause the check did
@@ -600,14 +600,15 @@ the queue and a running job outlive the broker process.
   a frozen or unsupported chip heartbeat, an eth read with no verdict, a core still running) is `cut_quick_check_failed` with the
   reading named, and the cut takes today's path: one reset, then the full check with the fabric pass, before release; a chip
   missing, ARC bad or a frozen chip heartbeat leaves the pass unhealthy, so the failed-check ladder takes the device (its own
-  rung, not the present-mesh reset), and a frozen eth core keeps its hold with no reset (spec 03 I28). A kill that needed SIGKILL, a job that was resetting chips at the cut (b), a device that already
+  rung, not the present-mesh reset), and a frozen eth core keeps its hold with no reset (spec 03 I28). A kill that needed SIGKILL, a job whose chip reset was still running when the cut was sent (b), a device that already
   owed a reset or was held, a settle that found a survivor, and a host where the core-state check is off, all keep today's path
-  unchanged (spec 03 I69); a job that was resetting chips at the cut never takes the full-check-first deferral either: the reset
+  unchanged (spec 03 I69); a job whose chip reset was still running when the cut was sent never takes the full-check-first deferral either: the reset
   comes first. (b) At the preempt instant the broker looks at the job's own scope or process tree, and only there: it
   reads no job-side marker, socket or API. If a chip reset runs in it (tt-smi given `-r`, `--reset` or `-glx_reset`, or
   `tt_smi_rescan.sh`), it holds the SIGTERM and the scope stop until that process has exited, for `PREEMPT_RESET_WAIT_SEC` at most
-  (60 s), and logs when the wait starts and when it ends. The job then counts as one that was resetting chips (a). A reset that
-  ends inside the bound is followed by the cut; one still running at the bound is cut and reset as before. Reason: every cut
+  (60 s), and logs when the wait starts and when it ends. A reset that
+  ends inside the bound is followed by the cut, and the quick check (a) decides; one still running at the bound is cut and
+  the job counts as one that was resetting chips (a): reset as before. Reason: every cut
   of a healthy mesh cost a reset of about 2.5 min whether or not anything was wrong, and a cut inside a job's own reset is the
   one that does leave the mesh wedged.
 

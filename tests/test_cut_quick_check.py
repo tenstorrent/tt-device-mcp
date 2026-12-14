@@ -446,7 +446,7 @@ async def test_a_cut_waits_for_the_chip_reset_to_end_and_then_cuts(monkeypatch, 
         reaper.join(5)
         assert p.returncode == 0, "the reset ran to its end: nothing signalled it"
         assert all(t - began >= 1.4 for t, _ in sent), f"a signal went out while the reset ran: {sent}"
-        assert job.cut_in_reset is True
+        assert job.cut_in_reset is False, "the reset ended inside the bound: the after-cut check decides"
         text = "\n".join(r.getMessage() for r in caplog.records)
         assert "a chip reset is running in the job" in text and "holding the cut up to 20s" in text
         assert "the chip reset ended after" in text and "cutting the job" in text
@@ -555,7 +555,7 @@ async def test_the_preempt_watchdog_holds_its_cut_for_a_reset_in_the_jobs_tree(m
     job, sent, gate, dirty, owed = await _preempt(
         monkeypatch, "975", f"bash {tool}; sleep 60", kill_grace=5, ready=started
     )
-    assert job.cut_in_reset is True, "the broker saw the reset in the job's own tree"
+    assert job.cut_in_reset is False, "the reset ended inside the bound: the after-cut check decides"
     assert sent and sent[0] is signal.SIGTERM
 
 

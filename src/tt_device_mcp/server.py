@@ -954,7 +954,7 @@ class Job:
     preempt_exit_status: Optional[int] = None  # the job's own status, witnessed on a clean preemption
     preempt_yielded: bool = False  # it ended itself under contention (past its limit, a job waiting)
     stopped_clean: bool = False  # the broker's stop ladder saw the whole tree gone before any SIGKILL (03 I69)
-    cut_in_reset: bool = False  # a chip reset ran in the job's own tree when its cut began (spec 01 I76)
+    cut_in_reset: bool = False  # a chip reset in the job's own tree was still running when its cut was sent (spec 01 I76)
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     log_file: Optional[str] = None
@@ -4608,7 +4608,8 @@ def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
 def _hold_lift_unproven() -> str:
     """Why the open hold may not lift now, or "" when it may (spec 03 I78): the one test every lift passes, whatever the
     hold's class or latch. A hold lifts only when the full health check, fabric included, has just passed
-    (``_fresh_full_pass_unproven``). Nothing to lift (HEALTHY) and a host where no fabric pass can run (a single chip,
+    (``_fresh_full_pass_unproven``); the one episode that closes without it is a cut's own, after its quick check
+    (``_release_cut_episode``, spec 01 I76). Nothing to lift (HEALTHY) and a host where no fabric pass can run (a single chip,
     no fabric check configured) leave it to the caller's own verified check."""
     if fsm.state is ServerState.HEALTHY or health_monitor is None:
         return ""
@@ -4627,7 +4628,7 @@ def _clear_device_dirty(*, verified: bool = False, why: str = "unrecorded") -> b
     Every verified release funnels through here, so this is where no reset may release a mesh no fabric pass has passed
     on since (spec 04 I32): with that debt open, the device is held fabric-unverified instead, and the fabric relift or
     the bounded escalation settles it. Nor does any hold lift here unless the full check, fabric included, has just
-    passed (spec 03 I78): the hold stays exactly as it is, its episode and clock untouched, for a path that runs the
+    passed (spec 03 I78; the passing quick after-cut check of 01 I76 closes its own episode without this funnel): the hold stays exactly as it is, its episode and clock untouched, for a path that runs the
     full check or the bounded ladder (spec 04 I76). Returns whether the device was released (always True for an
     unverified clear)."""
     if verified:
@@ -5692,8 +5693,8 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     """Spec 03 I69: whether the open debt may run the full check before its reset, and why. Only a preempted or
     cancelled job (never a timeout, a hang or a runtime-init fault) whose stop ladder saw the whole tree gone before any
     SIGKILL, and whose post-kill wait (I89) then found no process of it left, none killed at the bound, no outside
-    holder and every chip readable after the settle. A job that was running a chip reset when it was cut (01 I76) keeps
-    the reset first, whatever the check says. Anything else keeps the reset first."""
+    holder and every chip readable after the settle. A job whose chip reset was still running when it was cut (01 I76)
+    keeps the reset first, whatever the check says. Anything else keeps the reset first."""
     job = _kill_reset_job
     if q is None or not job.get("stop_requested"):
         return None
@@ -5711,7 +5712,7 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
 
 def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
     """Spec 01 I76: whether the open debt is a preempted job's cut that may take the quick after-cut check instead of the
-    reset. The job was cut by the broker's preempt kill with no chip reset in flight and no debt or hold before it; its
+    reset. The job was cut by the broker's preempt kill with no chip reset still running at the cut and no debt or hold before it; its
     stop ladder ended at SIGTERM; the post-kill wait (03 I89) found no process of it left, none killed at the bound, no
     outside holder and every chip readable. Anything else keeps today's path."""
     job = _kill_reset_job
@@ -12125,15 +12126,12 @@ def preempt_cause(job: "Job") -> Optional[str]:
 
 async def _wait_out_chip_reset(job_id: str, pid: Optional[int], scope: Optional[str], tag: Optional[str]) -> bool:
     """Spec 01 I76: hold a cut while a chip reset runs in the job's own tree (the broker's view of its processes), for
-    PREEMPT_RESET_WAIT_SEC at most. Returns whether one was running when the cut began, so the after-cut check treats the
-    job as one that was resetting chips. A reset cut half-way leaves the mesh to the broker's own reset (about 2.5 min).
-    """
+    PREEMPT_RESET_WAIT_SEC at most. Returns whether one was still running at the bound, and marks the job
+    (``cut_in_reset``) so it keeps the reset first: a reset cut half-way leaves the mesh to the broker's own reset (about
+    2.5 min). A reset that ends inside the bound leaves the cut to the after-cut check."""
     found = await asyncio.to_thread(chip_resets_in_flight, pid, scope, tag)
     if not found:
         return False
-    j = jobs.get(job_id)
-    if j is not None:
-        j.cut_in_reset = True
     began = time.monotonic()
     deadline = began + PREEMPT_RESET_WAIT_SEC
     if logger:
@@ -12154,7 +12152,10 @@ async def _wait_out_chip_reset(job_id: str, pid: Optional[int], scope: Optional[
                 else f"the chip reset ended after {waited:.0f}s: cutting the job"
             )
         )
-    return True
+    j = jobs.get(job_id)
+    if found and j is not None:
+        j.cut_in_reset = True
+    return bool(found)
 
 
 async def _preempt_kill(
