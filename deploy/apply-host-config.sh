@@ -139,7 +139,7 @@ AUTO_POWER_CYCLE="${TTDEV_AUTO_POWER_CYCLE:-}"
 PREJOB_DISPATCH="${TTDEV_PREJOB_DISPATCH:-}"
 [ -z "$PREJOB_DISPATCH" ] && [ -r "$UNIT" ] && PREJOB_DISPATCH="$(sed -n 's/^Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=//p' "$UNIT" 2>/dev/null | head -1)"
 # The pre-job clock step opt-in (spec 03 I130). server.py reads TT_DEVICE_MCP_PREJOB_CLOCK_LIFT ("1" arms it),
-# default OFF: before a job that is not yield-at-once the broker reads each chip's AICLK max and lifts a cap
+# default OFF: before a job that is neither yield-at-once nor a verification job the broker reads each chip's AICLK max and lifts a cap
 # below stock back to stock. Enable-only: the step never sets a cap and touches no other setting. The
 # unit-read fallback keeps an opt-in an operator already made across an update re-render.
 PREJOB_CLOCK_LIFT="${TTDEV_PREJOB_CLOCK_LIFT:-}"

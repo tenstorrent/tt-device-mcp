@@ -7864,7 +7864,7 @@ CLOCK_LIFT_TIMEOUT_SEC = 120
 
 
 def _prejob_clock_lift_enabled() -> bool:
-    """Whether a job that is not yield-at-once starts with a leftover AICLK cap lifted first (spec 03 I130). OFF unless
+    """Whether a job that is neither yield-at-once nor a verification job starts with a leftover AICLK cap lifted first (spec 03 I130). OFF unless
     ``TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1`` (set from ``TTDEV_PREJOB_CLOCK_LIFT`` in /etc/default/tt-device-broker)."""
     return os.environ.get("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", "0").strip() == "1"
 

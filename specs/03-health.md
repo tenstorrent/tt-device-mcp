@@ -2354,7 +2354,7 @@ cooldown (spec 04 I65) holds longer.
   stopped (or short of the expected count, or a read that cannot run), when the hold closes on a passing full check, and
   on a boot, a power cycle or a start whose record is missing or not green. Every other start keeps today's behaviour.
   No setting turns it on or off.
-- **I130 — With the host opted in, a job that is not yield-at-once or a verification job starts only after a leftover AICLK cap below stock is lifted, and one line in the job record says so.**
+- **I130 — With the host opted in, a job that is neither yield-at-once nor a verification job starts only after a leftover AICLK cap below stock is lifted, and one line in the job record says so.**
   A cap on the chip clock that nothing cleared (it lives in firmware RAM until a chip reset) makes every later timing a
   wrong number nobody notices. `TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1` (from `TTDEV_PREJOB_CLOCK_LIFT` in
   `/etc/default/tt-device-broker`, spec 08) arms a step in the job runner, run while the job is still queued, just before

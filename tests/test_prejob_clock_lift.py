@@ -4,8 +4,8 @@
 """The pre-job clock step lifts a leftover AICLK cap before a job (spec 03 I130).
 
 A stage that capped the clock and did not clear it leaves every later timing wrong. With the host opted in, a job that
-is not yield-at-once starts only after each chip's AICLK max is read: a cap below stock is lifted back to stock and read
-back (one retry), one line goes in the job record, and a cap that stays is named in the job's environment. The step is
+is neither yield-at-once nor a verification job starts only after each chip's AICLK max is read: a cap below stock is
+lifted back to stock and read back (one retry), and one line goes in the job record. The step is
 a read plus the stock-clock message: it never sets a cap, and it is off unless the host sets the switch.
 """
 
@@ -212,7 +212,8 @@ async def test_a_hold_taken_during_the_clock_step_keeps_the_job_queued(
     chips = _Chips({0: 1200})
 
     async def helper(*args):
-        held.append(True)  # the auto-updater takes the hold while the step is working
+        if not chips.calls:
+            held.append(True)  # the auto-updater takes the hold while the step first works
         return await chips(*args)
 
     monkeypatch.setattr(srv, "_aiclk_helper", helper)
@@ -244,7 +245,8 @@ async def test_a_yield_at_once_job_makes_no_chip_call_in_the_runner(monkeypatch,
     job.yield_at_once = True
     await srv.get_job_queue().put("975")
     await _run_until_done(job)
-    assert chips.calls == [] and "pre-job: AICLK" not in Path(job.log_file).read_text()
+    assert job.exit_code == 3 and chips.calls == []
+    assert "pre-job: AICLK" not in Path(job.log_file).read_text()
 
 
 # --- the helper module: its only message is the stock-clock one ----------------------------------
@@ -331,8 +333,6 @@ def test_the_helper_without_umd_exits_3_and_prints_no_chip_lines(monkeypatch, ca
 
 
 async def test_a_job_killed_during_the_clock_step_never_spawns(monkeypatch, tmp_path, clear_job_state, opted_in):
-    import asyncio
-
     ws = _quiet_runner(monkeypatch, tmp_path)
     marker = tmp_path / "spawned"
     job = _job(tmp_path, ws, "976", f"touch {marker}")
@@ -366,4 +366,5 @@ async def test_a_verification_job_makes_no_chip_call_in_the_runner(monkeypatch, 
     job.verification = "fabric"
     await srv.get_job_queue().put("979")
     await _run_until_done(job)
-    assert chips.calls == [] and "pre-job: AICLK" not in Path(job.log_file).read_text()
+    assert job.exit_code == 3 and chips.calls == []
+    assert "pre-job: AICLK" not in Path(job.log_file).read_text()
