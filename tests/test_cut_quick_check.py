@@ -15,7 +15,7 @@ import types
 
 import pytest
 
-from tests.conftest import fsm_dirty, patch_health_event
+from tests.conftest import fsm_dirty, fsm_healthy, patch_health_event
 from tests.test_eth_timeout_retry import ADVANCING, FROZEN, mesh  # noqa: F401 (fixture)
 from tests.test_job_kill_reset import runner_env  # noqa: F401 (fixture)
 from tests.test_kill_reset_deferred import _named, _recording_notes
@@ -145,25 +145,37 @@ async def _resets_then_checks(cut, why):  # noqa: F811
     assert cut["fabric"] and min(cut["fabric"]) >= 1, "the full check, fabric included, ran after the reset"
 
 
+async def _failed_check_ladder(cut, why):  # noqa: F811
+    """A chip that is missing or an ARC that is not healthy is not the present-mesh reset's fault class: the failed-check
+    ladder (the chip's own rung) takes the device, as it does without the quick check."""
+    await _gate()
+    failed = _failed(cut)
+    assert len(failed) == 1 and why in failed[0]["why"], failed
+    assert not _named(cut["rows"], "cut_quick_check_passed")
+    assert "CLEAN-GATE job 9 cut: after-cut check passed" not in cut["log"].text()
+    assert "kill_mesh_reset" not in cut["events"]
+    assert srv.fsm.state is not ServerState.HEALTHY, "never released as a clean cut"
+
+
 @pytest.mark.asyncio
-async def test_a_missing_chip_keeps_the_reset_and_the_full_check(cut):
+async def test_a_missing_chip_keeps_the_failed_check_ladder(cut):
     cut["snapshot"] = (False, "31 of 32 chips enumerated")
     _cut_job(cut)
-    await _resets_then_checks(cut, "chip(s) present with ARC healthy")
+    await _failed_check_ladder(cut, "chip(s) present with ARC healthy")
 
 
 @pytest.mark.asyncio
-async def test_an_arc_that_is_not_healthy_keeps_the_reset_and_the_full_check(cut):
+async def test_an_arc_that_is_not_healthy_keeps_the_failed_check_ladder(cut):
     cut["snapshot"] = (False, "chip 7: ARC not responding")
     _cut_job(cut)
-    await _resets_then_checks(cut, "chip(s) present with ARC healthy")
+    await _failed_check_ladder(cut, "chip(s) present with ARC healthy")
 
 
 @pytest.mark.asyncio
-async def test_a_frozen_chip_heartbeat_keeps_the_reset_and_the_full_check(cut):
+async def test_a_frozen_chip_heartbeat_keeps_the_failed_check_ladder(cut):
     cut["hb"] = HB_FROZEN
     _cut_job(cut)
-    await _resets_then_checks(cut, "chip heartbeats advancing")
+    await _failed_check_ladder(cut, "chip heartbeats advancing")
 
 
 @pytest.mark.asyncio
@@ -196,9 +208,7 @@ async def test_a_frozen_eth_heartbeat_is_no_pass_and_keeps_todays_hold(cut):
 async def test_an_eth_read_with_no_verdict_is_no_pass(cut):
     cut["eth"] = (None, "skipped (eth-heartbeat read could not check): probe exited 1")
     _cut_job(cut)
-    await _gate()
-    assert len(_failed(cut)) == 1 and not _named(cut["rows"], "cut_quick_check_passed")
-    assert srv.fsm.state is not ServerState.HEALTHY, "never released on a read that measured nothing"
+    await _resets_then_checks(cut, "eth heartbeats advancing")
 
 
 @pytest.mark.asyncio
@@ -215,8 +225,9 @@ async def test_a_cut_that_needed_sigkill_keeps_the_reset_and_the_full_check(cut)
 async def test_a_cut_that_was_resetting_chips_keeps_the_reset_and_the_full_check(cut):
     _cut_job(cut, in_reset=True)
     await _gate()
-    assert not _named(cut["rows"], "cut_quick_check_passed")
-    assert cut["resets"], "a job that was resetting chips never takes the quick check"
+    assert not _named(cut["rows"], "cut_quick_check_passed") and "cut_quick_check_failed" not in cut["events"]
+    assert "kill_reset_deferred" not in cut["events"], "no full check first: the reset comes first"
+    assert cut["resets"], "a job that was resetting chips never takes the quick check or the deferral"
     assert cut["fabric"] and min(cut["fabric"]) >= 1
 
 
@@ -288,8 +299,12 @@ async def test_the_runner_marks_a_cut_after_an_open_debt_as_no_candidate(monkeyp
 async def test_the_runner_marks_a_cut_after_an_open_episode_as_no_candidate(monkeypatch, clear_job_state):
     notes = _recording_notes(monkeypatch)
     _witness(monkeypatch, clean=True, ok=False, why="cannot subscribe to process events")
-    fsm_dirty(srv, "job 1 ended killed", job={"id": "1"})
-    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "963", "sleep 60", kill_grace=5)
+    fsm_healthy(srv)  # the pre-job gate would clear an episode from before the job: it opens while the job runs
+
+    def episode():
+        fsm_dirty(srv, "job 1 ended killed", job={"id": "1"})
+
+    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "963", "sleep 60", kill_grace=5, while_running=episode)
     assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("963", False)]
 
 
@@ -330,9 +345,9 @@ def test_which_command_lines_are_a_chip_reset(argv, reset):
 
 
 def test_a_chip_reset_in_the_jobs_own_tree_is_found_and_a_sibling_job_is_not(tmp_path):
-    tool = _fake_tool(tmp_path, "tt-smi", "sleep 30")
-    mine = subprocess.Popen(["bash", tool, "-r"], start_new_session=True)
-    other = subprocess.Popen(["bash", tool, "-r"], start_new_session=True)
+    tool = _fake_tool(tmp_path, "tt_smi_rescan.sh", "sleep 30")
+    mine = subprocess.Popen(["bash", tool], start_new_session=True)
+    other = subprocess.Popen(["bash", tool], start_new_session=True)
     idle = subprocess.Popen(["sleep", "30"], start_new_session=True)
     try:
         found = {}
@@ -341,7 +356,7 @@ def test_a_chip_reset_in_the_jobs_own_tree_is_found_and_a_sibling_job_is_not(tmp
             if found:
                 break
             threading.Event().wait(0.05)
-        assert list(found) == [mine.pid] and "tt-smi -r" in found[mine.pid], found
+        assert list(found) == [mine.pid] and "tt_smi_rescan.sh" in found[mine.pid], found
         assert job_reap.chip_resets_in_flight(idle.pid) == {}, "a job running no reset"
     finally:
         for p in (mine, other, idle):
@@ -392,8 +407,8 @@ async def test_a_cut_waits_for_the_chip_reset_to_end_and_then_cuts(monkeypatch, 
     job = _tool_job("971")
     sent = _timed_signals(monkeypatch)
     # The reset ends on its own after 1.5 s; a handler-less job would die on any SIGTERM before that.
-    tool = _fake_tool(tmp_path, "tt-smi", "sleep 1.5")
-    p, reaper = _spawn_reaped(["bash", tool, "-glx_reset"])
+    tool = _fake_tool(tmp_path, "tt_smi_rescan.sh", "sleep 1.5")
+    p, reaper = _spawn_reaped(["bash", tool])
     try:
         began = srv.time.monotonic()
         with caplog.at_level(logging.INFO, logger=log.name):
@@ -423,8 +438,8 @@ async def test_a_cut_stops_waiting_at_the_bound_and_kills_as_today(monkeypatch, 
     monkeypatch.setattr(srv, "PREEMPT_RESET_WAIT_SEC", 1.5)
     job = _tool_job("972")
     sent = _timed_signals(monkeypatch)
-    tool = _fake_tool(tmp_path, "tt-smi", "sleep 60")
-    p, reaper = _spawn_reaped(["bash", tool, "-r"])
+    tool = _fake_tool(tmp_path, "tt_smi_rescan.sh", "sleep 60")
+    p, reaper = _spawn_reaped(["bash", tool])
     try:
         began = srv.time.monotonic()
         with caplog.at_level(logging.INFO, logger=log.name):
@@ -505,9 +520,7 @@ async def test_the_preempt_watchdog_holds_its_cut_for_a_reset_in_the_jobs_tree(m
     """End to end: a job running a chip reset is not signalled before the reset ends (inside the bound)."""
     _witness(monkeypatch, clean=True, ok=False, why="cannot subscribe to process events")
     monkeypatch.setattr(srv, "PREEMPT_RESET_WAIT_SEC", 20)
-    tool = _fake_tool(tmp_path, "tt-smi", "sleep 2")
-    job, sent, gate, dirty, owed = await _preempt(
-        monkeypatch, "975", f"bash {tool} -glx_reset; sleep 60", kill_grace=5
-    )
+    tool = _fake_tool(tmp_path, "tt_smi_rescan.sh", "sleep 2")
+    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "975", f"bash {tool}; sleep 60", kill_grace=5)
     assert job.cut_in_reset is True, "the broker saw the reset in the job's own tree"
     assert sent and sent[0] is signal.SIGTERM

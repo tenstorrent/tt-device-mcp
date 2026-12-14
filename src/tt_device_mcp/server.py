@@ -5692,12 +5692,13 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     """Spec 03 I69: whether the open debt may run the full check before its reset, and why. Only a preempted or
     cancelled job (never a timeout, a hang or a runtime-init fault) whose stop ladder saw the whole tree gone before any
     SIGKILL, and whose post-kill wait (I89) then found no process of it left, none killed at the bound, no outside
-    holder and every chip readable after the settle. Anything else keeps the reset first."""
+    holder and every chip readable after the settle. A job that was running a chip reset when it was cut (01 I76) keeps
+    the reset first, whatever the check says. Anything else keeps the reset first."""
     job = _kill_reset_job
     if q is None or not job.get("stop_requested"):
         return None
     j = jobs.get(job.get("job_id") or "")
-    if j is None or not j.stopped_clean:
+    if j is None or not j.stopped_clean or j.cut_in_reset:
         return None
     if q["killed"] or q["job_left"] or q["holders"] or q["off"]:
         return None
@@ -5744,8 +5745,8 @@ def _cut_quick_failed(state, expected: int) -> str:
     """Spec 01 I76: the first condition of the quick after-cut check this pass did not prove, or "". Each must be a
     positive reading: a skipped probe or a read with no verdict is no pass, and the fabric pass never runs here."""
     for monitor, what in (
-        ("pci", f"all {expected} chip(s) present with ARC healthy"),
         ("heartbeat", "chip heartbeats advancing"),
+        ("pci", f"all {expected} chip(s) present with ARC healthy"),
         ("eth_heartbeat", "eth heartbeats advancing"),
         ("core_state", "no core still running"),
     ):
