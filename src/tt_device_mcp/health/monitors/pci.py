@@ -431,7 +431,7 @@ def config_vendor_id(bdf: str) -> Optional[int]:
 
     Inside the PCIe quiet window (spec 03 I101) the chip is not read: a link its upstream port shows down answers
     0xFFFF, else the last value read outside the window answers."""
-    dev = Path(f"/sys/bus/pci/devices/{bdf}")
+    dev = PCI_DEVICES_DIR / bdf
     if pcie_quiet.active() and pcie_quiet.link_down_quiet(dev):
         return 0xFFFF
     raw = pcie_quiet.read_config(dev / "config", 2)
@@ -466,7 +466,7 @@ def link_active(bdf: str) -> Optional[bool]:
     03 I96). Meant for a chip's root port, never the chip: config reads of the port's own capability list, which the
     port answers itself, so the PCIe quiet window (I101) does not gate them."""
     try:
-        with open(f"/sys/bus/pci/devices/{bdf}/config", "rb", buffering=0) as f:
+        with open(PCI_DEVICES_DIR / bdf / "config", "rb", buffering=0) as f:
             cfg = f.read(256)
     except OSError:
         return None

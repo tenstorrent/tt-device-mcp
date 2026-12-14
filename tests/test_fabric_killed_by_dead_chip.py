@@ -283,6 +283,18 @@ async def test_the_killed_line_names_each_chips_address_root_complex_seconds_and
     assert "(last step: " in detail and "dispatch tray pci0000:80 started" in detail.split("(last step: ", 1)[1]
 
 
+def test_the_off_bus_read_stays_in_the_configured_pci_dir(tmp_path, monkeypatch):
+    """The vendor-ID read before a fabric check goes under TT_DEVICE_MCP_PCI_DIR, never the host's own /sys."""
+    from tt_device_mcp.health import pcie_quiet
+    from tt_device_mcp.health.monitors import pci
+
+    _fake_sysfs(tmp_path, monkeypatch)
+    read = []
+    monkeypatch.setattr(pcie_quiet, "read_config", lambda path, size: read.append(path) or b"\xff\xff")
+    assert pci.chips_off_bus() == ["15"]
+    assert read == [tmp_path / "bus" / "0000:88:00.0" / "config"]
+
+
 def test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix(tmp_path, monkeypatch, health_deps):
     _fake_sysfs(tmp_path, monkeypatch)
     m = HealthMonitor(health_deps)
