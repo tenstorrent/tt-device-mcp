@@ -301,6 +301,7 @@ fi
 if [ "$installed_sha" = "$remote_sha" ]; then
     if [ -e "$ROOT/pending-head" ] || [ -L "$ROOT/pending-head" ]; then rm -f "$ROOT/pending-head" 2>/dev/null; fi
     if [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null; fi
+    if [ -e "$ROOT/validator.defer" ]; then rm -f "$ROOT/validator.defer" 2>/dev/null; fi
     exit 0
 fi
 
@@ -626,6 +627,9 @@ RECOVERY_DEFER="${TTDEV_RECOVERY_DEFER_SEC:-1200}"
 [ "$RECOVERY_DEFER" -le 1800 ] 2>/dev/null || RECOVERY_DEFER=1800
 [ "${rollback:-0}" = 0 ] || RECOVERY_DEFER=0
 RECOVERY_PENDING="$ROOT/recovery.defer"
+VALIDATOR_PENDING="$ROOT/validator.defer"  # spec 08 I35, read at the restart point
+VALIDATOR_WAIT_SEC="${TTDEV_VALIDATOR_WAIT_SEC:-7200}"
+[ "$VALIDATOR_WAIT_SEC" -le 7200 ] 2>/dev/null || VALIDATOR_WAIT_SEC=7200  # the build unit's own timeout
 SOCK=/run/tt-device-broker/broker.sock
 broker_hold() {  # prints "<held 0|1> <fsm_state> <held_age_sec, -1 unknown>", nothing if no answer
     curl -fsS --max-time 5 --unix-socket "$SOCK" http://localhost/health 2>/dev/null \
@@ -677,6 +681,56 @@ au_exit() {
     [ "$rc" -eq 0 ] || [ "$au_logged" -eq 1 ] \
         || au_log failed "apply stopped before the restart (exit $rc); installed.sha unchanged, the next lap retries"
 }
+
+# A pin change (spec 08 I35): the new broker's startup check runs the tool under validator/current, which
+# the build moves only once it has finished. Restarting before that leaves the check on the previous pin's
+# tool, or on none (exit 77, the device held for the whole build). So the restart waits for `current` to
+# reach the new key. Nothing is drained or preempted, and past VALIDATOR_WAIT_SEC the restart goes ahead.
+pin_key() {  # <sha>: the pin key of that commit's deploy tree, nothing if unreadable
+    # Always the staged installer, never the commit's own copy: an older one may not know `--key` and would
+    # run as an install.
+    local d key=""
+    d="$(mktemp -d)" || return 0
+    git -C "${clone:-}" archive "$1" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null \
+        && key="$("$ROOT/install-fabric-validator.sh" "$d/deploy/fabric-validator.pin" --key 2>/dev/null)"
+    rm -rf "$d"
+    printf '%s' "$key"
+}
+validator_live() {  # <key>: `current` points into either build slot of that key
+    local vroot="${TTDEV_VALIDATOR_ROOT:-/opt/tt-device-broker/validator}" cur
+    cur="$(readlink -f "$vroot/current" 2>/dev/null)" && [ -n "$cur" ] || return 1
+    [ "$cur" = "$(readlink -f "$vroot/$1")" ] || [ "$cur" = "$(readlink -f "$vroot/$1.build")" ]
+}
+validator_unbuilt() {  # succeeds, naming $new_key, when this update changes the pin and the new key is not live
+    [ "${rollback:-0}" = 0 ] || return 1
+    au_cap new_key pin_key "${remote_sha:-}"
+    au_cap old_key pin_key "${installed_sha:-}"
+    [ -n "$new_key" ] && [ -n "$old_key" ] && [ "$new_key" != "$old_key" ] && ! validator_live "$new_key"
+}
+validator_wait() {  # <early|late>: defers the lap (exit 0) while this key's build has not gone live
+    local v_key="" v_since="" now waited
+    validator_unbuilt || return 0
+    [ -f "$VALIDATOR_PENDING" ] && read -r v_key v_since < "$VALIDATOR_PENDING" 2>/dev/null
+    au_now now
+    if ! { [ "$v_key" = "$new_key" ] && [[ "$v_since" =~ ^[1-9][0-9]{0,14}$ ]] && [ "$v_since" -le "$now" ]; }; then
+        # No usable start: the early look leaves it to the apply, which starts the build; the late one starts the count.
+        [ "$1" = late ] || return 0
+        v_since="$now"
+    fi
+    waited=$(( now - v_since ))
+    # A start that cannot be written would restart the clock every lap: apply instead of waiting for ever.
+    if echo "$new_key $v_since" > "$VALIDATOR_PENDING" 2>/dev/null && [ "$waited" -lt "$VALIDATOR_WAIT_SEC" ]; then
+        rm -f "$HOLD" "$READY" 2>/dev/null || true
+        echo "autoupdate: not restarting, not marking current (pinned fabric validator not built yet)" >&2
+        au_log deferred "pinned fabric validator not built yet ($new_key) at the $1 look; waited=${waited}s bound=${VALIDATOR_WAIT_SEC}s; no drain, preempt or restart, the next lap retries"
+        exit 0
+    fi
+    [ "$1" = late ] && echo "autoupdate: pinned fabric validator $new_key still not built after ${waited}s (bound ${VALIDATOR_WAIT_SEC}s); restarting" >&2
+    return 0
+}
+# Once a lap has recorded the wait, a later one waits before the busy gates, so it takes no dispatch hold and
+# preempts nothing.
+[ ! -e "$VALIDATOR_PENDING" ] || validator_wait early
 
 # Dispatch hold (spec 08 I18, spec 01 I18), taken only once the box has been seen idle. An applying
 # lap keeps it until `systemctl restart` returns (the trap drops it on every exit, and systemd removes
@@ -887,6 +941,10 @@ hold_write
 sleep "${TTDEV_HOLD_SETTLE_SEC:-2}"
 count_busy
 busy_gate "under the dispatch hold"
+# A handover preempts a job, and a pin change whose validator is not live would then wait behind it.
+if [ "$handover" -ne 0 ] && validator_unbuilt; then
+    defer_busy "before the handover" "the pinned fabric validator ($new_key) is not built yet"
+fi
 [ "$handover" -eq 0 ] || await_handover
 
 # The recovery deferral once more, and for the last time (spec 08 I23): the broker starts holds on
@@ -1016,6 +1074,8 @@ if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
     au_log deferred "$idle_why at the restart point; no drain, preempt or restart, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 fi
+# A pin change whose validator is still building waits here (spec 08 I35).
+validator_wait late
 # No recovery deferral from here on (spec 08 I23): the install has already changed the broker's
 # code, and an old broker left running on it is worse than a restart. A hold that began during the
 # install is named and the restart goes ahead; the new broker's startup check (I20, fabric
@@ -1037,7 +1097,7 @@ rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the 
 date +%s > "$LAST_APPLY" 2>/dev/null || true   # I21: the rate limit counts from this restart
 systemctl restart tt-device-broker
 restart_rc=$?
-rm -f "$RECOVERY_PENDING" 2>/dev/null || true
+rm -f "$RECOVERY_PENDING" "${VALIDATOR_PENDING:-}" 2>/dev/null || true
 # I21: the crash-loop baseline, read after the restart (an explicit restart may zero NRestarts).
 systemctl show tt-device-broker -p NRestarts --value > "$LAST_APPLY_NRESTARTS" 2>/dev/null || true
 if [ "$restart_rc" -eq 0 ]; then

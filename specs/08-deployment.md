@@ -537,6 +537,27 @@ job log, so every "installed" claim below is verified, not assumed.
   head differs the mark is removed and the new head applies as any update does. The files are the broker's and the updater's
   only; no setting turns the rollback on or off.
 
+- **I35 — A pin change does not restart the broker before its validator is live.** The startup check runs the tool under
+  `validator/current`, which the build moves only when it has finished (I27). When the pulled tree's validator pin key
+  (`install-fabric-validator.sh <pin> --key`) differs from the installed build's and `current` does not point into either
+  build slot of the new key, a restart would leave that check on the previous pin's tool, or on none (exit 77, the device
+  held for the whole build). The lap then defers, with the log reason `pinned fabric validator not built yet`: at the
+  restart point beside the busy and window deferrals, and, once a lap has recorded the wait, before the idle gates, so a
+  later lap takes no dispatch hold and preempts nothing. The build is the one the apply starts (`--no-block`, I27) when
+  the tool is missing from both slots; the apply runs only after the lap's idle gates (I18, I20) passed, the build unit
+  runs at idle CPU and IO priority, and the restart point still defers on a job or stream hold. The deferral drains,
+  preempts and ends nothing and opens no update window: a lap that would hand a preemptable job over (I24) defers
+  instead while the new key is not live. The validator timer (hourly, as before this invariant, not idle-gated) retries
+  a build that failed, and flips `current` to a key that is built in a slot the apply did not start. The wait is
+  bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's timeout),
+  counted from the lap that first deferred this key (`validator.defer` in the broker root); past it the lap logs that and
+  restarts as it would without this invariant. A rollback lap (I34), a pin that did not change and a key (either one) that
+  cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
+  future starts the count over; one that cannot be written does not wait. The restart, and a lap that finds the box
+  current, remove `validator.defer`.
+  Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
+  the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
+
 ## Interfaces
 
 **`/etc/default/tt-device-broker`** — written by the installer, sourced by `apply-host-config.sh`,
@@ -907,6 +928,7 @@ script exists, the claim stands on the script (listed below).
 | I32 | `tests/test_apply_host_config_render.py::test_auto_fabric_key_already_in_etc_default_reaches_the_unit_before_the_first_start`, `tests/test_apply_host_config_render.py::test_auto_fabric_in_the_existing_unit_survives_a_re_render`, `tests/test_auto_fabric_setting.py::test_the_installer_reads_the_key_before_it_rewrites_etc_default_and_writes_it_back` |
 | I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built`, `tests/test_fabric_open_stagger_patch.py` (all), `tests/test_fabric_rtprof_terminate_patch.py` (all) |
 | I34 | `tests/test_deploy_autoupdate_rollback.py` (all) |
+| I35 | `tests/test_deploy_autoupdate_validator_wait.py` (all) |
 | I33 | `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_under_a_live_job_end_mark_do_not_defer_the_lap`, `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_with_a_dead_or_stale_job_end_mark_still_defer`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_running_job_still_defers_under_a_live_job_end_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_mark_is_read_again_under_the_lap_s_own_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_busy_deferral_says_the_update_is_ready_and_the_install_clears_it`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_only_the_lap_is_excused_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_lap_child_is_counted_without_a_live_mark`, `tests/test_deploy_autoupdate_coalesce.py::test_a_coalescing_lap_says_when_it_applies_and_logs_its_deferral` |
 | I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_retry_after_an_interrupted_build_applies_the_patches_again`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | Autoupdate flow: one `autoupdate_apply` event per apply (`ts`, `iso`, `kind`, `from_sha`, `to_sha`, `restart_rc`), in the broker's journal dir and schema; `restart_rc` records a failed restart; a failed write only warns | `tests/test_deploy_autoupdate_idle_gate.py::test_apply_appends_one_autoupdate_apply_event_in_the_broker_schema`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_restart_is_recorded_as_failed`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_event_goes_to_the_brokers_journal_dir`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_event_write_only_warns`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_obsolete_pending_defer_marker_is_removed_once` |
