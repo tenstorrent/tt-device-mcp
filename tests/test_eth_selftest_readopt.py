@@ -32,13 +32,15 @@ def start(monkeypatch):
     monkeypatch.setattr(srv, "eth_rearm_retryable", False)
     monkeypatch.setattr(srv, "_eth_full_check_retry_owed", False)
     monkeypatch.setattr(srv, "_eth_selftest_deferred", False)
-    monkeypatch.setitem(srv.readopted_scopes, "070", "ttdev-job-070.scope")
+    monkeypatch.setitem(srv.readopted_scopes, "job-a", "ttdev-job-a.scope")
     monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
     patch_health_event(monkeypatch, lambda kind, **f: None)
-    seen = {"selftest": [], "gate": []}
+    seen = {"selftest": [], "gate": [], "op": [], "selftest_sec": 0}
 
     async def selftest():
         seen["selftest"].append(bool(srv.readopted_scopes))
+        seen["op"].append(srv.device_op_active)
+        await asyncio.sleep(seen["selftest_sec"])
         srv.eth_check_armed = True
         srv.eth_check_disarm_reason = ""
         return ""
@@ -81,9 +83,10 @@ async def test_a_restart_over_a_running_job_times_the_eth_read_after_the_job_end
     await asyncio.sleep(0.1)
     assert start["selftest"] == [] and start["gate"] == [], "the startup check ran while the job still held the chips"
 
-    srv.readopted_scopes.pop("070")
+    srv.readopted_scopes.pop("job-a")
     await asyncio.wait_for(verify, 5)
     assert start["selftest"] == [False], "one self-test, once the job's scope was gone"
+    assert start["op"] == ["eth-selftest"], "the deferred self-test ran without the device-op lock"
     assert start["gate"] == [True], "the startup check read behind an unarmed rung"
     assert srv.eth_check_armed is True
 
@@ -100,9 +103,24 @@ async def test_a_restart_with_no_job_still_times_the_read_at_start(monkeypatch, 
 async def test_a_job_that_ends_before_the_verify_task_starts_still_gets_the_read(monkeypatch, start):
     monkeypatch.setattr(srv, "_verify_fabric_on_start", lambda: asyncio.sleep(0))
     await srv.run_startup_tasks()
-    srv.readopted_scopes.pop("070")  # the scope ended between the deferral and the verify task's first look
+    srv.readopted_scopes.pop("job-a")  # the scope ended between the deferral and the verify task's first look
     await asyncio.wait_for(_REAL_VERIFY(), 5)
     assert start["selftest"] == [False] and start["gate"] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_deferred_selftest_does_not_move_the_jobs_end_time(monkeypatch, start):
+    monkeypatch.setattr(srv, "_verify_fabric_on_start", lambda: asyncio.sleep(0))
+    await srv.run_startup_tasks()
+    start["selftest_sec"] = 0.3
+    verify = asyncio.create_task(_REAL_VERIFY())
+    await asyncio.sleep(0.05)
+    before = time.time()
+    srv.readopted_scopes.clear()
+    await asyncio.wait_for(verify, 5)
+    assert start["selftest"] == [False]
+    assert srv._startup_verify_ready_wall is not None
+    assert srv._startup_verify_ready_wall - before < 0.2, "the self-test's budget delayed the hold's 10-minute clock"
 
 
 @pytest.fixture
@@ -136,7 +154,7 @@ async def test_a_failed_selftest_is_retried_at_the_next_idle_full_check_then_pac
 
 
 @pytest.mark.asyncio
-async def test_an_idle_retry_that_hangs_owes_the_next_full_check_a_retry(monkeypatch):
+async def test_a_startup_selftest_that_hangs_owes_the_next_full_check_a_retry(monkeypatch):
     monkeypatch.setattr(srv, "eth_check_armed", False)
     monkeypatch.setattr(srv, "ETH_CHECK_SELFTEST_BUDGET_SEC", 0.3)
     monkeypatch.setattr(srv, "_eth_full_check_retry_owed", False)
