@@ -147,8 +147,9 @@ def test_no_sha_waits_longer_than_the_bound_plus_a_lap(tmp_path, gaps_min):
 def test_a_coalescing_lap_says_when_it_applies_and_logs_its_deferral(tmp_path):
     (tmp_path / "root").mkdir()
     (tmp_path / "root" / "installed.sha").write_text("a1\n")
+    (tmp_path / "root" / "update-ready").write_text("a9\n")  # an earlier sha's: this one is not ready (spec 08 I33)
     done, restarts, root = _lap(tmp_path, now=T0, sha="b2", quiet=None)
-    assert restarts == [], done.stderr
+    assert restarts == [] and not (root / "update-ready").exists(), done.stderr
     assert "coalescing: head b2 seen 0s ago (quiet 600s)" in done.stderr, done.stderr
     assert "applies in 600s if the branch stays put" in done.stderr, done.stderr
     (logged,) = (tmp_path / "logs" / "autoupdate.log").read_text().splitlines()

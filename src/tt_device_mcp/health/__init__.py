@@ -44,6 +44,9 @@ from tt_device_mcp.health.evidence import (
     read_health_events,
 )
 from tt_device_mcp.health.monitor import (
+    AER_BURST_REASON,
+    AER_RISE_REASON,
+    FABRIC_INFLIGHT_FILE,
     FABRIC_KILLED_BY_ISOLATION,
     HealthMonitor,
     _normalized_board,
@@ -82,6 +85,7 @@ from tt_device_mcp.health.monitors.heartbeat import (
 # preflight can assert them without spawning anything or touching a device.
 from tt_device_mcp.health.monitors.hostpci import (
     CONFIG_UNREADABLE,
+    host_pci_verdict,
     hugepages_counts,
     hugepages_shortfall,
     link_down,
@@ -110,7 +114,13 @@ from tt_device_mcp.health.monitors.pci import (
     sysfs_chip_ids,
 )
 from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
-from tt_device_mcp.health.post_reset import FABRIC_DEBT, POST_RESET_SETTLE_SEC
+from tt_device_mcp.health.post_reset import (
+    DEVICE_CLOSE_CLOCK,
+    FABRIC_DEBT,
+    LAST_ENDED,
+    POST_RESET_SETTLE_SEC,
+    fabric_start_settle_sec,
+)
 from tt_device_mcp.health.recovery import (
     BELOW_FLOOR,
     BLOCKED,
@@ -146,6 +156,7 @@ from tt_device_mcp.health.recovery.base import (
 # evidence, the hold ceiling it names, and the ledger's own word for a host rung the router chose.
 from tt_device_mcp.health.recovery.galaxy import (
     _HOST_ESCALATION_ACTION,
+    FAULT_CLASS_ALL_OFF,
     UBB_CHIP_COUNT,
     GalaxyRecovery,
     _eth_freeze_holds,
@@ -211,7 +222,10 @@ __all__ = [
     "_ubb_bus_id_tables",
     # construction pieces ServerFsm.boot assembles into the process singletons
     "HealthMonitor",
+    "AER_BURST_REASON",  # spec 04 I119: the reasons the AER stop gives, read back off a killed pass
+    "AER_RISE_REASON",
     "FABRIC_KILLED_BY_ISOLATION",  # spec 03 I82: the gate holds a pass the isolation killed dirty
+    "FABRIC_INFLIGHT_FILE",
     "journal_interrupted_fabric_check",
     "note_broker_stopping",
     "RecoveryMechanism",
@@ -254,6 +268,7 @@ __all__ = [
     "heartbeat_supported",
     "heartbeat_verdict",
     "read_heartbeats",
+    "host_pci_verdict",
     "hugepages_counts",
     "hugepages_shortfall",
     "IPMI_SUDO_RULE",
@@ -300,6 +315,7 @@ __all__ = [
     "_eth_freeze_holds",
     "_galaxy_reset_min_dead_chips",
     "_HOST_ESCALATION_ACTION",
+    "FAULT_CLASS_ALL_OFF",
     "_offbus_hold_ceiling_sec",
     "_present_mesh_reset_grace_sec",
     "_reboot_min_dead_chips",
@@ -322,7 +338,10 @@ __all__ = [
     "power_cycle_reason",
     "PowerCycleReason",
     # the post-reset fabric debt (spec 04 I32): no reset releases until a fabric pass settles it
+    "DEVICE_CLOSE_CLOCK",
     "FABRIC_DEBT",
+    "LAST_ENDED",
     # and the settle a multi-tray mesh gets after a reset before that pass runs
     "POST_RESET_SETTLE_SEC",
+    "fabric_start_settle_sec",
 ]

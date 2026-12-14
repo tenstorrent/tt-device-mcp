@@ -15,11 +15,6 @@ import pytest
 from tt_device_mcp import utils
 
 
-@pytest.fixture(autouse=True)
-def _fast(monkeypatch):
-    monkeypatch.setattr(utils, "DEFAULT_CONNECT_DELAY_SEC", 0)
-
-
 @pytest.fixture
 def tmp_path():
     """A short socket dir: AF_UNIX paths stop at 107 bytes, and a deep pytest basetemp (a long TMPDIR plus an xdist
@@ -64,14 +59,70 @@ def test_retry_then_success(monkeypatch, tmp_path, capsys):
     assert err.count("broker restart may be in progress") == 1
 
 
+def _virtual_clock(monkeypatch):
+    """Replace sleep with a counter of slept seconds (no real wait); returns the counter's reader."""
+    slept = [0.0]
+    monkeypatch.setattr(utils.time, "sleep", lambda d: slept.__setitem__(0, slept[0] + d))
+    return lambda: slept[0]
+
+
+def test_socket_missing_for_20_s_then_appears_the_call_succeeds(monkeypatch, tmp_path, capsys):
+    """An install's restart gap: the socket file is gone ~20 s, then the broker answers."""
+    path = str(tmp_path / "s.sock")
+    monkeypatch.setattr(utils, "resolve_socket", lambda *a: path)
+    slept = [0.0]
+
+    def fake_sleep(d):
+        slept[0] += d
+        if slept[0] >= 20 and not os.path.exists(path):
+            _serve_once(path)
+
+    monkeypatch.setattr(utils.time, "sleep", fake_sleep)
+    assert utils.api_call(0, "/x") == {"ok": True}
+    assert 20 <= slept[0] < 30
+    assert capsys.readouterr().err.count("broker restart may be in progress") == 1
+
+
+def test_socket_missing_for_over_60_s_fails_with_the_connection_error(monkeypatch, tmp_path, capsys):
+    path = str(tmp_path / "never.sock")
+    monkeypatch.setattr(utils, "resolve_socket", lambda *a: path)
+    slept = _virtual_clock(monkeypatch)
+    res = utils.api_call(0, "/x")
+    assert res["error"].startswith("Connection failed:") and "No such file" in res["error"]
+    assert slept() == 60
+    assert capsys.readouterr().err.count("retrying for up to 60s") == 1
+
+
+def test_an_http_error_answer_is_not_retried(monkeypatch, tmp_path):
+    path = str(tmp_path / "s.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(5)
+    accepted = []
+
+    def run():
+        conn, _ = srv.accept()
+        accepted.append(1)
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+        conn.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    monkeypatch.setattr(utils, "resolve_socket", lambda *a: path)
+    slept = _virtual_clock(monkeypatch)
+    res = utils.api_call(0, "/x")
+    srv.close()
+    assert res == {"error": "HTTP 503: Service Unavailable"}
+    assert slept() == 0 and len(accepted) == 1
+
+
 def test_retries_exhausted_same_error(monkeypatch, tmp_path):
     path = str(tmp_path / "missing.sock")
     monkeypatch.setattr(utils, "resolve_socket", lambda *a: path)
-    monkeypatch.setattr(utils, "DEFAULT_CONNECT_RETRIES", 3)
     sleeps = []
     monkeypatch.setattr(utils.time, "sleep", sleeps.append)
     res = utils.api_call(0, "/x")
-    assert len(sleeps) == 3
+    assert len(sleeps) > 3
     assert res["error"].startswith("Connection failed:")
 
 
@@ -80,7 +131,7 @@ def test_missing_socket_path_retried_then_no_server(monkeypatch):
     sleeps = []
     monkeypatch.setattr(utils.time, "sleep", sleeps.append)
     res = utils.api_call(0, "/x")
-    assert len(sleeps) == utils.DEFAULT_CONNECT_RETRIES
+    assert sum(sleeps) == utils.CONNECT_WAIT_SEC
     assert "no tt-device-mcp server reachable" in res["error"]
 
 
@@ -156,7 +207,6 @@ def test_health_probe_fails_fast_without_retry(monkeypatch, tmp_path, capsys, ki
 
     path = _refused_socket(tmp_path) if kind == "refused" else str(tmp_path / "none.sock")
     monkeypatch.setattr(health_probe, "DEFAULT_SOCKET", path)
-    monkeypatch.setattr(utils, "DEFAULT_CONNECT_DELAY_SEC", 1.0)  # real 1 s default: a retry would show
     sleeps = []
     monkeypatch.setattr(utils.time, "sleep", sleeps.append)
     attempts = _count_attempts(monkeypatch)
@@ -175,5 +225,4 @@ def test_normal_client_still_retries_refused_connect(monkeypatch, tmp_path):
     attempts = _count_attempts(monkeypatch)
     res = utils.api_call(0, "/health", method="GET")
     assert res["error"].startswith("Connection failed:")
-    assert len(attempts) == utils.DEFAULT_CONNECT_RETRIES + 1
-    assert len(sleeps) == utils.DEFAULT_CONNECT_RETRIES
+    assert len(attempts) == len(sleeps) + 1 and len(sleeps) > 1

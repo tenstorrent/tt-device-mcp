@@ -94,6 +94,20 @@ has waited 3600 s, whichever comes first. A burst of pushes thus costs about one
 one startup fabric check) per hour, not one per push; a lone push waits 10 min. A broken broker gets
 a new sha at once. Spec 08 I21.
 
+### Updates on a busy box
+
+A lap that defers for a busy box writes `update-ready` (the sha). A broker that sees it at a natural job end
+starts `tt-device-reconcile.service` and holds the next dispatch while it runs (at most
+`TTDEV_UPDATE_JOB_END_HOLD_SEC`, default 90, `0` = off), marked by `update-job-end-hold` beside the dispatch
+hold. While the mark is live the lap counts neither queued specs nor the broker's own lap child as a busy
+signal; a running job still defers it.
+Specs 01 I74, 08 I33.
+
+With `TTDEV_UPDATE_WINDOW_FILE` and `TTDEV_UPDATE_WINDOW_ONLY=1` in `/etc/default/tt-device-broker`, the box
+installs only while the window file exists (and `TTDEV_UPDATE_IDLE_CMD`, if set, exits 0): an idle box and
+a job-end lap included. Outside the window the lap defers, takes no hold and removes `update-ready`, so
+the broker holds no job end for it. Spec 08 I24.
+
 ## Autoupdate source: local mirror
 
 The updater fetches the public repository, or a local bare mirror at `$TTDEV_ROOT/mirror.git`

@@ -32,7 +32,8 @@ start` is the only supported way to bring one up.
   diverge). `smi`, `timezone`, `lock`/`unlock`, and `refresh-banner` are local-only and contact no
   server at all.
 - **I2 — Reachability before action.** Every server-touching command probes `GET /health` first
-  (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between) and refuses with guidance
+  (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between; the first waits up to 60 s
+  for a missing socket or a refused connect, a broker restart, the daemon commands 5 s) and refuses with guidance
   when no server answers. `status: "degraded"` counts as reachable — a held device leaves the
   broker up and serving. The refusal distinguishes a wedged server (its socket exists: retry /
   ask an admin to restart) from an absent one (start the broker, or `daemon start` on a reserved
@@ -84,7 +85,7 @@ start` is the only supported way to bring one up.
   site's own hook cannot hit the same trap. Anything unparseable becomes 1 here — a step whose
   outcome cannot be read is not evidence the device is clean — while the server's own
   `_parse_post_step_exit_code` deliberately falls to 0, since there the input is a request body
-  and forcing on garbage would let any caller buy itself a ~45s traffic pass.
+  and forcing on garbage would let any caller buy itself a fabric open.
   The deadline that produces a "deadline overrun" bounds only the CLI's own reply, not the
   broker's device work: server-side, `post-step`'s deadline is one absolute budget for the WHOLE
   route — the straggler reclaim and the gate together, not the gate alone, since a two-round
@@ -126,8 +127,8 @@ isolation knob).
 | `daemon stop` | — | none (pid file + signals) | `Stopped` / `Not running` | always 0 |
 | `daemon status` | — | `GET /health` | `Running (socket ...)` / `Not running` | 0 running; 1 not |
 | `daemon start-fg` | — | none (in-process `server.main`) | server's own output | server's |
-| `run` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention] [-o N]` | `/api/tt_device_job_run_bg`, then poll `/api/tt_device_job_status` | queue banner, streamed log, finish summary (+ last N lines with `-o`) | 0 iff `completed` (I4); 1 otherwise / server down / submit refused |
-| `run-bg` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention]` | `/api/tt_device_job_run_bg` | job id, queue position, log path | 0 queued; 1 refused / server down |
+| `run` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention] [--yield-at-once] [-o N]` | `/api/tt_device_job_run_bg`, then poll `/api/tt_device_job_status` | queue banner, streamed log, finish summary (+ last N lines with `-o`) | 0 iff `completed` (I4); 1 otherwise / server down / submit refused |
+| `run-bg` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention] [--yield-at-once]` | `/api/tt_device_job_run_bg` | job id, queue position, log path | 0 queued; 1 refused / server down |
 | `status` | `[N] [-j ID]` | `/api/tt_device_queue_status` + `/api/tt_device_recent_jobs`; with `-j`: `/api/tt_device_job_status` | overview (RUNNING/QUEUED/RECENT, default 15 recent) or one job's detail | 0; 1 on error / server down |
 | `logs` | `[job_id] [-f] [-n N]` | `/api/tt_device_job_status` (+ queue lookup for default job); plain: `/api/tt_device_job_logs` | log tail (default 100 lines) or a local `tail -f` | 0; 1 no job found / error |
 | `kill` | `[job_id]` | `/api/tt_device_job_status`, `/api/tt_device_queue_status`, `/api/tt_device_job_kill` | confirmation / interactive picker / result | 0 killed, nothing to kill, or user aborted; 1 refused / invalid choice |
@@ -150,7 +151,8 @@ peercred identity overrides it anyway.
 ## Behavior
 
 **Reachability probe.** `is_daemon_running` retries `/health` with a generous timeout because a
-busy broker can take seconds to answer while a genuinely absent one fails fast; only `ok` and
+busy broker can take seconds to answer, and its first try waits out a restart's missing socket
+(60 s; 5 s for the standalone daemon's own commands), the later tries not again; only `ok` and
 `degraded` count. On failure, `_server_down_message` checks whether the resolved socket path
 exists on disk to pick the wedged-vs-absent wording (I2).
 
