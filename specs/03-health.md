@@ -298,15 +298,23 @@ cooldown (spec 04 I65) holds longer.
 - **I28 — The eth-heartbeat rung arms itself per host, and vouches only for the links it has
   seen.** The startup self-test times the read; a fast answer arms (a frozen verdict still counts
   as armed — the read worked), a read that never measured leaves the rung off, loudly, and a
-  disarmed reader skips — it never delivers a HOLD. A self-test that failed with a reader present
+  disarmed reader skips — it never delivers a HOLD. A start that re-adopts a running job (spec 01)
+  runs no self-test beside it: the read would hang on the chips the job holds. The rung stays off,
+  naming that cause in `/health` (`eth_heartbeat_rung`), until the re-adopted jobs' scopes are
+  gone; the self-test then runs, under the device-op lock, before the startup check reads or
+  releases anything. A self-test that failed with a reader present
   (could not check, over budget, not runnable) is retried from the idle sampler tick, a full
   `ETH_CHECK_REARM_INTERVAL_SEC` (600 s) after the previous attempt, only on a HEALTHY device
   with no job queued, running or re-adopted and no post-job gate pending, under the device-op
   lock, so a missed startup budget no longer leaves the rung off until the next restart. The same
-  retry runs, unpaced, at the head of every full health pass while the rung is off (the startup
+  retry runs at the head of every full health pass while the rung is off (the startup
   gate, the gates' full passes, every post-reset verify and the idle relift of an `eth_frozen`
   hold), under the device-op lock its caller already holds, so a reset or a gate re-arms the rung
-  before it reads the mesh rather than leaving it off for the broker's life. During an open fault
+  before it reads the mesh rather than leaving it off for the broker's life. It is unpaced inside a
+  fault episode and for the first full pass after any self-test run that left a reader's rung off
+  (so a missed startup or idle-retry budget is retried once at the next full pass, before it reads);
+  every other full pass keeps the `ETH_CHECK_REARM_INTERVAL_SEC` pace, so a second hang keeps the rung off
+  and journals `RUNG OFF eth-heartbeat` again. During an open fault
   episode (the device held or dirty for a fault; the `startup_unverified` hold every broker start
   opens is not one) a self-test that hung past its budget is evidence of a frozen eth core, the
   wedge that hangs the read: that pass records the eth read FROZEN, runs no traffic pass, and the
@@ -2570,7 +2578,8 @@ it blind. A caller with no device (`probe_platform=False`) gets construction onl
 resolves per pass until a later snapshot succeeds.
 
 `run_startup_tasks()` then runs once, before the job runner: re-adopt running scopes, restore the
-queued backlog, self-test and arm the eth-heartbeat rung (I28), close any orphaned hold, then
+queued backlog, self-test and arm the eth-heartbeat rung (I28; with a re-adopted job running, the
+self-test waits in the startup verify task for the job's end), close any orphaned hold, then
 `fsm.boot_merge()` — always closed (I4), with this boot's auto-recovery ledger attribution folded
 into `detail` on the boot's first broker start only (a later restart in the same boot was not
 caused by that escalation and carries no attribution) — followed by an async startup-health report (sysfs heartbeat only, records what
@@ -2949,6 +2958,7 @@ refuses.
 | I28 (the drop belongs to the read that counted it) | `tests/test_eth_link_drop_no_descriptor.py::test_a_read_with_no_count_leaves_no_old_drop_to_fail_a_healed_mesh`, `tests/test_eth_link_drop_no_descriptor.py::test_a_counted_read_still_below_the_mark_still_fails`, `tests/test_eth_link_drop_no_descriptor.py::test_a_selftest_read_with_no_count_clears_an_old_drop` |
 | I28 (a failed self-test is retried while idle) | `tests/test_eth_link_baseline.py::test_a_failed_selftest_rearms_from_the_idle_tick`, `tests/test_eth_link_baseline.py::test_the_idle_relift_tick_drives_the_rearm`, `tests/test_eth_link_baseline.py::test_the_rearm_is_rate_limited`, `tests/test_eth_link_baseline.py::test_the_rearm_waits_for_an_idle_device`, `tests/test_eth_link_baseline.py::test_a_job_queued_before_the_lock_is_taken_cancels_the_rearm`, `tests/test_eth_link_baseline.py::test_a_selftest_that_could_not_check_is_retryable`, `tests/test_eth_link_baseline.py::test_a_host_with_no_eth_reader_is_retried_at_the_idle_pace` |
 | I28 (every full pass and reset verify re-arms first; a hung self-test in a fault episode reads FROZEN) | `tests/test_eth_rearm_on_check.py::test_a_hung_selftest_in_a_fault_episode_is_frozen_evidence`, `tests/test_eth_rearm_on_check.py::test_a_hung_selftest_outside_a_fault_episode_only_leaves_the_rung_off`, `tests/test_eth_rearm_on_check.py::test_a_full_pass_rearms_the_rung_before_it_reads`, `tests/test_eth_rearm_on_check.py::test_a_full_pass_in_a_fault_episode_holds_on_a_hung_selftest`, `tests/test_eth_rearm_on_check.py::test_a_full_pass_outside_an_episode_still_runs_the_traffic_pass_on_a_hung_selftest`, `tests/test_eth_rearm_on_check.py::test_a_full_pass_does_not_retry_an_armed_or_unretryable_rung`, `tests/test_eth_rearm_on_check.py::test_the_post_reset_verify_holds_on_a_hung_selftest`, `tests/test_eth_rearm_on_check.py::test_the_post_reset_verify_reads_eth_once_rearmed`, `tests/test_eth_rearm_on_check.py::test_the_eth_frozen_relift_holds_while_the_selftest_still_hangs`, `tests/test_eth_rearm_on_check.py::test_the_eth_frozen_relift_rearms_then_reads` |
+| I28 (a start that re-adopts a running job runs the eth self-test only after the job ends; an unarmed rung is retried once at the next idle full pass; the quick after-cut check fails closed on it) | `tests/test_eth_selftest_readopt.py::test_a_restart_over_a_running_job_times_the_eth_read_after_the_job_ends`, `tests/test_eth_selftest_readopt.py::test_a_job_that_ends_before_the_verify_task_starts_still_gets_the_read`, `tests/test_eth_selftest_readopt.py::test_a_restart_with_no_job_still_times_the_read_at_start`, `tests/test_eth_selftest_readopt.py::test_a_failed_selftest_is_retried_at_the_next_idle_full_check_then_paced`, `tests/test_eth_selftest_readopt.py::test_an_idle_retry_that_hangs_owes_the_next_full_check_a_retry`, `tests/test_eth_selftest_readopt.py::test_a_second_hang_keeps_the_rung_off_and_the_next_full_check_paced`, `tests/test_eth_selftest_readopt.py::test_a_start_with_no_reader_stays_paced`, `tests/test_eth_selftest_readopt.py::test_the_quick_after_cut_check_fails_closed_on_an_unarmed_eth_rung` |
 | I28 (a reader that appears after start arms on a paced retry, late arming shown; no reader never delays a check) | `tests/test_eth_rearm_late_venv.py::test_a_venv_provisioned_after_start_arms_on_the_next_paced_idle_retry`, `tests/test_eth_rearm_late_venv.py::test_the_startup_arm_is_not_late`, `tests/test_eth_rearm_late_venv.py::test_a_still_missing_reader_warns_once_not_every_interval`, `tests/test_eth_rearm_late_venv.py::test_the_no_reader_retry_keeps_its_pace_inside_a_fault_episode`, `tests/test_eth_rearm_late_venv.py::test_a_hung_read_is_still_retried_unpaced_inside_a_fault_episode`, `tests/test_eth_rearm_late_venv.py::test_a_missing_reader_never_delays_a_post_reset_release_and_fabric_still_decides`, `tests/test_eth_rearm_late_venv.py::test_a_missing_reader_does_not_pass_a_fabric_check_that_found_fewer_links` |
 | I28, I78 (an idle relift of a fabric-unverified hold whose eth read times out lifts only on a passing fabric pass; a failed or exit-77 pass keeps the hold and its clock: a no-verdict eth read never lifts; the goal-11 release rule) | `tests/test_eth_timeout_retry.py::test_an_idle_relift_with_a_timed_out_eth_read_lifts_on_a_passing_fabric_pass`, `tests/test_eth_timeout_retry.py::test_an_idle_relift_with_a_timed_out_eth_read_keeps_the_hold_without_a_passing_fabric_pass` |
 | I29 (read-only never enters the ladder) | `tests/test_slurm_steps.py::test_a_read_only_pass_never_enters_the_recovery_ladder` |

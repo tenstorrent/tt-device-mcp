@@ -4906,6 +4906,12 @@ _last_eth_rearm_monotonic: float = 0.0
 # Shown in /health (eth_heartbeat_rung), so a rung that armed late is readable without the journal.
 eth_check_armed_late: Optional[dict] = None
 _eth_selftest_runs: int = 0
+# A self-test run left a reader's rung off and no full health pass has retried it since: the next full pass retries it
+# at once, whatever ETH_CHECK_REARM_INTERVAL_SEC says (spec 03 I28). The retry that pass runs spends it, so a second
+# hang keeps the rung off on the usual pace.
+_eth_full_check_retry_owed: bool = False
+# run_startup_tasks left the eth self-test to _verify_fabric_on_start: a re-adopted job still held the chips.
+_eth_selftest_deferred: bool = False
 # Counts the self-test retries _rearm_eth_before_check ran; a relift compares it across its own pass.
 _eth_rearm_retries: int = 0
 _eth_rearm_task: Optional[asyncio.Task] = None
@@ -4953,8 +4959,10 @@ async def selftest_eth_heartbeat() -> str:
     retryable either way."""
     global eth_check_armed, eth_check_disarm_reason, eth_rearm_retryable, _last_eth_rearm_monotonic
     global eth_rearm_no_reader, eth_check_armed_late, _eth_selftest_runs, eth_selftest_proc, _eth_selftest_killed
+    global _eth_full_check_retry_owed
     # Stamped here, so the first idle retry comes a full interval after this attempt.
     _last_eth_rearm_monotonic = time.monotonic()
+    _eth_full_check_retry_owed = False
     eth_rearm_retryable = False
     retry = _eth_selftest_runs > 0
     _eth_selftest_runs += 1
@@ -5077,6 +5085,7 @@ async def selftest_eth_heartbeat() -> str:
                 + ", so a frozen core is left to the traffic pass, which can knock it off the PCIe bus "
                 "instead of naming it."
             )
+    _eth_full_check_retry_owed = not eth_check_armed and eth_rearm_retryable and not eth_rearm_no_reader
     if not (hung and _fault_episode_open()):
         return ""
     why = fsm.record.why
@@ -5090,17 +5099,27 @@ async def selftest_eth_heartbeat() -> str:
     return detail
 
 
+async def _startup_eth_selftest() -> None:
+    """The broker start's one eth self-test. A failure never blocks startup."""
+    try:
+        await selftest_eth_heartbeat()
+    except Exception as e:  # noqa: BLE001 - a self-test must never block startup
+        if logger:
+            logger.error(f"RUNG SELFTEST eth-heartbeat failed: {e}")
+
+
 async def _rearm_eth_before_check() -> str:
     """Retry a failed eth self-test at the head of a full health pass, before it reads the mesh (spec 03 I28). The
     caller holds the device-op lock (every full pass does). Unpaced inside a fault episode: a reset or a held device's
     re-check must not run with the rung off just because a broker start found the core frozen. Outside one it keeps the
     idle tick's ETH_CHECK_REARM_INTERVAL_SEC pace, so a core that stays frozen is not retried at every full pass. A host
     that had no reader at all keeps that pace inside an episode too: no fault makes a venv appear, and a box with no
-    ttexalens must not add a resolve to every post-reset check. Returns the self-test's FROZEN detail, or ""."""
-    global _eth_rearm_retries
+    ttexalens must not add a resolve to every post-reset check. The first full pass after any self-test that left the
+    rung off retries unpaced too (``_eth_full_check_retry_owed``). Returns the self-test's FROZEN detail, or ""."""
+    global _eth_rearm_retries, _eth_full_check_retry_owed
     if eth_check_armed or not eth_rearm_retryable:
         return ""
-    paced = eth_rearm_no_reader or not _fault_episode_open()
+    paced = eth_rearm_no_reader or not (_fault_episode_open() or _eth_full_check_retry_owed)
     if paced and time.monotonic() - _last_eth_rearm_monotonic < ETH_CHECK_REARM_INTERVAL_SEC:
         return ""
     _eth_rearm_retries += 1
@@ -5111,6 +5130,8 @@ async def _rearm_eth_before_check() -> str:
         if logger:
             logger.error(f"RUNG SELFTEST eth-heartbeat retry failed: {e}")
         return ""
+    finally:
+        _eth_full_check_retry_owed = False  # after the run: the self-test owes a retry again when it left the rung off
 
 
 def _opted_out(var: str) -> str:
@@ -17656,7 +17677,7 @@ async def _verify_fabric_on_start() -> None:
 
     A pass that exited 77 because the validator or the hugepages were not there yet is owed again once they are (see
     _await_startup_prerequisites)."""
-    global _startup_prereq_task, _startup_verify_ready_at, _startup_verify_ready_wall
+    global _startup_prereq_task, _startup_verify_ready_at, _startup_verify_ready_wall, _eth_selftest_deferred
     try:
         readopted = sorted(readopted_scopes)
         while readopted_scopes:
@@ -17664,6 +17685,14 @@ async def _verify_fabric_on_start() -> None:
         _startup_verify_ready_at = time.monotonic()
         if readopted:
             LAST_ENDED.note_job_ended(",".join(readopted), None, _startup_verify_ready_at)
+        if _eth_selftest_deferred:
+            # The self-test run_startup_tasks left for the job's end: the chips are free now, and it arms the rung
+            # before any verdict. Under the device-op lock, as the idle retry runs it: a reset that stopped the
+            # re-adopted job is still using the device.
+            _eth_selftest_deferred = False
+            async with _device_op("eth-selftest"):
+                await _startup_eth_selftest()
+                DEVICE_CLOSE_CLOCK.note_close()
         _startup_verify_ready_wall = time.time()
         _sync_fsm_readopted_jobs()  # spec 03 I76: fsm.json gets the check's deadline
         decision = _startup_skip_decision
@@ -17761,7 +17790,8 @@ async def run_startup_tasks() -> None:
     scopes, and a per-user daemon or test server claiming them would show another user's job
     as its own.
     """
-    global _startup_tasks_done, _startup_verify_task, _startup_verify_ready_at
+    global _startup_tasks_done, _startup_verify_task, _startup_verify_ready_at, eth_check_disarm_reason
+    global _eth_selftest_deferred
     global _startup_verify_ready_wall, _startup_verify_started_wall
     if _startup_tasks_done:
         return
@@ -17819,12 +17849,13 @@ async def run_startup_tasks() -> None:
         if logger:
             logger.error(f"QUEUE-RESTORE failed: {e}")
     # Time the passive eth read on THIS box and arm it, or state which rung is off. Runs before the
-    # startup fabric pass below, so the process's very first gate already knows what it has.
-    try:
-        await selftest_eth_heartbeat()
-    except Exception as e:  # noqa: BLE001 - a self-test must never block startup
-        if logger:
-            logger.error(f"RUNG SELFTEST eth-heartbeat failed: {e}")
+    # startup fabric pass below, so the process's very first gate already knows what it has. A re-adopted job still
+    # holds the chips and the read would hang on it: _verify_fabric_on_start runs it once the job's scope is gone.
+    if readopted_scopes:
+        _eth_selftest_deferred = True
+        eth_check_disarm_reason = "startup self-test waits for the re-adopted job to end"
+    else:
+        await _startup_eth_selftest()
     # Spec 03 I120: the self-test just closed the chips, and the startup gate's snapshot and heartbeat read close them
     # again: the first fabric pass waits FABRIC_START_SETTLE_SEC after the last of those.
     DEVICE_CLOSE_CLOCK.note_close()
