@@ -4,9 +4,9 @@
 """Read, and lift, a leftover AICLK max cap on every chip (spec 03 I130), run by the broker's pre-job clock step.
 
 ``python -m tt_device_mcp.aiclk_cap read`` prints one line per chip, ``<index> <bdf> arb <MHz|unread>``: the chip's
-AICLK_ARB_MAX telemetry, the ceiling the firmware currently holds. ``restore`` first sends ARC message 0x23
-SET_ASIC_HOST_FMAX with args ``[0, 1]`` (arg1 bit 0 set: the stock clock) to every chip, waits for the telemetry to catch up, then reads every chip back as ``read`` does and ends with
-``readback <k>/<n>``. That is the call a stage that capped the clock makes at its own end; it lives in firmware RAM
+AICLK_ARB_MAX telemetry, the ceiling the firmware currently holds. ``restore`` first sends ARC
+message 0x23 SET_ASIC_HOST_FMAX with args ``[0, 1]`` (arg1 bit 0 set: the stock clock) to every chip, waits for the
+telemetry to catch up, then reads every chip back as ``read`` does and ends with ``readback <k>/<n>``. That is the call a stage that capped the clock makes at its own end; it lives in firmware RAM
 only (a chip reset clears it) and never writes a stored firmware, power-limit or SPI setting. This module never sets a
 cap: its only message restores the stock clock.
 
@@ -45,16 +45,13 @@ def read_arb(tt_umd, chips) -> dict:
     return out
 
 
-def send_restore(tt_umd, chips) -> int:
-    """Send the stock-clock message to each chip; the count of chips that acknowledged it."""
-    ok = 0
+def send_restore(tt_umd, chips) -> None:
+    """Send the stock-clock message to each chip. The caller proves it by reading the clock back."""
     for i in chips:
         dev = tt_umd.TTDevice.create(i)
         dev.init_tt_device()
-        rc = dev.arc_msg(MSG_SET_ASIC_HOST_FMAX, True, [0, 1], ARC_MSG_TIMEOUT_MS)
-        ok += rc[0] == 0
+        dev.arc_msg(MSG_SET_ASIC_HOST_FMAX, True, [0, 1], ARC_MSG_TIMEOUT_MS)
         del dev
-    return ok
 
 
 def main(argv=None) -> int:

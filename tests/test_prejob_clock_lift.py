@@ -154,7 +154,7 @@ async def test_the_helper_subprocess_is_the_brokers_interpreter_and_parses_its_l
     monkeypatch.setattr(srv.asyncio, "create_subprocess_exec", spawn)
     per = await srv._aiclk_helper("restore")
     assert per == {0: 1200, 1: None}
-    assert seen["argv"] == (sys.executable, "-m", "tt_device_mcp.aiclk_cap", "restore")
+    assert seen["argv"] == (sys.executable, "-I", "-m", "tt_device_mcp.aiclk_cap", "restore")
 
 
 async def test_a_helper_that_exits_nonzero_reads_as_not_read(monkeypatch):
@@ -169,6 +169,20 @@ async def test_a_helper_that_exits_nonzero_reads_as_not_read(monkeypatch):
 
     monkeypatch.setattr(srv.asyncio, "create_subprocess_exec", spawn)
     assert await srv._aiclk_helper("read") is None
+
+
+async def test_a_clock_read_on_only_some_chips_is_named_not_taken_for_stock(monkeypatch, tmp_path, opted_in):
+    chips = _Chips({0: None, 1: 1350})
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None and chips.verbs() == ["read"], "no cap is proven, so nothing is sent"
+    assert text.count("\n") == 1 and "clock not read on 1 chip" in text, text
+
+
+async def test_an_unread_chip_is_named_in_the_line_of_a_cap_that_was_found(monkeypatch, tmp_path, opted_in):
+    chips = _Chips({0: 1200, 1: None})
+    capped, text = await _step(monkeypatch, tmp_path, chips)
+    assert capped is None and text.count("\n") == 1, text
+    assert "found on 1 chip, restored to stock 1350 MHz; clock not read on 1 chip" in text
 
 
 # --- the runner: the flag reaches the job, a yield-at-once job is left alone -------------------------
@@ -186,7 +200,7 @@ async def test_a_job_that_starts_capped_gets_the_flag_and_the_log_line(
     assert job.exit_code == 3, f"the job did not get TT_DEVICE_MCP_CLOCK_CAPPED=1200 (exit {job.exit_code})"
     log = Path(job.log_file).read_text()
     assert log.count("pre-job: AICLK cap") == 1 and "TT_DEVICE_MCP_CLOCK_CAPPED=1200" in log, log
-    assert log.index("[Started at") < log.index("pre-job: AICLK cap")
+    assert log.index("pre-job: AICLK cap") < log.index("[Started at"), "the line comes before the job starts"
 
 
 async def test_a_job_whose_cap_was_lifted_gets_no_flag(monkeypatch, tmp_path, clear_job_state, opted_in):
@@ -291,3 +305,31 @@ def test_the_helper_without_umd_exits_3_and_prints_no_chip_lines(monkeypatch, ca
     monkeypatch.setattr(aiclk_cap, "_chip_ids", lambda: {0: "0000:01:00.0"})
     assert aiclk_cap.main(["read"]) == 3
     assert capsys.readouterr().out == ""
+
+
+async def test_a_job_killed_during_the_clock_step_never_spawns(monkeypatch, tmp_path, clear_job_state, opted_in):
+    import asyncio
+
+    ws = _quiet_runner(monkeypatch, tmp_path)
+    marker = tmp_path / "spawned"
+    job = _job(tmp_path, ws, "976", f"touch {marker}")
+    calls = []
+
+    async def helper(*args):
+        calls.append(args)
+        job.status = srv.JobStatus.KILLED  # a kill that lands while the step runs
+        return {0: 1350}
+
+    monkeypatch.setattr(srv, "_aiclk_helper", helper)
+    await srv.get_job_queue().put("976")
+    runner = asyncio.create_task(srv.job_runner())
+    try:
+        for _ in range(100):
+            if calls:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.3)
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    assert calls and job.status == srv.JobStatus.KILLED and not marker.exists(), "a killed job was started"
