@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -167,16 +168,54 @@ def test_a_slow_link_is_removed_only_at_2_5_gts_with_its_own_kmd_line(pair, guar
     assert (cdir / "remove").read_text() == ""
 
 
+def _kmd_line_at(at: float):
+    """A kernel log whose one ARC failure line for the chip was logged at ``at`` (epoch s): read only from before it."""
+    line = f"tenstorrent {CHIP}: Failed to send ARC message\n"
+    return lambda since: line if since <= at else ""
+
+
 def test_kernel_lines_before_a_reset_the_guard_saw_do_not_count(pair, guard, monkeypatch):
-    pair(speed="2.5 GT/s PCIe")
-    windows = []
-    monkeypatch.setattr(link_guard, "kernel_log_since", lambda since: windows.append(since) or "")
+    cdir = pair(speed="2.5 GT/s PCIe")
+    guard._reset_seen -= 100  # a guard started 100 s ago; its line came 50 s ago, before the reset below
+    monkeypatch.setattr(link_guard, "kernel_log_since", _kmd_line_at(time.time() - 50))
     pdir = pair.reset(4242, "tt-smi", "-r")
     guard.tick()
     (pdir / "cmdline").unlink()
     pdir.rmdir()
-    guard.tick()
-    assert windows and windows[-1] >= guard._reset_seen - 1
+    for _ in range(4):
+        assert guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
+
+
+def test_kernel_lines_before_the_guard_started_do_not_count(pair, monkeypatch, tmp_path):
+    cdir = pair(speed="2.5 GT/s PCIe")
+    monkeypatch.setattr(link_guard, "kernel_log_since", _kmd_line_at(time.time() - 60))
+    guard = link_guard.LinkGuard(link_guard.removal_logger(str(tmp_path / "log" / "removals.log")))
+    for _ in range(4):
+        assert guard.tick() == []
+    assert (cdir / "remove").read_text() == ""
+
+
+def test_a_kernel_line_after_the_guard_started_removes_on_the_second_tick(pair, guard, monkeypatch):
+    pair(speed="2.5 GT/s PCIe")
+    monkeypatch.setattr(link_guard, "kernel_log_since", _kmd_line_at(guard._reset_seen + 1))
+    assert guard.tick() == []
+    assert guard.tick() == [CHIP]
+
+
+def test_a_kernel_log_read_that_blocks_never_delays_a_dropped_link_removal(host, guard, monkeypatch):
+    host("2", chip="0000:88:00.0", port="0000:80:01.5")  # healthy, so neither is every chip
+    host("1", chip=OTHER, port=OTHER_PORT, speed="2.5 GT/s PCIe")  # slow: the guard reads the kernel log for it
+    cdir = host("0", link_up=False)
+    release = threading.Event()
+    monkeypatch.setattr(link_guard, "kernel_log_since", lambda since: release.wait(30) and "")
+    try:
+        start = time.monotonic()
+        assert guard.tick() == [] and guard.tick() == [CHIP]
+        assert time.monotonic() - start < 2
+        assert (cdir / "remove").read_text() == "1"
+    finally:
+        release.set()
 
 
 def test_a_healthy_chip_is_left_alone_and_nothing_is_logged(pair, guard, tmp_path):
@@ -243,6 +282,20 @@ def test_after_a_ubb_reset_exits_nothing_is_removed_until_its_settle_ends(pair, 
     clock[0] += 1
     assert guard.tick() == []
     assert guard.tick() == [CHIP]
+
+
+def test_a_tt_smi_galaxy_reset_and_its_ipmitool_child_add_no_settle(pair, guard):
+    cdir = pair(link_up=False)
+    guard.tick()
+    smi = pair.reset(4242, "tt-smi", "-glx_reset")
+    ipmi = pair.reset(4243, "ipmitool", "raw", "0x30", "0x8b", "0xff", "0xff", "0x1")
+    assert guard.tick() == []
+    for pdir in (ipmi, smi):
+        (pdir / "cmdline").unlink()
+        pdir.rmdir()
+    assert guard.tick() == []
+    assert guard.tick() == [CHIP]
+    assert (cdir / "remove").read_text() == "1"
 
 
 @pytest.mark.parametrize(

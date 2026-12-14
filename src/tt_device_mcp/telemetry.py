@@ -1741,6 +1741,43 @@ def kernel_log_since(since: float) -> str:
     return (out.stdout or "") if out.returncode == 0 else ""
 
 
+class KmdArcReads:
+    """The kernel-log reads for tt-kmd ARC failure lines, each on its own thread so a slow journal never stalls the
+    1 s link watch."""
+
+    def __init__(self, read) -> None:
+        self._read = read  # since -> the kernel log's text since then
+        self._thread: Optional[threading.Thread] = None
+        self._started: Optional[float] = None  # caller's clock
+        self._result: tuple = (None, "")  # (since, text) of the newest read
+
+    def failures(self, since: float, now: float) -> dict:
+        """``{address (lower case): line}`` from the newest read whose window starts at ``since``. Starts a read when
+        none runs and the last started KMD_LOG_READ_SEC ago or covered another window, and waits at most
+        KMD_LOG_WAIT_SEC for it."""
+        running = self._thread is not None and self._thread.is_alive()
+        stale = self._started is None or now - self._started >= KMD_LOG_READ_SEC
+        same = self._result[0] is not None and abs(self._result[0] - since) <= KMD_WINDOW_SLACK_SEC
+        if not running and (stale or not same):
+            self._started = now
+            self._thread = threading.Thread(target=self._run, args=(since,), name="link-watch-kmd", daemon=True)
+            self._thread.start()
+            self._thread.join(KMD_LOG_WAIT_SEC)
+        read_since, text = self._result
+        if read_since is None or abs(read_since - since) > KMD_WINDOW_SLACK_SEC:
+            return {}
+        failed: dict = {}
+        for m in KMD_ARC_FAILURE.finditer(text):
+            failed.setdefault(m.group(1).lower(), m.group(2))
+        return failed
+
+    def _run(self, since: float) -> None:
+        try:
+            self._result = (since, self._read(since) or "")
+        except Exception:  # noqa: BLE001 - a failed read is no evidence
+            self._result = (since, "")
+
+
 class CheckAerWatch:
     """Spec 03 I92, I94, I96: the always-on dead-chip watch, off the event loop.
 
@@ -1792,14 +1829,11 @@ class CheckAerWatch:
         # the run. {"why": str, "at": clock}
         self.ramp_pause: Optional[dict] = None
         # Spec 03 I131: each chip whose link is below speed, with the wall time it was first seen so (the episode), and
-        # the ones of those already logged as not contained. The kernel-log read: its thread, when it started
-        # (watch clock), and its result as (since, text).
+        # the ones of those already logged as not contained, and the kernel-log reads.
         self._slow_since: dict = {}
         self._slow_logged: set = set()
         self._all_slow_logged = False
-        self._kmd_thread: Optional[threading.Thread] = None
-        self._kmd_started: Optional[float] = None
-        self._kmd_result: tuple = (None, "")
+        self._kmd = KmdArcReads(lambda since: self.kernel_log_since(since))
         # The confirm reads, one each per trigger chip (I96), and I131's port speed and kernel-log reads; replaced in tests.
         from tt_device_mcp.health import config_vendor_id, link_active, link_below_speed, load_link_baseline
 
@@ -2233,36 +2267,14 @@ class CheckAerWatch:
 
     def _kmd_arc_failed(self, bdfs: dict, wall: float, now: float) -> dict:
         """``{chip: why}`` for the chips in ``bdfs`` (``{chip: address}``) a tt-kmd ARC failure line names, from the
-        newest kernel-log read covering this episode. Starts a read on its own thread when none runs and the last
-        started KMD_LOG_READ_SEC ago or covered another window, and waits at most KMD_LOG_WAIT_SEC for it."""
+        newest kernel-log read covering this episode (KmdArcReads)."""
         from tt_device_mcp.health import LAST_ENDED
 
         mono = time.monotonic()
         anchor = wall - (mono - max(LAST_ENDED.reset_start, LAST_ENDED.broker_start))
         since = float(int(max(anchor, min(self._slow_since[c] for c in bdfs) - KMD_LOG_LOOKBACK_SEC)))
-        running = self._kmd_thread is not None and self._kmd_thread.is_alive()
-        stale = self._kmd_started is None or now - self._kmd_started >= KMD_LOG_READ_SEC
-        same = self._kmd_result[0] is not None and abs(self._kmd_result[0] - since) <= KMD_WINDOW_SLACK_SEC
-        if not running and (stale or not same):
-            self._kmd_started = now
-            self._kmd_thread = threading.Thread(
-                target=self._kmd_read, args=(since,), name="link-watch-kmd", daemon=True
-            )
-            self._kmd_thread.start()
-            self._kmd_thread.join(KMD_LOG_WAIT_SEC)
-        read_since, text = self._kmd_result
-        if read_since is None or abs(read_since - since) > KMD_WINDOW_SLACK_SEC:
-            return {}
-        failed: dict = {}
-        for m in KMD_ARC_FAILURE.finditer(text):
-            failed.setdefault(m.group(1).lower(), m.group(2))
+        failed = self._kmd.failures(since, now)
         return {c: f"tt-kmd logged '{failed[b.lower()]}' for it" for c, b in bdfs.items() if b.lower() in failed}
-
-    def _kmd_read(self, since: float) -> None:
-        try:
-            self._kmd_result = (since, self.kernel_log_since(since) or "")
-        except Exception:  # noqa: BLE001 - a failed read is no evidence
-            self._kmd_result = (since, "")
 
     def _journal_flushed(self, kind: str, **fields) -> bool:
         return self._sampler._journal_now(kind, **fields)

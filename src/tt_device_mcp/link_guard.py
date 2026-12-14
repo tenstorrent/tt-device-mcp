@@ -30,15 +30,15 @@ from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.health.monitors.hostpci import WATCH_SLOW_LINK_GTS, link_below_speed
 from tt_device_mcp.health.recovery import ipmi_guard
 from tt_device_mcp.telemetry import (
-    KMD_ARC_FAILURE,
     KMD_LOG_LOOKBACK_SEC,
-    KMD_LOG_READ_SEC,
     LINK_WATCH_SEC,
+    KmdArcReads,
     kernel_log_since,
 )
 
 REMOVAL_LOG = "/var/log/tt-device-link-guard/removals.log"
-# An ipmitool UBB reset returns while the BMC still holds the tray's links down: no removal until this long after it.
+# A bare ipmitool UBB reset returns while the BMC still holds the tray's links down: no removal until this long after
+# it (a tt-smi or wrapper that sent it waits for the links itself).
 UBB_RESET_SETTLE_SEC = 90.0
 # How long a removal's log line waits for its remove: one behind a hung endpoint can block in the kernel for good.
 REMOVE_WAIT_SEC = 5.0
@@ -153,9 +153,10 @@ class LinkGuard:
         self._dead: dict = {}  # address -> its trigger, on the last tick
         self._all_logged = False
         self._slow_since: dict = {}  # address -> wall time its link was first seen at WATCH_SLOW_LINK_GTS
-        self._reset_seen = 0.0  # wall time of the last tick that saw a reset: kernel lines before it do not count
-        self._kmd: tuple = (None, 0.0, "")  # (window start, monotonic time read, text) of the last kernel-log read
-        self._settle_until = 0.0  # monotonic time before which nothing is removed, after a UBB reset
+        # Wall time of the guard's start or the last tick that saw a reset: kernel lines before it do not count.
+        self._reset_seen = time.time()
+        self._kmd = KmdArcReads(lambda since: kernel_log_since(since))
+        self._settle_until = 0.0  # monotonic time before which nothing is removed, after a bare UBB reset
         self.stop = threading.Event()
 
     def tick(self) -> list:
@@ -209,30 +210,25 @@ class LinkGuard:
         return removed
 
     def _stand_down(self, resets: dict) -> None:
-        """A chip reset runs: forget every chip's last reading, and after a UBB reset remove nothing for a while."""
+        """A chip reset runs: forget every chip's last reading. When only UBB resets run (a bare ipmitool, with no
+        tt-smi or wrapper waiting on the BMC), remove nothing for a while after the last is seen."""
         if not self._resets:
             shown = {pid: " ".join(argv)[:200] for pid, argv in resets.items()}
             print(f"link-guard: standing down while a chip reset runs: {shown}", flush=True)
         self._resets = resets
         self._dead, self._slow_since = {}, {}
         self._reset_seen = time.time()
-        if any(ipmi_guard.is_ubb_reset(argv) for argv in resets.values()):
+        if all(ipmi_guard.is_ubb_reset(argv) for argv in resets.values()):
             self._settle_until = time.monotonic() + UBB_RESET_SETTLE_SEC
 
     def _kmd_arc_failed(self) -> dict:
-        """``{address: line}`` for each chip at WATCH_SLOW_LINK_GTS that a tt-kmd ARC failure line names, from a
-        kernel-log read at most every KMD_LOG_READ_SEC while one is slow, back to KMD_LOG_LOOKBACK_SEC before it was
-        first seen so (never before the last reset this guard saw)."""
+        """``{address: line}`` for each chip at WATCH_SLOW_LINK_GTS that a tt-kmd ARC failure line names, from the
+        newest kernel-log read (KmdArcReads) back to KMD_LOG_LOOKBACK_SEC before it was first seen so, never before
+        the guard started or the last reset it saw."""
         if not self._slow_since:
             return {}
         since = float(int(max(self._reset_seen, min(self._slow_since.values()) - KMD_LOG_LOOKBACK_SEC)))
-        read_since, read_at, text = self._kmd
-        if read_since != since or time.monotonic() - read_at >= KMD_LOG_READ_SEC:
-            text = kernel_log_since(since)
-            self._kmd = (since, time.monotonic(), text)
-        failed: dict = {}
-        for m in KMD_ARC_FAILURE.finditer(text):
-            failed.setdefault(m.group(1).lower(), m.group(2))
+        failed = self._kmd.failures(since, time.monotonic())
         return {b: failed[b.lower()] for b in self._slow_since if b.lower() in failed}
 
     def _contain(self, bdf: str, port: str, trigger: str) -> None:

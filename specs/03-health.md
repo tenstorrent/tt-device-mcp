@@ -2431,8 +2431,9 @@ cooldown (spec 04 I65) holds longer.
   `WATCH_DLLLA` and `WATCH_CONFIG_CONFIRM` keep off in the broker's watch. A chip reads dead when the port reports the
   link bit clear, or, as I131 says, when its link trained down to `WATCH_SLOW_LINK_GTS` (2.5 GT/s) or below and its ARC
   heartbeat stopped; with no sampler here, a tt-kmd ARC failure line naming the chip in the kernel log is the only
-  sign of that (read at most every `KMD_LOG_READ_SEC` while a link is that slow, back to `KMD_LOG_LOOKBACK_SEC` before
-  it was first seen so and never before the last reset the guard saw). A slower link with no such line, a link above
+  sign of that (`KmdArcReads`, as in I131's watch: a read on its own thread at most every `KMD_LOG_READ_SEC` while a link is that
+  slow, waited for at most `KMD_LOG_WAIT_SEC`, so a slow journal never stalls the 1 s watch; back to
+  `KMD_LOG_LOOKBACK_SEC` before it was first seen so, never before the guard started or the last reset it saw). A slower link with no such line, a link above
   2.5 GT/s and an unreadable speed are no trigger. A chip that reads dead on two ticks in a row, with no reset seen on
   either tick nor just before the write, is removed (a write of `1` to its sysfs `remove`). When every chip whose port
   reports link state reads dead in one tick, that is a host or tray event, not one chip's link: the guard removes none,
@@ -2447,8 +2448,10 @@ cooldown (spec 04 I65) holds longer.
   tray reset flag on any option word as `ipmi_guard.is_mesh_reset` reads it, so a wrapper given the flag counts and a
   file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one)
   it reads and removes nothing and forgets each chip's last reading, and it watches again on the next tick after the
-  last one exits, with no settle except after a UBB reset: ipmitool returns while the BMC still holds the tray's
-  links down, so nothing is removed for `UBB_RESET_SETTLE_SEC` (90 s) after it was last seen. A reset the recheck
+  last one exits, with no settle except after a bare UBB reset: an ipmitool seen with no other reset running returns
+  while the BMC still holds the tray's links down, so nothing is removed for `UBB_RESET_SETTLE_SEC` (90 s) after it
+  was last seen. One seen beside a tt-smi or wrapper reset (the ipmitool that `tt-smi -glx_reset` runs) adds no
+  settle: the guard resumes on the tick after the last reset process exits. A reset the recheck
   before a remove finds stands it down the same way, so neither tick around it counts. A UBB reset sent from another
   host never shows in this host's process table; a whole-mesh one is covered by the every-chip rule, a tray-mask one
   is not. It takes no device lock and opens no chip,
