@@ -25,6 +25,7 @@ import threading
 import time
 
 import pytest
+from pydantic import ValidationError
 
 import tt_device_mcp.server as srv
 from tests.conftest import fsm_healthy, patch_recovery
@@ -2721,18 +2722,19 @@ def _yield_job(job_id, command="sleep 60", **kw):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1000, srv.YIELD_MAX_TIMEOUT_SEC])
 async def test_a_yield_at_once_job_is_ended_when_a_job_queues_inside_its_limit_and_with_no_minute(
-    monkeypatch, clear_job_state
+    monkeypatch, clear_job_state, limit
 ):
-    """I73: far inside its 1000 s `-t`, with a 60 s grace configured, a queued ordinary job gets SIGTERM from the
-    runner within a few polls. The job exits on it and the device is free; the kill keeps I20's path (flagged, full
-    gate: a hard kill is a wedge risk)."""
+    """I73: far inside its `-t` (1000 s, or the 4 h a yield-at-once job may ask for), with a 60 s grace configured, a
+    queued ordinary job gets SIGTERM from the runner within a few polls. The job exits on it and the device is free;
+    the kill keeps I20's path (flagged, full gate: a hard kill is a wedge risk)."""
     _free_device_lock(monkeypatch)
     _no_workspace_activation(monkeypatch)
     gate = _recording_post_job_gate(monkeypatch)
     dirty = _recording_dirty(monkeypatch)
     _fast_preempt(monkeypatch, grace=60, kill_grace=1)
-    job = _yield_job("990")
+    job = _yield_job("990", timeout_sec=limit)
     srv.jobs["990"] = job
     sent = _recording_signals(monkeypatch, job)
     await srv.get_job_queue().put("990")
@@ -2849,6 +2851,58 @@ def test_yield_at_once_implies_preemptable_in_the_queue(monkeypatch, clear_job_s
     assert srv.jobs[plain["job_id"]].yield_at_once is False
     assert srv._job_from_log(plain["job_id"]).yield_at_once is False
     assert "YIELD AT ONCE" not in open(srv.jobs[plain["job_id"]].log_file).read()
+
+
+def test_only_a_yield_at_once_job_may_ask_for_4_hours(monkeypatch, clear_job_state, tmp_path):
+    """I2: a yield-at-once job's ceiling is YIELD_MAX_TIMEOUT_SEC on the REST route the CLI uses, the MCP tool's
+    schema and re-adoption from the job log; every other job keeps MAX_TIMEOUT_SEC."""
+    srv.device_op_lock = None
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    monkeypatch.setattr(srv, "get_activation_script", lambda *a, **k: ("", {}))
+    monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", "/proc/nonexistent/nope")
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_path))
+    monkeypatch.setattr(srv, "job_runner_task", None)
+    monkeypatch.setattr(srv, "job_runner", lambda: asyncio.Event().wait())
+    app = srv.build_asgi_app(srv.create_mcp_server())
+
+    from starlette.testclient import TestClient
+
+    def submit(client, timeout, yields):
+        res = client.post(
+            "/api/tt_device_job_run_bg",
+            json={"workspace": "/tmp", "command": "true", "timeout_sec": timeout, "yield_at_once": yields},
+        ).json()
+        assert "job_id" in res, res
+        return srv.jobs[res["job_id"]]
+
+    with TestClient(app) as client:
+        long_yield = submit(client, 14400, True)
+        over_yield = submit(client, 20000, True)
+        plain = submit(client, 14400, False)
+    assert long_yield.timeout_sec == 14400 and over_yield.timeout_sec == 14400
+    assert plain.timeout_sec == srv.MAX_TIMEOUT_SEC == 1500
+    # Re-adopted after a restart: the job's header keeps its 4 hours, and its run stays service on the
+    # startup hold for all of them (spec 03 I75); a plain job's stays capped at the hard maximum.
+    start = srv.datetime(2026, 1, 1, 12, 0, 0)
+    grace = srv.timedelta(seconds=srv.READOPTED_SERVICE_GRACE_SEC)
+    back = srv._job_from_log(long_yield.id)
+    back.started_at = start.isoformat()
+    assert back.timeout_sec == 14400 and back.yield_at_once
+    assert srv._readopted_job_service_end(back) == start + srv.timedelta(seconds=14400) + grace
+    plain_back = srv._job_from_log(plain.id)
+    plain_back.timeout_sec, plain_back.started_at = 14400, start.isoformat()
+    assert srv._readopted_job_service_end(plain_back) == start + srv.timedelta(seconds=1500) + grace
+
+    base = {"workspace": "/tmp", "command": "true"}
+    assert srv.JobSubmitInput(**base, timeout_sec=14400, yield_at_once=True).timeout_sec == 14400
+    assert srv.JobRunInput(**base, timeout_sec=1500).timeout_sec == 1500
+    for kw in (
+        {"timeout_sec": 1501},
+        {"timeout_sec": 14400, "preemptable": True},
+        {"timeout_sec": 14401, "yield_at_once": True},
+    ):
+        with pytest.raises(ValidationError):
+            srv.JobSubmitInput(**base, **kw)
 
 
 @pytest.mark.parametrize("sub", ["run-bg", "run"])

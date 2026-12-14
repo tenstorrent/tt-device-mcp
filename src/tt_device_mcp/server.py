@@ -50,7 +50,7 @@ from typing import Any, Callable, Iterable, Optional
 
 import yaml
 from mcp.server.mcpserver import Context, MCPServer
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -298,6 +298,15 @@ DEFAULT_TIMEOUT_SEC = 600
 # that do not need silicon off the device, or split the work. This is not negotiable, so the
 # tool does not offer a knob that pretends otherwise.
 MAX_TIMEOUT_SEC = 1500  # 25 minutes
+# A yield-at-once job is the one exception: it gives the device back as soon as anyone else wants it
+# (spec 01 I73), so its longer limit takes the device from no one.
+YIELD_MAX_TIMEOUT_SEC = 14400  # 4 hours
+
+
+def max_timeout_sec(yield_at_once: bool) -> int:
+    """The ceiling on a job's timeout_sec (spec 01 I2)."""
+    return YIELD_MAX_TIMEOUT_SEC if yield_at_once else MAX_TIMEOUT_SEC
+
 
 # Exec is unqueued and can run concurrently with a tenant job (diagnostics on a hung one), so
 # it is bounded far tighter than a queued job: a triage that cannot answer in this many seconds
@@ -424,11 +433,12 @@ class JobSubmitInput(BaseModel):
     timeout_sec: int = Field(
         DEFAULT_TIMEOUT_SEC,
         ge=1,
-        le=MAX_TIMEOUT_SEC,
+        le=YIELD_MAX_TIMEOUT_SEC,
         description=(
             f"Maximum runtime in seconds before auto-kill. Default: {DEFAULT_TIMEOUT_SEC} "
             f"(10 minutes). Hard maximum {MAX_TIMEOUT_SEC}s ({MAX_TIMEOUT_SEC // 60} minutes) — "
-            f"a run that cannot fit is reshaped (moved off-device or split), not given a bigger number."
+            f"a run that cannot fit is reshaped (moved off-device or split), not given a bigger number. "
+            f"A yield_at_once job may ask for up to {YIELD_MAX_TIMEOUT_SEC}s ({YIELD_MAX_TIMEOUT_SEC // 3600} hours)."
         ),
     )
     no_timeout_except_on_contention: bool = Field(
@@ -472,6 +482,15 @@ class JobSubmitInput(BaseModel):
             "(300s unless the operator changed it)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _timeout_within_ceiling(self) -> "JobSubmitInput":
+        if self.timeout_sec > max_timeout_sec(self.yield_at_once):
+            raise ValueError(
+                f"timeout_sec {self.timeout_sec} is over the hard maximum {MAX_TIMEOUT_SEC}s; "
+                f"only a yield_at_once job may ask for up to {YIELD_MAX_TIMEOUT_SEC}s"
+            )
+        return self
 
 
 class JobRunInput(JobSubmitInput):
@@ -16695,8 +16714,8 @@ READOPTED_SERVICE_GRACE_SEC = (
 
 def _readopted_job_service_end(job: Job) -> Optional[datetime]:
     """The stated end of a re-adopted job's run as service on the startup hold (spec 03 I75): its start + its timeout
-    (at most MAX_TIMEOUT_SEC) + READOPTED_SERVICE_GRACE_SEC, which covers the broker's whole stop of a job past its
-    timeout (SIGINT, its grace, the reap). A job with no known start (a placeholder rebuilt without its log) counts from
+    (at most its ceiling, spec 01 I2) + READOPTED_SERVICE_GRACE_SEC, which covers the broker's whole stop of a job past
+    its timeout (SIGINT, its grace, the reap). A job with no known start (a placeholder rebuilt without its log) counts from
     the startup gate's start, the broker start it predates. A preemptable job past its soft limit with nothing queued
     may run on, but no longer as service. None when no clock can be read."""
     started = job.started_at or _wall_iso(_startup_verify_started_wall) or device_hold_episode_since
@@ -16704,7 +16723,7 @@ def _readopted_job_service_end(job: Job) -> Optional[datetime]:
         start = datetime.fromisoformat(started)
     except (TypeError, ValueError):
         return None
-    run = min(job.timeout_sec or DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT_SEC)
+    run = min(job.timeout_sec or DEFAULT_TIMEOUT_SEC, max_timeout_sec(job.yield_at_once))
     return start.replace(tzinfo=None) + timedelta(seconds=run + READOPTED_SERVICE_GRACE_SEC)
 
 
@@ -18071,7 +18090,7 @@ def create_mcp_server() -> MCPServer:
         # the tool, the REST route the CLI and tt-run use — funnels through this one function,
         # and the REST route passes timeout_sec through raw. Clamping only at the tool layer
         # left the ceiling unenforced for the paths people actually submit through.
-        timeout_sec = max(1, min(int(timeout_sec), MAX_TIMEOUT_SEC))
+        timeout_sec = max(1, min(int(timeout_sec), max_timeout_sec(yield_at_once)))
         # A yield-at-once job is a preemptable one (spec 01 I73).
         preemptable = bool(preemptable or yield_at_once)
         # Same funnel, same reason: the REST route passes the per-job hung limit through raw.
