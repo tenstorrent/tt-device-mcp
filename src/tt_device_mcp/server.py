@@ -17683,6 +17683,7 @@ async def _verify_fabric_on_start() -> None:
         while readopted_scopes:
             await asyncio.sleep(_SCOPE_POLL_SEC)
         _startup_verify_ready_at = time.monotonic()
+        _startup_verify_ready_wall = time.time()  # the jobs' end, before the self-test below can take its budget
         if readopted:
             LAST_ENDED.note_job_ended(",".join(readopted), None, _startup_verify_ready_at)
         if _eth_selftest_deferred:
@@ -17693,7 +17694,6 @@ async def _verify_fabric_on_start() -> None:
             async with _device_op("eth-selftest"):
                 await _startup_eth_selftest()
                 DEVICE_CLOSE_CLOCK.note_close()
-        _startup_verify_ready_wall = time.time()
         _sync_fsm_readopted_jobs()  # spec 03 I76: fsm.json gets the check's deadline
         decision = _startup_skip_decision
         if decision is not None:
