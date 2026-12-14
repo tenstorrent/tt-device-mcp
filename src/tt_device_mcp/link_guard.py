@@ -8,8 +8,8 @@ reaches a dead chip: its link dropped, or it trained down to WATCH_SLOW_LINK_GTS
 it (I131's trigger, with the kernel log as its only heartbeat). Every chip dead in one tick is logged and none removed.
 Each removal is one line in REMOVAL_LOG. It holds no device lock, opens no chip and runs no job, health or fabric check, reset, ladder
 rung or power cycle: the host's own team owns recovery. While any chip reset runs on the host (a process
-``is_reset_argv`` names, whoever started it) it reads and removes nothing, and it resumes on the next tick after the
-last one exits. It refuses to start while the broker is active on the host, and stops when one becomes active.
+``is_reset_argv`` names, whoever started it, and ``is_real_reset`` keeps) it reads and removes nothing, and it resumes
+on the next tick after the last one exits. It refuses to start while the broker is active on the host, and stops when one becomes active.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from tt_device_mcp import job_reap
+from tt_device_mcp import device_holders, job_reap
 from tt_device_mcp.health import pcie_quiet
 from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.health.monitors.hostpci import WATCH_SLOW_LINK_GTS, link_below_speed
@@ -40,6 +40,10 @@ REMOVAL_LOG = "/var/log/tt-device-link-guard/removals.log"
 # A bare ipmitool UBB reset returns while the BMC still holds the tray's links down: no removal until this long after
 # it (a tt-smi or wrapper that sent it waits for the links itself).
 UBB_RESET_SETTLE_SEC = 90.0
+# Where a sandboxed test's stand-in reset runs from. A reset-looking process whose program lives under one of these and
+# that holds no chip device is a stub, not a reset.
+SCRATCH_DIRS = ("/dev/shm", "/tmp", "/run/user")
+_LAUNCHERS = frozenset({"sudo", "env", "nice", "ionice", "timeout", "nohup", "setsid", "stdbuf", "bash", "sh", "dash"})
 # How long a removal's log line waits for its remove: one behind a hung endpoint can block in the kernel for good.
 REMOVE_WAIT_SEC = 5.0
 BROKER_UNIT = "tt-device-broker.service"
@@ -69,6 +73,64 @@ def is_reset_argv(argv: list) -> bool:
     return job_reap.is_chip_reset_argv(argv) or ipmi_guard.is_mesh_reset(options) or ipmi_guard.is_ubb_reset(argv)
 
 
+def _program(argv: list) -> str:
+    """The word that names what runs: argv[0], or the script after a launcher or interpreter (``sudo -E env A=1
+    /opt/x/tt-smi -r``, ``bash /opt/x/reset.sh``), skipping options and env assignments; inline code (``python -c``)
+    runs argv[0]. A launcher's option value (``timeout 600 ...``) is not parsed: it reads as the program, a bare name.
+    """
+    for word in argv:
+        if word == "-c":
+            return argv[0]
+        if not word.startswith("-") and not job_reap._ENV_ASSIGNMENT.match(word) and not _is_launcher(word):
+            return word
+    return ""
+
+
+def _is_launcher(word: str) -> bool:
+    name = os.path.basename(word)
+    return name in _LAUNCHERS or name.startswith(("python", "perl"))
+
+
+def _in_scratch(pid: int, word: str) -> bool:
+    """Whether ``word`` is a path (a relative one to the process's cwd) under SCRATCH_DIRS. A bare name (looked up on
+    PATH) or an unreadable cwd is not. Symlinks are resolved only for a path already under them, so a path elsewhere
+    (a hung network mount) is never touched."""
+    if "/" not in word:
+        return False
+    try:
+        base = "" if word.startswith("/") else os.readlink(f"{job_reap.PROC_DIR}/{pid}/cwd")
+    except OSError:
+        return False
+    path = os.path.normpath(os.path.join(base, word))
+    return _under_scratch(path) and _under_scratch(os.path.realpath(path))
+
+
+def _under_scratch(path: str) -> bool:
+    return any(path == d or path.startswith(d + "/") for d in SCRATCH_DIRS)
+
+
+def _holds_chip(pid: int) -> bool:
+    """Whether the process or any of ``job_reap.job_processes`` of it (its descendants, and what shares its process
+    group or session) has a /dev/tenstorrent fd open, from the /proc fd links alone. An fd directory that cannot be
+    read counts as holding."""
+    for p in {pid, *job_reap.job_processes(pid)}:
+        try:
+            if device_holders._fd_dir_holds_device(f"{job_reap.PROC_DIR}/{p}/fd"):
+                return True
+        except PermissionError:
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def is_real_reset(pid: int, argv: list) -> bool:
+    """Whether a process ``is_reset_argv`` names resets chips. One that runs from a scratch tree (a sandboxed test's
+    stub) is one only while it or a descendant holds a chip device; any other (the installed tt-smi, even waiting on
+    the BMC with no device open) always is."""
+    return not _in_scratch(pid, _program(argv)) or _holds_chip(pid)
+
+
 def resets_running() -> dict:
     """``{pid: argv}`` of every chip reset running on the host, from the process table alone."""
     try:
@@ -79,7 +141,7 @@ def resets_running() -> dict:
     for name in names:
         if name.isdigit():
             argv = job_reap._proc_argv(int(name))
-            if is_reset_argv(argv):
+            if is_reset_argv(argv) and is_real_reset(int(name), argv):
                 out[int(name)] = argv
     return out
 
