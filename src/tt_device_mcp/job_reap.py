@@ -227,7 +227,7 @@ _RESET_RESCAN_SCRIPT = "tt_smi_rescan.sh"
 _INTERPRETERS = ("python", "bash", "sh", "dash")
 
 
-def _argv(pid: int) -> list[str]:
+def _proc_argv(pid: int) -> list[str]:
     try:
         with open(f"{PROC_DIR}/{pid}/cmdline", "rb") as f:
             raw = f.read()
@@ -254,7 +254,7 @@ def chip_resets_in_flight(pid: Optional[int], scope: Optional[str] = None, tag: 
     The broker's own view only: nothing the job writes or says is read."""
     out = {}
     for p in job_processes(pid, scope, tag):
-        argv = _argv(p)
+        argv = _proc_argv(p)
         if is_chip_reset_argv(argv):
             out[p] = " ".join(argv)[:200]
     return out

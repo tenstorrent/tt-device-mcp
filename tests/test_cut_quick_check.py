@@ -509,7 +509,7 @@ async def test_the_wait_for_a_reset_never_exceeds_sixty_seconds(monkeypatch, cle
     held = clock.now - began
     assert 60 <= held < 60.6, f"held {held}s"
     assert job.cut_in_reset is True
-    assert len(seen) >= 100, "it kept looking until the bound"
+    assert len(seen) >= 60, "it kept looking until the bound"
 
 
 # ---------------------------------------------------------------- the watchdog's cut passes the reset wait

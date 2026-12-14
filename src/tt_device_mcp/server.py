@@ -12142,7 +12142,7 @@ async def _wait_out_chip_reset(job_id: str, pid: Optional[int], scope: Optional[
             f"cut up to {PREEMPT_RESET_WAIT_SEC}s"
         )
     while found and time.monotonic() < deadline:
-        await asyncio.sleep(max(0.0, min(0.5, deadline - time.monotonic())))
+        await asyncio.sleep(max(0.0, min(PREEMPT_POLL_SEC, deadline - time.monotonic())))
         found = await asyncio.to_thread(chip_resets_in_flight, pid, scope, tag)
     if logger:
         waited = time.monotonic() - began
