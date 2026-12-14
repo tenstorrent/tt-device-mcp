@@ -19,7 +19,13 @@
 # kernels from the runtime root, so a lone binary is useless.
 set -euo pipefail
 
-# `<pin> --key` prints the pin's prefix name (see PREFIX below) and builds nothing.
+# Second argument, one of:
+#   --key       print the pin's prefix name (see PREFIX below); builds nothing
+#   --no-flip   build (or find the built slot) and leave `current` where it is
+#   --built     exit 0 if the pin is built in either slot, 1 if not; builds and moves nothing
+#   --flip      point `current` at the pin's built slot and stop; exit 1 if none is built, builds nothing
+# The updater builds the next pin ahead of its restart with `--no-flip`, so the broker still running keeps the
+# tool it started on, and moves `current` once, right before that restart, with `--flip`.
 PIN="${1:-/opt/tt-device-broker/fabric-validator.pin}"
 [ -r "$PIN" ] || { echo "install-fabric-validator: no pin at $PIN" >&2; exit 1; }
 # shellcheck disable=SC1090
@@ -44,8 +50,31 @@ if [ "${2:-}" = --key ]; then echo "$KEY"; exit 0; fi
 PREFIX="$ROOT/$KEY"
 CURRENT="$ROOT/current"
 LOCK="$ROOT/.build.lock"
+NOFLIP=0
+[ "${2:-}" != --no-flip ] || NOFLIP=1
 
 log() { echo "fabric-validator: $*" >&2; }
+
+# Both binaries, or a prefix is not done. Checking only the fabric tool would leave a host built
+# before the pre-job probe existed reporting "already built" forever, with that gate unable to run.
+built() {
+    [ -x "$1/$TTDEV_VALIDATOR_BIN_REL" ] && [ -x "$1/$TTDEV_PREJOB_DISPATCH_BIN_REL" ]
+}
+# Flip atomically, so a health check can never observe a half-built prefix. `--no-flip` moves nothing.
+flip() { [ "$NOFLIP" = 1 ] || { ln -sfn "$1" "$CURRENT.tmp" && mv -Tf "$CURRENT.tmp" "$CURRENT"; }; }
+
+case "${2:-}" in
+    --built | --flip)
+        # No lock and no build: a finished slot is complete, and the flip is one atomic rename.
+        CUR_NOW="$(readlink -f -- "$CURRENT" 2>/dev/null)" || CUR_NOW=""
+        for slot in "$PREFIX" "$PREFIX.build"; do
+            built "$slot" || continue
+            [ "$2" = --built ] || [ "$CUR_NOW" = "$(readlink -m -- "$slot")" ] || flip "$slot"
+            exit 0
+        done
+        exit 1
+        ;;
+esac
 
 mkdir -p "$ROOT"
 # One build at a time. Two concurrent tt-metal builds in the same tree corrupt it, and the
@@ -55,14 +84,6 @@ if ! flock -n 9; then
     log "another build is already running; nothing to do"
     exit 0
 fi
-
-# Both binaries, or a prefix is not done. Checking only the fabric tool would leave a host built
-# before the pre-job probe existed reporting "already built" forever, with that gate unable to run.
-built() {
-    [ -x "$1/$TTDEV_VALIDATOR_BIN_REL" ] && [ -x "$1/$TTDEV_PREJOB_DISPATCH_BIN_REL" ]
-}
-# Flip atomically, so a health check can never observe a half-built prefix.
-flip() { ln -sfn "$1" "$CURRENT.tmp" && mv -Tf "$CURRENT.tmp" "$CURRENT"; }
 
 # Spec 08 I27: each pin has two build slots, $KEY and $KEY.build, and a build only ever runs in the
 # slot `current` does not point at. A built tree cannot be renamed into place afterwards (its RPATH
@@ -85,7 +106,7 @@ for slot in ${LIVE:+"$LIVE"} "$PREFIX" "$PREFIX.build"; do
     built "$slot" || continue
     if [ "$slot" != "$LIVE" ]; then
         # Already built for this pin. Make sure `current` points at it (a previous run could
-        # have died between the build and the symlink flip) and stop.
+        # have died between the build and the symlink flip) and stop. `--no-flip` leaves it.
         flip "$slot"
     elif [ $(( $(date +%s) - $(stat -c %Y "$CURRENT") )) -ge 3600 ]; then
         # Live for an hour (the link's own mtime is its last flip), far longer than any fabric
@@ -182,4 +203,8 @@ for rel in "$TTDEV_VALIDATOR_BIN_REL" "$TTDEV_PREJOB_DISPATCH_BIN_REL"; do
 done
 
 flip "$BUILD"
-log "validator ready: $CURRENT/$TTDEV_VALIDATOR_BIN_REL (tt-metal $KEY)"
+if [ "$NOFLIP" = 1 ]; then
+    log "validator built in $BUILD (tt-metal $KEY); $CURRENT not moved"
+else
+    log "validator ready: $CURRENT/$TTDEV_VALIDATOR_BIN_REL (tt-metal $KEY)"
+fi

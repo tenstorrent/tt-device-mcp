@@ -537,33 +537,44 @@ job log, so every "installed" claim below is verified, not assumed.
   head differs the mark is removed and the new head applies as any update does. The files are the broker's and the updater's
   only; no setting turns the rollback on or off.
 
-- **I35 — A pin change does not restart the broker before its validator is live.** The startup check runs the tool under
-  `validator/current`, which the build moves only when it has finished (I27). When the pulled tree's validator pin key
-  (`install-fabric-validator.sh <pin> --key`) differs from the installed build's and `current` does not point into either
-  build slot of the new key, a restart would leave that check on the previous pin's tool, or on none (exit 77, the device
-  held for the whole build). The wait is decided before the install (I23), never after it: a broker left running on
-  a new venv and scripts until the build lands would be a split version. A lap that passed every deferral (the idle gates,
-  I18 and I20, and the recovery check) with the new key not live therefore does only this: it starts the new key's build
-  from the pulled tree's pin and patches (the tree's `deploy/` copied to `validator-pin` in the broker root; the staged
-  installer, as a transient unit with `--no-block`, the idle CPU and IO scheduling of the validator unit and
-  `RuntimeMaxSec=7200`), stops the validator timer (its run of the old pin would flip `current` back once the new build
-  has landed; the install's host config enables it again), records the wait (`validator.defer`), drops the dispatch
-  hold and ends, with no pip, staging or host-config step run. A build that is already running for the key is waited
+- **I35 — A pin change does not restart the broker before its validator is built, and does not move `current` early.**
+  The startup check runs the tool under `validator/current` (I27). When the pulled tree's validator pin key
+  (`install-fabric-validator.sh <pin> --key`, answered by the pulled tree's own installer where it has `--key`, else the
+  staged one) differs from the installed build's and the new key is not built in either of its slots, a restart would
+  leave that check on the previous pin's tool, or on none (exit 77, the device held for the whole build). The wait is
+  decided before the install (I23), never after it: a broker left running on a new venv and scripts until the build lands
+  would be a split version. The same goes for `current`: the broker still running, the staged fabric check, the health
+  monitor's validator paths and the pre-job dispatch probe all read it, so the build never moves it. A lap that passed every deferral (the idle gates,
+  I18 and I20, and the recovery check) with the new key not built therefore does only this: it starts the new key's build
+  from the pulled tree (its `deploy/` copied to `validator-pin` in the broker root) with that tree's own installer, never the
+  staged one (the installed commit's, which may not read the new pin), as `<pin> --no-flip` in a transient unit with
+  `--no-block`, the idle CPU and IO scheduling of the validator unit and `RuntimeMaxSec=7200`. The installer builds in
+  the key's slot and leaves `current` on the old key. The lap stops the validator timer (no second run of
+  the installer while the build lasts; the install's host config enables it again), records the wait (`validator.defer`), drops
+  the dispatch hold and ends, with no pip, staging or host-config step run. The key is ready once it is built in
+  either slot (`--built`) or `current` already points into one. A build that is already running for the key is waited
   for, not started again (the lap records the wait if none is recorded), and no build starts while another validator
   unit is running (the installer takes one build at a time): that lap defers, writing no record and leaving a recorded
-  start time as it is. The build starts only on such a lap: never under a job or a stream hold, and a lap that would
-  hand a preemptable job over (I24) defers instead while the new key is not live. Later laps, once the wait is
+  start time as it is. The build starts only on an idle lap or one the idle gate would hand a preemptable job over on
+  (I24; the holder's idle command and the owner's window have already said yes): never under a job that is not handed over or a stream hold, and the build's
+  decision comes before the handover, so a handover lap starts the build or waits for it exactly as an idle lap does and
+  preempts nothing until the key is built or the bound has passed. Later laps, once the wait is
   recorded, look before the idle gates and defer while that key's build unit runs, so they take no dispatch hold and
-  preempt nothing; the lap that finds `current` on the new key installs and restarts in one pass. A build that ended
-  without landing is started again by the first idle lap that passes the gates, with the same start time. The
+  preempt nothing; the lap that finds the key built installs and restarts in one pass, and inside that pass, right before
+  the restart and after the last look, `install-fabric-validator.sh <pin> --flip` moves `current` to the built slot (it builds nothing; a key that is not built
+  leaves `current` alone and the lap says so). A build that ended
+  without landing is started again by the first idle or handover lap that passes the gates, with the same start time. The
   deferral drains, preempts and ends nothing and opens no update window. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
-  timeout), counted from the lap that started the build (`validator.defer`); past it the lap logs that and installs and
-  restarts as it would without this invariant. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
+  timeout), counted from the first lap that decided it (`validator.defer`), a handover lap included; past it the lap logs that and installs and
+  restarts, handing a job over under I24, as it would without this invariant. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
   one, a rollback, or a key that can no longer be read) ends
   with its build unit stopped and the validator timer started again. A rollback lap (I34), a pin that did not change and a key (either one)
   that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
-  future starts the count over; a start or a record that cannot be written does not wait (the lap installs). The
-  restart, and a lap that finds the box current, remove `validator.defer`.
+  future starts the count over; a start or a record that cannot be written does not wait (the lap installs), nor does a
+  pulled installer that has no `--no-flip`. The restart, and a lap that finds the box current, remove `validator.defer`.
+  Time to recover, fabric and health-check failure class: unchanged from a restart without a pin change. The new broker's startup
+  check finds its tool built and `current` already on it, so the update adds no hold, and the old broker keeps a built tool for
+  its own checks during the wait, so none of them reports CANNOT CHECK for it. No fabric-check call site is added.
   Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
   the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
 

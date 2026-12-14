@@ -89,7 +89,7 @@ def _build(vroot, key=_SHA_B, slot="", flipped=True):
 # The build's start and the unit lookup, recorded in the trace; START_RC and ACTIVE steer them.
 _UNITS = """systemctl() {
     case "$*" in
-        restart*) echo "restart" >> $TRACE ;;
+        restart*) echo "restart" >> $TRACE; readlink -f "$TTDEV_VALIDATOR_ROOT/current" > $TRACE.current 2>/dev/null ;;
         stop*) echo "$1 $*" >> $TRACE; : > $TRACE.stopped ;;  # OTHER is gone once anything is stopped
         start*) echo "$1 $*" >> $TRACE ;;
         list-units*) [ -z "${OTHER:-}" ] || [ -e $TRACE.stopped ] || echo "$OTHER loaded active running x" ;;
@@ -110,8 +110,10 @@ def _started(trace):
     return [ln for ln in trace if ln.startswith("systemd-run")]
 
 
-def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_ins="", health=None, **kw):
+def _lap(tmp_path, repo, old, new, *, env=None, rollback=0, pending=None, stand_ins="", health=None, staged=None, **kw):
     vroot = _stage(tmp_path)
+    if staged is not None:  # the installed commit's installer, as it stands on the box
+        (tmp_path / "root" / "install-fabric-validator.sh").write_text(staged)
     if pending is not None:
         (tmp_path / "root" / "validator.defer").write_text(pending)
     stand_in = (
@@ -162,12 +164,77 @@ def test_the_second_build_slot_counts_as_built(tmp_path):
     _applied(*_lap(tmp_path, repo, a, b), tmp_path, b)
 
 
-def test_a_build_that_has_not_moved_current_is_not_built_yet(tmp_path):
+def _current(tmp_path):
+    return Path(tmp_path / "validator" / "current").resolve()
+
+
+def test_a_build_beside_the_old_current_counts_as_built_and_current_moves_before_the_restart(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
     vroot = _stage(tmp_path)
-    _build(vroot, key=_SHA_A)  # the previous pin is live
-    _build(vroot, slot=".build", flipped=False)  # the new pin's tools are in place, the flip is not
-    _deferred(*_lap(tmp_path, repo, a, b))
+    _build(vroot, key=_SHA_A)  # the previous pin is live, and the old broker runs on it
+    _build(vroot, slot=".build", flipped=False)  # the new pin's build has landed in its slot, `current` not moved
+    assert _current(tmp_path) == vroot / _SHA_A
+    done, trace, log = _lap(tmp_path, repo, a, b)
+    _applied(done, trace, log, tmp_path, b)
+    assert not _started(trace), "built: no second build"
+    # `current` moved in the install pass, and was on the new key when the broker restarted.
+    assert Path((tmp_path / "trace.current").read_text().strip()) == vroot / f"{_SHA_B}.build"
+    assert _current(tmp_path) == vroot / f"{_SHA_B}.build"
+
+
+def test_a_deferred_lap_leaves_current_on_the_old_key(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    vroot = _stage(tmp_path)
+    _build(vroot, key=_SHA_A)
+    done, trace, log = _lap(tmp_path, repo, a, b)
+    _deferred(done, trace, log)
+    assert _current(tmp_path) == vroot / _SHA_A
+    # The old pin's timer, the one run that could move `current` while the wait lasts, is stopped before the build.
+    assert trace.index("stop stop tt-device-fabric-validator.timer") < trace.index(_started(trace)[0]), trace
+    # The build is asked not to move it either.
+    assert _started(trace)[0].endswith(" --no-flip")
+
+
+def test_the_install_pass_moves_current_only_for_a_pin_change_that_is_built(tmp_path):
+    repo, (a, b, c) = _clone(tmp_path)
+    vroot = _stage(tmp_path)
+    _build(vroot, key=_SHA_A)
+    # The bound ran out with nothing built: the install goes ahead, `current` stays, and the lap says so.
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} 1\n", env={"TTDEV_VALIDATOR_WAIT_SEC": "600"})
+    _applied(done, trace, log, tmp_path, b)
+    assert _current(tmp_path) == vroot / _SHA_A and "current stays on the previous tool" in done.stderr
+    # No pin change: nothing is looked at, nothing moves.
+    other = tmp_path / "same"
+    other.mkdir()
+    vroot = _stage(other)
+    _build(vroot, key=_SHA_A)
+    _applied(*_lap(other, repo, b, c), other, c)
+    assert _current(other) == vroot / _SHA_A
+
+
+def test_the_installer_builds_without_moving_current_and_flips_when_told(tmp_path):
+    vroot = tmp_path / "validator"
+    pin = tmp_path / "root" / "fabric-validator.pin"
+    _stage(tmp_path)
+    pin.write_text(_pin(_SHA_B))
+    _build(vroot, key=_SHA_A)  # live
+    env = {"TTDEV_VALIDATOR_ROOT": str(vroot), "PATH": "/usr/bin:/bin"}
+
+    def run(mode):
+        return subprocess.run(
+            ["bash", str(_INSTALL), str(pin), mode], capture_output=True, text=True, env=env, timeout=60
+        )
+
+    assert run("--built").returncode == 1 and run("--flip").returncode == 1, "nothing built: nothing to say or move"
+    assert not (vroot / _SHA_B).exists(), "neither mode builds"
+    _build(vroot, slot=".build", flipped=False)
+    assert run("--built").returncode == 0 and _current(tmp_path) == vroot / _SHA_A
+    assert run("--no-flip").returncode == 0 and _current(tmp_path) == vroot / _SHA_A, "already built: no flip"
+    assert run("--flip").returncode == 0 and _current(tmp_path) == vroot / f"{_SHA_B}.build"
+    assert run("--key").stdout.strip() == _SHA_B
+    # The default run is unchanged: an already-built pin is flipped to.
+    _build(vroot, key=_SHA_A)
+    assert run("").returncode == 0 and _current(tmp_path) == vroot / f"{_SHA_B}.build"
 
 
 def test_a_lap_after_the_build_started_defers_before_any_gate(tmp_path):
@@ -249,11 +316,40 @@ _HANDOVER = {
 }
 
 
-def test_a_handover_is_not_taken_while_the_new_pin_is_unbuilt(tmp_path):
+def test_a_handover_lap_starts_the_build_and_hands_nothing_over_while_the_new_pin_is_unbuilt(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
     done, trace, log = _lap(tmp_path, repo, a, b, **_HANDOVER)
-    assert "DEFER before the handover" in done.stdout and "HANDOVER" not in done.stdout, done.stdout
-    assert "INSTALLED" not in done.stdout and "restart" not in trace
+    _deferred(done, trace, log)
+    assert "HANDOVER" not in done.stdout and "DEFER" not in done.stdout, done.stdout
+    assert len(_started(trace)) == 1 and not (tmp_path / "dispatch-hold").exists(), trace
+    assert (tmp_path / "root" / "validator.defer").read_text().split()[0] == _SHA_B, "the wait is recorded"
+
+
+def test_handover_laps_on_a_pin_change_end_in_a_handover_within_the_bound(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    env = {"TTDEV_VALIDATOR_WAIT_SEC": "600"}
+    # Lap 1 starts the build; a lap while it runs waits before the gates, preempting nothing.
+    _deferred(*_lap(tmp_path, repo, a, b, env=env, **_HANDOVER))
+    since = (tmp_path / "root" / "validator.defer").read_text().split()[1]
+    done, trace, log = _lap(tmp_path, repo, a, b, env={**env, "ACTIVE": "0"}, **_HANDOVER)
+    _deferred(done, trace, log)
+    assert "HANDOVER" not in done.stdout and not _started(trace)
+    # A build that ended without landing is started again, from the same first lap.
+    done, trace, log = _lap(tmp_path, repo, a, b, env=env, **_HANDOVER)
+    _deferred(done, trace, log)
+    assert len(_started(trace)) == 1 and (tmp_path / "root" / "validator.defer").read_text().split()[1] == since
+    # Past the bound the lap hands over and installs, as it did before the pin changed.
+    (tmp_path / "root" / "validator.defer").write_text(f"{_SHA_B} 1\n")
+    done, trace, log = _lap(tmp_path, repo, a, b, env=env, **_HANDOVER)
+    assert "HANDOVER" in done.stdout and "INSTALLED" in done.stdout and "restart" in trace, (done.stdout, done.stderr)
+    assert not _started(trace) and "still not built after" in done.stderr
+
+
+def test_a_handover_lap_whose_build_cannot_start_hands_over_once(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    done, trace, log = _lap(tmp_path, repo, a, b, env={"START_RC": "1"}, **_HANDOVER)
+    assert done.stdout.count("HANDOVER") == 1 and "INSTALLED" in done.stdout and "restart" in trace
+    assert done.stderr.count("build did not start") == 1, "decided at the handover, not again before the install"
 
 
 def test_a_handover_is_taken_once_the_new_pin_is_live(tmp_path):
@@ -277,6 +373,21 @@ def test_a_key_that_cannot_be_read_does_not_wait(tmp_path):
 def test_an_installed_build_that_is_not_in_the_clone_does_not_wait(tmp_path):
     repo, (_, b, _) = _clone(tmp_path)
     _applied(*_lap(tmp_path, repo, "f" * 40, b), tmp_path, b)
+
+
+def test_the_staged_installer_is_not_run_on_the_new_pin(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    # The installed commit's installer fails at once on the new pin (it reads variables the pin dropped), so a build
+    # or a look through it never succeeds; the pulled tree's own installer does both.
+    staged = (
+        f'#!/bin/bash\n[ "${{2:-}}" = --flip ] && exec bash {_INSTALL} "$@"\necho "RAN $*" >> {tmp_path}/ran\nexit 1\n'
+    )
+    done, trace, log = _lap(tmp_path, repo, a, b, staged=staged)
+    _deferred(done, trace, log)
+    assert len(_started(trace)) == 1 and "validator-pin/deploy/install-fabric-validator.sh" in _started(trace)[0]
+    _build(tmp_path / "validator", slot=".build", flipped=False)
+    _applied(*_lap(tmp_path, repo, a, b, staged=staged), tmp_path, b)
+    assert not (tmp_path / "ran").exists(), (tmp_path / "ran").read_text()
 
 
 def test_an_old_commits_own_installer_is_never_run(tmp_path):
@@ -335,10 +446,12 @@ def test_the_build_starts_from_the_pulled_trees_pin_at_idle_priority(tmp_path):
     (call,) = _started(trace)
     pin = tmp_path / "root" / "validator-pin"
     pinned = f"{pin}/deploy/fabric-validator.pin"
-    assert "--no-block" in call and f"{tmp_path}/root/install-fabric-validator.sh {pinned}" in call
+    # The pulled tree's own installer, never the staged one (the installed commit's), on the pulled tree's pin.
+    assert "--no-block" in call and call.endswith(f"{pin}/deploy/install-fabric-validator.sh {pinned} --no-flip"), call
+    assert f"{tmp_path}/root/install-fabric-validator.sh" not in call
     assert f"TTDEV_VALIDATOR_SHA={_SHA_B}" in Path(pinned).read_text()
     assert (pin / "deploy" / "fabric-validator-x.patch").read_text() == "patch b\n", "the pin's patches come with it"
-    # The old pin's timer would flip `current` back once the new build lands, so it is stopped first.
+    # The old pin's timer is stopped first, so no run of the old pin competes with the build.
     assert trace.index("stop stop tt-device-fabric-validator.timer") < trace.index(call), trace
     # The same scheduling as the validator unit's own, so the build never competes with serving.
     unit = (_DEPLOY / "tt-device-fabric-validator.service").read_text()
@@ -420,8 +533,6 @@ def test_a_build_that_ended_without_landing_starts_nothing_on_a_busy_lap(tmp_pat
     pending = f"{_SHA_B} {int(time.time()) - 100}\n"
     done, trace, log = _lap(tmp_path, repo, a, b, pending=pending, busy="echo BUSY; exit 0")
     assert "BUSY" in done.stdout and not _started(trace), trace
-    done, trace, log = _lap(tmp_path, repo, a, b, pending=pending, **_HANDOVER)
-    assert "DEFER before the handover" in done.stdout and not _started(trace), trace
 
 
 def test_a_build_that_cannot_restart_installs_within_the_bound(tmp_path):
@@ -438,9 +549,6 @@ def test_a_busy_lap_starts_no_build(tmp_path):
     assert "BUSY" in done.stdout and not _started(trace), trace
     assert not (tmp_path / "root" / "validator.defer").exists()
     assert not any(ln.startswith("stop") for ln in trace), "the timer is left alone"
-    # A handover lap (a preemptable job running) defers first and starts none either.
-    done, trace, log = _lap(tmp_path, repo, a, b, **_HANDOVER)
-    assert "DEFER before the handover" in done.stdout and not _started(trace), trace
     # The same lap on an idle box starts it.
     idle = tmp_path / "idle"
     idle.mkdir()
