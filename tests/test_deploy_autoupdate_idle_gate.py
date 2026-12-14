@@ -94,6 +94,8 @@ def _gate(
     # The update window and its opt-in setting are defined at the top of the script, before the cut.
     window = text.index("# The serving owner's window")
     gate = text[window : text.index("# The clock: whole seconds", window)] + text[start:end]
+    # The validator wait is decided before the cut's end (spec 08 I35) and tested in its own file: here it decides nothing.
+    gate = "validator_start() { :; }\nVALIDATOR_STOP=0\n" + gate
     if install is not None:
         look = text.index("# Last look before the restart (spec 08 I24)")
         state_write = text.index('echo "$remote_sha" > "$STATE"', look)
