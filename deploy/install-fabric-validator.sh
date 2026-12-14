@@ -131,7 +131,7 @@ case "$CUR_REAL" in
         ;;
 esac
 
-log "building validator from tt-metal $SHA in $BUILD (this takes tens of minutes; until it lands and `current` points at it, the fabric check uses the previous tool, or reports CANNOT CHECK if there is none)"
+log "building validator from tt-metal $SHA in $BUILD (this takes tens of minutes; until it lands and current points at it, the fabric check uses the previous tool, or reports CANNOT CHECK if there is none)"
 
 if [ ! -d "$BUILD/.git" ]; then
     rm -rf "$BUILD"

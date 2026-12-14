@@ -567,7 +567,9 @@ job log, so every "installed" claim below is verified, not assumed.
   without landing is started again by the first idle or handover lap that passes the gates, with the same start time. The
   deferral drains, preempts and ends nothing and opens no update window. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
   timeout), counted from the first lap that decided it (`validator.defer`), a handover lap included; past it the lap logs that and installs and
-  restarts, handing a job over under I24, as it would without this invariant. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
+  restarts, handing a job over under I24, as it would without this invariant. Every path that installs after a build was started
+  (the bound reached, a build that cannot be started again, a handover lap) first stops this key's `--no-flip` build unit, as the abandoned wait does, and
+  starts the validator timer again: the install's own flipping build is then the only build, and `current` moves only through it. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
   one, a rollback, or a key that can no longer be read) ends
   with its build unit stopped and the validator timer started again. A rollback lap (I34), a pin that did not change and a key (either one)
   that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
@@ -576,7 +578,9 @@ job log, so every "installed" claim below is verified, not assumed.
   Time to recover, fabric and health-check failure class: unchanged from a restart without a pin change when the key was built within the wait.
   The new broker's startup check then finds its tool built and `current` on it, so the update adds no hold, and the old broker keeps
   the built old tool for its own checks during the wait. A wait that ran out unbuilt restarts as before this invariant (a hold for the rest of the build, over the
-  15-minute budget); the bound caps that at the unit's timeout. No fabric-check call site is added.
+  15-minute budget). Accepted gap: a build that outlasts the bound loses its progress and restarts under the install, so the new broker may hold on
+  exit 77 until that build lands; the hold and recovery of goals 8, 10 and 11 apply, and the time to recover is that of the fabric and health-check class
+  (budget 15 minutes) plus the rest of the build. No fabric-check call site is added.
   Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
   the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
 

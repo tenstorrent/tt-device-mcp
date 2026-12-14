@@ -283,6 +283,25 @@ def test_the_bound_applies_past_the_wait(tmp_path):
     assert not (tmp_path / "root" / "validator.defer").exists()
 
 
+def test_every_path_that_installs_after_a_build_started_stops_that_keys_build_first(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    unit = f"stop stop tt-device-fabric-validator-{_SHA_B}.service"
+    # The bound ran out with the build unit still running: it ends before the install, and the timer it stopped runs again.
+    done, trace, log = _lap(
+        tmp_path, repo, a, b, pending=f"{_SHA_B} 1\n", env={"TTDEV_VALIDATOR_WAIT_SEC": "600", "ACTIVE": "0"}
+    )
+    _applied(done, trace, log, tmp_path, b)
+    assert "INSTALLED" in done.stdout and not _started(trace), (done.stdout, trace)
+    assert (
+        trace.index(unit) < trace.index("start start tt-device-fabric-validator.timer") < trace.index("restart")
+    ), trace
+    # A build that cannot be started again, or started at all: the same.
+    for pending, why in ((f"{_SHA_B} {int(time.time()) - 100}\n", "did not restart"), (None, "did not start")):
+        done, trace, log = _lap(tmp_path, repo, a, b, pending=pending, env={"START_RC": "1"})
+        _applied(done, trace, log, tmp_path, b)
+        assert why in done.stderr and unit in trace and trace.index(unit) < trace.index("restart"), (why, trace)
+
+
 def test_the_wait_is_counted_from_the_first_deferral_of_that_key(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
     since = int(time.time()) - 100
@@ -410,6 +429,28 @@ def test_a_handover_lap_waits_for_another_validator_build(tmp_path):
     done, trace, log = _lap(tmp_path, repo, a, b, env=env, **_HANDOVER)
     _deferred(done, trace, log)
     assert "HANDOVER" not in done.stdout and not _started(trace)
+
+
+def test_the_build_log_line_names_current_and_runs_nothing(tmp_path):
+    vroot = tmp_path / "validator"
+    pin = tmp_path / "root" / "fabric-validator.pin"
+    _stage(tmp_path)
+    pin.write_text(_pin(_SHA_B))
+    _build(vroot, key=_SHA_A)
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "current").write_text(f"#!/bin/sh\ntouch {tmp_path}/ran\n")
+    (stubs / "current").chmod(0o755)
+    env = {
+        "TTDEV_VALIDATOR_ROOT": str(vroot),
+        "PATH": f"{stubs}:/usr/bin:/bin",
+        "TTDEV_VALIDATOR_REPO": str(tmp_path / "none"),
+    }
+    done = subprocess.run(
+        ["bash", str(_INSTALL), str(pin), "--no-flip"], capture_output=True, text=True, env=env, timeout=60
+    )
+    assert "until it lands and current points at it" in done.stderr, done.stderr
+    assert not (tmp_path / "ran").exists(), "a word in the log line ran as a command"
 
 
 def test_the_installer_prefers_the_live_slot_when_both_are_built(tmp_path):

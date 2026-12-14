@@ -801,12 +801,14 @@ validator_start() {
     unit="$(validator_unit)"
     if validator_waited; then  # an earlier lap recorded the wait
         if [ "$v_waited" -ge "$VALIDATOR_WAIT_SEC" ]; then
+            validator_abandon  # the install's own flipping build owns the slot, so this --no-flip build ends first
             echo "autoupdate: pinned fabric validator $new_key still not built after ${v_waited}s (bound ${VALIDATOR_WAIT_SEC}s); installing" >&2
         elif au_cap other validator_other_build && [ -n "$other" ]; then
             validator_defer "another validator build runs ($other); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
         elif validator_build "$unit" 2>/dev/null; then  # its build ended without landing: again, same clock
             validator_defer "build restarted ($unit); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
         else
+            validator_abandon
             echo "autoupdate: pinned fabric validator $new_key build did not restart; installing" >&2
         fi
         return 0
@@ -820,7 +822,7 @@ validator_start() {
     if echo "$new_key $now" > "$VALIDATOR_PENDING" 2>/dev/null && validator_build "$unit" 2>/dev/null; then
         validator_defer "build started ($unit); waited=0s bound=${VALIDATOR_WAIT_SEC}s"
     fi
-    rm -f "$VALIDATOR_PENDING" 2>/dev/null || true
+    validator_abandon
     echo "autoupdate: pinned fabric validator $new_key build did not start; installing" >&2
     return 0
 }
