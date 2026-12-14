@@ -722,39 +722,51 @@ validator_defer() {  # <why>: the lap ends here, installing and restarting nothi
     au_log deferred "pinned fabric validator not built yet ($new_key); $1; no drain, preempt or restart, the next lap retries"
     exit 0
 }
+validator_unit() { printf 'tt-device-fabric-validator-%s' "$new_key"; }
 # Once a lap has recorded the wait, a later one waits before the busy gates, so it takes no dispatch hold and
-# preempts nothing.
+# preempts nothing. It waits only while that key's build runs: a build that ended without landing falls
+# through to the gates, and validator_start restarts it on an idle lap.
 validator_wait() {
     local v_waited
     validator_unbuilt || return 0
     validator_waited && [ "$v_waited" -lt "$VALIDATOR_WAIT_SEC" ] \
+        && systemctl is-active --quiet "$(validator_unit).service" 2>/dev/null \
         && validator_defer "waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
     return 0
 }
 [ ! -e "$VALIDATOR_PENDING" ] || validator_wait
 
 # The build's start, run on an idle lap only, after every deferral and before the install. The pulled tree's
-# pin and patches are copied beside the build, which outlives the lap; the unit runs at the priority of
-# tt-device-fabric-validator.service.
+# deploy files are extracted beside the build, which outlives the lap (the pin finds its patches next to
+# itself); the unit runs at the priority of tt-device-fabric-validator.service and is bounded by its timeout.
+# The old pin's hourly timer is stopped meanwhile: its run would flip `current` back to the old build once
+# the new one has landed. The install's apply-host-config enables it again.
 VALIDATOR_PIN_DIR="$ROOT/validator-pin"
 validator_build() {  # <unit>: a build of $remote_sha's pin is running or started; fails if it could not start
     systemctl is-active --quiet "$1.service" && return 0
     rm -rf "$VALIDATOR_PIN_DIR" && mkdir "$VALIDATOR_PIN_DIR" \
-        && git -C "$clone" archive "$remote_sha" deploy \
-            | tar -x -C "$VALIDATOR_PIN_DIR" --strip-components=2 --wildcards 'deploy/fabric-validator*' \
-        && systemd-run --quiet --no-block --collect --unit="$1" \
+        && git -C "$clone" archive "$remote_sha" deploy | tar -x -C "$VALIDATOR_PIN_DIR" \
+        && [ -f "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin" ] || return 1
+    systemctl stop tt-device-fabric-validator.timer 2>/dev/null || true
+    systemd-run --quiet --no-block --collect --unit="$1" \
             -p Nice=19 -p CPUSchedulingPolicy=idle -p IOSchedulingClass=idle -p CPUWeight=1 -p IOWeight=1 \
-            -p TimeoutStartSec=7200 \
-            "$ROOT/install-fabric-validator.sh" "$VALIDATOR_PIN_DIR/fabric-validator.pin"
+            -p RuntimeMaxSec=7200 \
+            "$ROOT/install-fabric-validator.sh" "$VALIDATOR_PIN_DIR/deploy/fabric-validator.pin"
 }
 validator_start() {
     local v_waited now unit
     validator_unbuilt || return 0
-    if validator_waited; then  # a lap still inside its wait ended at validator_wait: this one is past the bound
-        echo "autoupdate: pinned fabric validator $new_key still not built after ${v_waited}s (bound ${VALIDATOR_WAIT_SEC}s); installing" >&2
+    unit="$(validator_unit)"
+    if validator_waited; then  # an earlier lap recorded the wait
+        if [ "$v_waited" -ge "$VALIDATOR_WAIT_SEC" ]; then
+            echo "autoupdate: pinned fabric validator $new_key still not built after ${v_waited}s (bound ${VALIDATOR_WAIT_SEC}s); installing" >&2
+        elif validator_build "$unit" 2>/dev/null; then  # its build ended without landing: again, same clock
+            validator_defer "build restarted ($unit); waited=${v_waited}s bound=${VALIDATOR_WAIT_SEC}s"
+        else
+            echo "autoupdate: pinned fabric validator $new_key build did not restart; installing" >&2
+        fi
         return 0
     fi
-    unit="tt-device-fabric-validator-$new_key"
     au_now now
     # A start that cannot be recorded would restart the clock every lap: install instead of waiting for ever.
     if echo "$new_key $now" > "$VALIDATOR_PENDING" 2>/dev/null && validator_build "$unit" 2>/dev/null; then

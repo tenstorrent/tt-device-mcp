@@ -544,15 +544,17 @@ job log, so every "installed" claim below is verified, not assumed.
   held for the whole build). The wait is decided before the install (I23), never after it: a broker left running on
   a new venv and scripts until the build lands would be a split version. A lap that passed every deferral (the idle gates,
   I18 and I20, and the recovery check) with the new key not live therefore does only this: it starts the new key's build
-  from the pulled tree's pin and patches (copied to `validator-pin` in the broker root; the staged installer, as a
-  transient unit with `--no-block` and the idle CPU and IO scheduling of the validator unit), records the wait
-  (`validator.defer`), drops the dispatch hold and ends, with no pip, staging or host-config step run. A build that is
-  already running for the key is waited for, not started again. The build starts only on such a lap: never under a job
-  or a stream hold, and a lap that would hand a preemptable job over (I24) defers instead while the new key is not live.
-  Later laps, once the wait is recorded, defer before the idle gates, so they take no dispatch hold and preempt nothing,
-  until `current` is on the new key; the lap that finds it there installs and restarts in one pass. The deferral drains,
-  preempts and ends nothing and opens no update window. The validator timer (hourly, not idle-gated) retries a build
-  of its own pin only. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
+  from the pulled tree's pin and patches (the tree's `deploy/` copied to `validator-pin` in the broker root; the staged
+  installer, as a transient unit with `--no-block`, the idle CPU and IO scheduling of the validator unit and
+  `RuntimeMaxSec=7200`), stops the validator timer (its run of the old pin would flip `current` back once the new build
+  has landed; the install's host config enables it again), records the wait (`validator.defer`), drops the dispatch
+  hold and ends, with no pip, staging or host-config step run. A build that is already running for the key is waited
+  for, not started again. The build starts only on such a lap: never under a job or a stream hold, and a lap that would
+  hand a preemptable job over (I24) defers instead while the new key is not live. Later laps, once the wait is
+  recorded, look before the idle gates and defer while that key's build unit runs, so they take no dispatch hold and
+  preempt nothing; the lap that finds `current` on the new key installs and restarts in one pass. A build that ended
+  without landing is started again by the first idle lap that passes the gates, with the same start time. The
+  deferral drains, preempts and ends nothing and opens no update window. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
   timeout), counted from the lap that started the build (`validator.defer`); past it the lap logs that and installs and
   restarts as it would without this invariant. A rollback lap (I34), a pin that did not change and a key (either one)
   that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the

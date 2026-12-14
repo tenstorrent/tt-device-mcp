@@ -90,6 +90,7 @@ def _build(vroot, key=_SHA_B, slot="", flipped=True):
 _UNITS = """systemctl() {
     case "$*" in
         restart*) echo "restart" >> $TRACE ;;
+        stop*) echo "stop $*" >> $TRACE ;;
         is-active*) return ${ACTIVE:-1} ;;
     esac
 }
@@ -137,7 +138,7 @@ def test_a_pin_change_defers_until_the_binary_appears_then_applies(tmp_path):
     assert (tmp_path / "root" / "installed.sha").read_text().strip() == "1" * 40, "not marked current"
     assert not (tmp_path / "dispatch-hold").exists() and not (tmp_path / "root" / "update-ready").exists()
     assert (tmp_path / "root" / "validator.defer").read_text().split()[0] == _SHA_B
-    assert len(_started(trace)) == 1 and f"--unit=tt-device-fabric-validator-{_SHA_B}" in trace[0], trace
+    assert len(_started(trace)) == 1 and f"--unit=tt-device-fabric-validator-{_SHA_B}" in _started(trace)[0], trace
     # The build lands: the next lap restarts and clears the clock.
     _build(tmp_path / "validator")
     done, trace, log = _lap(tmp_path, repo, a, b)
@@ -161,7 +162,9 @@ def test_a_build_that_has_not_moved_current_is_not_built_yet(tmp_path):
 
 def test_a_lap_after_the_build_started_defers_before_any_gate(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
-    done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} {int(time.time())}\n", busy="echo GATE; exit 0")
+    done, trace, log = _lap(
+        tmp_path, repo, a, b, pending=f"{_SHA_B} {int(time.time())}\n", busy="echo GATE; exit 0", env={"ACTIVE": "0"}
+    )
     _deferred(done, trace, log)
     assert "GATE" not in done.stdout, "the busy gates ran, and took a dispatch hold the lap then dropped"
     assert not _started(trace), "a build is started once"
@@ -198,7 +201,6 @@ def test_the_bound_applies_past_the_wait(tmp_path):
     _applied(done, trace, log, tmp_path, b)
     assert not _started(trace), "past the bound the lap installs; it does not start another build"
     assert "still not built after" in done.stderr
-    assert "still not built after" in done.stderr
     assert not (tmp_path / "root" / "validator.defer").exists()
 
 
@@ -206,7 +208,7 @@ def test_the_wait_is_counted_from_the_first_deferral_of_that_key(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
     since = int(time.time()) - 100
     done, trace, log = _lap(
-        tmp_path, repo, a, b, pending=f"{_SHA_B} {since}\n", env={"TTDEV_VALIDATOR_WAIT_SEC": "600"}
+        tmp_path, repo, a, b, pending=f"{_SHA_B} {since}\n", env={"TTDEV_VALIDATOR_WAIT_SEC": "600", "ACTIVE": "0"}
     )
     _deferred(done, trace, log)
     assert (tmp_path / "root" / "validator.defer").read_text().split() == [
@@ -301,14 +303,19 @@ def test_the_build_starts_from_the_pulled_trees_pin_at_idle_priority(tmp_path):
     _deferred(done, trace, log)
     (call,) = _started(trace)
     pin = tmp_path / "root" / "validator-pin"
-    assert "--no-block" in call and f"{tmp_path}/root/install-fabric-validator.sh {pin}/fabric-validator.pin" in call
-    assert f"TTDEV_VALIDATOR_SHA={_SHA_B}" in (pin / "fabric-validator.pin").read_text()
-    assert (pin / "fabric-validator-x.patch").read_text() == "patch b\n", "the pin's patches come with it"
+    pinned = f"{pin}/deploy/fabric-validator.pin"
+    assert "--no-block" in call and f"{tmp_path}/root/install-fabric-validator.sh {pinned}" in call
+    assert f"TTDEV_VALIDATOR_SHA={_SHA_B}" in Path(pinned).read_text()
+    assert (pin / "deploy" / "fabric-validator-x.patch").read_text() == "patch b\n", "the pin's patches come with it"
+    # The old pin's timer would flip `current` back once the new build lands, so it is stopped first.
+    assert trace.index("stop stop tt-device-fabric-validator.timer") < trace.index(call), trace
     # The same scheduling as the validator unit's own, so the build never competes with serving.
     unit = (_DEPLOY / "tt-device-fabric-validator.service").read_text()
-    for prop in ("Nice", "CPUSchedulingPolicy", "IOSchedulingClass", "CPUWeight", "IOWeight", "TimeoutStartSec"):
+    for prop in ("Nice", "CPUSchedulingPolicy", "IOSchedulingClass", "CPUWeight", "IOWeight"):
         (value,) = re.findall(rf"^{prop}=(.*)$", unit, re.M)
         assert f"-p {prop}={value}" in call, prop
+    # A transient service has no start timeout; its run time is bounded at the unit's own 7200 s.
+    assert "TimeoutStartSec=7200" in unit and "-p RuntimeMaxSec=7200" in call
 
 
 def test_a_build_that_is_already_running_is_waited_for_not_started_again(tmp_path):
@@ -327,11 +334,38 @@ def test_a_build_that_cannot_start_installs_instead_of_waiting(tmp_path):
     assert not (tmp_path / "root" / "validator.defer").exists()
 
 
+def test_a_build_that_ended_without_landing_is_restarted_on_an_idle_lap_with_the_same_clock(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    since = int(time.time()) - 100
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=f"{_SHA_B} {since}\n")  # no unit is active
+    _deferred(done, trace, log)
+    assert len(_started(trace)) == 1 and "build restarted" in log[-1], (trace, log)
+    assert (tmp_path / "root" / "validator.defer").read_text().split() == [_SHA_B, str(since)]
+
+
+def test_a_build_that_ended_without_landing_starts_nothing_on_a_busy_lap(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    pending = f"{_SHA_B} {int(time.time()) - 100}\n"
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=pending, busy="echo BUSY; exit 0")
+    assert "BUSY" in done.stdout and not _started(trace), trace
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=pending, **_HANDOVER)
+    assert "DEFER before the handover" in done.stdout and not _started(trace), trace
+
+
+def test_a_build_that_cannot_restart_installs_within_the_bound(tmp_path):
+    repo, (a, b, _) = _clone(tmp_path)
+    pending = f"{_SHA_B} {int(time.time()) - 100}\n"
+    done, trace, log = _lap(tmp_path, repo, a, b, pending=pending, env={"START_RC": "1"})
+    _applied(done, trace, log, tmp_path, b)
+    assert "did not restart" in done.stderr
+
+
 def test_a_busy_lap_starts_no_build(tmp_path):
     repo, (a, b, _) = _clone(tmp_path)
     done, trace, log = _lap(tmp_path, repo, a, b, busy="echo BUSY; exit 0")
     assert "BUSY" in done.stdout and not _started(trace), trace
     assert not (tmp_path / "root" / "validator.defer").exists()
+    assert not any(ln.startswith("stop") for ln in trace), "the timer is left alone"
     # A handover lap (a preemptable job running) defers first and starts none either.
     done, trace, log = _lap(tmp_path, repo, a, b, **_HANDOVER)
     assert "DEFER before the handover" in done.stdout and not _started(trace), trace
