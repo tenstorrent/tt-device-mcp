@@ -193,7 +193,7 @@ async def test_a_call_made_while_the_broker_is_down_is_sent_once_it_is_back(tmp_
 
     handlers = await _shim_handlers(monkeypatch, url, counting_factory)
     # The broker's start time on a loaded host is not the shim's retry budget under test.
-    monkeypatch.setattr(stdio_shim, "_RECONNECT_TRIES", 10_000)
+    monkeypatch.setattr(stdio_shim, "_RECONNECT_WAIT_SEC", 3600.0)
     sock.unlink()
     broker = _FakeBroker(str(sock))
     broker.received.append("warm")  # the fake's first call blocks; this one should not
