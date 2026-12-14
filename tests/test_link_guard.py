@@ -206,3 +206,29 @@ def test_the_cli_verb_runs_the_guard_and_returns_its_exit_code(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["tt-device-mcp", "link-guard"])
     monkeypatch.setattr(link_guard, "main", lambda: 7)
     assert cli.main() == 7
+
+
+def test_a_remove_that_keeps_failing_is_logged_once(host, guard, tmp_path):
+    cdir = host(link_up=False)
+    (cdir / "remove").unlink()
+    (cdir / "remove").mkdir()
+    for _ in range(3):
+        guard.tick()
+    assert _log(tmp_path).count("| remove failed (") == 1
+
+
+def test_a_running_guard_stops_when_a_broker_becomes_active_beside_it(monkeypatch, guard):
+    monkeypatch.setattr(link_guard, "BROKER_RECHECK_SEC", 0.0)
+    monkeypatch.setattr(link_guard, "LINK_WATCH_SEC", 0.0)
+    monkeypatch.setattr(guard, "tick", lambda: [])
+    answers = iter([False, True])
+    monkeypatch.setattr(link_guard, "broker_active", lambda: next(answers))
+    assert guard.run() == link_guard.EXIT_BROKER_ACTIVE
+
+
+def test_the_guards_own_modules_never_load_the_broker():
+    import subprocess as sp
+    import sys
+
+    code = "import sys, tt_device_mcp.link_guard; sys.exit('tt_device_mcp.server' in sys.modules)"
+    assert sp.run([sys.executable, "-c", code]).returncode == 0

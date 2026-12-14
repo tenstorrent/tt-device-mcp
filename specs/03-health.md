@@ -2401,7 +2401,9 @@ cooldown (spec 04 I65) holds longer.
   the last one exits, with no settle; a reset seen after a chip's trigger and before its remove stops that remove. It
   takes no device lock and opens no chip, and it runs no job, health check, fabric check (I12), reset, ladder rung or
   power action and writes no marker file. It refuses to start (exit 2, which its unit does not restart on) while
-  `tt-device-broker.service` is active, and the installer refuses to install it there. It keeps no state: a chip
+  `tt-device-broker.service` is active, stops with exit 2 when it finds one active later (checked every 10 s), and
+  the installer refuses to install it there. A remove that fails is retried each tick and logged once until it
+  succeeds, and a port that does not report the link bit is named at start: the chip below it is never removed. It keeps no state: a chip
   already off the kernel's bus is simply not listed, so a start never fails on one, and a restart reads every link
   afresh. A stop ends the run after the current tick, so a remove under way still gets its log line; a removed chip
   stays removed until the host's own team rescans or resets it.
