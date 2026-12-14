@@ -2896,13 +2896,22 @@ def test_only_a_yield_at_once_job_may_ask_for_4_hours(monkeypatch, clear_job_sta
     base = {"workspace": "/tmp", "command": "true"}
     assert srv.JobSubmitInput(**base, timeout_sec=14400, yield_at_once=True).timeout_sec == 14400
     assert srv.JobRunInput(**base, timeout_sec=1500).timeout_sec == 1500
-    for kw in (
-        {"timeout_sec": 1501},
-        {"timeout_sec": 14400, "preemptable": True},
-        {"timeout_sec": 14401, "yield_at_once": True},
+    for kw, ceiling in (
+        ({"timeout_sec": 1501}, 1500),
+        ({"timeout_sec": 14400}, 1500),
+        ({"timeout_sec": 14400, "preemptable": True}, 1500),
+        ({"timeout_sec": 20000}, 1500),
+        ({"timeout_sec": 14401, "yield_at_once": True}, 14400),
     ):
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as refused:
             srv.JobSubmitInput(**base, **kw)
+        msg = refused.value.errors()[0]["msg"]
+        assert f"maximum {ceiling}s" in msg
+        if ceiling == srv.MAX_TIMEOUT_SEC:
+            assert "yield" not in msg and "maximum 14400" not in msg, f"the refusal offers a way past it: {msg}"
+    plain_text = srv.JobSubmitInput.model_fields["timeout_sec"].description
+    assert "yield" not in plain_text and str(srv.YIELD_MAX_TIMEOUT_SEC) not in plain_text
+    assert "maximum" not in srv.JobSubmitInput.model_json_schema()["properties"]["timeout_sec"]
 
 
 @pytest.mark.parametrize("sub", ["run-bg", "run"])

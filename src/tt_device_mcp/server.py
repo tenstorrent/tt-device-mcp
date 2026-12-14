@@ -439,12 +439,10 @@ class JobSubmitInput(BaseModel):
     timeout_sec: int = Field(
         DEFAULT_TIMEOUT_SEC,
         ge=1,
-        le=YIELD_MAX_TIMEOUT_SEC,
         description=(
             f"Maximum runtime in seconds before auto-kill. Default: {DEFAULT_TIMEOUT_SEC} "
             f"(10 minutes). Hard maximum {MAX_TIMEOUT_SEC}s ({MAX_TIMEOUT_SEC // 60} minutes) — "
-            f"a run that cannot fit is reshaped (moved off-device or split), not given a bigger number. "
-            f"A yield_at_once job may ask for up to {YIELD_MAX_TIMEOUT_SEC}s ({YIELD_MAX_TIMEOUT_SEC // 3600} hours)."
+            f"a run that cannot fit is reshaped (moved off-device or split), not given a bigger number."
         ),
     )
     no_timeout_except_on_contention: bool = Field(
@@ -473,7 +471,8 @@ class JobSubmitInput(BaseModel):
             "Implies no_timeout_except_on_contention, with no wait: the job runs only while no other job "
             "wants the device. As soon as a job that is not itself yield_at_once is queued, the broker ends "
             f"this one (SIGTERM, then SIGKILL {PREEMPT_KILL_GRACE_SEC}s later at the latest). Have the job "
-            "end itself on SIGTERM. Anyone using this MUST watch the broker. Default: false."
+            "end itself on SIGTERM. Anyone using this MUST watch the broker. Its timeout_sec may be up to "
+            f"{YIELD_MAX_TIMEOUT_SEC}s ({YIELD_MAX_TIMEOUT_SEC // 3600} hours). Default: false."
         ),
     )
     hung_silence_sec: Optional[int] = Field(
@@ -493,8 +492,7 @@ class JobSubmitInput(BaseModel):
     def _timeout_within_ceiling(self) -> "JobSubmitInput":
         if self.timeout_sec > max_timeout_sec(self.yield_at_once):
             raise ValueError(
-                f"timeout_sec {self.timeout_sec} is over the hard maximum {MAX_TIMEOUT_SEC}s; "
-                f"only a yield_at_once job may ask for up to {YIELD_MAX_TIMEOUT_SEC}s"
+                f"timeout_sec {self.timeout_sec} is over the hard maximum {max_timeout_sec(self.yield_at_once)}s"
             )
         return self
 
@@ -14096,7 +14094,7 @@ def _readopted_deadline(job: "Job") -> float:
     broker, and re-adoption must not hand it a fresh one. A start time we cannot read is
     measured from now instead, which errs late but still terminates.
     """
-    limit = max(1, min(job.timeout_sec or MAX_TIMEOUT_SEC, MAX_TIMEOUT_SEC))
+    limit = max(1, min(job.timeout_sec or MAX_TIMEOUT_SEC, max_timeout_sec(job.yield_at_once)))
     served = 0.0
     if job.started_at:
         try:
