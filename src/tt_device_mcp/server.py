@@ -250,7 +250,7 @@ from tt_device_mcp.health import (
 from tt_device_mcp.health import (
     hugepages_shortfall as health_hugepages_shortfall,
 )
-from tt_device_mcp.holder_identity import describe_identity, read_holder_identities
+from tt_device_mcp.holder_identity import describe_identity, holder_identity, read_holder_identities
 from tt_device_mcp.job_log_store import exit_signal, find_job_log, prune_job_logs, read_log_tail
 from tt_device_mcp.job_preflight import preflight_output_dirs
 from tt_device_mcp.job_reap import (
@@ -5535,21 +5535,20 @@ def _post_kill_blocking_holders(scan) -> list:
     v = classify_gap_pids([*gaps, *zombie_held], [h.pid for h in scan.holders], zombie_of=zombie_info)
 
     def _who(row: dict) -> dict:
-        # Who the holder is, so a holder that is no tenant can be ruled on (spec 01 I76): user, command, scope flags,
-        # and whether it is the data centre's telemetry reader (infrastructure by ``make_holder``, by exact name).
+        # Who the holder is, so a holder that is no tenant can be ruled on (spec 01 I76): user and command (redacted, by
+        # ``holder_identity``), and for a scanned holder its scope flags and whether it is the data centre's telemetry
+        # reader (infrastructure by ``make_holder``, by exact executable name).
+        ident = holder_identity(row["pid"])
+        row.update({k: ident[k] for k in ("user", "cmdline") if k in ident})
         h = seen_holders.get(row["pid"])
         if h is not None:
             row.update(
                 telemetry=h.infra and holder_exe(h.pid) in INFRA_HOLDER_EXES,
                 uid=h.uid,
-                user=h.username,
-                cmd=_cmdline(h.pid)[:120],
                 scoped=h.scoped,
                 contained=h.contained,
                 infra=h.infra,
             )
-        else:
-            row["cmd"] = _cmdline(row["pid"])[:120]
         return row
 
     out = [_who({"pid": pid, "state": holder_state(pid), "verdict": "holds"}) for pid in held if pid not in zombie_held]
@@ -5576,13 +5575,14 @@ def _post_kill_unexplained_gaps(scan) -> list:
     return [why for why, pid in zip(scan.gaps, getattr(scan, "gap_pids", None) or []) if pid is None]
 
 
-async def _post_kill_quiesce(expected: int, log) -> dict:
+async def _post_kill_quiesce(expected: int, log, ignore_telemetry: bool = False) -> dict:
     """Spec 03 I89: before a multi-tray mesh pays its post-kill reset, wait (at most
     POST_KILL_REAP_WAIT_SEC) until every process of the stopped job is gone and nothing outside the
     broker holds a device node, then let the mesh settle POST_KILL_SETTLE_SEC and read every chip.
 
     A job process still alive at the bound gets SIGKILL and is logged with its pid and cmdline. A live
-    holder that is not the job's is never signalled here: the settle is skipped and the reset's own
+    holder that is not the job's is never signalled here: the settle is skipped (but for the telemetry reader, when
+    ``ignore_telemetry``) and the reset's own
     pre-reset holder scan (04 I92) rules on it, so the hold stays and the bounded ladder decides. Both
     waits count inside that ladder's 10-min bound. Returns what the ``post_kill_settle`` event logs."""
     loop = asyncio.get_running_loop()
@@ -5590,9 +5590,9 @@ async def _post_kill_quiesce(expected: int, log) -> dict:
     job = dict(_kill_reset_job)
     last_exit = job.get("exited_at") or time.monotonic()
     killed: list = []
-    # A cut that may take the quick after-cut check (01 I76) waits for no telemetry reader; every other path waits on
-    # all holders, and ``holders`` below keeps all of them for the route and the deferral.
-    waits_on = _non_telemetry_holders if job.get("cut_quick") else list
+    # A cut that takes the quick after-cut check (01 I76) waits for no telemetry reader; every other path waits on all
+    # holders, and ``holders`` below keeps all of them for the route and the deferral.
+    waits_on = _non_telemetry_holders if ignore_telemetry else list
     while True:
         left = await asyncio.to_thread(_post_kill_job_left, job)
         scan = await asyncio.to_thread(enumerate_device_holders)
@@ -5713,8 +5713,9 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
 def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
     """Spec 01 I76: whether the open debt is a preempted job's cut that may take the quick after-cut check instead of the
     reset. The job was cut by the broker's preempt kill with no chip reset still running at the cut and no debt or hold before it; its
-    stop ladder ended at SIGTERM; the post-kill wait (03 I89) found no process of it left, none killed at the bound, no
-    outside holder and every chip readable. Anything else keeps today's path."""
+    stop ladder ended at SIGTERM (``Job.cut_sigterm``); the post-kill wait (03 I89) found no process of it left, none
+    killed at the bound, no outside holder but the telemetry reader, and every chip readable. Anything else keeps today's
+    path."""
     job = _kill_reset_job
     if q is None or not job.get("cut_quick"):
         return None
@@ -5741,7 +5742,7 @@ def _cut_quick_declined(
     if isolated_chips or device_fault_reported:
         return "a chip is isolated or a device fault was reported"
     if _post_reset_debt():
-        return "a chip reset in the job owes a fabric pass"
+        return "a chip reset still owes a fabric pass"
     if j is None:
         return "the job record is gone"
     if not j.stopped_clean or not j.cut_sigterm:
@@ -8349,28 +8350,33 @@ async def device_health_gate(
         plain_exit_debt = kill_reset and _kill_reset_plain
         # Spec 03 I89: on a multi-tray mesh the reset waits until the stopped job is gone and the mesh
         # has settled; the chips read after the settle route it (observe below reads them again).
-        post_kill = await _post_kill_quiesce(expected, _log) if kill_reset and expected >= 2 * UBB_CHIP_COUNT else None
+        # Spec 01 I76: where the core-state check runs, a preempt cut that may take the quick after-cut check (it
+        # decides below, from the post-kill read) is not held by the telemetry reader.
+        cut_quick_armed = bool(
+            kill_reset
+            and phase == "post-job"
+            and with_recover
+            and eth_check_armed
+            and core_job is not None
+            and health_monitor is not None
+            and health_monitor.core_state_enabled()
+            and not isolated_chips
+            and not device_fault_reported
+            and not _post_reset_debt()
+        )
+        post_kill = (
+            await _post_kill_quiesce(
+                expected, _log, ignore_telemetry=cut_quick_armed and bool(_kill_reset_job.get("cut_quick"))
+            )
+            if kill_reset and expected >= 2 * UBB_CHIP_COUNT
+            else None
+        )
         # Spec 03 I69: a clean stop of a preempted or cancelled job runs the full check first; the reset follows only
         # if that check fails. A timeout, a hang, a SIGKILL anywhere in the stop and the startup gate keep reset-first.
         # Spec 01 I76: where the core-state check runs, a preempt cut that ended at SIGTERM takes a quick check (chips,
         # ARC, heartbeats, eth heartbeats, cores idle; no fabric pass) instead of the reset. It comes before the
         # deferral and, on any failure, falls to the reset-first path below.
-        cut_quick = (
-            _cut_quick_candidate(post_kill)
-            if (
-                kill_reset
-                and phase == "post-job"
-                and with_recover
-                and eth_check_armed
-                and core_job is not None
-                and health_monitor is not None
-                and health_monitor.core_state_enabled()
-                and not isolated_chips
-                and not device_fault_reported
-                and not _post_reset_debt()
-            )
-            else None
-        )
+        cut_quick = _cut_quick_candidate(post_kill) if cut_quick_armed else None
         if cut_quick is None and kill_reset and phase == "post-job" and _kill_reset_job.get("end") == "preempted":
             declined = _cut_quick_declined(
                 post_kill, with_recover, eth_check_armed, core_job, isolated_chips, device_fault_reported
@@ -8665,7 +8671,7 @@ async def device_health_gate(
             held = "".join(
                 f" (pid {h['pid']} {h['verdict']}"
                 + (f", user {h['user']}" if h.get("user") else "")
-                + (f", {h['cmd']!r}" if h.get("cmd") else "")
+                + (f", {h['cmdline']!r}" if h.get("cmdline") else "")
                 + ")"
                 for h in post_kill["holders"][:4]
             )

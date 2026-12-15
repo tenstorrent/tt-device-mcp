@@ -981,8 +981,8 @@ cooldown (spec 04 I65) holds longer.
   is a proven 0 (`Job.preempt_exit_status`), no post-job check runs at all, on a HEALTHY device
   with no other debt open (spec 01 I20). A SIGKILL, any signal death or an
   unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. The one exception, where the core-state check runs, is spec 01 I76:
-  there a process that died from the cut's own SIGTERM (`Job.cut_sigterm`) and a busy AI clock left by the killed job are
-  not what keeps the debt; the check's "no core still running" decides. A SIGKILL, any other signal and an unwitnessed exit still do. A job that ends itself
+  there a process that died from the cut's own SIGTERM (`Job.cut_sigterm`) and a busy AI clock left by the killed job do
+  not keep the debt by themselves; the check's "no core still running" decides. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.
@@ -1113,7 +1113,7 @@ cooldown (spec 04 I65) holds longer.
   I76). Each such gate logs one `post_kill_settle` health event and one server.log line
   (`post_kill_settle: route <route>; ...`) with the route, the reap wait, the settle time, the
   seconds since the last job process was seen alive, the processes killed at the bound, the
-  holders left (each with its pid, uid, user, command line and scope flags, so a holder can be named), the per-chip readability before the reset and the chips sent to their bridge
+  holders left (each with its pid, user and redacted command line, so a holder can be named), the per-chip readability before the reset and the chips sent to their bridge
   reset (`sbr_chips`). A clean stop of a preempted or cancelled job takes the
   `no_reset` route when the full check it runs first passes (I69). An 8-chip mesh and a job that
   ended itself are unchanged.

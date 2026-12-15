@@ -505,21 +505,22 @@ def test_the_post_kill_holder_rows_name_the_holder(monkeypatch):
         holders=[DeviceHolder(pid=2066690, uid=1234, scoped=False, contained=True)], gaps=[], gap_pids=[], complete=True
     )
     monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
-    monkeypatch.setattr(srv, "_cmdline", lambda pid: "python3 /srv/tool.py")
-    monkeypatch.setattr(srv, "username_for_uid", lambda uid: "bob", raising=False)
+    monkeypatch.setattr(
+        srv, "holder_identity", lambda pid: {"pid": pid, "user": "bob", "cmdline": "python3 /srv/tool.py --token ****"}
+    )
     monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
     rows = srv._post_kill_blocking_holders(scan)
     assert len(rows) == 1
     row = rows[0]
-    assert (row["pid"], row["uid"], row["cmd"], row["contained"], row["scoped"], row["infra"]) == (
+    assert (row["pid"], row["uid"], row["cmdline"], row["contained"], row["scoped"], row["infra"]) == (
         2066690,
         1234,
-        "python3 /srv/tool.py",
+        "python3 /srv/tool.py --token ****",
         True,
         False,
         False,
     )
-    assert row["verdict"] == "holds" and "user" in row and row["telemetry"] is False
+    assert row["verdict"] == "holds" and row["user"] == "bob" and row["telemetry"] is False
 
 
 def _holders_after_the_cut(monkeypatch, *, infra, exe):
@@ -535,7 +536,7 @@ def _holders_after_the_cut(monkeypatch, *, infra, exe):
     monkeypatch.setattr(srv, "enumerate_device_holders", lambda: scan)
     monkeypatch.setattr(srv, "holder_exe", lambda pid: exe)
     monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
-    monkeypatch.setattr(srv, "_cmdline", lambda pid: exe)
+    monkeypatch.setattr(srv, "holder_identity", lambda pid: {"pid": pid, "user": "root", "cmdline": exe})
     monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
     monkeypatch.setattr(srv, "POST_KILL_REAP_WAIT_SEC", 0)
 
@@ -569,7 +570,7 @@ async def test_any_other_holder_after_the_cut_keeps_the_reset(cut, monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_the_settle_wait_skips_a_telemetry_reader_for_a_cut_job_only(cut, monkeypatch):
+async def test_the_settle_wait_skips_a_telemetry_reader_only_when_asked(cut, monkeypatch):
     _holders_after_the_cut(monkeypatch, infra=True, exe="tt_telemetry_server")
     monkeypatch.setattr(srv, "POST_KILL_SETTLE_SEC", 7)
     slept = []
@@ -578,13 +579,29 @@ async def test_the_settle_wait_skips_a_telemetry_reader_for_a_cut_job_only(cut, 
         slept.append(sec)
 
     monkeypatch.setattr(srv.asyncio, "sleep", sleep)
-    for quick in (True, False):
+    _cut_job(cut)
+    for ignore in (True, False):
         slept.clear()
-        _cut_job(cut, quick=quick)
-        out = await srv._post_kill_quiesce(32, lambda msg: None)
+        out = await srv._post_kill_quiesce(32, lambda msg: None, ignore_telemetry=ignore)
         assert [h["pid"] for h in out["holders"]] == [2066690], "the route still sees every holder"
-        assert (7 in slept) is quick, f"the mesh settles for a cut job only (quick={quick}): {slept}"
-        srv._clear_kill_reset_debt()
+        assert (7 in slept) is ignore, f"the mesh settles only when the reader is ignored (ignore={ignore}): {slept}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("core_job", [True, False])
+async def test_the_gate_ignores_the_telemetry_reader_only_where_the_cut_may_take_the_check(cut, monkeypatch, core_job):
+    _holders_after_the_cut(monkeypatch, infra=True, exe="tt_telemetry_server")
+    asked = []
+    quiesce = srv._post_kill_quiesce
+
+    async def spy(expected, log, ignore_telemetry=False):
+        asked.append(ignore_telemetry)
+        return await quiesce(expected, log, ignore_telemetry=ignore_telemetry)
+
+    monkeypatch.setattr(srv, "_post_kill_quiesce", spy)
+    _cut_job(cut)
+    await _gate(core_job=core_job)
+    assert asked == [core_job], "no core-state read asked for: today's wait on every holder"
 
 
 # ---------------------------------------------------------------- (B) a cut waits for a chip reset in flight

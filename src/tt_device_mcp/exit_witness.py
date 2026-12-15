@@ -244,7 +244,7 @@ class ExitWitness:
 
     def foreign_signal(self) -> bool:
         """True when a process of the tree was seen to die from a signal other than SIGTERM, the cut's own (a SIGKILL,
-        a crash, an OOM kill). A witness that saw nothing, or that was voided, says False: it proves no such death."""
+        a crash, an OOM kill). A witness that saw nothing says False: it proves no such death."""
         with self._lock:
             try:
                 self.drain()
