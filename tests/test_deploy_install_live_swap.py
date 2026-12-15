@@ -389,6 +389,73 @@ def test_validator_same_pin_repair_builds_beside_the_live_prefix(tmp_path):
     assert _missing(tmp_path) == []
 
 
+def _stale_slots(root: Path, names: list[str], age_s: float = 3 * 86400) -> None:
+    for name in names:
+        _prefix(root, name)
+        old = time.time() - age_s
+        os.utime(root / name, (old, old))
+
+
+def _live_for_an_hour(root: Path, name: str) -> None:
+    _prefix(root, name)
+    os.symlink(root / name, root / "current")
+    old = time.time() - 3700
+    os.utime(root / "current", (old, old), follow_symlinks=False)
+
+
+def test_validator_prunes_slots_of_superseded_pins_once_current_is_an_hour_old(tmp_path):
+    root = tmp_path / "validator"
+    _live_for_an_hour(root, "ab12-1")
+    _stale_slots(root, ["cd34-1", "cd34-2", "cd34-3.build"])
+    (root / "lost+found").mkdir()  # not a slot: the root may be a mount point
+    _stale_slots(root, ["ee99"], age_s=60)  # maybe the next pin, built ahead and waiting for its flip
+    res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
+    assert res.returncode == 0, res.stderr
+    assert sorted(p.name for p in root.iterdir() if p.name != ".build.lock") == [
+        "ab12-1",
+        "current",
+        "ee99",
+        "lost+found",
+    ]
+    assert _built(root / "current") and _missing(tmp_path) == []
+
+
+def test_validator_keeps_superseded_slots_while_current_is_under_an_hour_old(tmp_path):
+    root = tmp_path / "validator"
+    _prefix(root, "ab12-1")
+    os.symlink(root / "ab12-1", root / "current")
+    _stale_slots(root, ["cd34-1"])
+    res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
+    assert res.returncode == 0, res.stderr
+    assert (root / "cd34-1").is_dir()
+
+
+def test_validator_flip_to_a_built_pin_prunes_nothing(tmp_path):
+    root = tmp_path / "validator"
+    _live_for_an_hour(root, "aaa")
+    _stale_slots(root, ["bbb", "ccc.build"])
+    _prefix(root, "fed1")  # the pin's own key, built but not live: the run flips to it, prunes nothing
+    res = _run_validator(tmp_path, "fed1", _live_bins(root))
+    assert res.returncode == 0, res.stderr
+    assert os.readlink(root / "current") == str(root / "fed1")
+    assert all((root / n).is_dir() for n in ("aaa", "bbb", "ccc.build"))
+
+
+def test_validator_prune_waits_for_a_build_that_holds_the_lock(tmp_path):
+    root = tmp_path / "validator"
+    _live_for_an_hour(root, "ab12-1")
+    _stale_slots(root, ["cd34-1", "cd34-2.build"])
+    holder = subprocess.Popen(["flock", str(root / ".build.lock"), "sleep", "30"])
+    try:
+        time.sleep(0.5)
+        res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
+    finally:
+        holder.terminate()
+        holder.wait()
+    assert res.returncode == 0 and "already running" in res.stderr
+    assert (root / "cd34-1").is_dir() and (root / "cd34-2.build").is_dir()
+
+
 def test_validator_second_repair_returns_to_the_first_slot(tmp_path):
     root = tmp_path / "validator"
     _prefix(root, "aaa.build", bins=_BINS[1:])
