@@ -954,6 +954,9 @@ class Job:
     preempt_exit_status: Optional[int] = None  # the job's own status, witnessed on a clean preemption
     preempt_yielded: bool = False  # it ended itself under contention (past its limit, a job waiting)
     stopped_clean: bool = False  # the broker's stop ladder saw the whole tree gone before any SIGKILL (03 I69)
+    cut_sigterm: bool = (
+        False  # the cut ended at SIGTERM: the tree was gone before any SIGKILL and no process died from another signal
+    )
     cut_in_reset: bool = (
         False  # a chip reset in the job's own tree was still running when its cut was sent (spec 01 I76)
     )
@@ -5524,18 +5527,36 @@ def _post_kill_blocking_holders(scan) -> list:
     def _ours(pid: int) -> bool:
         return pid == os.getpid() or is_broker_internal(pid) or in_broker_scope(pid, (RESET_SCOPE_PREFIX,))
 
+    seen_holders = {h.pid: h for h in scan.holders}
     held = [h.pid for h in scan.holders if not _ours(h.pid)]
     zombie_held = [pid for pid in held if holder_state(pid) in ("Z", "X")]
     gaps = {pid: why for why, pid in pid_gap_rows(scan) if not _ours(pid)}
     v = classify_gap_pids([*gaps, *zombie_held], [h.pid for h in scan.holders], zombie_of=zombie_info)
-    out = [{"pid": pid, "state": holder_state(pid), "verdict": "holds"} for pid in held if pid not in zombie_held]
+
+    def _who(row: dict) -> dict:
+        # Who the holder is, so a holder that is no tenant can be ruled on (spec 01 I76): user, command, scope flags.
+        h = seen_holders.get(row["pid"])
+        if h is not None:
+            row.update(
+                uid=h.uid,
+                user=h.username,
+                cmd=_cmdline(h.pid)[:120],
+                scoped=h.scoped,
+                contained=h.contained,
+                infra=h.infra,
+            )
+        else:
+            row["cmd"] = _cmdline(row["pid"])[:120]
+        return row
+
+    out = [_who({"pid": pid, "state": holder_state(pid), "verdict": "holds"}) for pid in held if pid not in zombie_held]
     for pid in v.left:
         state = holder_state(pid)
         z = v.zombies.get(pid)
         row = {"pid": pid, "state": state, "verdict": z["verdict"] if z else ("unreadable" if state == "?" else "live")}
         if pid in gaps:
             row["why"] = gaps[pid]
-        out.append(row)
+        out.append(_who(row))
     return out
 
 
@@ -5686,13 +5707,48 @@ def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
     if q is None or not job.get("cut_quick"):
         return None
     j = jobs.get(job.get("job_id") or "")
-    if j is None or not j.stopped_clean or j.cut_in_reset:
+    if j is None or not j.stopped_clean or not j.cut_sigterm or j.cut_in_reset:
         return None
     if q["killed"] or q["job_left"] or q["holders"] or q["off"]:
         return None
     if not _only_cut_episode_open(j.id):
         return None
     return {"job": job.get("job_id"), "end": job.get("end")}
+
+
+def _cut_quick_declined(
+    q: Optional[dict], with_recover, eth_check_armed, core_job, isolated_chips, device_fault_reported
+) -> str:
+    """Spec 01 I76: the first condition a preempted cut did not meet for the after-cut check, in words for the log."""
+    job = _kill_reset_job
+    j = jobs.get(job.get("job_id") or "")
+    if not (with_recover and eth_check_armed and core_job is not None):
+        return "the core-state check is not armed on this pass"
+    if health_monitor is None or not health_monitor.core_state_enabled():
+        return "the core-state check is off on this host"
+    if isolated_chips or device_fault_reported:
+        return "a chip is isolated or a device fault was reported"
+    if _post_reset_debt():
+        return "a chip reset in the job owes a fabric pass"
+    if j is None:
+        return "the job record is gone"
+    if not j.stopped_clean or not j.cut_sigterm:
+        return "the cut needed SIGKILL or a process of the job died from another signal"
+    if j.cut_in_reset:
+        return "a chip reset was running in the cut job"
+    if not job.get("cut_quick"):
+        return "a debt or hold existed before the cut"
+    if q is None:
+        return "no post-kill read of the mesh (under two trays)"
+    if q["holders"]:
+        return "a process outside the broker holds a device node: " + ", ".join(
+            f"pid {h['pid']}" + (f" user {h['user']}" if h.get("user") else "") for h in q["holders"][:4]
+        )
+    if q["job_left"] or q["killed"]:
+        return "a process of the job was left or killed at the bound"
+    if q["off"]:
+        return "a chip is off the bus"
+    return "another episode or debt is open"
 
 
 def _release_cut_episode(job_id: str) -> bool:
@@ -8302,6 +8358,11 @@ async def device_health_gate(
             )
             else None
         )
+        if cut_quick is None and kill_reset and phase == "post-job" and _kill_reset_job.get("end") == "preempted":
+            declined = _cut_quick_declined(
+                post_kill, with_recover, eth_check_armed, core_job, isolated_chips, device_fault_reported
+            )
+            _log(f"CLEAN-GATE job {_kill_reset_job.get('job_id')} cut: no after-cut check ({declined})")
         deferral = _kill_reset_deferral(post_kill) if phase == "post-job" and cut_quick is None else None
         if deferral is not None:
             _log(
@@ -8588,7 +8649,13 @@ async def device_health_gate(
         if post_kill is not None:
             route = _post_kill_route(post_kill, expected, kill_reset_due, kill_check_passed or cut_passed)
             off = post_kill["off"]
-            held = "".join(f" (pid {h['pid']} {h['verdict']})" for h in post_kill["holders"][:4])
+            held = "".join(
+                f" (pid {h['pid']} {h['verdict']}"
+                + (f", user {h['user']}" if h.get("user") else "")
+                + (f", {h['cmd']!r}" if h.get("cmd") else "")
+                + ")"
+                for h in post_kill["holders"][:4]
+            )
             _log(
                 f"post_kill_settle: route {route}; job gone after {post_kill['reap_wait_sec']}s "
                 f"({len(post_kill['killed'])} killed at the bound), settle {post_kill['settle_sec']:.0f}s, "
@@ -12145,6 +12212,7 @@ async def _preempt_kill(
                 if clean:
                     preempt_forced_job_ids.discard(job_id)
                 _note_stop_clean(job_id, True)
+                _note_cut_sigterm(job_id, seen)
                 _log_job_tree_killed(job_id, reason, f"{stopped}; ladder ended at SIGTERM (preempt kill)")
                 return clean
             await asyncio.sleep(0.1)
@@ -14275,6 +14343,20 @@ async def _terminate_job(job_id: str, pid: Optional[int], grace_sec: float = GRA
     return "nothing to stop (no live scope or pid)"
 
 
+def _note_cut_sigterm(job_id: str, witness_seen) -> None:
+    """Spec 01 I76: the tree was gone at SIGTERM. A process that died from the SIGTERM itself is the job ending on it;
+    only a death from another signal (a crash, an OOM kill, a SIGKILL of the job's own making) says otherwise. A witness
+    that saw nothing, or none, proves no such death."""
+    j = jobs.get(job_id)
+    if j is None:
+        return
+    try:
+        other = bool(witness_seen is not None and witness_seen.foreign_signal())
+    except Exception:
+        other = False
+    j.cut_sigterm = not other
+
+
 def _note_stop_clean(job_id: str, clean: bool) -> None:
     """Spec 03 I69: record whether the broker's stop ladder saw the job's whole tree gone before any SIGKILL. A
     `systemctl stop` reap counts as a SIGKILL: systemd may send one at its own bound."""
@@ -16021,7 +16103,7 @@ export {JOB_TAG_ENV}={job_tag}
                             # quick after-cut check (the gate decides) where the core-state check runs.
                             "cut_quick": (
                                 job.status == JobStatus.PREEMPTED
-                                and job_id in preempt_forced_job_ids
+                                and job.cut_sigterm
                                 and not init_fault
                                 and not job.cut_in_reset
                                 and not prior_debt

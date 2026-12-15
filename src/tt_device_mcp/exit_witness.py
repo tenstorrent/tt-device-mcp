@@ -46,6 +46,7 @@ _EXIT = struct.Struct("=iiII")  # process_pid, process_tgid, exit_code, exit_sig
 _EVENT_AT = _NLMSGHDR.size + _CN_MSG.size
 
 _RCVBUF = 8 << 20
+_SIGTERM = 15
 _PROC_PID_INIT_INO = 0xEFFFFFFC  # linux/proc_ns.h
 
 
@@ -135,6 +136,7 @@ class ExitWitness:
         self.tree: Set[int] = set()
         self.exits: Dict[int, int] = {}  # tgid -> wait status of its leader's exit
         self.signalled: Set[int] = set()
+        self.signals: Dict[int, int] = {}  # tgid -> the signal number it died from
         self._sock: Optional[socket.socket] = None
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -218,6 +220,7 @@ class ExitWitness:
                         continue
                     if status & 0x7F:
                         self.signalled.add(tgid)
+                        self.signals[tgid] = status & 0x7F
                     if pid == tgid:
                         self.exits[tgid] = status
 
@@ -238,6 +241,16 @@ class ExitWitness:
             self.why = f"pid {min(unseen)} of the job left no exit record"
             return False
         return True
+
+    def foreign_signal(self) -> bool:
+        """True when a process of the tree was seen to die from a signal other than SIGTERM, the cut's own (a SIGKILL,
+        a crash, an OOM kill). A witness that saw nothing, or that was voided, says False: it proves no such death."""
+        with self._lock:
+            try:
+                self.drain()
+            except Exception:  # noqa: BLE001 - what was recorded before the failure still counts
+                pass
+            return any(sig != _SIGTERM for sig in self.signals.values())
 
     def exit_status(self) -> Optional[int]:
         """The job's own exit status, 0 only when proven: the tree is clean(), at least one

@@ -71,12 +71,14 @@ def _cut_job(
     in_reset=False,
     quick=True,
     episode="own",
+    sigterm=None,
 ):
     """The mesh after the broker's preempt kill of job ``job_id``: the job's own end opened its episode (``episode``
     "own"), it owes the kill debt, and the runner noted the end with ``quick`` (its cut_quick verdict)."""
     job = srv.Job(id=job_id, owner="alice", workspace="/w", command="pytest", queued_at="")
     job.status = srv.JobStatus.PREEMPTED
     job.stopped_clean = clean
+    job.cut_sigterm = clean if sigterm is None else sigterm  # a SIGKILLed cut is no SIGTERM cut
     job.cut_in_reset = in_reset
     srv.jobs[job_id] = job
     if episode == "own":
@@ -360,6 +362,164 @@ async def test_the_runner_marks_a_cut_after_an_open_episode_as_no_candidate(monk
 
     job, sent, gate, dirty, owed = await _preempt(monkeypatch, "963", "sleep 60", kill_grace=5, while_running=episode)
     assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("963", False)]
+
+
+async def _cut_by_the_runner(cut, monkeypatch, job_id, *, command="sleep 60", kill_grace=5, **witness):  # noqa: F811
+    """The real runner cuts a preemptable job; its recorded end then feeds the real post-job gate of the 32-chip mesh,
+    the way the broker's own gate follows the runner. Returns the job and the end the runner noted."""
+    notes = _recording_notes(monkeypatch)
+    _witness(monkeypatch, **witness)
+    fsm_healthy(srv)
+    job, sent, gate, dirty, owed = await _preempt(monkeypatch, job_id, command, kill_grace=kill_grace)
+    assert len(notes) == 1 and notes[0]["job_id"] == job_id, notes
+    srv.jobs.pop(job_id, None)
+    _cut_job(
+        cut,
+        job_id=job_id,
+        clean=job.stopped_clean,
+        sigterm=job.cut_sigterm,
+        in_reset=job.cut_in_reset,
+        quick=notes[0]["cut_quick"],
+    )
+    return job, notes[0], sent
+
+
+@pytest.mark.asyncio
+async def test_a_sigterm_cut_with_a_process_dying_from_the_signal_and_a_passing_check_skips_the_reset(
+    cut, monkeypatch, clear_job_state
+):
+    """The job's process died from the broker's own SIGTERM (the witness is not clean, exit 143): that is the job ending
+    on SIGTERM. The quick check passes: released, no reset, no fabric pass."""
+    job, note, sent = await _cut_by_the_runner(
+        cut, monkeypatch, "981", clean=False, why="pid 4242 of the job died from a signal", signals=[15]
+    )
+    assert signal.SIGKILL not in sent and job.preempt_clean is False and job.cut_sigterm is True
+    assert note["cut_quick"] is True
+    await _gate()
+    assert cut["resets"] == [] and cut["fabric"] == []
+    assert len(_named(cut["rows"], "cut_quick_check_passed")) == 1
+    assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
+
+
+@pytest.mark.asyncio
+async def test_the_same_cut_with_the_core_state_not_proven_keeps_the_reset(cut, monkeypatch, clear_job_state):
+    job, note, sent = await _cut_by_the_runner(
+        cut, monkeypatch, "982", clean=False, why="pid 4242 of the job died from a signal", signals=[15]
+    )
+    assert note["cut_quick"] is True
+    cut["core"] = None  # the eth read returned with no core-state fact
+    await _gate()
+    assert not _named(cut["rows"], "cut_quick_check_passed")
+    failed = _failed(cut)
+    assert len(failed) == 1 and "no core still running" in failed[0]["why"], failed
+    assert cut["resets"], "an unproven check keeps the reset"
+    assert cut["fabric"] and min(cut["fabric"]) >= 1, "and the full check after it"
+
+
+@pytest.mark.asyncio
+async def test_a_cut_that_needed_sigkill_keeps_the_reset_through_the_runner(cut, monkeypatch, clear_job_state):
+    job, note, sent = await _cut_by_the_runner(
+        cut, monkeypatch, "983", command="trap '' INT TERM; sleep 60", kill_grace=1, clean=True, status=0, signals=[]
+    )
+    assert signal.SIGKILL in sent and job.stopped_clean is False and job.cut_sigterm is False
+    assert note["cut_quick"] is False
+    await _gate()
+    assert not _named(cut["rows"], "cut_quick_check_passed") and not _failed(cut)
+    assert cut["resets"] and cut["fabric"] and min(cut["fabric"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_cut_that_was_resetting_chips_keeps_the_reset_through_the_runner(cut, monkeypatch, clear_job_state):
+    async def reset_still_running(job_id, pid, scope, tag):
+        srv.jobs[job_id].cut_in_reset = True
+
+    monkeypatch.setattr(srv, "_wait_out_chip_reset", reset_still_running)
+    job, note, sent = await _cut_by_the_runner(
+        cut, monkeypatch, "984", clean=False, why="pid 4242 of the job died from a signal", signals=[15]
+    )
+    assert job.cut_in_reset is True and note["cut_quick"] is False
+    await _gate()
+    assert not _named(cut["rows"], "cut_quick_check_passed") and not _failed(cut)
+    assert "kill_reset_deferred" not in cut["events"]
+    assert cut["resets"] and cut["fabric"] and min(cut["fabric"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_a_debt_before_the_cut_keeps_the_reset_through_the_runner(cut, monkeypatch, clear_job_state):
+    srv._owe_kill_reset("job 1 timeout")
+    job, note, sent = await _cut_by_the_runner(
+        cut, monkeypatch, "985", clean=False, why="pid 4242 of the job died from a signal", signals=[15]
+    )
+    assert note["cut_quick"] is False
+    await _gate()
+    assert not _named(cut["rows"], "cut_quick_check_passed")
+    assert cut["resets"], "the debt from before the cut is still paid"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sig", [9, 11])
+async def test_a_process_that_died_from_another_signal_is_no_sigterm_cut(monkeypatch, clear_job_state, sig):
+    notes = _recording_notes(monkeypatch)
+    _witness(monkeypatch, clean=False, why="pid 4242 of the job died from a signal", signals=[15, sig])
+    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "986", "sleep 60", kill_grace=5)
+    assert job.cut_sigterm is False
+    assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("986", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_witnessed_clean_cut_that_left_a_busy_clock_takes_the_quick_check(monkeypatch, clear_job_state):
+    """The busy AI clock a killed job leaves is no exclusion: the debt it opens is the cut's own, and the check's
+    reading of the cores decides."""
+    notes = _recording_notes(monkeypatch)
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {"0": 1350})
+    _witness(monkeypatch, clean=True, status=143, signals=[])
+    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "987", "sleep 60", kill_grace=5)
+    assert job.preempt_clean is True and job.cut_sigterm is True
+    assert owed and "busy AI clock" in owed[0], owed
+    assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("987", True)]
+
+
+@pytest.mark.asyncio
+async def test_a_busy_clock_cut_passes_the_quick_check_and_releases(cut, monkeypatch, clear_job_state):
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {"0": 1350})
+    job, note, sent = await _cut_by_the_runner(cut, monkeypatch, "988", clean=True, status=143, signals=[])
+    assert note["cut_quick"] is True
+    await _gate()
+    assert cut["resets"] == [] and cut["fabric"] == []
+    assert len(_named(cut["rows"], "cut_quick_check_passed")) == 1
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_declined_cut_check_logs_why(cut):
+    """A cut whose debt does not take the check names the first condition it missed."""
+    _cut_job(cut, clean=False)
+    await _gate()
+    assert "CLEAN-GATE job 9 cut: no after-cut check (the cut needed SIGKILL" in cut["log"].text()
+
+
+def test_the_post_kill_holder_rows_name_the_holder(monkeypatch):
+    from tt_device_mcp.device_holders import DeviceHolder
+
+    scan = types.SimpleNamespace(
+        holders=[DeviceHolder(pid=2066690, uid=1234, scoped=False, contained=True)], gaps=[], gap_pids=[], complete=True
+    )
+    monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
+    monkeypatch.setattr(srv, "_cmdline", lambda pid: "python3 /srv/tool.py")
+    monkeypatch.setattr(srv, "username_for_uid", lambda uid: "bob", raising=False)
+    monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
+    rows = srv._post_kill_blocking_holders(scan)
+    assert len(rows) == 1
+    row = rows[0]
+    assert (row["pid"], row["uid"], row["cmd"], row["contained"], row["scoped"], row["infra"]) == (
+        2066690,
+        1234,
+        "python3 /srv/tool.py",
+        True,
+        False,
+        False,
+    )
+    assert row["verdict"] == "holds" and "user" in row
 
 
 # ---------------------------------------------------------------- (B) a cut waits for a chip reset in flight
