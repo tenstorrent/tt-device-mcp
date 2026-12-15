@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from tests.test_device_safety import _arm_fabric_only_deadline_hold, _setup_startup_hold_behind_readopted_job
+from tests.test_device_safety import _arm_fabric_only_deadline_hold
 from tests.test_hold_bound import _KINDS, _REAL_HOST_RUNG, BOUND, _drain, _watchdog
 from tt_device_mcp import server as srv
 from tt_device_mcp.health.recovery import OUTCOME_RECOVERED, OUTCOME_TERMINAL
@@ -439,39 +439,6 @@ def test_an_offbus_chip_is_not_the_link_short_class(monkeypatch, clear_job_state
     monkeypatch.setattr(srv, "isolated_chips", {"29"})
     assert srv._fabric_link_short_hold() == ""
     assert not srv._fabric_link_short_ladder_due(10)
-
-
-def _startup_link_short_hold(monkeypatch, tmp_path):
-    """Spec 03 I75 with spec 04 I83: a broker restart re-adopted a running job and opened the startup hold 30 s ago, and
-    the episode it continues is a known fabric fault, so the hold reads as the link-short class below the bound."""
-    since, job, climbs, gate_calls, gate_heals, release_job, _tick_fixed, events = (
-        _setup_startup_hold_behind_readopted_job(monkeypatch, tmp_path)
-    )
-    clock = _clock(monkeypatch)
-    monkeypatch.setattr(srv, "device_hold_episode_since", (datetime.now() - timedelta(seconds=30)).isoformat())
-    monkeypatch.setattr(srv, "device_hold_episode_reason", "known fabric fault: 2 jobs in a row")
-    monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "known fabric fault: 2 jobs in a row")
-    monkeypatch.setattr(srv, "_fabric_link_short_declined", None)
-    monkeypatch.setattr(srv, "_hold_bound_episode", "")
-    cycles = []
-
-    async def power_cycle(log, reason):
-        cycles.append(reason)
-        srv.recovery_mechanism.host_action_requested = ("power-cycle", time.monotonic())  # as the real rung
-
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None)
-    monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: True)
-    monkeypatch.setattr(srv.recovery_mechanism, "auto_recovery_allowed", lambda action, tenant_active: (True, ""))
-    monkeypatch.setattr(srv, "_auto_power_cycle_host", power_cycle)
-
-    async def tick(after_sec):
-        clock.offset = after_sec
-        srv._check_hold_deadline()
-        if srv._forced_escalation_task is not None:
-            await srv._forced_escalation_task
-
-    assert srv._fabric_link_short_hold() == "known fabric fault"
-    return job, climbs, gate_calls, gate_heals, release_job, tick, events, cycles
 
 
 @pytest.mark.asyncio

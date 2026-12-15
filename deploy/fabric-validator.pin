@@ -40,10 +40,3 @@ TTDEV_VALIDATOR_TOOLCHAIN=cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
 # Needs BUILD_PROGRAMMING_EXAMPLES at configure time.
 TTDEV_VALIDATOR_TARGET=fabric_open_probe
 TTDEV_VALIDATOR_BIN_REL=build/programming_examples/distributed/fabric_open_probe
-
-# The pre-job gate's dispatch probe — a separate, cheaper binary. The whole-mesh open above is
-# too slow for a tenant's critical path, so the gate proves dispatch with the minimal
-# single-kernel program instead. Built from the same pin so the gate is identical everywhere; a
-# host missing it cannot claim a green dispatch gate.
-TTDEV_PREJOB_DISPATCH_TARGET=metal_example_add_2_integers_in_compute
-TTDEV_PREJOB_DISPATCH_BIN_REL=build/programming_examples/metal_example_add_2_integers_in_compute

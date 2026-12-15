@@ -177,8 +177,7 @@ bash "$REPO/deploy/apply-host-config.sh" "$REPO"
 # the broker is not (re)started on a host whose fabric it cannot check.
 validator_built() {
     local cur="$R/validator/current"
-    [ -x "$cur/build/programming_examples/distributed/fabric_open_probe" ] \
-        && [ -x "$cur/build/programming_examples/metal_example_add_2_integers_in_compute" ]
+    [ -x "$cur/build/programming_examples/distributed/fabric_open_probe" ]
 }
 if ! validator_built; then
     echo "==> build the pinned fabric validator before the broker starts (first install: can take tens of minutes)"

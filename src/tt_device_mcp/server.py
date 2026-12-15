@@ -2107,23 +2107,6 @@ def job_exit_file(job_id: str) -> Path:
     return job_exit_dir() / f"{job_id}.exit"
 
 
-# Spec 04 I32: where a job that proved the fabric itself after its last reset says so; the env var carries the path.
-FABRIC_OK_ENV = "TT_DEVICE_MCP_FABRIC_OK"
-# Seconds a marker's checked_at may lie outside the job's start..end window (clock rounding between the two writers).
-FABRIC_OK_WINDOW_SLACK_SEC = 5.0
-
-
-def job_fabric_ok_file(job_id: str) -> Path:
-    return job_exit_dir() / f"{job_id}.fabric-ok"
-
-
-def clear_job_fabric_ok_file(job_id: str) -> None:
-    try:
-        job_fabric_ok_file(job_id).unlink()
-    except OSError:
-        pass
-
-
 def _exit_trap_preamble(exit_file: str) -> str:
     """Shell preamble that makes a job record its OWN exit status, honestly.
 
@@ -4409,7 +4392,7 @@ def _note_tenant_reset(chips: list, job: str = "") -> None:
     if not job:
         return
     health_event_detached("tenant_reset_detected", chips=chips, job=job)
-    FABRIC_DEBT.note_reset(f"tenant job {job}", health_event_detached, tenant_job=job)
+    FABRIC_DEBT.note_reset(f"tenant job {job}", health_event_detached)
 
 
 def _post_reset_settle_left(expected: int, recovery) -> float:
@@ -4530,59 +4513,6 @@ async def _check_tenant_reset_at_job_end(job_id: str) -> None:
     back = s.tenant_reset_at_job_end(beats)
     if back:
         _note_tenant_reset(back, job=job_id)
-
-
-def _fabric_ok_rejection(job: Job) -> str:
-    """Why the job's fabric-ok marker may not settle its tenant reset (spec 04 I32), or "" when it may: the job
-    exited 0, the open debt is its own tenant reset alone, and its marker is the job's own plain file that parses, with
-    a passing check after both its last reset and the last tenant reset the broker noted, inside the job's run,
-    covering every chip."""
-    if job.status != JobStatus.COMPLETED or job.exit_code != 0:
-        return "the job did not exit 0"
-    if FABRIC_DEBT.tenant_job != job.id:
-        return "a broker reset, or another job's, is owed too"
-    try:
-        fd = os.open(job_fabric_ok_file(job.id), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return "no marker"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid not in (os.geteuid(), job.peer_uid):
-            return "the marker is not the job's own plain file"
-        marker = json.loads(os.read(fd, 4096))
-        reset_at, checked_at, chips = float(marker["reset_at"]), float(marker["checked_at"]), int(marker["chips"])
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        return "the marker does not parse"
-    finally:
-        os.close(fd)
-    try:
-        start, end = (datetime.fromisoformat(t).timestamp() for t in (job.started_at, job.finished_at))
-    except (TypeError, ValueError):
-        return "the job's run window is unknown"
-    if checked_at <= reset_at:
-        return "checked_at is not after reset_at"
-    if checked_at <= FABRIC_DEBT.tenant_wall:
-        return "checked_at is not after the last tenant reset the broker saw"
-    slack = FABRIC_OK_WINDOW_SLACK_SEC
-    if not start - slack <= checked_at <= end + slack:
-        return "checked_at is outside the job's run"
-    expected = health_monitor.expected(len(_present_chip_indices())) if health_monitor is not None else 0
-    if chips != expected:
-        return f"the marker covers {chips} chips, the box has {expected}"
-    return ""
-
-
-def _trust_fabric_ok(job: Job) -> str:
-    """The job's id when its fabric-ok marker may settle the check its tenant reset owes (spec 04 I32), else "". One
-    health event says which, with the reason when rejected. Nothing is judged while no debt is owed."""
-    if not FABRIC_DEBT.owed:
-        return ""
-    why = _fabric_ok_rejection(job)
-    if why:
-        health_event_detached("tenant_fabric_ok_rejected", job=job.id, why=why)
-        return ""
-    health_event_detached("tenant_fabric_ok_trusted", job=job.id)
-    return job.id
 
 
 # Spec 03 I78: how old the passing fabric verdict a hold lifts on may be. The full check ends with the
@@ -5177,12 +5107,6 @@ def log_rung_inventory() -> None:
             _opted_out("TT_DEVICE_MCP_HEALTH_CHECK") or "no tt-smi to probe with — serializing only",
         ),
         ("eth-heartbeat", eth_check_armed, eth_check_disarm_reason or "disarmed"),
-        (
-            "pre-job-dispatch-probe",
-            _prejob_dispatch_enabled(),
-            "TT_DEVICE_MCP_PREJOB_DISPATCH is not 1 — the mesh is not proven to run a kernel before a "
-            "tenant is admitted",
-        ),
         (
             "forced-escalation",
             _force_escalate_enabled(),
@@ -8004,25 +7928,6 @@ async def _journal_power_cycle_foreign_holders(reason: str) -> None:
         health_event("power_cycle_foreign_holders", holders=rows, reason=reason)
 
 
-# The pre-job gate's dispatch proof runs on a tenant's critical path, so it is the minimal
-# single-kernel program, not the whole-mesh probe. distributed_program_dispatch opens all eight
-# chips in ~14s and is the fabric check's stage; paying that per job is the cost this gate exists
-# to avoid. add_2_integers_in_compute enqueues one compute kernel — the cheapest proof a kernel runs.
-DISPATCH_PROBE_BIN = os.environ.get(
-    "TT_DEVICE_MCP_DISPATCH_BIN",
-    "/opt/tt-device-broker/validator/current/build/programming_examples/metal_example_add_2_integers_in_compute",
-)
-DISPATCH_PROBE_TIMEOUT_SEC = int(os.environ.get("TT_DEVICE_MCP_DISPATCH_TIMEOUT_SEC", "90"))
-
-
-def _prejob_dispatch_enabled() -> bool:
-    """Whether the PRE-job gate proves dispatch before admitting a tenant. OFF, and it should stay
-    off until this probe is fast AND stable: measured 14.2s once, then 38.4s and an abort (exit -6)
-    on the next real submit, whose dirty flag then dragged a 102s fabric pass onto the same
-    submitter. A pre-job check must be fast and certain; this one is neither yet."""
-    return os.environ.get("TT_DEVICE_MCP_PREJOB_DISPATCH", "0").strip() == "1"
-
-
 # Spec 03 I130: the pre-job clock step. A chip reading an AICLK_ARB_MAX below this stock Blackhole ceiling carries a cap.
 STOCK_AICLK_MHZ = 1350
 CLOCK_LIFT_TIMEOUT_SEC = 120
@@ -8156,98 +8061,6 @@ async def _prejob_clock_lift(job_log_file: Optional[Path], *, skip: bool) -> Non
         note(f"AICLK clock step failed ({type(e).__name__}); any cap is not lifted")
 
 
-async def _dispatch_probe_ok(job_log_file: "Optional[Path]" = None) -> bool:
-    """PRE-job gate predicate: may a tenant be admitted, as far as dispatch is concerned?
-
-    Wraps the probe with the gate's policy. Returns True to admit — dispatch is proven, the probe
-    is opted out on this host, or it could not run (a skip is not a failure: 'I could not ask' is
-    not 'the answer is no', and flagging on it would hold every queue on a box with no probe yet).
-    Returns False only when a kernel was enqueued and failed or hung; in that case it flags the
-    device so the tenant hold keeps the job at the door and the recovery ladder owns what happens
-    next. Flag, never reset. Never raises."""
-    if not _prejob_dispatch_enabled():
-        return True
-    ok, detail = await _dispatch_probe()
-    verdict = (
-        f"HEALTH-GATE[pre-job] dispatch probe: {'SKIPPED' if ok is None else ('OK' if ok else 'UNHEALTHY')} — {detail}"
-    )
-    if logger:
-        logger.info(verdict)
-    # Record the verdict in the tenant's OWN job log, not just server.log. The per-job log is where
-    # a run's history reads back and is the tenant-visible record — every other health-gate line
-    # lands there (see _device_health_gate). logger.info alone leaves the per-job log with no proof
-    # the gate ever proved dispatch, so a real gate run is indistinguishable from a silent no-op.
-    if job_log_file:
-        try:
-            append_job_log(job_log_file, "broker", f"{verdict}\n")
-        except OSError:
-            pass
-    if ok is False:
-        health_event("prejob_dispatch_unhealthy", detail=detail)
-        _mark_device_dirty(f"pre-job dispatch probe: {detail}")
-        return False
-    return True
-
-
-async def _dispatch_probe() -> tuple[Optional[bool], str]:
-    """Can the mesh still RUN A KERNEL? Enqueues one tiny workload and waits for it.
-
-    Every other check passes on a mesh that cannot dispatch: enumeration and the ARC heartbeat are
-    reads, and the fabric pass drives inter-chip ethernet without ever enqueuing a program — it
-    returned exit 0 seventy seconds before a cold worker hung in warmup. So a tenant was admitted
-    onto a dead mesh and died at exit 134 in 24s, and the device was only marked dirty afterwards.
-
-    A BINARY from the pinned tt-metal SHA, never a python script: the script cost ~15s per device
-    to open, tripped its own cap on a HEALTHY mesh, and its false verdict drove two reboots. Same
-    three-state contract as the fabric check — ``None`` is SKIPPED and the caller must never reset
-    on it, because 'I could not ask' is not 'the answer is no'. Never raises."""
-    bin_path = Path(DISPATCH_PROBE_BIN)
-    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
-        health_monitor._journal_skip_once("dispatch_probe_unavailable", "not_built")
-        return None, f"skipped (no dispatch probe at {bin_path})"
-    _t0 = datetime.now()
-    # Same runtime contract the fabric check gives the validator: these binaries JIT their kernels
-    # from the runtime root, so without TT_METAL_HOME the probe fails on a perfectly healthy mesh —
-    # and a false UNHEALTHY here holds every job on the box. Run from the pinned tree, and keep the
-    # kernel cache off any tenant's.
-    root = Path(os.environ.get("TTDEV_DISPATCH_RUNTIME_ROOT", "/opt/tt-device-broker/validator/current"))
-    cache = os.environ.get("TTDEV_DISPATCH_CACHE", "/var/cache/tt-device-broker/dispatch-tt-metal-cache")
-    # The sibling fabric and eth-heartbeat checks mkdir their cache before launching; the probe
-    # must too, or a missing dir turns a healthy mesh into a non-zero exit — a false UNHEALTHY that
-    # holds the whole box. Best-effort: if the dir cannot be made, let the binary report why.
-    try:
-        Path(cache).mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    env = {**os.environ, "TT_METAL_HOME": str(root), "TT_METAL_RUNTIME_ROOT": str(root), "TT_METAL_CACHE": cache}
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            str(bin_path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            cwd=str(root) if root.is_dir() else str(bin_path.parent),
-            env=env,
-        )
-        try:
-            out, _ = await aio.wait_for(proc.communicate(), DISPATCH_PROBE_TIMEOUT_SEC)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            dt = (datetime.now() - _t0).total_seconds()
-            # A hang IS the finding here: the probe is a few seconds of work on a live mesh.
-            return False, (
-                f"dispatch probe still running after {DISPATCH_PROBE_TIMEOUT_SEC}s "
-                f"({dt:.0f}s) — the mesh accepted a workload and never finished it"
-            )
-    except OSError as e:
-        return None, f"skipped (dispatch probe could not run: {e})"
-    dt = (datetime.now() - _t0).total_seconds()
-    if proc.returncode == 0:
-        return True, f"a kernel ran to completion on the mesh ({dt:.1f}s)"
-    tail = (out or b"").decode("utf-8", "replace").strip().splitlines()
-    return False, (f"dispatch probe exited {proc.returncode} ({dt:.1f}s)" + (f": {tail[-1][:160]}" if tail else ""))
-
-
 async def device_health_gate(
     job_log_file: Optional[Path],
     *,
@@ -8256,8 +8069,6 @@ async def device_health_gate(
     force_fabric: bool = False,
     with_recover: bool = True,
     clean_exit_code: Optional[int] = None,
-    job_exit0: bool = False,
-    fabric_ok_job: str = "",
     core_job: Optional[eth.CoreStateJob] = None,
 ) -> None:
     """Unified health gate run while the device is IDLE around a job.
@@ -8280,10 +8091,7 @@ async def device_health_gate(
     exit (see ``_clean_software_exit_code``). On a HEALTHY, clean device whose last fabric verdict was OK, with the eth
     rung armed and no device event during the job, the forced pass becomes the passive eth read of a clean exit
     (spec 03 I36).
-
-    ``job_exit0`` (the job behind a post-job pass ended with exit 0) and ``fabric_ok_job`` (the job whose trusted
-    fabric-ok marker names it) are passed for the caller's record; neither changes which fabric check runs
-    (spec 03 I115, spec 04 I32)."""
+    """
     global _dispatch_reset_spent, _isolation_kill_hold, _pre_pass_reset_sec
     # Fabric output from before this pass is another pass's transcript: an incident bundle names
     # it stale instead of presenting it as this pass's (spec 03 I57).
@@ -12406,15 +12214,9 @@ async def _await_device_free_for_tenant(job_log_file: Optional[Path]) -> str:
             async with get_device_op_lock():
                 pass
 
-        # Run the admission gate every iteration — including on a device NOTHING has flagged. The
-        # pre-job dispatch probe lives inside it, and an unflagged device is the case it exists for:
-        # enumeration, the ARC heartbeat, and the fabric pass all pass on a mesh that cannot dispatch
-        # (job 142 was admitted onto one and died at exit 134 in 24s), so a clean device must still
-        # be proven to RUN A KERNEL before admission. A failed probe flags the device, so the check
-        # below then falls through to reset+verify instead of dispatching onto the wedge. The gate
-        # takes the device lock itself, so it must be called while we hold nothing. Inert until a
-        # host opts in (TT_DEVICE_MCP_PREJOB_DISPATCH); with the probe off a clean device returns
-        # from the gate immediately, costing a submitter nothing.
+        # Run the admission gate every iteration, including on a device nothing has flagged: a clean device
+        # returns from it immediately (after a stale HEALTHY verdict is re-read, spec 03 I32), costing a
+        # submitter nothing. The gate takes the device lock itself, so it must be called while we hold nothing.
         await _ensure_device_clean_for_next_job(job_log_file)
 
         # Not-dirty, not HEALTHY: a held-but-undirty device (eth-frozen, fabric-unverified, a
@@ -13616,15 +13418,6 @@ async def _ensure_device_clean_for_next_job(job_log_file: Optional[Path]) -> Non
     dirty at start time — the post-job check errored, or a broker restart dropped the in-memory flag before it ran — so
     reset + verify here before the inheriting job starts. A clean device returns IMMEDIATELY, costing a submitter
     nothing. Never raises."""
-    # Prove the mesh can still RUN A KERNEL before admitting a tenant — and do it BEFORE the
-    # not-dirty early return below, because an unflagged device is exactly the case that hurts:
-    # job 142 was admitted onto a mesh nothing had flagged, died at exit 134 in 24s, and only then
-    # was the device marked dirty. Enumeration and the ARC heartbeat are reads and pass on a dead
-    # mesh; the fabric pass drives ethernet without enqueuing a program. Only a kernel proves a
-    # kernel can run. Opt-in per host until the probe is timed there (see _prejob_dispatch_enabled).
-    # Pass the job log so the verdict is recorded where the run's history reads back, not only in
-    # server.log — the per-job log is the tenant-visible proof the gate actually ran.
-    await _dispatch_probe_ok(job_log_file)
     if fsm.state is ServerState.HEALTHY:
         # A HEALTHY verdict hours old says nothing about the mesh now: re-read it cheaply first
         # (spec 03 I32). A fresh verdict returns here at once, so back-to-back jobs pay nothing.
@@ -13707,8 +13500,6 @@ async def _verify_device_after_job(
     job_log_file: Optional[Path],
     job_failed: bool = False,
     clean_exit_code: Optional[int] = None,
-    job_exit0: bool = False,
-    fabric_ok_job: str = "",
     job_exit: Optional[int] = None,
     core_job: Optional[eth.CoreStateJob] = None,
 ) -> None:
@@ -13724,7 +13515,7 @@ async def _verify_device_after_job(
     wedged eth core: a frozen core holds the door, and a read that reaches no verdict runs the traffic pass in the same
     gate. ``job_failed`` forces a CHECK, not a reset — an exit 1 from a pytest assertion is not evidence of broken
     silicon, and a clean software exit (``clean_exit_code``) whose quick checks all pass drops the forced pass
-    (spec 03 I36). A job that ended with exit 0 (``job_exit0``) adds no fabric check (spec 03 I115).
+    (spec 03 I36).
 
     Spec 03 I116: one line and one journal row per gate say whether the pre-pass reset ran, with the job's exit code
     (``job_exit``, None when no job record stands behind the gate).
@@ -13740,8 +13531,6 @@ async def _verify_device_after_job(
             run_fabric=False,
             force_fabric=job_failed,
             clean_exit_code=clean_exit_code,
-            job_exit0=job_exit0,
-            fabric_ok_job=fabric_ok_job,
             **({"core_job": core_job} if core_job is not None else {}),
         )
     except Exception as e:  # noqa: BLE001 - must never crash the runner
@@ -15473,7 +15262,6 @@ async def _job_runner_loop():
             # Under privsep the job runs as its submitter, else as this broker's own uid.
             privsep_prefix = privsep_prefix_for(job.peer_uid, unit=job_scope_unit(job_id))
             await asyncio.to_thread(prepare_job_exit_file, job_id, job.peer_uid if privsep_prefix else os.geteuid())
-            await asyncio.to_thread(clear_job_fabric_ok_file, job_id)
             # Spec 05 I14: a UMD lock file an earlier job (another user, under privsep) created
             # must not stop this one opening the device. Never fails or holds up the job.
             try:
@@ -15485,7 +15273,6 @@ async def _job_runner_loop():
 {_exit_trap_preamble(str(exit_file))}set -e
 {activation_script}
 export {JOB_TAG_ENV}={job_tag}
-export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
 {job.command}
 """
 
@@ -16332,9 +16119,7 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                             job_log_file,
                             job_failed=job_failed,
                             clean_exit_code=clean_exit_code,
-                            job_exit0=job.status == JobStatus.COMPLETED and job.exit_code == 0 and not log_fatal,
                             job_exit=job.exit_code if isinstance(job.exit_code, int) else None,
-                            fabric_ok_job=_trust_fabric_ok(job),
                             core_job=await _core_state_job(job, clean_exit_code),
                         )
                 except Exception as e:  # noqa: BLE001 - never crash the runner
@@ -16342,7 +16127,6 @@ export {FABRIC_OK_ENV}={shlex.quote(str(job_fabric_ok_file(job_id)))}
                         logger.error(f"JOB_RUNNER post-job health gate error for job_id={job_id}: {e}")
                 finally:
                     post_job_gate_pending = False
-                    clear_job_fabric_ok_file(job_id)
 
                 # A job that did not finish cleanly may not have closed the device, which leaves
                 # its chips at the busy clock. Record it so the timeline shows it, blamed on the job

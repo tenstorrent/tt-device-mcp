@@ -129,15 +129,6 @@ fi
 # key is dropped from /etc/default below.
 AUTO_POWER_CYCLE="${TTDEV_AUTO_POWER_CYCLE:-}"
 [ -z "$AUTO_POWER_CYCLE" ] && [ -r "$UNIT" ] && AUTO_POWER_CYCLE="$(sed -n 's/^Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=//p' "$UNIT" 2>/dev/null | head -1)"
-# The pre-job dispatch probe opt-in. server.py reads TT_DEVICE_MCP_PREJOB_DISPATCH ("1" arms it),
-# default OFF: the gate proves the mesh runs a kernel before admitting a tenant, but a probe slower
-# than its timeout on a given host reads as a false wedge — and that class of false verdict has cost
-# this fleet reboots — so a host arms it only after the probe is timed there. Without this wiring the
-# key is unreachable (nothing else sources /etc/default into the broker), and a hand-edited unit line
-# is wiped by the next auto-update re-render; the unit-read fallback mirrors the others so an update
-# never drops an opt-in an operator already made.
-PREJOB_DISPATCH="${TTDEV_PREJOB_DISPATCH:-}"
-[ -z "$PREJOB_DISPATCH" ] && [ -r "$UNIT" ] && PREJOB_DISPATCH="$(sed -n 's/^Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=//p' "$UNIT" 2>/dev/null | head -1)"
 # The pre-job clock step opt-in (spec 03 I130). server.py reads TT_DEVICE_MCP_PREJOB_CLOCK_LIFT ("1" arms it),
 # default OFF: before a job that is neither yield-at-once nor a verification job the broker reads each chip's AICLK max and lifts a cap
 # below stock back to stock. Enable-only: the step never sets a cap and touches no other setting. The
@@ -184,7 +175,6 @@ floor_env=""; [ -n "$RESET_FLOOR" ] && floor_env="Environment=TT_DEVICE_MCP_RESE
 relift_env=""; [ -n "$RELIFT" ] && relift_env="Environment=TT_DEVICE_MCP_SELFHEAL_RELIFT=$RELIFT"
 expected_env=""; [ -n "$EXPECTED_CHIPS" ] && expected_env="Environment=TT_DEVICE_MCP_EXPECTED_CHIPS=$EXPECTED_CHIPS"
 autopc_env=""; [ -n "$AUTO_POWER_CYCLE" ] && autopc_env="Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=$AUTO_POWER_CYCLE"
-prejobdispatch_env=""; [ -n "$PREJOB_DISPATCH" ] && prejobdispatch_env="Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=$PREJOB_DISPATCH"
 prejobclock_env=""; [ -n "$PREJOB_CLOCK_LIFT" ] && prejobclock_env="Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=$PREJOB_CLOCK_LIFT"
 autofabric_env=""; [ -n "$AUTO_FABRIC" ] && autofabric_env="Environment=TT_DEVICE_MCP_AUTO_FABRIC=$AUTO_FABRIC"
 guestidle_env=""
@@ -222,9 +212,8 @@ if [ -z "$RENDER_ONLY" ]; then
     ensure_default TTDEV_RESET_MIN_DEAD_FRAC "$RESET_FLOOR"
     ensure_default TTDEV_SELFHEAL_RELIFT "$RELIFT"
     ensure_default TTDEV_EXPECTED_CHIPS "$EXPECTED_CHIPS"
-    sed -i '/^TTDEV_AUTO_REBOOT=/d' /etc/default/tt-device-broker 2>/dev/null || true
+    sed -i '/^TTDEV_AUTO_REBOOT=/d;/^TTDEV_PREJOB_DISPATCH=/d' /etc/default/tt-device-broker 2>/dev/null || true
     ensure_default TTDEV_AUTO_POWER_CYCLE "$AUTO_POWER_CYCLE"
-    ensure_default TTDEV_PREJOB_DISPATCH "$PREJOB_DISPATCH"
     ensure_default TTDEV_PREJOB_CLOCK_LIFT "$PREJOB_CLOCK_LIFT"
     ensure_default TTDEV_ETH_CHECK_PYTHON "$ETH_PYTHON"
     ensure_default TTDEV_POLLER_SERVICES "$POLLER_SERVICES"
@@ -286,7 +275,6 @@ $floor_env
 $relift_env
 $expected_env
 $autopc_env
-$prejobdispatch_env
 $prejobclock_env
 $autofabric_env
 $guestidle_env

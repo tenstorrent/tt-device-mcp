@@ -2131,7 +2131,7 @@ cooldown (spec 04 I65) holds longer.
   decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
   (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the open's output (`open.out`, and a failing check's `fabric-fail-<stamp>.log`) shows when each chip went BUSY. The added time is the gap times
   (chips - 1) per open: 0.775 s for the 32-chip open. The patch sits in the pinned build, so any binary of it that
-  opens the chips, the pre-job dispatch probe included, pays the same
+  opens the chips pays the same
   per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
 
@@ -2317,7 +2317,7 @@ cooldown (spec 04 I65) holds longer.
   environment variable or setting turns one on: `deploy/tt-device-fabric-check.sh` and the broker's own command take no
   argument, and an option is refused with exit 77 before any chip opens. The ids I42, I45, I55, I71, I115, I117 and I124
   record what went. Kept: exit 77 (cannot check) and 78 (hardware
-  fault, from an operator's own wrapper, I47), the pre-job single-kernel dispatch probe, the open-stagger patch (I121),
+  fault, from an operator's own wrapper, I47), the open-stagger patch (I121),
   `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
   pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
   than once adds device load of its own, and the open already proves the links.

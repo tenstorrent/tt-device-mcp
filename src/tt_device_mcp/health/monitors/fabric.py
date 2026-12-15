@@ -34,7 +34,6 @@ from typing import Optional
 
 from tt_device_mcp import privileges
 from tt_device_mcp.constants import user_state_dir
-from tt_device_mcp.health.monitors.pci import _ROOT_COMPLEX_RE
 from tt_device_mcp.health.monitors.subproc import Abort, Terminate, Track, run_probe
 
 # A wedged eth core stalls the validator's OWN device init before it can reach a measurement, so
@@ -59,15 +58,12 @@ def last_step(text: str) -> str:
 
 
 _STEP_STAGE = re.compile(r"^(open) stage: ")
-_STEP_TRAY = re.compile(rf"\bon tray ({_ROOT_COMPLEX_RE.pattern})")
 
 
-def step_stage_tray(step: str) -> tuple[str, str]:
-    """The stage ("open") and the tray (root complex) a ``last_step`` text names, "" for what it does
-    not: a step of the whole mesh or of every tray names no one tray (spec 03 I126)."""
+def step_stage(step: str) -> str:
+    """The stage ("open") a ``last_step`` text names, "" for a step that names none (spec 03 I126)."""
     stage = _STEP_STAGE.match(step or "")
-    tray = _STEP_TRAY.search(step or "")
-    return (stage.group(1) if stage else "", tray.group(1) if tray else "")
+    return stage.group(1) if stage else ""
 
 
 # What a job's log says when it dies on the fabric's routing or a wedged eth core.

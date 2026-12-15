@@ -85,7 +85,7 @@ def check(monkeypatch, health_deps, started):
     monkeypatch.setattr(m, "_write_action_log", lambda *a, **k: rows.append(a))
     monkeypatch.setattr(subproc, "ABORT_POLL_SEC", 0.05)
     argv = {"argv": ["sleep", "60"]}
-    monkeypatch.setattr(fabric, "build_command", lambda descriptor=True: (list(argv["argv"]), dict(os.environ)))
+    monkeypatch.setattr(fabric, "build_command", lambda: (list(argv["argv"]), dict(os.environ)))
     calls = []
 
     async def plain_terminate(pid, *a, **k):

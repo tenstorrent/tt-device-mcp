@@ -309,7 +309,6 @@ def _wire(monkeypatch, m, check, ramp_events):
     monkeypatch.setattr(m, "_fabric_check_cmd", lambda: "")
     monkeypatch.setattr(m, "_begin_action_row", lambda *a, **k: None)
     monkeypatch.setattr(m, "_write_action_log", lambda *a, **k: None)
-    monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
     import tt_device_mcp.health.monitors.fabric as fabric_mod
 
     monkeypatch.setattr(fabric_mod, "build_command", lambda: (["rcv"], {}))

@@ -33,7 +33,6 @@ _APPLY = _REPO / "deploy" / "apply-host-config.sh"
 _BINS = (
     "build/programming_examples/distributed/fabric_open_probe",
     "build/programming_examples/distributed/example_probe",
-    "build/programming_examples/metal_example_add_2_integers_in_compute",
 )
 
 _HOOK = """check_live() {
@@ -307,9 +306,7 @@ def _pin(tmp: Path, sha: str, patches: str = "") -> Path:
         + "TTDEV_VALIDATOR_REPO=https://example.invalid/tt-metal.git\n"
         f"TTDEV_VALIDATOR_SHA={sha}\n"
         "TTDEV_VALIDATOR_TOOLCHAIN=cmake/tc.cmake\n"
-        "TTDEV_VALIDATOR_TARGET=a\nTTDEV_DISPATCH_TARGET=b\nTTDEV_PREJOB_DISPATCH_TARGET=c\n"
-        f"TTDEV_VALIDATOR_BIN_REL={_BINS[0]}\nTTDEV_DISPATCH_BIN_REL={_BINS[1]}\n"
-        f"TTDEV_PREJOB_DISPATCH_BIN_REL={_BINS[2]}\n"
+        f"TTDEV_VALIDATOR_TARGET=a\nTTDEV_VALIDATOR_BIN_REL={_BINS[0]}\n"
     )
     return pin
 
@@ -369,8 +366,8 @@ def test_validator_upgrade_keeps_the_old_pin_live_until_the_flip(tmp_path):
 
 def test_validator_same_pin_repair_builds_beside_the_live_prefix(tmp_path):
     root = tmp_path / "validator"
-    present = _BINS[:2]
-    _prefix(root, "aaa", bins=present)  # the pre-job dispatch binary is missing
+    present = _BINS[1:]
+    _prefix(root, "aaa", bins=present)  # the fabric binary is missing
     os.symlink(root / "aaa", root / "current")
     res = _run_validator(tmp_path, "aaa", _live_bins(root, present))
     assert res.returncode == 0, res.stderr
@@ -416,7 +413,7 @@ def test_validator_already_built_pin_does_not_refresh_the_link(tmp_path):
 
 def _repair_under_respelled_root(tmp: Path, spelled: str, root: Path) -> None:
     # `current` was written by a run that spelled the root as `root`; this run spells it `spelled`.
-    present = _BINS[:2]
+    present = _BINS[1:]
     _prefix(root, "aaa", bins=present)
     os.symlink(root / "aaa", root / "current")
     res = _run_validator(tmp, "aaa", _live_bins(root, present), root=spelled)
@@ -441,12 +438,12 @@ def test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_pref
 
 def test_validator_refuses_when_current_resolves_inside_the_build_slot(tmp_path):
     root = tmp_path / "validator"
-    _prefix(root, "aaa", bins=_BINS[:2])
+    _prefix(root, "aaa", bins=_BINS[1:])  # the fabric binary is missing
     os.symlink(root / "aaa" / "build", root / "current")  # not a slot root: the live slot is unknown
-    res = _run_validator(tmp_path, "aaa", [str(root / "aaa" / b) for b in _BINS[:2]])
+    res = _run_validator(tmp_path, "aaa", [str(root / "aaa" / b) for b in _BINS[1:]])
     assert res.returncode != 0 and "refusing" in res.stderr
     assert not [s for s in _log(tmp_path) if s.startswith(("step rm", "step cmake", "step git"))]
-    assert all((root / "aaa" / b).exists() for b in _BINS[:2])
+    assert all((root / "aaa" / b).exists() for b in _BINS[1:])
 
 
 def test_host_config_counts_either_build_slot_as_built():

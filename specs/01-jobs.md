@@ -650,7 +650,7 @@ Other subsystems and tenants may rely on:
 ```mermaid
 flowchart LR
   Q["QUEUED: id assigned,<br>log file created,<br>spec persisted"] --> D["job_runner dequeues<br>(skips cancelled; waits out any<br>re-adopted job; optional<br>mesh-rest cooldown)"]
-  D --> G{"admission gate:<br>device fit for a tenant?<br>(pre-job dispatch probe runs<br>inside it, opt-in; a dirty device<br>gets reset+verify, max 2 passes)"}
+  D --> G{"admission gate:<br>device fit for a tenant?<br>(a dirty device gets<br>reset+verify, max 2 passes)"}
   G -->|"degraded, hold (default)"| H["HELD, gate re-run every 60s;<br>no clock bound — a kill<br>or recovery releases it"] --> G
   G -->|"degraded, hold opted out<br>(or hold released by kill)"| RF["refused at the door<br>→ FAILED, reason in log"]
   G -->|"privsep identity<br>unusable"| RF
@@ -815,7 +815,7 @@ flowchart LR
   `asyncio.wait_for` returns the inner result and drops a cancel that arrives in the same loop
   step (bpo-42130); the runner then went back to the queue and waited forever, so shutdown
   never finished. The timed waits the runner makes (the output-dir preflight, the job's output
-  readers, the preempt ladder, the tenant hold wait and, between jobs, the dispatch probe, eth
+  readers, the preempt ladder, the tenant hold wait and, between jobs, the eth
   read, subprocess probes, reset wait and poller stop/start) and the startup eth self-test use
   `aio.wait_for`, which has `asyncio.wait_for`'s contract but is built on `asyncio.wait`. Only
   request handlers may keep a plain `asyncio.wait_for` in `server.py`.
