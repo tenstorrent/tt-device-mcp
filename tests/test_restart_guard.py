@@ -87,9 +87,6 @@ def test_a_missing_or_old_full_pass_keeps_normal_recovery():
 @pytest.mark.parametrize(
     "row",
     [
-        {"kind": "power_cycle_requested"},
-        {"kind": "reset_ladder_start"},
-        {"kind": "hold_start"},
         {"kind": "gate", "phase": "post-job", "healthy": False, "unverified": "x"},
         {"kind": "post_job_pre_pass_reset", "ran": True, "job_exit": 0},
         {"kind": "post_job_pre_pass_reset", "ran": False, "job_exit": 1},

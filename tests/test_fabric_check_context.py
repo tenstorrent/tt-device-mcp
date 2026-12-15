@@ -86,7 +86,7 @@ def fab(monkeypatch, health_deps, events):
     monkeypatch.setattr(m, "_fabric_check_cmd", lambda: "fabric-wrapper")
     monkeypatch.setattr(m, "_begin_action_row", lambda *a, **k: None)
     monkeypatch.setattr(m, "_write_action_log", lambda *a, **k: None)
-    monkeypatch.setattr(fabric, "build_command", lambda descriptor=True: (["run_cluster_validation"], {}))
+    monkeypatch.setattr(fabric, "build_command", lambda: (["run_cluster_validation"], {}))
     monkeypatch.setattr(fabric, "check", check)
     state["log"] = logged
     return m, state

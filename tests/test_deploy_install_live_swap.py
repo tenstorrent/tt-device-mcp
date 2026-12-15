@@ -438,12 +438,12 @@ def test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_pref
 
 def test_validator_refuses_when_current_resolves_inside_the_build_slot(tmp_path):
     root = tmp_path / "validator"
-    _prefix(root, "aaa", bins=_BINS)
+    _prefix(root, "aaa", bins=_BINS[1:])  # the fabric binary is missing
     os.symlink(root / "aaa" / "build", root / "current")  # not a slot root: the live slot is unknown
-    res = _run_validator(tmp_path, "aaa", [str(root / "aaa" / b) for b in _BINS])
+    res = _run_validator(tmp_path, "aaa", [str(root / "aaa" / b) for b in _BINS[1:]])
     assert res.returncode != 0 and "refusing" in res.stderr
     assert not [s for s in _log(tmp_path) if s.startswith(("step rm", "step cmake", "step git"))]
-    assert all((root / "aaa" / b).exists() for b in _BINS)
+    assert all((root / "aaa" / b).exists() for b in _BINS[1:])
 
 
 def test_host_config_counts_either_build_slot_as_built():
