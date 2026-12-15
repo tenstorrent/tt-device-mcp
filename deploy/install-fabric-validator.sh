@@ -121,7 +121,8 @@ for slot in ${LIVE:+"$LIVE"} "$PREFIX" "$PREFIX.build"; do
         for stale in "$ROOT"/*/; do
             stale="${stale%/}"
             { [ -d "$stale" ] && [ ! -L "$stale" ]; } || continue
-            case "${stale##*/}" in [0-9a-f]*) ;; *) continue ;; esac  # slots are named by hex key; the root may hold more
+            name="${stale##*/}"
+            case "${name%.build}" in "" | *[!0-9a-f-]*) continue ;; esac  # slots are named <hex key>[.build]; the root may hold more
             real="$(readlink -m -- "$stale")"
             case "$CUR_REAL" in "$real" | "$real"/*) continue ;; esac
             [ -z "$(find "$stale" -maxdepth 0 -mtime -1)" ] || continue

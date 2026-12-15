@@ -408,11 +408,13 @@ def test_validator_prunes_slots_of_superseded_pins_once_current_is_an_hour_old(t
     _live_for_an_hour(root, "ab12-1")
     _stale_slots(root, ["cd34-1", "cd34-2", "cd34-3.build"])
     (root / "lost+found").mkdir()  # not a slot: the root may be a mount point
+    _stale_slots(root, ["backup"])  # not a slot either, though it starts with a hex letter
     _stale_slots(root, ["ee99"], age_s=60)  # maybe the next pin, built ahead and waiting for its flip
     res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
     assert res.returncode == 0, res.stderr
     assert sorted(p.name for p in root.iterdir() if p.name != ".build.lock") == [
         "ab12-1",
+        "backup",
         "current",
         "ee99",
         "lost+found",
@@ -447,7 +449,10 @@ def test_validator_prune_waits_for_a_build_that_holds_the_lock(tmp_path):
     _stale_slots(root, ["cd34-1", "cd34-2.build"])
     holder = subprocess.Popen(["flock", str(root / ".build.lock"), "sleep", "30"])
     try:
-        time.sleep(0.5)
+        deadline = time.monotonic() + 10
+        while subprocess.run(["flock", "-n", str(root / ".build.lock"), "true"]).returncode == 0:
+            assert time.monotonic() < deadline, "the holder never took the lock"
+            time.sleep(0.02)
         res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
     finally:
         holder.terminate()
