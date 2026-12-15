@@ -320,17 +320,23 @@ async def test_a_failed_check_after_the_pre_pass_reset_stays_held(pre_pass):
 
 
 @pytest.mark.asyncio
-async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre_pass, caplog):
+@pytest.mark.parametrize("exit_code", [8, 126])
+async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre_pass, caplog, exit_code):
     """No traffic pass runs, so there is none for a reset to precede: the shortcut settles the debt and the gate
-    says the pre-pass reset was skipped."""
-    srv._owe_kill_reset(_PLAIN_DEBT)
+    says the pre-pass reset was skipped, and that the debt it logged as owed was settled with no reset."""
+    debt = f"job 7 failed (exit {exit_code})"
+    srv._owe_kill_reset(debt)
     srv._note_plain_exit_debt(False)
-    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=exit_code, job_exit=exit_code)
     assert pre_pass["resets"] == [] and pre_pass["fabric"] == []
+    assert "kill_mesh_reset" not in pre_pass["events"]
     assert "post_job_fabric_skipped" in pre_pass["events"]
     assert srv._kill_reset_debt() == ""
-    assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit 8, 0s)"]
+    assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit {exit_code}, 0s)"]
     assert _pre_pass_row(pre_pass)["ran"] is False
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"CLEAN-GATE {debt}: the mesh owes one reset, then the full check, before release" in text
+    assert f"CLEAN-GATE {debt}: the quick reads after its clean software exit all passed; debt settled" in text
 
 
 _JOB_ROW = {"chip": 18, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 3}
@@ -381,9 +387,25 @@ async def test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full
     assert pre_pass["events"].count("kill_mesh_reset") == 1
     assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
     assert srv._kill_reset_debt() == ""
+    assert "debt settled with no reset" not in "\n".join(r.getMessage() for r in caplog.records)
     (line,) = _pre_pass_lines(caplog)
     assert line.startswith(f"{_PRE_PASS}ran (job exit 8, ")
     assert _pre_pass_row(pre_pass)["ran"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_plain_exit_whose_pass_ran_with_the_reset_unavailable_is_not_logged_as_settled_by_quick_reads(
+    pre_pass, caplog, monkeypatch
+):
+    """The reset's guard refuses (the shared latch is spent), so the no-verdict eth read runs the traffic pass: the
+    quick reads did not settle the debt, and the log never says they did."""
+    monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
+    pre_pass["eth"] = TIMED_OUT
+    srv._owe_kill_reset(_PLAIN_DEBT)
+    srv._note_plain_exit_debt(False)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    assert pre_pass["resets"] == [] and pre_pass["fabric"], "the traffic pass ran with no reset ahead of it"
+    assert "debt settled with no reset" not in "\n".join(r.getMessage() for r in caplog.records)
 
 
 @pytest.fixture

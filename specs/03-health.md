@@ -983,13 +983,7 @@ cooldown (spec 04 I65) holds longer.
   (a failed one holds the device for the bounded recovery). If that clean end's own exit status
   is a proven 0 (`Job.preempt_exit_status`), no post-job check runs at all, on a HEALTHY device
   with no other debt open (spec 01 I20). A SIGKILL, any signal death or an
-  unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. One narrow exception, only where the core-state check
-  runs (I123): a preempted job whose kill ended at SIGTERM with no SIGKILL, whose chip reset, if any, ended before the cut and that finds
-  the device with no other debt, hold or episode, takes a quick after-cut check in place of the reset (spec 01 I76): every chip
-  present with ARC healthy, chip and eth heartbeats advancing, no core running. A pass releases the device with no reset and no fabric
-  pass. Any other reading does not pass: a frozen eth heartbeat holds the device with no reset until the idle relift, a missing chip, a
-  bad ARC or a frozen chip heartbeat go to the failed-check ladder, and a core still running or an eth read with no verdict keeps the
-  reset, then the full check. A job whose chip reset was still running at the bound of the cut's wait (spec 01 I76) always keeps the reset first. A job that ends itself
+  unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. The one exception, where the core-state check runs, is spec 01 I76. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.
@@ -2014,7 +2008,8 @@ cooldown (spec 04 I65) holds longer.
   cooldowns and deferral, the kill-reset settle, and the startup gate pays a debt it finds (I74).
   A nonzero exit does not by itself require the reset. The plain debt below is paid only when the post-job reads
   cannot show the mesh clean: a failed job whose reads are all clean (I36: host-pci, ARC heartbeat, snapshot, eth
-  heartbeat, Tensix core state, busy clock) is released with no reset and no full check, the same as an exit-0 job. A
+  heartbeat, Tensix core state, busy clock) is released with no reset and no full check, the same as an exit-0 job, and the
+  gate logs that the debt it announced at the job's end was settled that way. A
   job that left a core running, a core read that could not finish, a core read that came back unknown after a failed
   job (an exit-0 job and a clean self-yield, I123, with an unknown read owe none), a guest job on a serving box with an unknown
   layout (I123), a chip left at the busy AI clock, a missing chip or unhealthy ARC, a hold or a contained chip raised

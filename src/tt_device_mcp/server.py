@@ -8714,6 +8714,17 @@ async def device_health_gate(
             )
         if kill_reset or plain_shortcut:
             _clear_kill_reset_debt()
+            if (
+                plain_shortcut
+                and healthy
+                and not kill_reset_due
+                and fabric_ok is None
+                and (evidence.get("eth_heartbeat") or {}).get("ok") is True
+            ):
+                _log(
+                    f"CLEAN-GATE {plain_shortcut}: the quick reads after its clean software exit all passed; debt "
+                    f"settled with no reset and no full check (03 I116)"
+                )
         if cut_passed and _release_cut_episode(cut_quick["job"]):
             dirty = False
             _log(

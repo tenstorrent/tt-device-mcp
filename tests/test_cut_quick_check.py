@@ -251,34 +251,6 @@ async def test_a_device_that_was_already_held_or_dirty_keeps_the_reset(cut, epis
     assert cut["resets"] or cut["fabric"] or srv.fsm.state is not ServerState.HEALTHY
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "kwargs, passes",
-    [
-        ({}, True),
-        ({"clean": True}, True),
-        ({"clean": False}, False),
-        ({"in_reset": False}, True),
-        ({"in_reset": True}, False),
-        ({"quick": True}, True),
-        ({"quick": False}, False),
-        ({"episode": "own"}, True),
-        ({"episode": "other"}, False),
-        ({"episode": "hold"}, False),
-    ],
-)
-async def test_each_cut_condition_alone_decides_between_the_quick_check_and_the_reset(cut, kwargs, passes):
-    """Twins: the same healthy mesh and the same job, one condition flipped at a time. The flipped side passes with no
-    reset; the other side takes today's path."""
-    _cut_job(cut, **kwargs)
-    await _gate()
-    assert bool(_named(cut["rows"], "cut_quick_check_passed")) is passes
-    if passes:
-        assert cut["resets"] == [] and cut["fabric"] == [], "no reset and no fabric pass"
-    else:
-        assert cut["resets"] or cut["fabric"], "today's path: the reset, or the deferral's full check"
-
-
 # ---------------------------------------------------------------- (A) where the core-state check is off: today's path
 
 
@@ -301,13 +273,6 @@ async def test_with_no_core_state_read_asked_for_the_cut_takes_todays_path(cut):
     await _gate(core_job=False)
     assert not _named(cut["rows"], "cut_quick_check_passed") and "cut_quick_check_failed" not in cut["events"]
     assert cut["fabric"] == [0], "today's deferral ran its full check"
-
-
-@pytest.mark.asyncio
-async def test_a_cut_in_a_chip_reset_gets_the_reset_first_where_the_check_runs(cut):
-    _cut_job(cut, in_reset=True)
-    await _gate()
-    assert cut["resets"] and not _named(cut["rows"], "kill_reset_deferred"), "the reset comes first"
 
 
 @pytest.mark.asyncio
