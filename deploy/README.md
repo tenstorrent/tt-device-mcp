@@ -77,7 +77,7 @@ before relying on it:
    `crw-rw---- root ttdev`.
 2. **DeviceAllow spelling.** `DeviceAllow=/dev/tenstorrent/* rw` relies on systemd
    glob expansion; on older systemd you may need an explicit per-node path or a
-   `char-<major>` class. Override via `TT_DEVICE_MCP_DEVICE_ALLOW`. (The DAC block
+   `char-<major>` class. (The DAC block
    in (1) is the primary guarantee; this is belt-and-suspenders.)
 3. **Bare-metal actually blocked.** As a normal user (not in `ttdev`):
    `python -c "open('/dev/tenstorrent/0')"` must raise `PermissionError`, while a

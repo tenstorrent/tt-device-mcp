@@ -558,7 +558,7 @@ each rung fires only when the gentler one failed or cannot apply.
   21600 s (the gate checks that
   ceiling whenever it is asked with no chip off the bus). While a chip is off the bus or sysfs cannot
   be read it lifts only where `TT_DEVICE_MCP_POWER_CYCLE_CMD` is unset, at the same ceiling: there no
-  I27 power cycle would ever end the hold. That expiry pages once (`offbus_reset_hold_expired_off_bus`,
+  I27 power cycle would ever end the hold. That expiry pages once (`offbus_reset_hold_expired`,
   host at risk), and the gate, which then checks the ceiling on every ask, goes back to
   the AER guard alone. Where a power cycle is configured the hold is the I27 power
   cycle's to end, and the boot after it drops the latch. A held gate names both boots: the one the
@@ -1144,7 +1144,7 @@ each rung fires only when the gentler one failed or cannot apply.
   poll, the retries then run serially per chip (30.2 s each), then the closing 3 s rescan:
   14 + 30.3 N s of waits (44.3 s for one chip, 74.6 s for two). A removed chip whose recorded-bridge
   resets all fired and left it off the bus reports `removed_not_reenumerated`, which
-  `_classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
+  `hold_report.classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
   its off-bus class (tray down, no window) and its budget instead of the generic one. A removed
   chip after a broker restart (class B1, partial off-bus) gets this recorded-bridge rung, at most
   14 + 30.3 N s of waits, instead of the full ladder. Other classes are unchanged; the I76 10-min bound (full ladder, then a power cycle) holds as
@@ -1743,7 +1743,7 @@ each rung fires only when the gentler one failed or cannot apply.
   with every expected chip on the bus (none isolated) whose cause is a known
   fabric fault (I30's causes other than a 77: the eth link count dropped, `fabric_links_unseen`;
   such a count is a failed check, never a pass), is the fabric link-short class. On the
-  hold's first watchdog tick the broker runs its full reset ladder once (`escalation_kind`
+  hold's first watchdog tick the broker runs its full reset ladder once (`device_hold_escalation_kind`
   `fabric_link_short`), lifting spec 03 I46's known-fabric-fault latch first as at the bound,
   and then the full health check, fabric included. Single flight: once that pass has run or is
   running, the idle relift's measured-fault present-mesh retries (spec 03 I56) run no other glx_reset
@@ -2001,7 +2001,7 @@ each rung fires only when the gentler one failed or cannot apply.
   | Hook's command fails 3 times | the live cycle may also fail | warm reboot after at most 86 s of hook time; then refuted: an I72 miss, the next request at the refuted request + 900 s pending + 0 s, then + 300 s per later miss, paged from the 2nd miss, no I65 cooldown, counted toward the backstop (3 restarts in 2 h, then a page); or unconfirmable: counted (one I65 cooldown, at most 30 min, at most 4 h after repeated cycles) |
 
 - **I89 — A below-floor off-bus hold gets its kept rungs at once, and the full ladder at the
-  10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, `HOLD_CLASS_GENERIC`, not a
+  10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, not a
   whole tray) no longer waits for the I76 bound for its gentle rungs. The gate's first pass runs
   them (`_below_floor_gate_rungs`): a PCI rescan (withheld while a removed chip still owes its I69
   reset), SBR of the chips the defaults allow, and, once every chip is back on the bus, the full
@@ -2045,7 +2045,7 @@ each rung fires only when the gentler one failed or cannot apply.
   already failed on the same chips, the sweep's SBR still runs if the drop is below the galaxy floor,
   is not class A or C (I37) and this hold has not SBR'd those chips (an isolated or removed chip, a node-present chip whose link reads down or whose heartbeat reads
   all-ones, or a gone chip with the opt-in), with the rescan and the full check with fabric after it; only a pass lifts, else the power
-  cycle follows (`reset_rung_skipped_failed_unchanged` carries `sbr_owed`). The climb logs that every
+  cycle follows. The climb logs that every
   rung below the host pair has run only when no such SBR is owed. The same SBR is owed when the mesh reset
   itself dropped the chip (off before [], off after [n]: a regressed reset, I31) or no reset failed at
   all. Below the floor and for neither class A nor C, the last-chance sweep first removes each off-bus
@@ -2947,8 +2947,7 @@ each rung fires only when the gentler one failed or cannot apply.
   failed reset with no off-bus sets on record (an operator reset) stays spent through the in-memory
   latch; the I102 late-chip second mesh reset is still not run while a chip is off the bus; classes A
   and C keep their direct power cycle (I37); the last-chance sweep, the I76 10-min bound's ladder and
-  removed rungs are unchanged. Nothing here lifts a hold: only a full health check with fabric over
-  every cabled link that has just passed does (I32). Cost: one more mesh reset and its check (about
+  removed rungs are unchanged. Nothing here lifts a hold (I32). Cost: one more mesh reset and its check (about
   70 s) on a drop that follows a failed reset in the same hold, in exchange for the full ladder
   before the power cycle.
 - **I109 — The vendor CPLD dump comes before recovery, once per fault episode.** A reset or
@@ -3151,8 +3150,7 @@ each rung fires only when the gentler one failed or cannot apply.
   keeps the `unshare` guard. The power-cycle argv written to the request file stays plain ipmitool:
   the shutdown hook and the fallback unit fire it as root. A per-user server that cannot write the
   request file or start the system fallback unit is never asked to fire it, since its host rung is
-  OFF. Nothing here lifts a hold: only a full health check with fabric over
-  every cabled link that has just passed does (I32).
+  OFF. Nothing here lifts a hold (I32).
 
 - **I111 — An idle hold whose fabric check the dead-chip isolation killed, with every chip on the
   bus, runs the forced ladder at the present-mesh grace.** Seen on a 32-chip Galaxy: a chip left the
@@ -3169,8 +3167,7 @@ each rung fires only when the gentler one failed or cannot apply.
   (I96). A run that stands down on a tenant gives the latch back, so the next idle tick retries it.
   The run claims no ceiling window and is not the bound's ladder (`_note_hold_bound_ladder` ignores
   a run below the bound): if the hold stands, the ceiling window, the I76 10-min ladder, its full
-  check and the host rung run on their own clocks, unchanged. Nothing here lifts a hold: only a
-  full check with fabric over every cabled link that has just passed does (I32); a 77, a check
+  check and the host rung run on their own clocks, unchanged. Nothing here lifts a hold (I32); a 77, a check
   with no fabric verdict, or fewer eth links than before keeps the hold. Cost: one mesh
   reset and its check (about 90 s) at 2 min instead of 10 min on this hold class.
 
@@ -3480,8 +3477,6 @@ sees a silent fabric pass.
   not known at startup and a degraded Galaxy reads as unknown). If each platform carried its own
   mechanism, a selection flip mid-incident would launder away an armed cooldown — the exact repeat
   reset the cooldown exists to prevent. Hence ONE mechanism, two persistent wrappers (I2).
-- **The Slurm grant is not a rung.** `sudo tt_reidle_downed_node.sh` is scheduler-state repair
-  after recovery; it resets no silicon and reboots no host.
 - **Privilege is measured, not declared.** What the ladder needs to know is what the kernel will
   permit this process, which no operator declaration can state reliably. Measuring also makes the
   refusal readable at boot rather than at the top of the ladder during a wedge.

@@ -455,7 +455,7 @@ cooldown (spec 04 I65) holds longer.
   The done-callback's own body — the log line, `_mark_device_dirty` (sysfs reads via
   `chip_snapshot_event`, `fsm.on_fault`'s durable persist) — does real work and can itself raise;
   asyncio swallows a done-callback's own exception into the loop's exception handler, so it never
-  propagates to anything that could notice or retry. The release (`_step_gate_tasks.discard` +
+  propagates to anything that could notice or retry. The release (`_step_background_tasks.discard` +
   `_release_external_step`) therefore runs in a `finally` around that body, not after it: a plain
   sequential release would skip both on exactly this kind of error and leak the reservation
   permanently, wedging `job_runner`'s dispatch until the broker restarts — a worse outcome than any
@@ -642,10 +642,7 @@ cooldown (spec 04 I65) holds longer.
   bound the deadline escalation resets neither (spec 04 I30); at the bound it runs the full ladder,
   then the power cycle (spec 04 I76). The validator's `Encountered
   unrecoverable state` (links still missing after its retrains) is a measured fault, never a 77.
-- **I42 — Removed: the check is one device open (I128).** It reads no cabling descriptor, so there is no
-  mismatch verdict, no traffic-only rerun, no `TOPOLOGY MISMATCH` marker, no mismatch lift or latch and no
-  `fabric_topology_mismatch` event. A missing or down link fails the open itself and the hold takes the ladder like
-  any measured fabric fault.
+- **I42 — Removed (I128).** No cabling descriptor, so no mismatch verdict, marker, lift or latch.
 - **I43 — A foreign-holder hold whose holder is gone is verified at once, not reset at the ceiling.**
   A hold placed only because a tenant held the device when the gate wanted to verify
   (`why == "foreign_holder"`) carries no measured fault. When the idle relift reaches it (the generic
@@ -808,7 +805,7 @@ cooldown (spec 04 I65) holds longer.
   less than one interval may be missing from it. It is status and evidence only: it never kills,
   signals or holds a job, and the only health path that reads it is that excuse (I123). The job keeps its total idle time
   (footer `DEVICE IDLE:`, `idle_total_sec`).
-- **I55 — Removed: a dispatch failure on a green fabric no longer exists (I128), so no gate reset follows one.**
+- **I55 — Removed (I128): no gate reset follows a dispatch failure.**
   What stays: The below-floor and frozen-eth hold messages promise an escalation only when
   it is armed, and the off-bus hold message promises the whole-tray power cycle (spec 04 I37) only
   while the auto power cycle is armed; otherwise it says the broker cannot power-cycle the drop.
@@ -1159,9 +1156,7 @@ cooldown (spec 04 I65) holds longer.
   included) and the hold stays with the bounded escalation of I23 if that does not heal it.
   Time to recover (class J): from the release of the last holder to the gate's start is at most
   one recheck period plus one sampler tick, against waiting up to the 600 s ceiling before.
-- **I71 — Removed: the check is one device open (I128).** There is no cabling descriptor and no traffic-only rerun, so
-  no pass can carry missing ports; a missing or down link fails the open itself. The eth link mark is never lowered
-  to the links that are left (I28).
+- **I71 — Removed (I128).** No descriptor or traffic-only rerun; the eth link mark is never lowered (I28).
 
 - **I72 — While the device is held, `/health` says what the hold is and what fires next,
   read-only.** While the FSM is RECOVERING or DOWN, `/health` carries `hold_class`,
@@ -1961,8 +1956,7 @@ cooldown (spec 04 I65) holds longer.
   pass, the fabric pass) keeps its own reads live, in its own task and the threads it hands work to: they run one
   after another and never while its device start runs, as a reset step's own reads always did (I66), and a presence
   decision taken there from a stale cache could read a dead chip or power-cycle a live one. A job's start window has
-  no such owner. Nothing here lifts a hold: the full check with fabric (I78) still decides, and a fabric pass that
-  finds fewer links than the cabling expects still fails.
+  no such owner. Nothing here lifts a hold (I78).
 - **I114 — A non-root server's fabric check writes only under its own state dir, and a host-side
   file error is no verdict.** A root server runs the pinned validator from its own tree, with argv
   and env unchanged. A server that is not root (`os.geteuid() != 0`; a per-user server) cannot
@@ -1991,8 +1985,7 @@ cooldown (spec 04 I65) holds longer.
   no class gets a new wait; a validator crash on the fabric check now ends in seconds, not at the
   check's timeout.
 
-- **I115 — Removed: the check is one device open (I128).** There is no light post-job fabric check and no
-  `TT_DEVICE_MCP_FABRIC_LIGHT`: every fabric check, after a job or not, is the same one open.
+- **I115 — Removed (I128).** No light post-job fabric check and no `TT_DEVICE_MCP_FABRIC_LIGHT`.
 
 - **I116 — A job that did not exit 0 is followed by one reset, then the full check.** The I69 debt
   is also owed for a job that ended FAILED or KILLED with a nonzero exit code and no broker stop
@@ -2034,8 +2027,7 @@ cooldown (spec 04 I65) holds longer.
   the reset and its post-reset verify, not the reset alone, and the full-check time is in
   `gate_sec`. The exit-0 path logs `skipped`.
 
-- **I117 — Removed: the check is one device open (I128).** There is no dispatch stage, per-tray dispatch or ramp
-  patch; the pre-job single-kernel dispatch probe is a separate gate.
+- **I117 — Removed (I128).** No dispatch stage or ramp patch.
 
 - **I118 — The fabric check's open pauses on a corrected-AER rise on a chip endpoint or link noise on its root port.**
   A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
@@ -2248,8 +2240,7 @@ cooldown (spec 04 I65) holds longer.
   0.2-1.2 s on a flat layout, so about 0.4 s on 1 chip, 3 s on 8 and 12.4 s on 32, never more than the 20 s deadline;
   the 72-word ring block per core is not yet measured on hardware), plus the 1 s wait and re-read only when some core
   read not done the first time. A job whose layout is unknown reads no core and adds nothing beyond the eth read.
-- **I124 — Removed: the check is one device open (I128).** `deploy/tt-device-fabric-check.sh` takes no option, so
-  there is no partial run and no exit 79; a check that is not the whole open does not exist.
+- **I124 — Removed (I128).** The fabric check takes no option: no partial run, no exit 79.
 - **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check
   was doing.** The `fabric check KILLED by dead-chip isolation` line (I82) keeps its reason first (so the AER
   prefixes still classify it) and adds, per chip the reason names, its PCI address, its root complex and the seconds
@@ -2324,10 +2315,8 @@ cooldown (spec 04 I65) holds longer.
   before and gone now fails the check. Every failure line names the chip, its PCI address, its tray (PCI root complex)
   and the seconds into the check. No traffic round, per-chip program or per-tray dispatch exists, and no option,
   environment variable or setting turns one on: `deploy/tt-device-fabric-check.sh` and the broker's own command take no
-  argument, and an option is refused with exit 77 before any chip opens. Also gone with them: the cabling descriptor and
-  its compare, `run_cluster_validation`, the traffic-only rerun, the topology-mismatch marker and lift (I42, I45, I71),
-  the light post-job check (I115), the per-tray dispatch stage (I117), the partial run and exit 79 (I124), the
-  present-mesh reset on a dispatch failure (I55) and the ramp patches. Kept: exit 77 (cannot check) and 78 (hardware
+  argument, and an option is refused with exit 77 before any chip opens. The ids I42, I45, I55, I71, I115, I117 and I124
+  record what went. Kept: exit 77 (cannot check) and 78 (hardware
   fault, from an operator's own wrapper, I47), the pre-job single-kernel dispatch probe, the open-stagger patch (I121),
   `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
   pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
