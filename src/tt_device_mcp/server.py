@@ -5672,9 +5672,13 @@ def _post_kill_whole_trays(off: set, expected: int) -> list:
     return sorted(t for t, chips in tray_map.items() if chips and {int(c) for c in chips} <= ids)
 
 
-def _post_kill_route(q: dict, expected: int, kill_reset_due: bool, check_passed: bool = False) -> str:
-    """Spec 03 I89: the path the post-kill episode takes from the chip read after the settle."""
-    if q["job_left"] or q["holders"]:
+def _post_kill_route(
+    q: dict, expected: int, kill_reset_due: bool, check_passed: bool = False, ignore_telemetry: bool = False
+) -> str:
+    """Spec 03 I89: the path the post-kill episode takes from the chip read after the settle. Where the wait ignored the
+    telemetry reader (the armed cut, 01 I76) that reader is no holder left."""
+    holders = _non_telemetry_holders(q["holders"]) if ignore_telemetry else q["holders"]
+    if q["job_left"] or holders:
         return "holder_left"
     if kill_reset_due:
         return "mesh_reset"
@@ -5713,6 +5717,16 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     }
 
 
+def _cut_quick_open_doubt(job_id: str) -> str:
+    """Spec 01 I76: why the quick after-cut check does not cover the open state now, or "": a chip reset still owes a
+    fabric pass, or something is open besides the episode ``job_id``'s own end."""
+    if _post_reset_debt():
+        return "a chip reset still owes a fabric pass"
+    if not _only_cut_episode_open(job_id):
+        return "another episode or debt is open"
+    return ""
+
+
 def _cut_quick_decision(q: Optional[dict]) -> Tuple[Optional[dict], str]:
     """Spec 01 I76: whether the open debt is a preempted job's cut that may take the quick after-cut check instead of the
     reset, as (the cut, "") or (None, the first condition it did not meet, in words for the log). The job was cut by the
@@ -5729,6 +5743,9 @@ def _cut_quick_decision(q: Optional[dict]) -> Tuple[Optional[dict], str]:
         return None, "a chip reset was running in the cut job"
     if not job.get("cut_quick"):
         return None, "a debt or hold existed before the cut"
+    # Read again: the wait for the job to end can run long enough for a hold or a debt to open.
+    if doubt := _cut_quick_open_doubt(job.get("job_id") or ""):
+        return None, doubt
     if q is None:
         return None, "no post-kill read of the mesh (under two trays)"
     others = _non_telemetry_holders(q["holders"])
@@ -8335,17 +8352,12 @@ async def device_health_gate(
             cut_quick_unarmed = "the core-state check is off on this host"
         elif isolated_chips or device_fault_reported:
             cut_quick_unarmed = "a chip is isolated or a device fault was reported"
-        elif _post_reset_debt():
-            cut_quick_unarmed = "a chip reset still owes a fabric pass"
-        elif not _only_cut_episode_open(_kill_reset_job.get("job_id") or ""):
-            cut_quick_unarmed = "another episode or debt is open"
         else:
-            cut_quick_unarmed = ""
+            cut_quick_unarmed = _cut_quick_open_doubt(_kill_reset_job.get("job_id") or "")
         cut_quick_armed = kill_reset and phase == "post-job" and not cut_quick_unarmed
+        ignore_telemetry = cut_quick_armed and bool(_kill_reset_job.get("cut_quick"))
         post_kill = (
-            await _post_kill_quiesce(
-                expected, _log, ignore_telemetry=cut_quick_armed and bool(_kill_reset_job.get("cut_quick"))
-            )
+            await _post_kill_quiesce(expected, _log, ignore_telemetry=ignore_telemetry)
             if kill_reset and expected >= 2 * UBB_CHIP_COUNT
             else None
         )
@@ -8641,7 +8653,9 @@ async def device_health_gate(
                 cause="plain_exit" if owed_reset or plain_exit_debt else "core_state" if core_reset else "kill",
             )
         if post_kill is not None:
-            route = _post_kill_route(post_kill, expected, kill_reset_due, kill_check_passed or cut_passed)
+            route = _post_kill_route(
+                post_kill, expected, kill_reset_due, kill_check_passed or cut_passed, ignore_telemetry
+            )
             off = post_kill["off"]
             held = "".join(
                 f" (pid {h['pid']} {h['verdict']}"
