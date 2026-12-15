@@ -186,17 +186,8 @@ async def test_a_failure_to_log_never_fails_the_check(fab, monkeypatch):
 
 
 def test_a_step_names_its_stage():
-    assert fabric.step_stage_tray("open stage: fabric open ended (exit 0, 12 s) at 2026-01-02T03:04:09Z") == (
-        "open",
-        "",
-    )
-    assert fabric.step_stage_tray("") == ("", "")
-
-
-def test_the_step_tray_pattern_is_the_pci_root_complex_pattern():
-    from tt_device_mcp.health.monitors import pci
-
-    assert pci._ROOT_COMPLEX_RE.pattern in fabric._STEP_TRAY.pattern
+    assert fabric.step_stage("open stage: fabric open ended (exit 0, 12 s) at 2026-01-02T03:04:09Z") == "open"
+    assert fabric.step_stage("") == ""
 
 
 @pytest.mark.asyncio

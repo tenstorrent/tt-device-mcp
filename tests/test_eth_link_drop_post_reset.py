@@ -38,7 +38,6 @@ def replay(monkeypatch, tmp_path, mesh):  # noqa: F811
     mesh.update(links=LEFT, lost=False, calls=[], fabric_out=[], mon_events=[])
     (hdir / HealthMonitor.ETH_LINK_BASELINE_FILE).write_text(json.dumps({"links": HIGH_WATER}))
     monkeypatch.setattr(monitor_mod, "health_dir", lambda: hdir)
-    monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {"a": 0xC1})
     monkeypatch.setattr(monitor_mod, "health_event", lambda ev, **f: mesh["mon_events"].append((ev, f)))
     monkeypatch.setattr(srv, "last_relift_monotonic", srv.last_relift_monotonic)
     # The replayed resets take no time, so their settle is skipped here; spec 04 I32's settle has its own tests.
@@ -93,10 +92,6 @@ def _mark(st) -> int:
     return json.loads((st["hdir"] / HealthMonitor.ETH_LINK_BASELINE_FILE).read_text())["links"]
 
 
-def _mon_events(st) -> list[str]:
-    return [ev for ev, _ in st["mon_events"]]
-
-
 async def _hold_then_reset(st, resets=1):
     """The post-job gate measures the link drop and holds (no reset on a present mesh below the floor); the idle relift
     resets the held mesh with no grace (03 I56) and runs the fabric check."""
@@ -126,7 +121,6 @@ async def test_a_post_reset_link_drop_stays_held_though_the_open_passes(replay, 
     assert srv.device_hold_episode_since, "the episode stays open for the next rung"
     assert "reset_ineffective" in replay["events"] and "host_rung_not_deferred" in replay["events"]
     assert _mark(replay) == HIGH_WATER, "the eth mark is never lowered to the links that are left"
-    assert "eth_link_rebaselined" not in _mon_events(replay)
 
     # The next between-jobs gate fails the same way rather than lifting.
     replay["log"].said.clear()
@@ -135,7 +129,7 @@ async def test_a_post_reset_link_drop_stays_held_though_the_open_passes(replay, 
     assert f"{ETH_LINK_DROP_SKIP}: {LEFT} of {HIGH_WATER}" in said and FABRIC_LINKS_UNSEEN in said
     assert srv.fsm.state is not ServerState.HEALTHY and srv._device_unavailable_for_tenant()
     assert "device_released" not in replay["events"]
-    assert _mark(replay) == HIGH_WATER and "eth_link_rebaselined" not in _mon_events(replay)
+    assert _mark(replay) == HIGH_WATER
 
 
 @pytest.mark.asyncio
@@ -146,4 +140,4 @@ async def test_the_same_sequence_with_every_link_back_releases(replay):
     assert srv.health_monitor.last_fabric_ok is True
     assert srv.fsm.state is ServerState.HEALTHY, "a passing post-reset check releases"
     assert not srv._device_unavailable_for_tenant()
-    assert _mark(replay) == HIGH_WATER and "eth_link_rebaselined" not in _mon_events(replay)
+    assert _mark(replay) == HIGH_WATER

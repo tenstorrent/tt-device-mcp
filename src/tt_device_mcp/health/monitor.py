@@ -77,16 +77,6 @@ def _output_tail(text: str, max_bytes: int) -> str:
     return f"[... {len(raw) - max_bytes} bytes cut ...]\n" + raw[-max_bytes:].decode("utf-8", "replace")
 
 
-def _asic_bus_map() -> dict[str, int]:
-    """``{tt_asic_id: PCI bus}`` for every chip sysfs names both for. A file read per chip."""
-    out: dict[str, int] = {}
-    for rec in pci.chip_snapshot().values():
-        bus = pci.pci_bus_number(rec.get("pci", ""))
-        if rec.get("tt_asic_id") is not None and bus is not None:
-            out[str(rec["tt_asic_id"])] = bus
-    return out
-
-
 def _write_json(name: str, data: dict) -> None:
     try:
         p = health_dir() / name
@@ -757,33 +747,8 @@ class HealthMonitor:
             data, baseline, corrupt = {}, 0, False
         except (OSError, ValueError, TypeError, AttributeError):
             data, baseline, corrupt = {}, 0, True
-        topo = self._topology_baseline(data)
-        if topo is not None:
-            # A re-baseline of this host (I45): the mark belongs to the
-            # chip-to-bus map it was taken on, and the pre-lift mark is kept as ``high_water``.
-            high, keyed, pending = topo
-            if keyed != _asic_bus_map():
-                # Trays moved again since: the re-baseline no longer describes this mesh.
-                data, baseline = {"links": high}, high
-                _write_json(self.ETH_LINK_BASELINE_FILE, data)
-            elif pending and measured >= high:
-                # The first read after the lift sets the mark at the links it discovered.
-                _write_json(
-                    self.ETH_LINK_BASELINE_FILE,
-                    {"links": measured, "high_water": max(high, measured), "asic_bus": keyed},
-                )
-                health_event("eth_link_rebaselined", links=measured, high_water=high)
-                self.last_eth_link_drop = ""
-                return ""
-            elif baseline < high:
-                # Never down to a degraded count (I71): a lost link stays a drop for every later read.
-                # A mark an earlier broker lowered reads at the high-water mark again.
-                data, baseline = {**data, "links": high}, high
-                _write_json(self.ETH_LINK_BASELINE_FILE, data)
         if measured > baseline or corrupt:
             data = {"links": measured} if corrupt else {**data, "links": measured}
-            if "high_water" in data:
-                data["high_water"] = max(int(data["high_water"]), measured)
             _write_json(self.ETH_LINK_BASELINE_FILE, data)
             if corrupt or not baseline:
                 # A new mark (first read, an operator's delete to re-baseline, a rewritten file):
@@ -798,49 +763,6 @@ class HealthMonitor:
             )
             return self.last_eth_link_drop
         return ""
-
-    @staticmethod
-    def _topology_baseline(data: dict) -> Optional[tuple[int, dict[str, int], bool]]:
-        """``(high_water, asic_bus, pending)`` of a topology re-baseline, or None for a plain mark."""
-        try:
-            keyed = {str(k): int(v) for k, v in data["asic_bus"].items()}
-            high = max(int(data.get("high_water", 0)), 0)
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return None
-        return high, keyed, bool(data.get("rebaseline"))
-
-    def _arm_eth_rebaseline(self) -> None:
-        """A known cable fault: key the link mark to this chip-to-bus map and let the next read
-        set it at the links the pass found, never below the high-water mark (I71). A map already
-        re-baselined the same way keeps its mark, so a link lost since then still reads as a drop."""
-        now = _asic_bus_map()
-        if not now:
-            return
-        try:
-            data = json.loads((health_dir() / self.ETH_LINK_BASELINE_FILE).read_text())
-            topo = self._topology_baseline(data)
-            links = int(data.get("links", 0))
-        except (OSError, ValueError, TypeError, AttributeError):
-            data, topo, links = {}, None, 0
-        if topo is not None and topo[1] == now:
-            return
-        high = max(links, topo[0] if topo else 0)
-        _write_json(
-            self.ETH_LINK_BASELINE_FILE,
-            {"links": high, "high_water": high, "asic_bus": now, "rebaseline": True},
-        )
-
-    def _restore_eth_high_water(self) -> None:
-        """A clean pass: the cabled links are all there again, so the pre-re-baseline high-water mark is the bar again."""
-        try:
-            data = json.loads((health_dir() / self.ETH_LINK_BASELINE_FILE).read_text())
-            topo = self._topology_baseline(data)
-            links = int(data.get("links", 0))
-        except (OSError, ValueError, TypeError, AttributeError):
-            return
-        if topo is not None:
-            _write_json(self.ETH_LINK_BASELINE_FILE, {"links": max(links, topo[0])})
-            health_event("eth_link_baseline_restored", links=max(links, topo[0]))
 
     def _health_check_enabled(self) -> bool:
         """Whether the tt-smi snapshot health check runs around jobs. On by default;
@@ -1303,12 +1225,12 @@ class HealthMonitor:
         try:
             ran = self.last_fabric_output_at is not None and self.last_fabric_output_at >= started
             step = fabric.last_step(self.last_fabric_output) if ran else ""
-            stage, tray = fabric.step_stage_tray(step)
+            stage = fabric.step_stage(step)
             lost = [
                 {"chip": int(m[0]), "bdf": m[1], "root_complex": m[2], "at_s": int(m[3]) if m[3] else None}
                 for m in _LOSS_WHERE_RE.findall(detail or "")
             ]
-            tray = tray or (lost[0]["root_complex"] if lost else "")
+            tray = lost[0]["root_complex"] if lost else ""
             health_event_detached(
                 "fabric_check_outcome",
                 check=check_id,
@@ -1632,8 +1554,6 @@ class HealthMonitor:
             # A missing cable is a hardware verdict, not a skip (I47): held as a known fabric fault,
             # outside the 77 bound and never reset or climbed for (I40, 04 I30), paged once.
             self._declare_cable_fault(reason)
-            if not override:
-                self._arm_eth_rebaseline()  # the mark is this mesh's (I45)
             bundle = await self._keep_skip_output(rc, text, reason, cmd) if rc is not None else None
             kept = f"; exit {rc}, output in {bundle}/fabric.log" if bundle else ""
             return None, f"fabric HARDWARE FAULT ({dt:.0f}s{kept}): {reason[:400]}"
@@ -1746,7 +1666,6 @@ class HealthMonitor:
             return unseen
         self._note_fabric_ok()
         self._note_fabric_verdict(True, "a clean fabric pass on the full cabling")
-        self._restore_eth_high_water()
         return ""
 
     def _fail_links_unseen(self, unseen: str, dt: float) -> tuple[bool, str]:

@@ -2035,7 +2035,7 @@ cooldown (spec 04 I65) holds longer.
   `gate_sec`. The exit-0 path logs `skipped`.
 
 - **I117 — Removed: the check is one device open (I128).** There is no dispatch stage, per-tray dispatch or ramp
-  patch; the pre-job single-kernel dispatch probe is a separate gate.
+  patch.
 
 - **I118 — The fabric check's open pauses on a corrected-AER rise on a chip endpoint or link noise on its root port.**
   A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
@@ -2139,7 +2139,7 @@ cooldown (spec 04 I65) holds longer.
   decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
   (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the open's output (`open.out`, and a failing check's `fabric-fail-<stamp>.log`) shows when each chip went BUSY. The added time is the gap times
   (chips - 1) per open: 0.775 s for the 32-chip open. The patch sits in the pinned build, so any binary of it that
-  opens the chips, the pre-job dispatch probe included, pays the same
+  opens the chips pays the same
   per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
 
@@ -2328,7 +2328,7 @@ cooldown (spec 04 I65) holds longer.
   its compare, `run_cluster_validation`, the traffic-only rerun, the topology-mismatch marker and lift (I42, I45, I71),
   the light post-job check (I115), the per-tray dispatch stage (I117), the partial run and exit 79 (I124), the
   present-mesh reset on a dispatch failure (I55) and the ramp patches. Kept: exit 77 (cannot check) and 78 (hardware
-  fault, from an operator's own wrapper, I47), the pre-job single-kernel dispatch probe, the open-stagger patch (I121),
+  fault, from an operator's own wrapper, I47), the open-stagger patch (I121),
   `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
   pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
   than once adds device load of its own, and the open already proves the links.

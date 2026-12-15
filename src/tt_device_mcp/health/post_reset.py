@@ -73,11 +73,6 @@ class FabricDebt:
         self.reset_monotonic: float = 0.0
         # The reset_monotonic whose settle a gate already waited out: one reset is waited for once.
         self.settle_served: float = 0.0
-        # The job whose own reset is the only reset behind the open debt ("" when a broker reset is in it
-        # too, or nothing is owed), and the wall-clock time of the newest such reset: what a job's
-        # fabric-ok marker is judged against (spec 04 I32).
-        self.tenant_job: str = ""
-        self.tenant_wall: float = 0.0
         self._carry_kept: bool = False
         # Run on every settle (owed -> clear): see add_settle_listener.
         self._settle_listeners: "list[Callable[[], None]]" = []
@@ -94,25 +89,19 @@ class FabricDebt:
         what: str,
         journal: Optional[Callable[..., None]] = None,
         at: Optional[float] = None,
-        tenant_job: str = "",
         stamp: bool = True,
     ) -> None:
         """A reset (or a broker start) happened: the fabric is unproven until a pass clears it.
         Journaled on the transition only; a newer reset while owed just renames it. ``journal``
         replaces the synchronous append (spec 03 I92 passes the detached writer). ``at`` is when the
-        reset happened (time.monotonic(); default now, 0.0 unknown); the latest one is kept. ``tenant_job`` names
-        the running job that reset its own chips: the debt stays that job's only while every reset behind it is. ``stamp`` False leaves the checks' context log
-        alone: the funnel stamps the reset where it actually starts, after its refusals."""
+        reset happened (time.monotonic(); default now, 0.0 unknown); the latest one is kept. ``stamp`` False leaves the checks' context
+        log alone: the funnel stamps the reset where it actually starts, after its refusals."""
         at = time.monotonic() if at is None else at
         if at > 0.0:
             DEVICE_CLOSE_CLOCK.spend()  # a real reset has its own settle (I32): the start-up gap is not added to it
             if stamp:
                 LAST_ENDED.note_reset_started(what, at)
         was, self.owed = self.owed, what
-        if tenant_job and (not was or self.tenant_job == tenant_job):
-            self.tenant_job, self.tenant_wall = tenant_job, time.time()
-        else:
-            self.tenant_job, self.tenant_wall = "", 0.0
         self.reset_monotonic = max(self.reset_monotonic, at) if was else at
         if not was:
             (journal or health_event)("post_reset_fabric_owed", reset=what)
@@ -151,8 +140,7 @@ class FabricDebt:
             self.pass_monotonic = 0.0
         if ok is True and self.owed:
             health_event("post_reset_fabric_settled", reset=self.owed)
-            self.owed = self.tenant_job = ""
-            self.tenant_wall = 0.0
+            self.owed = ""
             for listener in list(self._settle_listeners):
                 try:
                     listener()
@@ -170,11 +158,10 @@ class FabricDebt:
         again. The pass clock is cleared on the way out, so the freshness rule of every later lift is
         unchanged."""
         only_start = self.owed == "broker start"
-        saved = (self.owed, self.tenant_job, self.tenant_wall)
+        saved = self.owed
         self._carry_kept = False
         if only_start:
-            self.owed = self.tenant_job = ""
-            self.tenant_wall = 0.0
+            self.owed = ""
             self.pass_monotonic = time.monotonic()
         try:
             yield only_start
@@ -182,9 +169,9 @@ class FabricDebt:
             if only_start:
                 self.pass_monotonic = 0.0
             if only_start and self._carry_kept:
-                health_event("post_reset_fabric_settled", reset=saved[0], carried=True)
+                health_event("post_reset_fabric_settled", reset=saved, carried=True)
             elif only_start and not self.owed:
-                self.owed, self.tenant_job, self.tenant_wall = saved
+                self.owed = saved
 
     def keep_carry(self) -> None:
         """The lift inside ``carried_pass`` happened: the start's debt stays settled."""

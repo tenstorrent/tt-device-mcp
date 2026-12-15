@@ -210,7 +210,7 @@ async def test_an_exit_0_job_with_a_log_marker_gets_the_reset_then_the_full_chec
     """The post-job gate for an exit-0 job whose log shows a fatal marker runs as for a failed job: one reset, then
     the full check with fabric, released only on that pass (03 I69)."""
     srv._owe_kill_reset("job 7 completed: job log: failed to initialize FW")
-    await srv._verify_device_after_job(None, job_failed=True, job_exit0=False, job_exit=0)
+    await srv._verify_device_after_job(None, job_failed=True, job_exit=0)
     assert fw_init_failed["resets"] == [["tt-smi", "-glx_reset"]], "one present-mesh reset"
     assert fw_init_failed["fabric"] == [1], "the full check after the reset ran the fabric pass"
     assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
@@ -600,7 +600,7 @@ async def test_a_broker_stop_debt_is_never_given_up_for_the_shortcut(pre_pass):
 
 @pytest.mark.asyncio
 async def test_an_exit_0_gate_runs_no_reset_and_logs_skipped(pre_pass, caplog):
-    await srv._verify_device_after_job(None, job_exit0=True, job_exit=0)
+    await srv._verify_device_after_job(None, job_exit=0)
     assert pre_pass["resets"] == []
     assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit 0, 0s)"]
     row = _pre_pass_row(pre_pass)
@@ -1329,7 +1329,7 @@ async def test_an_exit_0_job_whose_log_shows_a_fatal_device_marker_owes_the_rese
     assert srv._kill_reset_debt() == f"job 941 completed: job log: {marker}"
     assert not srv._kill_reset_plain
     assert "kill_reset_owed" in runner_env["events"]
-    assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
+    assert len(calls) == 1 and calls[0]["job_failed"] is True
     # The release before this job was not proven right by it (spec 04 I82).
     assert ("end", {"ok": True}) not in carry
 
@@ -1359,7 +1359,7 @@ async def test_an_exit_0_job_with_a_clean_log_keeps_the_quick_gate(runner_env, m
     assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
     assert srv._kill_reset_debt() == ""
     assert "kill_reset_owed" not in runner_env["events"]
-    assert len(calls) == 1 and calls[0]["job_failed"] is False and calls[0]["job_exit0"] is True
+    assert len(calls) == 1 and calls[0]["job_failed"] is False
 
 
 @pytest.mark.asyncio
@@ -1408,7 +1408,7 @@ async def test_a_fatal_marker_outside_the_log_tail_does_not_count(runner_env, mo
     )
     assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
     assert srv._kill_reset_debt() == ""
-    assert len(calls) == 1 and calls[0]["job_failed"] is False and calls[0]["job_exit0"] is True
+    assert len(calls) == 1 and calls[0]["job_failed"] is False
 
 
 @pytest.mark.asyncio
@@ -1421,7 +1421,7 @@ async def test_a_nonzero_job_with_the_exit_0_marker_keeps_its_own_path(runner_en
     assert (
         srv._kill_reset_debt() == "job 944 failed: runtime could not initialize the device ('failed to initialize fw')"
     )
-    assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
+    assert len(calls) == 1 and calls[0]["job_failed"] is True
 
 
 @pytest.mark.parametrize("signature", srv._RUNTIME_INIT_FAULT_SIGNATURES + srv._DEVICE_FAULT_SIGNATURES)

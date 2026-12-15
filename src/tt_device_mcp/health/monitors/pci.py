@@ -465,20 +465,7 @@ def link_active(bdf: str) -> Optional[bool]:
     """Data Link Layer Link Active (PCIe Link Status bit 13) of the port ``bdf``, or None when it cannot be read (spec
     03 I96). Meant for a chip's root port, never the chip: config reads of the port's own capability list, which the
     port answers itself, so the PCIe quiet window (I101) does not gate them."""
-    try:
-        with open(PCI_DEVICES_DIR / bdf / "config", "rb", buffering=0) as f:
-            cfg = f.read(256)
-    except OSError:
-        return None
-    if len(cfg) < 64 or not cfg[0x06] & 0x10:  # no capability list
-        return None
-    pos, seen = cfg[0x34] & 0xFC, set()
-    while pos and pos + 0x14 <= len(cfg) and pos not in seen:
-        seen.add(pos)
-        if cfg[pos] == 0x10:  # PCI Express capability
-            return bool(int.from_bytes(cfg[pos + 0x12 : pos + 0x14], "little") & 0x2000)
-        pos = cfg[pos + 1] & 0xFC
-    return None
+    return pcie_quiet.port_link_active(PCI_DEVICES_DIR / bdf)
 
 
 def chip_pci_bdf(idx: str) -> Optional[str]:
