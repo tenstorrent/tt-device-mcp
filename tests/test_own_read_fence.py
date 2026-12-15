@@ -86,6 +86,7 @@ class _Reads:
                     self.cond.wait(QUIET_SEC / 4)
                 drained = quiet()
             log.append(("detach", idx))
+            self.stall = 0  # a removed chip's later reads (the hold's own snapshot) no longer stall
             return drained
 
         return isolate
@@ -513,14 +514,16 @@ def test_the_pre_reset_scan_still_detaches_a_fenced_chip_a_real_read_finds_dead(
 HUNG = 6161
 
 
+class _HungPipe:
+    async def read(self, n=-1):
+        await asyncio.Event().wait()
+
+
 class _Hung:
     """A probe that never answers, so its own timeout path runs."""
 
     def __init__(self, pid):
-        self.pid, self.returncode, self.stdout = pid, None, None
-
-    async def communicate(self):
-        await asyncio.Event().wait()
+        self.pid, self.returncode, self.stdout = pid, None, _HungPipe()
 
     async def wait(self):
         return self.returncode

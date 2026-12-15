@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The link guard (spec 03 I132): PCI-removes a chip whose link dropped, on a host whose device the broker
+# must not own. Installed only by `install.sh --link-guard`. Stop and start it to stand it down by hand.
+[Unit]
+Description=tt-device link guard: remove a chip whose link dropped (no device lock, jobs, checks or resets)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/opt/tt-device-link-guard/venv/bin/tt-device-mcp link-guard
+Restart=on-failure
+RestartSec=5
+# Refused beside an active broker: stay down rather than retry.
+RestartPreventExitStatus=2
+UMask=0022
+# A remove blocked in the kernel cannot be killed: the stop gives up here and leaves the unit failed.
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

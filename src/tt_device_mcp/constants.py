@@ -66,6 +66,10 @@ HOLDER_RELEASE_WAIT_SEC = 30
 # is expected to see the waiter in the queue and end itself. No signal is sent inside it.
 PREEMPT_GRACE_SEC = 60
 
+# A job's queue class, lowest first (spec 01 I75). A yield-at-once job ranks below all of them.
+JOB_CLASSES = ("low", "normal", "high", "serving")
+DEFAULT_JOB_CLASS = "normal"
+
 # A job may ask for its own silence limit at submit (hung_silence_sec), within these bounds. The
 # upper one keeps a wedged job that asked for a long limit from holding the device for more than
 # an hour; the lower one keeps a job from being reaped (and the device reset) on a normal pause.
@@ -82,6 +86,16 @@ HUNG_IO_CAP_SEC = 1800
 # its own code on SIGTERM inside it gets the fast post-job check; a SIGKILL, any signal death or an unwitnessed exit
 # gets a reset and the full check.
 PREEMPT_KILL_GRACE_SEC = 10
+
+# A cut waits at most this long for a chip reset already running in the job's own tree (tt-smi -r, --reset or -glx_reset,
+# tt_smi_rescan.sh) to finish before it sends SIGTERM: a reset cut half-way leaves the mesh needing the broker's own reset
+# (about 2.5 min), and a healthy one ends well inside a minute. At the bound the job is killed as before (spec 01 I76).
+PREEMPT_RESET_WAIT_SEC = 60
+
+# After a blackout of every chip ends a running job (spec 04 I121), how long the broker waits for the job to leave
+# RUNNING before it asks for the power cycle anyway. SIGKILL has landed by then, so this only covers the runner's own
+# bookkeeping; a tree stuck in the kernel is left to the leftover-holder rung.
+CLASS_C_PREEMPT_EXIT_WAIT_SEC = 30
 
 # Before any reset, a process other than a tenant that still maps the device gets SIGTERM and
 # this long to let go before SIGKILL (spec 04 I92): the same 10 s a preempted job's handlers get.
@@ -178,6 +192,21 @@ ETH_POST_JOB_RETRY_SETTLE_SEC = 2.0
 # a timeout (see monitor._verify_eth_heartbeat_body): a SIGKILLed reader is normally gone in
 # milliseconds, and until it is, a holder scan still sees its pid through the driver.
 ETH_REAP_SEC = 2.0
+# The core-state pass the built-in probe runs after the eth sweep on a post-job read (spec 03 I123). Measured on a
+# 32-chip galaxy, one read per core, 130 cores per chip: 12.4 s one chip after another while ttexalens built every
+# core's memory map to check the address; 1.0 s since only each chip's first core is checked. Reading several chips at
+# once was measured slower (2-26 s), so the pass reads one chip after another (CORE_STATE_WORKERS 1). The deadline
+# stays sized for the old serial pass: CORE_STATE_POST_JOB_TIMEOUT_SEC is 20 s, so a healthy pass never reaches it. The
+# 1 s re-read of a core that looked not done comes on top. What the pass really gets is the smaller of this and what is
+# left of the probe's own bound (ETH_POST_JOB_CORE_TIMEOUT_SEC x 0.9 less the attach, the eth sweep and the re-read). A
+# pass that runs past it is an error, never a release and never a hit: the gate treats it like a hit (reset when
+# allowed, else not healthy).
+CORE_STATE_POST_JOB_TIMEOUT_SEC = 20.0
+CORE_STATE_WORKERS = 1
+# The post-job read that also reads the cores gets this bound instead of ETH_POST_JOB_TIMEOUT_SEC: the attach (~6 s on
+# 32 chips) and the core pass do not fit in 10 s; the probe still ends itself inside 90% of it. 0.9 x 32 less the
+# attach (~6 s) and the re-read wait plus margin (2 s) leaves 20.8 s, which holds CORE_STATE_POST_JOB_TIMEOUT_SEC.
+ETH_POST_JOB_CORE_TIMEOUT_SEC = 32.0
 
 # The fabric check exits with this when it could not run at all (validator or
 # descriptor absent). It means "nothing was learned about the fabric" and must stay

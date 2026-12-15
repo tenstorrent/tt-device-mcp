@@ -42,7 +42,7 @@ gets through anyway.
     `TT_DEV_DIR` at it itself (the pattern `tests/test_device_safety.py`'s gate tests already
     use, `tests/test_slurm_steps.py`'s `_present_chips` helper now too).
   - **Fabric probe**: `TTDEV_VALIDATOR_ROOT` → empty temp dir; `TTDEV_FABRIC_BIN`,
-    `TTDEV_FABRIC_RUNTIME_ROOT`, `TTDEV_FABRIC_DESCRIPTOR`, `TT_DEVICE_MCP_FABRIC_CHECK_CMD`
+    `TTDEV_FABRIC_RUNTIME_ROOT`, `TT_DEVICE_MCP_FABRIC_CHECK_CMD`
     all cleared; `TTDEV_FABRIC_CACHE` redirected (its fallback is a hardcoded real
     `/var/cache` path that `build_command()` would mkdir).
   - **Eth-heartbeat probe**: `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TTDEV_ETH_CHECK_PYTHON`,
@@ -148,7 +148,9 @@ gets through anyway.
   hold and action rows, hold-episode latches, the hold-escalation buckets, latches and kind,
   the hold-bound ladder, host-rung and tenant latches, the shared recovery mechanism's class-A
   ladder anchor and kill-reset debt; the autouse `isolate_device_state` resets `chip_state`
-  (lost/recovering marks and its configured chip sources). No result depends on test order or on the xdist
+  (lost/recovering marks and its configured chip sources); the autouse `sse_exit_flag_clear` clears
+  sse-starlette's process-wide `AppStatus.should_exit`, which a test that drives a server's `handle_exit` sets
+  and which otherwise ends every later SSE stream in that worker. No result depends on test order or on the xdist
   worker a test lands on. A new global of this kind is added to `_reset_for_testing` with it.
 - **I8** — Real hardware is reachable only under the `device` marker, and only for the
   non-destructive-to-the-host subset. A bare-metal, privsep, systemd-managed broker cannot be
@@ -463,8 +465,9 @@ end-to-end runbook (CLAUDE.md), not in this spec.
 One workflow: `.github/workflows/test.yml`. On `pull_request`, `push` to `main`, and
 `workflow_dispatch`, it runs on `ubuntu-latest` (Python 3.10 matrix): create a venv — the
 deployment shape, one venv owning the package — `pip install -e ".[dev]"`, then
-`.venv/bin/pytest -v`. The `dev` extra (pyproject) is `pytest>=7.0.0`,
-`pytest-asyncio>=0.21.0`, `pytest-timeout>=2.1.0`.
+`.venv/bin/pytest -v`. The `dev` extra (pyproject) is `pytest>=7.0.0,<9.2`,
+`pytest-asyncio>=0.21.0`, `pytest-timeout>=2.1.0`. The cap keeps `--dist loadgroup` grouping:
+pytest-xdist 3.8 tags a grouped test in a way pytest 9.2 ignores.
 
 A hang fails fast instead of holding a runner for GitHub's 6 h default: pytest's `timeout =
 120` (pyproject) fails any single test after 120 s and prints every thread's stack, and the
@@ -501,7 +504,8 @@ own claims that are pinned:
 | I2 (the poller exception cannot launder another unit) | `tests/test_device_marker.py::test_the_poller_exception_does_not_extend_to_other_units` |
 | I2 (`systemd-run` cannot launder a never-list payload) | `tests/test_device_marker.py::test_systemd_run_is_permitted_under_the_marker_only_for_what_it_wraps` |
 | I7 (the per-test reset clears every job, hold, hold-bound and escalation global) | `tests/test_test_isolation.py::test_the_per_test_reset_clears_every_hold_bound_and_escalation_global` |
-| I7 (the pairs that leaked state pass with the leaking test first: `tests/test_hold_bound.py::test_a_stuck_hold_event_past_the_bound_never_reads_escalated_false` then `::test_a_latched_i42_hold_still_escalates_and_its_latch_stands`; `tests/test_power_cycle_ac_needed.py::test_the_hold_bound_is_the_one_trigger_of_the_class_a_ladder` then `::test_the_full_ladder_runs_at_the_10_min_hold_bound_then_the_cycle`; `tests/test_chip_state.py::test_the_published_state_is_atomic_and_names_every_expected_chip` then `::test_a_re_created_node_is_read_at_once_and_a_valid_read_clears_lost`) | `tests/test_test_isolation.py::test_the_leaking_pairs_pass_with_the_leaking_test_first` |
+| I7 (the pairs that leaked state pass with the leaking test first: `tests/test_hold_bound.py::test_a_stuck_hold_event_past_the_bound_never_reads_escalated_false` then ; `tests/test_power_cycle_ac_needed.py::test_the_hold_bound_is_the_one_trigger_of_the_class_a_ladder` then `::test_the_full_ladder_runs_at_the_10_min_hold_bound_then_the_cycle`; `tests/test_chip_state.py::test_the_published_state_is_atomic_and_names_every_expected_chip` then `::test_a_re_created_node_is_read_at_once_and_a_valid_read_clears_lost`) | `tests/test_test_isolation.py::test_the_leaking_pairs_pass_with_the_leaking_test_first` |
+| I7 (an exit flag an earlier test left set does not cut a later test's SSE stream) | `tests/test_socket_transport.py::test_an_exit_flag_left_by_an_earlier_test_does_not_cut_the_initialize_stream` |
 | I9 (a signal to a process the test did not spawn is refused, delivers nothing, fails the test) | `tests/test_signal_guard.py::test_a_signal_to_a_process_the_test_did_not_spawn_is_refused_and_delivers_nothing` |
 | I9 (an empty environ read mid-exec is read again: the test's own orphan passes, a foreign process stays refused) | `tests/test_signal_guard.py::test_an_own_orphan_whose_environ_reads_empty_mid_exec_can_be_signalled`, `tests/test_signal_guard.py::test_a_foreign_process_whose_environ_reads_empty_is_still_refused` |
 | I9 (the dead-chip holder kill cannot reach a host process) | `tests/test_signal_guard.py::test_the_dead_chip_holder_kill_cannot_reach_a_host_process` |

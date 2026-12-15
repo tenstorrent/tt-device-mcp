@@ -198,6 +198,17 @@ def delta(before: dict, after: dict) -> list:
     return rows
 
 
+def correctable_only(rows: Optional[list]) -> bool:
+    """True when ``rows`` (from ``delta``) hold nothing but correctable AER counts on chips that still read present: no
+    nonfatal or fatal count, no link or bus change. An empty or missing list qualifies."""
+    for r in rows or ():
+        if set(r) - {"chip", "bdf", "root_port", "tray", "aer", "rp_aer"}:
+            return False
+        if any(set(r.get(side) or {}) - {"cor"} for side in ("aer", "rp_aer")):
+            return False
+    return True
+
+
 def totals(rows: list) -> dict:
     """Summed AER deltas over ``rows``, endpoint and root port apart, for a one-line summary."""
     out = {"chips": len(rows)}

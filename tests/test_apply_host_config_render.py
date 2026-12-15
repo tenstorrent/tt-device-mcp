@@ -12,6 +12,7 @@ default is UNSET — no line — so wiring it changes nothing until a host opts 
 case is pinned alongside so the wiring cannot start rendering a line by accident.
 """
 
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -21,21 +22,32 @@ _SCRIPT = Path(__file__).resolve().parent.parent / "deploy" / "apply-host-config
 _REPO = _SCRIPT.parent.parent
 
 
-def _render(tmp_path, defaults: dict, *, eth_cmd: str | None = None) -> str:
+def _render(
+    tmp_path,
+    defaults: dict,
+    *,
+    eth_cmd: str | None = None,
+    unit_text: str | None = None,
+    env_extra: dict | None = None,
+) -> str:
     """Render the unit from a sandboxed config, touching no host path. The unit-read
     fallback is pointed at a nonexistent file so the render is fully determined by
     `defaults` (+ eth_cmd), not by whatever unit this host happens to have installed."""
     conf = tmp_path / "default"
     conf.write_text("".join(f"{k}={v}\n" for k, v in defaults.items()))
+    unit = tmp_path / "absent.service"
+    if unit_text is not None:
+        unit.write_text(unit_text)
     env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "TTDEV_ETC_DEFAULT": str(conf),
-        "TTDEV_UNIT_PATH": str(tmp_path / "absent.service"),
+        "TTDEV_UNIT_PATH": str(unit),
         # No host DMI product either: on a Galaxy host it would derive an expected chip count.
         "TTDEV_DMI_PRODUCT_FILE": str(tmp_path / "absent.product_name"),
     }
     if eth_cmd is not None:
         env["TTDEV_ETH_HEARTBEAT_CMD"] = eth_cmd
+    env.update(env_extra or {})
     r = subprocess.run(
         ["bash", str(_SCRIPT), "--print-unit", str(_REPO)],
         env=env,
@@ -95,7 +107,6 @@ def test_seam_preserves_the_existing_render(tmp_path):
     unit = _render(tmp_path, _GALAXY)
     assert "Environment=TT_DEVICE_MCP_RESET_MODE=galaxy" in unit
     assert "Environment=TT_DEVICE_MCP_FABRIC_CHECK_CMD=/opt/tt-device-broker/fabric-check.sh" in unit
-    assert "Environment=TTDEV_FABRIC_DESCRIPTOR=" in unit
     assert "Type=notify" in unit and "WatchdogSec=300" in unit
 
 
@@ -181,14 +192,40 @@ def test_a_stale_reboot_setting_renders_no_line(tmp_path):
         # seam cannot start arming an untimed probe by accident — an untimed probe that runs slow reads as
         # a false wedge and holds the box, the reboot-class failure the opt-in default exists to prevent.
         "TT_DEVICE_MCP_PREJOB_DISPATCH",
+        # Default: no line, so no job start reads or lifts the AICLK cap (spec 03 I130).
+        "TT_DEVICE_MCP_PREJOB_CLOCK_LIFT",
         # Default: no line, so server.py's built-in poller list (no clock-cap keeper) rules.
         "TT_DEVICE_MCP_POLLER_SERVICES",
         "TTDEV_ETH_CHECK_PYTHON",
+        # Default: no line, so the broker's own checks run the fabric pass exactly as before (spec 08 I32).
+        "TT_DEVICE_MCP_AUTO_FABRIC",
+        # A host with no idle command reads busy, so guests wait (spec 01 I73).
+        "TTDEV_GUEST_IDLE_CMD",
     ],
 )
 def test_an_unset_knob_renders_no_line(tmp_path, name):
     unit = _render(tmp_path, _GALAXY)
     assert name not in unit
+
+
+_GUEST_IDLE = "'/opt/serving/idle check' --at '%s' --note '\"ready\"' 'a\\b'"
+_GUEST_IDLE_LINE = (
+    "Environment=TTDEV_GUEST_IDLE_CMD=\"'/opt/serving/idle check' --at '%%s' --note '\\\"ready\\\"' 'a\\\\b'\""
+)
+
+
+def test_guest_idle_command_from_the_config_reaches_the_unit_quoted_for_systemd(tmp_path):
+    # The config file is sourced, so the installer writes the command %q-quoted; systemd then needs
+    # its own escaping (backslash, double quote, % specifier) inside one double-quoted value.
+    unit = _render(tmp_path, {**_GALAXY, "TTDEV_GUEST_IDLE_CMD": shlex.quote(_GUEST_IDLE)})
+    assert _GUEST_IDLE_LINE in unit.splitlines()
+    assert unit.index(_GUEST_IDLE_LINE) < unit.index("ExecStart=")
+
+
+def test_guest_idle_command_survives_an_update_without_the_caller_env(tmp_path):
+    old_unit = _render(tmp_path, _GALAXY, env_extra={"TTDEV_GUEST_IDLE_CMD": _GUEST_IDLE})
+    assert _GUEST_IDLE_LINE in old_unit.splitlines()
+    assert _render(tmp_path, _GALAXY, unit_text=old_unit) == old_unit
 
 
 def test_prejob_dispatch_set_reaches_the_unit(tmp_path):
@@ -199,6 +236,15 @@ def test_prejob_dispatch_set_reaches_the_unit(tmp_path):
     opted = dict(_GALAXY, TTDEV_PREJOB_DISPATCH="1")
     unit = _render(tmp_path, opted)
     line = "Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=1"
+    assert line in unit
+    assert unit.index(line) < unit.index("ExecStart=")
+
+
+def test_prejob_clock_lift_set_reaches_the_unit(tmp_path):
+    # TTDEV_PREJOB_CLOCK_LIFT=1 in /etc/default is the only on switch for the pre-job AICLK step (spec 03 I130):
+    # it must reach the unit before ExecStart, under the name _prejob_clock_lift_enabled() reads.
+    unit = _render(tmp_path, dict(_GALAXY, TTDEV_PREJOB_CLOCK_LIFT="1"))
+    line = "Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1"
     assert line in unit
     assert unit.index(line) < unit.index("ExecStart=")
 
@@ -240,3 +286,30 @@ def test_the_unit_lifts_the_memlock_limit_jobs_inherit(tmp_path):
     unit = _render(tmp_path, _GALAXY)
     service = unit.split("[Service]", 1)[1].split("[Install]", 1)[0]
     assert "LimitMEMLOCK=infinity" in service.splitlines()
+
+
+def test_auto_fabric_key_already_in_etc_default_reaches_the_unit_before_the_first_start(tmp_path):
+    # Spec 08 I32: an install or update whose /etc/default already carries TTDEV_AUTO_FABRIC=0 renders
+    # the unit with the setting on, ahead of ExecStart, so the first startup check of the new build already
+    # runs without the fabric pass (the restart the install ends in is that first start).
+    unit = _render(tmp_path, dict(_GALAXY, TTDEV_AUTO_FABRIC="0"))
+    line = "Environment=TT_DEVICE_MCP_AUTO_FABRIC=0"
+    assert line in unit.splitlines()
+    assert unit.index(line) < unit.index("ExecStart=")
+
+
+def test_auto_fabric_in_the_existing_unit_survives_a_re_render(tmp_path):
+    # An update re-renders the unit: a setting the unit already has stays, with no /etc/default key.
+    conf = tmp_path / "default"
+    conf.write_text("".join(f"{k}={v}\n" for k, v in _GALAXY.items()))
+    old_unit = tmp_path / "tt-device-broker.service"
+    old_unit.write_text("[Service]\nEnvironment=TT_DEVICE_MCP_AUTO_FABRIC=0\n")
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "TTDEV_ETC_DEFAULT": str(conf),
+        "TTDEV_UNIT_PATH": str(old_unit),
+        "TTDEV_DMI_PRODUCT_FILE": str(tmp_path / "absent.product_name"),
+    }
+    r = subprocess.run(["bash", str(_SCRIPT), "--print-unit", str(_REPO)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "Environment=TT_DEVICE_MCP_AUTO_FABRIC=0" in r.stdout.splitlines()

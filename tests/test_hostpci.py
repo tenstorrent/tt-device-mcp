@@ -381,6 +381,8 @@ def _ports(tmp_path, monkeypatch, links):
         for key, attr in (("port_width", "max_link_width"), ("port_speed", "max_link_speed")):
             if key in spec:
                 (port / attr).write_text(spec[key] + "\n")
+        if "port_config" in spec:
+            (port / "config").write_bytes(spec["port_config"])
         dev = port / bdf
         dev.mkdir()
         (dev / "vendor").write_text(hostpci.TT_VENDOR_ID + "\n")
@@ -398,6 +400,24 @@ def _ports(tmp_path, monkeypatch, links):
         (root / bdf).symlink_to(dev)
     monkeypatch.setattr(pci_mod, "PCI_DEVICES_DIR", root)
     return root
+
+
+def _port_config(target, version=2, pos=0x40, first=None):
+    """A root port's config space: a capability list holding the PCI Express capability, whose Link Control 2 carries
+    ``target`` as its Target Link Speed."""
+    cfg = bytearray(256)
+    cfg[0x00:0x02] = b"\x22\x10"
+    cfg[0x06] = 0x10  # capability list present
+    cfg[0x34] = pos
+    if first is not None:  # another capability ahead of the PCI Express one, at ``first``, linked on to ``pos``
+        cfg[0x34], cfg[first], cfg[first + 1] = first, 0x01, pos
+    cfg[pos] = 0x10
+    cfg[pos + 2] = version
+    cfg[pos + 0x30] = target
+    return bytes(cfg)
+
+
+GEN4 = "16.0 GT/s PCIe"
 
 
 def _link(width="8", speed=GEN5, port_width="8", port_speed=GEN5, **kw):
@@ -572,6 +592,7 @@ def test_a_mark_taken_on_another_link_is_replaced_not_judged(tmp_path, monkeypat
         "port": "0000:00:01.3",
         "width_cap": 1,
         "speed_cap": 32.0,
+        "speed_target": None,
         "width": 1,
         "speed": 32.0,
     }
@@ -618,3 +639,71 @@ def test_config_vendor_state_reads_the_first_two_bytes(tmp_path, config, want):
     if config is not None:
         (dev / "config").write_bytes(config)
     assert hostpci.config_vendor_state("0000:41:00.0", devices_dir=tmp_path) == want
+
+
+# --- a port's own Target Link Speed (a host's Gen4 cap) ----------------------------
+
+
+def test_a_gen4_capped_port_with_a_gen4_link_is_healthy(tmp_path, monkeypatch):
+    """The port's capability still reads Gen5, but its Target Link Speed is Gen4: the link trains Gen4 by design."""
+    _ports(tmp_path, monkeypatch, {"0000:01:00.0": _link(speed=GEN4, port_config=_port_config(4))})
+    ok, detail, evidence = hostpci.host_pci_verdict()
+    assert ok is True, detail
+    rec = evidence["devices"]["0000:01:00.0"]
+    assert rec["link_speed_expected"] == 16.0 and rec["link_speed_port_target"] == GEN4
+
+
+def test_a_link_below_the_gen4_cap_fails(tmp_path, monkeypatch):
+    _ports(tmp_path, monkeypatch, {"0000:01:00.0": _link(speed="8.0 GT/s PCIe", port_config=_port_config(4))})
+    ok, detail, _ = hostpci.host_pci_verdict()
+    assert ok is False and "8 GT/s (expected 16 GT/s)" in detail, detail
+
+
+def test_a_target_below_the_gen4_floor_is_no_cap(tmp_path, monkeypatch):
+    """A port left at 2.5 GT/s (a failed-retrain leftover) does not excuse a link trained there: still expected 32 GT/s."""
+    _ports(tmp_path, monkeypatch, {"0000:01:00.0": _link(speed="2.5 GT/s PCIe", port_config=_port_config(1))})
+    ok, detail, evidence = hostpci.host_pci_verdict()
+    assert ok is False and "2.5 GT/s (expected 32 GT/s)" in detail, detail
+    rec = evidence["devices"]["0000:01:00.0"]
+    assert rec["link_speed_port_target"] == "2.5 GT/s PCIe" and rec["link_speed_expected"] == 32.0
+
+
+def test_the_capability_walk_passes_one_that_is_not_pci_express_and_a_short_read_is_no_evidence(tmp_path):
+    port = tmp_path / "port"
+    port.mkdir()
+    (port / "config").write_bytes(_port_config(4, pos=0x90, first=0x50))
+    assert hostpci._port_target_link_speed(port) == GEN4
+    (port / "config").write_bytes(_port_config(4)[:64])  # an unprivileged read stops at 64 bytes
+    assert hostpci._port_target_link_speed(port) is None
+
+
+@pytest.mark.parametrize("cfg", [_port_config(5), None, _port_config(0), _port_config(7), _port_config(4, version=1)])
+def test_an_uncapped_or_unreadable_target_leaves_gen4_failing(tmp_path, monkeypatch, cfg):
+    """A Gen4 link under a port set to Gen5, or one whose target cannot be read, is still below its expected 32 GT/s."""
+    link = _link(speed=GEN4) if cfg is None else _link(speed=GEN4, port_config=cfg)
+    _ports(tmp_path, monkeypatch, {"0000:01:00.0": link})
+    ok, detail, evidence = hostpci.host_pci_verdict()
+    assert ok is False and "16 GT/s (expected 32 GT/s)" in detail, detail
+    assert "link_speed_port_target" not in evidence["devices"]["0000:01:00.0"] or cfg == _port_config(5)
+
+
+def test_a_dead_port_reads_no_target(tmp_path):
+    port = tmp_path / "port"
+    port.mkdir()
+    (port / "config").write_bytes(b"\xff" * 256)
+    assert hostpci._port_target_link_speed(port) is None
+    assert hostpci._port_target_link_speed(tmp_path / "absent") is None
+
+
+def test_a_new_cap_resets_the_banked_mark(tmp_path, monkeypatch):
+    """A changed Target Link Speed describes another link: the Gen5 mark is replaced, not judged against."""
+    root = _ports(tmp_path, monkeypatch, {"0000:01:00.0": _link(port_config=_port_config(5))})
+    assert hostpci.host_pci_verdict()[0] is True
+    assert _baseline()["0000:01:00.0"]["speed"] == 32.0 and _baseline()["0000:01:00.0"]["speed_target"] == 32.0
+
+    port = (root / "0000:01:00.0").resolve().parent
+    (port / "config").write_bytes(_port_config(4))
+    (root / "0000:01:00.0" / "current_link_speed").write_text(GEN4 + "\n")
+    ok, detail, _ = hostpci.host_pci_verdict()
+    assert ok is True, detail
+    assert _baseline()["0000:01:00.0"]["speed"] == 16.0 and _baseline()["0000:01:00.0"]["speed_target"] == 16.0
