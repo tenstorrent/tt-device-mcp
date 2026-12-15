@@ -156,8 +156,8 @@ async def test_a_survivor_the_quiesce_killed_resets_first(mesh, events, monkeypa
     _stopped(mesh, monkeypatch)
     real = srv._post_kill_quiesce
 
-    async def quiesce(expected, log):
-        q = await real(expected, log)
+    async def quiesce(expected, log, **kw):
+        q = await real(expected, log, **kw)
         return {**q, "killed": [4_000_000]}
 
     monkeypatch.setattr(srv, "_post_kill_quiesce", quiesce)

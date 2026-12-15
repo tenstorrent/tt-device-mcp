@@ -980,7 +980,9 @@ cooldown (spec 04 I65) holds longer.
   (a failed one holds the device for the bounded recovery). If that clean end's own exit status
   is a proven 0 (`Job.preempt_exit_status`), no post-job check runs at all, on a HEALTHY device
   with no other debt open (spec 01 I20). A SIGKILL, any signal death or an
-  unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. The one exception, where the core-state check runs, is spec 01 I76. A job that ends itself
+  unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. The one exception, where the core-state check runs, is spec 01 I76:
+  there a process that died from the cut's own SIGTERM (`Job.cut_sigterm`) and a busy AI clock left by the killed job do
+  not keep the debt by themselves; the check's "no core still running" decides. Where it runs, a preempted job whose chip reset was still running at the cut, or that met a debt or hold before its end, keeps the reset first: no full check ahead of it. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.
@@ -1083,7 +1085,10 @@ cooldown (spec 04 I65) holds longer.
   cases, against 3 of 49 abnormal ends with no reset; the 8-chip reset showed no such effect.
   The job's processes are found by its scope, by its tag (a child that called setsid or
   double-forked keeps both) and by the exact (pid, starttime) of each process its end's survivor
-  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own.
+  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own; the one
+  exception is a preempted cut job that may take the quick after-cut check (spec 01 I76), whose wait and settle ignore the
+  telemetry reader (an infrastructure holder whose executable basename is `tt_telemetry_server`), while the event's `holders`
+  still lists it, flagged `telemetry`.
   A pid the driver names that the scan could not attribute (root reads an exited process's fd
   table as empty, so the pid is a scan gap), and a holder that is a zombie, are ruled on by the
   pre-reset scan's own rules (spec 04 I92, `classify_gap_pids`), not a copy of them: a zombie whose
@@ -1108,7 +1113,7 @@ cooldown (spec 04 I65) holds longer.
   I76). Each such gate logs one `post_kill_settle` health event and one server.log line
   (`post_kill_settle: route <route>; ...`) with the route, the reap wait, the settle time, the
   seconds since the last job process was seen alive, the processes killed at the bound, the
-  holders left, the per-chip readability before the reset and the chips sent to their bridge
+  holders left (each with its pid, user and redacted command line, so a holder can be named), the per-chip readability before the reset and the chips sent to their bridge
   reset (`sbr_chips`). A clean stop of a preempted or cancelled job takes the
   `no_reset` route when the full check it runs first passes (I69). An 8-chip mesh and a job that
   ended itself are unchanged.
