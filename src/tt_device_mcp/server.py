@@ -106,6 +106,7 @@ from tt_device_mcp.constants import step_deadline_sec as _shared_step_deadline_s
 # Device node directory; module-level so tests can point it at a fixture dir.
 TT_DEV_DIR = "/dev/tenstorrent"
 from tt_device_mcp.device_holders import (
+    INFRA_HOLDER_EXES,
     MIN_TENANT_UID,  # noqa: F401 - re-exported: tests read srv.MIN_TENANT_UID
     HolderScan,
     ReclaimResult,
@@ -5534,10 +5535,12 @@ def _post_kill_blocking_holders(scan) -> list:
     v = classify_gap_pids([*gaps, *zombie_held], [h.pid for h in scan.holders], zombie_of=zombie_info)
 
     def _who(row: dict) -> dict:
-        # Who the holder is, so a holder that is no tenant can be ruled on (spec 01 I76): user, command, scope flags.
+        # Who the holder is, so a holder that is no tenant can be ruled on (spec 01 I76): user, command, scope flags,
+        # and whether it is the data centre's telemetry reader (infrastructure by ``make_holder``, by exact name).
         h = seen_holders.get(row["pid"])
         if h is not None:
             row.update(
+                telemetry=h.infra and holder_exe(h.pid) in INFRA_HOLDER_EXES,
                 uid=h.uid,
                 user=h.username,
                 cmd=_cmdline(h.pid)[:120],
@@ -5558,6 +5561,12 @@ def _post_kill_blocking_holders(scan) -> list:
             row["why"] = gaps[pid]
         out.append(_who(row))
     return out
+
+
+def _non_telemetry_holders(holders: list) -> list:
+    """Spec 01 I76: the post-kill holders that are not the telemetry reader (``tt_telemetry_server``, which reads the
+    chips and runs no cores)."""
+    return [h for h in holders if not h.get("telemetry")]
 
 
 def _post_kill_unexplained_gaps(scan) -> list:
@@ -5581,13 +5590,16 @@ async def _post_kill_quiesce(expected: int, log) -> dict:
     job = dict(_kill_reset_job)
     last_exit = job.get("exited_at") or time.monotonic()
     killed: list = []
+    # A cut that may take the quick after-cut check (01 I76) waits for no telemetry reader; every other path waits on
+    # all holders, and ``holders`` below keeps all of them for the route and the deferral.
+    waits_on = _non_telemetry_holders if job.get("cut_quick") else list
     while True:
         left = await asyncio.to_thread(_post_kill_job_left, job)
         scan = await asyncio.to_thread(enumerate_device_holders)
         holders = _post_kill_blocking_holders(scan)
         if left:
             last_exit = time.monotonic()
-        if not left and not holders and not _post_kill_unexplained_gaps(scan):
+        if not left and not waits_on(holders) and not _post_kill_unexplained_gaps(scan):
             break
         if loop.time() - start >= POST_KILL_REAP_WAIT_SEC:
             if left:
@@ -5629,7 +5641,7 @@ async def _post_kill_quiesce(expected: int, log) -> dict:
         "off": [],
         "whole_trays": [],
     }
-    if left or holders:
+    if left or waits_on(holders):
         # Not quiet: no settle; the reset's own holder scan refuses or clears, and the hold stands.
         out["since_exit_sec"] = round(time.monotonic() - last_exit, 1)
         return out
@@ -5709,7 +5721,7 @@ def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
     j = jobs.get(job.get("job_id") or "")
     if j is None or not j.stopped_clean or not j.cut_sigterm or j.cut_in_reset:
         return None
-    if q["killed"] or q["job_left"] or q["holders"] or q["off"]:
+    if q["killed"] or q["job_left"] or _non_telemetry_holders(q["holders"]) or q["off"]:
         return None
     if not _only_cut_episode_open(j.id):
         return None
@@ -5740,9 +5752,10 @@ def _cut_quick_declined(
         return "a debt or hold existed before the cut"
     if q is None:
         return "no post-kill read of the mesh (under two trays)"
-    if q["holders"]:
+    if _non_telemetry_holders(q["holders"]):
         return "a process outside the broker holds a device node: " + ", ".join(
-            f"pid {h['pid']}" + (f" user {h['user']}" if h.get("user") else "") for h in q["holders"][:4]
+            f"pid {h['pid']}" + (f" user {h['user']}" if h.get("user") else "")
+            for h in _non_telemetry_holders(q["holders"])[:4]
         )
     if q["job_left"] or q["killed"]:
         return "a process of the job was left or killed at the bound"

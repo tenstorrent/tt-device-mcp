@@ -519,7 +519,72 @@ def test_the_post_kill_holder_rows_name_the_holder(monkeypatch):
         False,
         False,
     )
-    assert row["verdict"] == "holds" and "user" in row
+    assert row["verdict"] == "holds" and "user" in row and row["telemetry"] is False
+
+
+def _holders_after_the_cut(monkeypatch, *, infra, exe):
+    """The device scan after the cut finds one process outside the broker holding a device node."""
+    from tt_device_mcp.device_holders import DeviceHolder
+
+    scan = types.SimpleNamespace(
+        holders=[DeviceHolder(pid=2066690, uid=0, scoped=False, contained=False, infra=infra)],
+        gaps=[],
+        gap_pids=[],
+        complete=True,
+    )
+    monkeypatch.setattr(srv, "enumerate_device_holders", lambda: scan)
+    monkeypatch.setattr(srv, "holder_exe", lambda pid: exe)
+    monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
+    monkeypatch.setattr(srv, "_cmdline", lambda pid: exe)
+    monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
+    monkeypatch.setattr(srv, "POST_KILL_REAP_WAIT_SEC", 0)
+
+
+@pytest.mark.asyncio
+async def test_a_telemetry_reader_holding_the_device_does_not_keep_the_reset(cut, monkeypatch):
+    _holders_after_the_cut(monkeypatch, infra=True, exe="tt_telemetry_server")
+    _cut_job(cut)
+    await _gate()
+    assert cut["resets"] == [] and cut["fabric"] == []
+    assert len(_named(cut["rows"], "cut_quick_check_passed")) == 1
+    assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "infra,exe",
+    [
+        (False, "python3"),  # a tenant
+        (False, "tt_telemetry_server"),  # the name alone is no infrastructure: a tenant uid or scope rules it out
+        (True, "some_other_infra_daemon"),  # infrastructure by configuration, not the telemetry reader
+    ],
+)
+async def test_any_other_holder_after_the_cut_keeps_the_reset(cut, monkeypatch, infra, exe):
+    _holders_after_the_cut(monkeypatch, infra=infra, exe=exe)
+    _cut_job(cut)
+    await _gate()
+    assert not _named(cut["rows"], "cut_quick_check_passed")
+    assert "no after-cut check (a process outside the broker holds a device node: pid 2066690" in cut["log"].text()
+    assert cut["resets"], "the reset stays"
+
+
+@pytest.mark.asyncio
+async def test_the_settle_wait_skips_a_telemetry_reader_for_a_cut_job_only(cut, monkeypatch):
+    _holders_after_the_cut(monkeypatch, infra=True, exe="tt_telemetry_server")
+    monkeypatch.setattr(srv, "POST_KILL_SETTLE_SEC", 7)
+    slept = []
+
+    async def sleep(sec):
+        slept.append(sec)
+
+    monkeypatch.setattr(srv.asyncio, "sleep", sleep)
+    for quick in (True, False):
+        slept.clear()
+        _cut_job(cut, quick=quick)
+        out = await srv._post_kill_quiesce(32, lambda msg: None)
+        assert [h["pid"] for h in out["holders"]] == [2066690], "the route still sees every holder"
+        assert (7 in slept) is quick, f"the mesh settles for a cut job only (quick={quick}): {slept}"
+        srv._clear_kill_reset_debt()
 
 
 # ---------------------------------------------------------------- (B) a cut waits for a chip reset in flight

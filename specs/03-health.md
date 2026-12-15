@@ -1085,7 +1085,10 @@ cooldown (spec 04 I65) holds longer.
   cases, against 3 of 49 abnormal ends with no reset; the 8-chip reset showed no such effect.
   The job's processes are found by its scope, by its tag (a child that called setsid or
   double-forked keeps both) and by the exact (pid, starttime) of each process its end's survivor
-  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own.
+  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own; the one
+  exception is a preempted cut job that may take the quick after-cut check (spec 01 I76), whose wait and settle ignore the
+  telemetry reader (an infrastructure holder whose executable basename is `tt_telemetry_server`), while the event's `holders`
+  still lists it, flagged `telemetry`.
   A pid the driver names that the scan could not attribute (root reads an exited process's fd
   table as empty, so the pid is a scan gap), and a holder that is a zombie, are ruled on by the
   pre-reset scan's own rules (spec 04 I92, `classify_gap_pids`), not a copy of them: a zombie whose
