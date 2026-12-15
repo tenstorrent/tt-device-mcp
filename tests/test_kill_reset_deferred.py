@@ -79,7 +79,7 @@ async def test_a_clean_stop_runs_the_full_check_and_a_pass_releases_with_no_rese
     assert "kill_mesh_reset" not in mesh["events"]
     assert srv.fsm.state is ServerState.HEALTHY, "the just-passed full check released it"
     assert srv._kill_reset_debt() == ""
-    assert srv._dispatch_reset_spent is False, "no reset spent the shared latch"
+    assert srv._dispatch_reset_spent is False, "no reset spent the per-episode reset latch"
 
 
 @pytest.mark.asyncio

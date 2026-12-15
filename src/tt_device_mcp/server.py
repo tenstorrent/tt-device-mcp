@@ -1161,8 +1161,8 @@ device_hold_logged: bool = False
 # has an end and a duration.
 device_hold_episode_since: str = ""
 device_hold_episode_reason: str = ""
-# Spec 03 I55: the present-mesh reset a dispatch failure on a green fabric earns ran this hold
-# episode. Cleared when the episode ends; in-process, so a broker restart grants one more.
+# Spec 03 I69: the per-episode reset latch. Set once a kill or debt reset actually starts; cleared
+# when the hold episode ends; in-process, so a broker restart grants one more.
 _dispatch_reset_spent: bool = False
 # The idle escalation's ran-at-all marker lives as a named latch on ``fsm`` (see RecoveryDeps
 # below): ``fsm.latch("escalated")`` (visibility for the deadline watchdog — the present-mesh
@@ -9001,7 +9001,7 @@ async def device_health_gate(
             sbr_candidates=len(isolated_chips),
             scope_active=bool(await asyncio.to_thread(recovery_mechanism.scope_active)),
         )
-        # Spec 03 I69: the same one reset, shared latch, for a job the broker stopped mid-run.
+        # Spec 03 I69: the same one reset, per-episode latch, for a job the broker stopped mid-run.
         if kill_reset_due and not _dispatch_reset_spent:
             ev = replace(ev, kill_reset_due=True)
         stage = galaxy_recovery.next_stage(ev)
@@ -9013,7 +9013,7 @@ async def device_health_gate(
             caller is done. Reads ``ev``/``beats`` as they stand at the call, which is the evidence
             the decision being fired was made from."""
             if fsm.state is ServerState.HEALTHY:
-                # A rung fired from a clean exit (spec 03 I55/I69 on a present mesh) has no episode
+                # A rung fired from a clean exit (spec 03 I69/I116 on a present mesh) has no episode
                 # open yet. Open it before the reset, so a failed post-reset check leaves the door
                 # held and the ladder climbing; only the full check's pass releases it.
                 _mark_device_dirty(f"gate/{phase}: {'; '.join(reasons) or 'unhealthy'} — {rung}", why="probe_unhealthy")
@@ -10352,7 +10352,7 @@ def _note_tenant_gate_verdict(reason: str) -> None:
         clear_pending_marker()  # spec 04 I88: the hold lifted, no cycle is pending
         # Spec 03 I80: a clock latched inside an op belongs to this episode; the next hold starts its own.
         device_held_since = ""
-        _dispatch_reset_spent = False  # spec 03 I55: the next episode earns its own reset
+        _dispatch_reset_spent = False  # spec 03 I69: the next episode earns its own reset
         if recovery_mechanism is not None:
             recovery_mechanism.regressed_reset_since = None  # spec 04 I31: the next episode may reset again
         if galaxy_recovery is not None:

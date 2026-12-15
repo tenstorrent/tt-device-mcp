@@ -55,7 +55,7 @@ async def test_a_timeout_resets_then_runs_the_full_check_before_release(killed):
     assert killed["events"].count("kill_mesh_reset") == 1
     assert killed["captured"][0][0] == "job_killed"
     assert srv.fsm.state is ServerState.HEALTHY, "the full check after the reset released it"
-    assert srv._dispatch_reset_spent is True, "the reset spends the shared I55/I69 latch"
+    assert srv._dispatch_reset_spent is True, "the reset spends the per-episode reset latch"
     assert srv._kill_reset_debt() == ""
 
 
@@ -397,8 +397,8 @@ async def test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full
 async def test_a_plain_exit_whose_pass_ran_with_the_reset_unavailable_is_not_logged_as_settled_by_quick_reads(
     pre_pass, caplog, monkeypatch
 ):
-    """The reset's guard refuses (the shared latch is spent), so the no-verdict eth read runs the traffic pass: the
-    quick reads did not settle the debt, and the log never says they did."""
+    """The reset's guard refuses (the per-episode reset latch is spent), so the no-verdict eth read runs the traffic
+    pass: the quick reads did not settle the debt, and the log never says they did."""
     monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
     pre_pass["eth"] = TIMED_OUT
     srv._owe_kill_reset(_PLAIN_DEBT)

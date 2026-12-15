@@ -1997,7 +1997,7 @@ cooldown (spec 04 I65) holds longer.
   that check releases the device. A failed reset or a failed post-reset check holds the device
   into the bounded ladder, never a release on a partial check. The exclusions are I69's: a job our
   own reset killed, one that named a known fabric or topology fault, and an exit-0 job, whose
-  path is unchanged. The debt rides I69's path: one shared I61/I69 latch, the same
+  path is unchanged. The debt rides I69's path: the per-episode reset latch (I69), the same
   cooldowns and deferral, the kill-reset settle, and the startup gate pays a debt it finds (I74).
   A nonzero exit does not by itself require the reset. The plain debt below is paid only when the post-job reads
   cannot show the mesh clean: a failed job whose reads are all clean (I36: host-pci, ARC heartbeat, snapshot, eth
