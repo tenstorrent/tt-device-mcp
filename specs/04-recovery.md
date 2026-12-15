@@ -3054,8 +3054,7 @@ each rung fires only when the gentler one failed or cannot apply.
   set by a module parameter that changes only on a module reload; and a BMC's own board-side SMBUS
   polling, for which no documented control is used.
 
-  Unchanged: only a full health check with fabric over every cabled link that has just passed lifts
-  a hold (I32); the 10-min ladder and its power cycle (I76) keep their timing. Cost: on a host with no
+  Unchanged: the hold lifts as I32 says; the 10-min ladder and its power cycle (I76) keep their timing. Cost: on a host with no
   listed unit running, a few `systemctl` calls (milliseconds) per check or reset; with one running,
   its stop and start, bounded at 30 s each per unit as in I12, plus at most 5 s of verify per unit.
 

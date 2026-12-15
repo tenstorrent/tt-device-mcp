@@ -950,7 +950,7 @@ cooldown (spec 04 I65) holds longer.
   healthy read answers in about 1 s. The retry's verdict stands: a measured one (advancing, frozen,
   link-drop skip) is handled exactly as a first-try measurement. One still unmeasured runs the full
   fabric traffic pass in the same probe pass, as every other no-verdict read does: a pass releases
-  the device, a fail holds it and goes to the bounded recovery (I55, I69 and the ladder, with the
+  the device, a fail holds it and goes to the bounded recovery (I69 and the ladder, with the
   full check after each reset deciding the release). A timeout never takes a present-mesh reset by
   itself: a reset the mesh did not need costs about 150 s and risks a chip dropping at the next
   all-link traffic start. A read whose host-pci is not OK is not retried. The added time on a
@@ -1012,12 +1012,12 @@ cooldown (spec 04 I65) holds longer.
   (`ladder ended at SIGTERM (preempt kill)` or `ladder ended at SIGKILL (preempt kill)`) and a
   reset that stops a re-adopted job's scope (`reason=device reset`). The next post-job gate pays it: it skips the
   pre-reset fabric traffic pass and the passive eth read, captures the incident (`job_killed`),
-  logs one line and journals `kill_mesh_reset` (its `cause` field is `kill`, or `plain_exit` for the I116 debt), and fires `STAGE_SMI_RESET` through the same path
-  and per-episode latch as I55 (`tt-smi -glx_reset` on a Galaxy, `tt-smi -r` per target
+  logs one line and journals `kill_mesh_reset` (its `cause` field is `kill`, or `plain_exit` for the I116 debt), and fires `STAGE_SMI_RESET` through a per-episode
+  latch (`tt-smi -glx_reset` on a Galaxy, `tt-smi -r` per target
   elsewhere). Only when every chip reads present and ARC healthy: anything else is a different
   fault and takes its own rung on the same evidence. Only the full post-reset check (fabric
   traffic and dispatch included, spec 04 I32) releases the device; a failed one keeps it held
-  and climbs the bounded ladder like I55, never a release. One case checks before it resets (I89,
+  and climbs the bounded ladder, never a release. One case checks before it resets (I89,
   multi-tray mesh only): a job that ended PREEMPTED, or KILLED by a requested kill, whose broker
   stop ladder saw its whole tree gone with no SIGKILL (`Job.stopped_clean`; a `systemctl stop`
   reap counts as a SIGKILL), when the I89 quiesce killed nothing, found no job process or holder
