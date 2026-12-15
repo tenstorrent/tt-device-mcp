@@ -9001,7 +9001,7 @@ async def device_health_gate(
             sbr_candidates=len(isolated_chips),
             scope_active=bool(await asyncio.to_thread(recovery_mechanism.scope_active)),
         )
-        # Spec 03 I69: the same one reset, shared latch, for a job the broker stopped mid-run.
+        # Spec 03 I69: the same one reset, per-episode latch, for a job the broker stopped mid-run.
         if kill_reset_due and not _dispatch_reset_spent:
             ev = replace(ev, kill_reset_due=True)
         stage = galaxy_recovery.next_stage(ev)

@@ -129,7 +129,7 @@ async def test_healthy_chips_and_idle_cores_after_a_cut_take_no_reset_and_no_fab
     assert not _failed(cut) and "kill_mesh_reset" not in cut["events"]
     assert srv.fsm.state is ServerState.HEALTHY, "the cut's own episode is closed"
     assert srv._kill_reset_debt() == "" and not srv._device_unavailable_for_tenant()
-    assert srv._dispatch_reset_spent is False, "no reset spent the shared latch"
+    assert srv._dispatch_reset_spent is False, "no reset spent the per-episode reset latch"
 
 
 # ---------------------------------------------------------------- (A) each failing condition: reset, then the full check
