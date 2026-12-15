@@ -999,7 +999,8 @@ each rung fires only when the gentler one failed or cannot apply.
   cooldown is the power cycle's own interval (`POWER_CYCLE_MIN_INTERVAL_SEC`, 1800 s),
   the governor's one check for this rung, not a second gate. After two consecutive broker power
   cycles with no verified release between them it doubles for each further one, capped at 4 h:
-  30 min, 30 min, 1 h, 2 h, then 4 h. A verified release (the full health check, fabric included,
+  30 min, 30 min, 1 h, 2 h, then 4 h, unless the third cycle in a row did not heal the same fault,
+  which stops the cycles for that fault (I122). A verified release (the full health check, fabric included,
   with no I32 debt) ends the streak (`power_cycle_healed.json` in the health dir). The streak starts
   at the later of that heal file and the last verified release (I9, `auto_recovery_verified.json`),
   heal file or not: a cycle a verified release on a later boot followed healed the box and never
@@ -1373,9 +1374,11 @@ each rung fires only when the gentler one failed or cannot apply.
   cycle at 600 s or the doubling cooldown's end, whichever is later. A present mesh's failed reset climbs
   whatever the hold's age.
 
-- **I76 — No hold goes past 10 min without the full ladder, then the power cycle.** (One case runs no ladder and
+- **I76 — No hold goes past 10 min without the full ladder, then the power cycle.** (Two cases run no ladder and
   no power cycle: a start that follows a healthy or in-use device with every chip on the bus and whose own check fails
-  is held and re-checked at this mark instead, spec 03 I129; a chip off the bus or a stopped heartbeat ends that case.) When an open
+  is held and re-checked at this mark instead, spec 03 I129; a chip off the bus or a stopped heartbeat ends that case.
+  The other is a hold whose fault is an open hardware-fault record, I122: it gets neither the ladder nor the host rung
+  at this mark or later, and no recheck.) When an open
   hold episode reaches the stuck-hold ceiling (`TT_DEVICE_MCP_STUCK_HOLD_SEC`, 600 s; a larger value
   reads as 600, so the env may shorten the bound, never lengthen it), the hold-deadline watchdog
   forces the broker's own full reset ladder, whatever the hold's class or latch: a 77-only hold
@@ -3226,6 +3229,44 @@ each rung fires only when the gentler one failed or cannot apply.
   No env var, config key or CLI option turns the preemption off; a host with no power cycle opted in is
   unchanged.
 
+- **I122 — A fault three broker power cycles in a row did not heal is held as a hardware fault: no more
+  power cycles, resets or sweeps for it.** Power cycles repeated every few hours at a chip the cycle cannot
+  heal (one stuck in PCIe init) heal nothing and cut into whoever is debugging the box, so the doubling of I65
+  has a stop. The rule is one constant, `HARDWARE_FAULT_CYCLES` (3); no env var, config key or CLI option
+  switches it off or raises it.
+  - **Signature.** The fault class family (the hold class letters of 03 I72: `A` whole tray, `B1`
+    and `B2` partial, `C` every chip off, `D` every chip on the bus) plus the set of chips off the bus or whose
+    heartbeat is stopped or not ready. The broker reads it from the sysfs and heartbeat reads the gate already makes, no reset and no
+    fabric pass, and stamps it as `fault_signature` on the I9 ledger record of every power cycle it requests. A
+    record without one (an older broker's, or a read that failed) is unknown: it never counts toward the rule.
+  - **Opens.** When the streak of broker power cycles that ran (I65: the same count, since the last verified release
+    and any operator clear) has at least three records at its end carrying one signature, and a read now (after the
+    boot of the last of them) gives that same signature, the broker writes `hardware_fault.json` in the health dir
+    (the I9 ledger's directory): the signature, the count of cycles tried, the first and last cycle's time. It
+    journals one line `HARDWARE FAULT: ...` and a `hardware_fault_open` health event once, when it opens. Whole-tray
+    and all-chips-off drops still go straight to the power cycle (I37) until then, and every cycle still follows the
+    full ladder (I89), the bounded boot cooldown (I65) and the I9 backstop: the rule only ends the repeats.
+  - **While it is open**, for a read that still gives its signature: no power cycle is requested, and no reset
+    ladder, `glx_reset`, last-chance sweep, bound ladder (I76) or host rung runs, wherever the request comes from
+    (the gate, the idle escalations, the hold watchdog, the direct class A/C paths). The one choke point is the
+    restart guard's (03 I129), so the fabric check runs in no new place. The device stays held, never released and
+    never served on fewer chips; the startup full check with fabric still runs on a boot, and only a just-passed one
+    lifts the hold (03 I78). The same chips under another class family are a different signature: the record never holds
+    it, it gets the normal recovery, ladder and power cycle included, and the record stays open for the old one. A
+    different chip set closes the record (below). `/health` carries
+    `hold_class` `hardware_fault` and `hardware_fault` (`signature`, `cycles`, `first_at`, `since`); it shows no
+    next rung; `tt-device-mcp status` prints it.
+  - **Closes** (the record is removed, normal recovery returns): a full health check with fabric passes (the verified
+    release of I65, which also ends the streak); a boot or re-read that finds a chip set different from the
+    signature (a repair): the streak then counts from that moment, and the normal startup check (full, fabric
+    included) runs as on any boot, so a new fault gets the ladder and the power cycle; `tt-device-mcp clear-fault`
+    (root, local: it removes the record and writes the clear time the streak counts from). Clearing never lifts the
+    hold, the device stays held until a full check passes; it only re-arms recovery, so the broker requests cycles
+    again and the record can open again after three more of them.
+  - **Survives** a broker restart and a host boot: it is a file, read on each decision and at startup, never kept in
+    memory alone. A read that cannot decide (a reset step owns the chips, an unreadable file) never opens, closes or
+    lifts anything: the record stays as it was.
+
 ## Interfaces
 
 Class structure: see the diagram in 03-health.md.
@@ -3967,3 +4008,9 @@ sees a silent fabric pass.
 | I116 a relift tick before the grace makes the next relift due at the grace | `tests/test_device_safety.py::test_a_relift_tick_before_the_grace_re_arms_the_next_one_at_the_grace` |
 | I116 the reset runs once per hold, and a failed full check keeps the hold and releases nothing | `tests/test_device_safety.py::test_idle_relift_resets_a_hung_chip_once_per_hold_and_a_failed_check_keeps_the_hold` |
 | I102 with I103: the late-chip second mesh reset runs in the pre-cycle sweep, so its pre-reset scan clears a holder outside every broker scope and runs (at the 10-min bound, on the I97 path, and in the sweep outside the bound); its wait still ends at the step's start plus `LATE_CHIP_STEP_SEC`; a failed full check keeps the hold and the cycle journals the holder; a holder in a broker job's scope or the running job's own process still refuses it, nothing lifts and the hold goes on to the cycle | `tests/test_late_chips_after_driver_wait.py::test_the_late_chip_second_reset_clears_a_foreign_holder_and_keeps_its_bound`, `::test_a_job_holder_still_refuses_the_late_chip_second_reset_and_the_hold_goes_on_to_the_cycle` |
+| I122 three broker power cycles in a row that did not heal one fault (same signature) stop the fourth request and the hold shows hardware_fault; two still get the third | `tests/test_hardware_fault.py::test_three_failed_cycles_with_one_signature_stop_the_fourth_and_show_a_hardware_fault`, `tests/test_hardware_fault.py::test_two_failed_cycles_still_get_the_third_request`, `tests/test_hardware_fault.py::test_it_opens_only_on_three_in_a_row_with_the_live_signature_unchanged`, `tests/test_hardware_fault.py::test_the_count_is_a_constant_no_setting_changes` |
+| I122 a power-cycle record carries its fault signature; an unsigned record, a cycle a passing check followed, and a cycle with no boot after it never count | `tests/test_hardware_fault.py::test_a_power_cycle_record_carries_the_fault_it_was_requested_for`, `tests/test_hardware_fault.py::test_an_unsigned_record_never_counts`, `tests/test_hardware_fault.py::test_a_cycle_a_passing_check_followed_does_not_count`, `tests/test_hardware_fault.py::test_no_count_before_the_host_has_booted_after_the_last_cycle` |
+| I122 an open record blocks every power-cycle decision for its signature and resets nothing while the device stays held; a different signature gets normal recovery | `tests/test_hardware_fault.py::test_the_open_record_blocks_every_decision_for_its_signature`, `tests/test_hardware_fault.py::test_the_gate_resets_nothing_and_the_device_stays_held_under_an_open_fault`, `tests/test_hardware_fault.py::test_a_different_signature_after_the_third_cycle_gets_normal_recovery` |
+| I122 the 10-min ladder is skipped only for the open signature | `tests/test_hardware_fault.py::test_the_ten_minute_ladder_is_skipped_only_for_the_open_signature` |
+| I122 a passing full check, a different chip set (live or at a boot, which then runs the startup check) or the operator clear closes the record; the clear never lifts the hold | `tests/test_hardware_fault.py::test_a_passing_full_check_closes_the_record`, `tests/test_hardware_fault.py::test_a_different_chip_set_closes_the_record_and_the_next_cycle_is_normal`, `tests/test_hardware_fault.py::test_a_boot_with_a_different_chip_set_closes_it_at_startup_and_runs_the_startup_check`, `tests/test_hardware_fault.py::test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold`, `tests/test_hardware_fault.py::test_the_clear_command_fails_where_the_record_cannot_be_written` |
+| I122 the record survives a broker restart and a host boot | `tests/test_hardware_fault.py::test_the_record_survives_a_broker_restart_and_a_host_boot` |

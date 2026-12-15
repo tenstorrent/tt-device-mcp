@@ -206,6 +206,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     fabric,
     fabric_start_settle_sec,
     gone_chip_bridge_reset_enabled,
+    hardware_fault,
     health_dir,
     health_event,
     health_event_detached,
@@ -1302,7 +1303,7 @@ _recovery_deps = RecoveryDeps(
     write_action_log=lambda *a, **k: write_action_log(*a, **k),
     device_hold_episode_since=lambda: device_hold_episode_since,
     auto_power_cycle_enabled=lambda: _auto_power_cycle_enabled(),
-    restart_guard_blocks=lambda log, context: _restart_guard_blocks(log, context=context),
+    restart_guard_blocks=lambda log, context: _hold_blocks(log, context=context),
     terminate_process_group=lambda pid: _terminate_check_reader(pid),
     logger=lambda: logger,
     present_chip_indices=lambda: _present_chip_indices(),
@@ -1456,6 +1457,7 @@ def boot_broker(*, probe_platform: bool = False) -> Optional[str]:
         PCI_WRITER.on_latch = _on_pci_wedged
         recovery_mechanism.pre_reset_scan = _pre_reset_holder_scan
         recovery_mechanism.power_cycle_journal = _journal_power_cycle_foreign_holders
+        recovery_mechanism.fault_signature = _fault_signature_now
         set_pending_marker_context(_power_cycle_marker_context)
         recovery_mechanism.owe_device_pollers = lambda after: _owe_device_pollers(
             _pollers_unfit_reason() or f"{after} did not complete"
@@ -7896,8 +7898,9 @@ async def _auto_power_cycle_host(log, reason: PowerCycleReason) -> bool:
     broker's memory."""
     PowerCycleReason.require(reason)
     # spec 03 I129: the backstop for every caller: no power cycle while the restart guard holds (False: the device
-    # stays held and the caller asks again on its next pass; the guard re-reads the chips each time).
-    if await _restart_guard_blocks(log, context="power cycle"):
+    # stays held and the caller asks again on its next pass; the guard re-reads the chips each time). Spec 04 I122: so
+    # does an open hardware-fault record for the fault now on the box.
+    if await _hold_blocks(log, context="power cycle"):
         return False
     try:
         fault_class, bdfs, hold = _power_cycle_context()
@@ -8980,6 +8983,13 @@ async def device_health_gate(
 
         # spec 03 I129: a start that followed a healthy or in-use device, every chip on the bus with its heartbeat
         # advancing, failed this check: that is the new build's fault, not the chips'. Hold, page, never reset.
+        if await _hardware_fault_blocks(_log, context=f"gate/{phase}"):
+            # spec 04 I122: three broker power cycles did not heal this fault: no reset, the device stays held.
+            if fsm.state is ServerState.HEALTHY:
+                _mark_device_dirty(f"gate/{phase}: unhealthy under an open hardware fault", why="probe_unhealthy")
+            metrics.stage_fired("smi_reset", "blocked")
+            _note_tenant_gate_verdict(f"device unverified: gate/{phase}: hardware fault, held and not reset")
+            return
         if await _restart_guard_blocks(_log, context=f"gate/{phase}"):
             if fsm.state is ServerState.HEALTHY:
                 _mark_device_dirty(f"gate/{phase}: start check failed under the restart guard", why="probe_unhealthy")
@@ -9991,6 +10001,13 @@ def _dead_chip_watch_armed() -> bool:
         return True
 
 
+def _iso_or_none(epoch) -> Optional[str]:
+    try:
+        return datetime.fromtimestamp(float(epoch)).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _hold_report(now: Optional[datetime] = None) -> dict:
     """The read-only hold fields for /health while the FSM is RECOVERING or DOWN (spec 03 I72): ``hold_class``,
     ``hold_started_at``, ``next_rung``/``next_rung_at`` and ``trays_present``. Uses only the sysfs enumeration and
@@ -10044,8 +10061,29 @@ def _hold_report(now: Optional[datetime] = None) -> dict:
         if groups:
             read_at = now.isoformat(timespec="seconds")
             trays = hold_report.trays_present(present, alive, groups, read_at, UBB_CHIP_COUNT)
+    fault = hardware_fault.read_open(_hardware_fault_path())
+    if fault is not None:
+        try:
+            live = _hardware_fault_signature_read()
+        except Exception:  # noqa: BLE001 - /health must answer; no read keeps the record shown
+            live = None
+        if live is not None and live != fault["signature"]:
+            fault = None  # another fault is on the box: the record holds nothing and normal recovery shows
+    if fault is not None:
+        # Spec 04 I122: three broker power cycles did not heal this fault; nothing is armed for it.
+        hold_class = hold_report.CLASS_HARDWARE_FAULT
     out["hold_class"] = hold_class
-    rung = _hold_next_rung(now_epoch)
+    out["hardware_fault"] = (
+        {
+            "signature": fault["signature"],
+            "cycles": fault.get("cycles"),
+            "first_at": _iso_or_none(fault.get("first_at")),
+            "since": datetime.fromtimestamp(float(fault.get("since") or 0)).isoformat(timespec="seconds"),
+        }
+        if fault is not None
+        else None
+    )
+    rung = None if fault is not None else _hold_next_rung(now_epoch)
     out["next_rung"] = rung.rung if rung else None
     out["next_rung_at"] = datetime.fromtimestamp(rung.at).isoformat(timespec="seconds") if rung else None
     out["next_rung_source"] = rung.source if rung else None
@@ -10505,6 +10543,9 @@ async def _force_escalate_stuck_hold() -> None:
     # Spec 03 I129: a hold the restart guard owns is never laddered or power cycled. At the bound its full check runs
     # again (outside the device lock: the check takes it); a pass lifts the hold, a fail pages again, and a chip off
     # the bus or a stopped heartbeat ends the guard so the next window runs the normal ladder.
+    # Spec 04 I122: an open hardware fault gets no ladder, sweep, power cycle or recheck; the hold stays.
+    if await _hardware_fault_blocks(log, context="hold-deadline escalation"):
+        return
     if await _restart_guard_blocks(log, context="hold-deadline escalation"):
         if past_bound:
             await _restart_guard_recheck(log)
@@ -17399,6 +17440,88 @@ async def _restart_guard_blocks(log, *, context: str) -> bool:
     return True
 
 
+def _hardware_fault_path() -> Path:
+    return health_dir() / hardware_fault.RECORD_FILE
+
+
+def _hardware_fault_signature_read() -> Optional[str]:
+    """Spec 04 I122: the fault's signature from the cheap reads that open no chip (sysfs listing, heartbeat): its class
+    family and the chips off the bus or not answering. None when no chip count is known. Blocking: run in a thread."""
+    expected = health_monitor.expected(0) if health_monitor is not None else 0
+    if expected <= 0:
+        return None
+    beats = read_heartbeats()
+    not_ready = arc_not_ready_chips(beats)
+    off_ids = {int(i) for i in offbus_chip_ids(beats, expected, not_ready)}
+    tray_map = galaxy_recovery._tray_map_now() if galaxy_recovery is not None else None
+    whole = bool(off_ids) and len(off_ids) < expected and bool(_whole_trays_off(off_ids, expected, tray_map))
+    family = hold_report.classify_hold(expected=expected, off_bus=len(off_ids), whole_trays=whole)
+    return hardware_fault.signature(family or "", off_ids | {int(i) for i in not_ready if str(i).isdigit()})
+
+
+async def _fault_signature_now() -> Optional[str]:
+    """The signature each power-cycle record carries; never raises, None when the read failed."""
+    try:
+        return await asyncio.to_thread(_hardware_fault_signature_read)
+    except Exception:  # noqa: BLE001 - an unsigned record never counts toward the rule
+        return None
+
+
+def _hardware_fault_close(why: str, log=None) -> None:
+    """Close the record and restart the streak: the cycles tried so far no longer count. Normal recovery is back."""
+    rec = hardware_fault.read_open(_hardware_fault_path())
+    hardware_fault.write_cleared(_hardware_fault_path(), time.time())
+    if rec is not None:
+        health_event("hardware_fault_closed", signature=rec["signature"], reason=why)
+        (log or (logger.info if logger else lambda _m: None))(f"hardware fault closed: {why}")
+
+
+async def _hardware_fault_blocks(log, *, context: str) -> bool:
+    """Spec 04 I122: True while a hardware-fault record is open for the fault now on the box, so the caller starts no
+    power cycle, reset ladder, glx_reset or last-chance sweep and keeps the hold. Opens the record when three broker
+    power cycles in a row left this same fault. A chip set that differs from the record's closes it (a repair; the
+    startup check runs as for any boot); the same chips under another class family are a different fault and never
+    blocked. Reads only the ledger and the cheap chip read. Never raises; a read that fails opens nothing."""
+    if recovery_mechanism is None:
+        return False
+    try:
+        path = _hardware_fault_path()
+        rec = hardware_fault.read_open(path)
+        cand = None if rec else recovery_mechanism.hardware_fault_candidate()
+        if rec is None and cand is None:
+            return False
+        if await asyncio.to_thread(recovery_mechanism.scope_active):
+            return rec is not None  # a reset owns the chips: no read decides, the record stays as it was
+        live = await _fault_signature_now()
+        if rec is not None:
+            if live is None:
+                return True  # no read: the record stands, the hold stays
+            if live == rec["signature"]:
+                return True
+            if hardware_fault.chips_of(live) != hardware_fault.chips_of(rec["signature"]):
+                _hardware_fault_close(f"{context}: the chip set changed from {rec['signature']} to {live}", log)
+            return False
+        decision = hardware_fault.open_decision(recovery_mechanism.hardware_fault_cycles(), live)
+        if decision is None:
+            return False
+        hardware_fault.write_open(path, decision, since=time.time(), boot_id=_boot_btime_id() or "")
+        health_event("hardware_fault_open", severity="high", **decision)
+        log(
+            f"HARDWARE FAULT: {decision['cycles']} broker power cycles in a row did not heal {decision['signature']}; "
+            "no further power cycle or reset ladder for it, the device stays held until a passing full check, a "
+            "repair that changes the chip set, or `tt-device-mcp clear-fault`"
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 - doubt keeps normal recovery
+        log(f"hardware fault check failed ({type(e).__name__}: {e}); normal recovery")
+        return False
+
+
+async def _hold_blocks(log, *, context: str) -> bool:
+    """Every reset-class step's one question: does the restart guard or an open hardware fault keep it from starting."""
+    return await _restart_guard_blocks(log, context=context) or await _hardware_fault_blocks(log, context=context)
+
+
 def _guard_failed_check(state: HealthState) -> str:
     """The failing check, named for the page: each unhealthy probe with its own detail."""
     bad = [f"{o.monitor}: {o.detail}" for o in state.observations if o.verdict is Verdict.UNHEALTHY]
@@ -17690,6 +17813,10 @@ async def run_startup_tasks() -> None:
     # Spec 03 I129, from the same record: a failed start check on a device that was healthy before this start is a
     # fault of this build, and holds the device instead of resetting it.
     _restart_guard = await asyncio.to_thread(_decide_restart_guard)
+    # Spec 04 I122: an open hardware-fault record survives the restart and the boot; a chip set that no longer matches it
+    # closes it here, so this start's full check runs under normal recovery.
+    if await asyncio.to_thread(hardware_fault.read_open, _hardware_fault_path()) is not None:
+        await _hardware_fault_blocks(logger.info if logger else (lambda _m: None), context="startup")
     # The orderly-stop row is spent: a crash of this broker leaves none.
     restart_guard.clear_marker(health_dir() / restart_guard.CLEAN_STOP_FILE)
     if logger:
