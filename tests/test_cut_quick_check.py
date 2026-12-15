@@ -72,6 +72,7 @@ def _cut_job(
     quick=True,
     episode="own",
     sigterm=None,
+    debt_before=False,
 ):
     """The mesh after the broker's preempt kill of job ``job_id``: the job's own end opened its episode (``episode``
     "own"), it owes the kill debt, and the runner noted the end with ``quick`` (its cut_quick verdict)."""
@@ -96,6 +97,7 @@ def _cut_job(
             "survivors": [],
             "exited_at": srv.time.monotonic(),
             "cut_quick": quick,
+            "debt_before": debt_before,
         }
     )
     return job
@@ -382,6 +384,7 @@ async def _cut_by_the_runner(cut, monkeypatch, job_id, *, command="sleep 60", ki
         sigterm=job.cut_sigterm,
         in_reset=job.cut_in_reset,
         quick=notes[0]["cut_quick"],
+        debt_before=notes[0]["debt_before"],
     )
     return job, notes[0], sent
 
@@ -452,10 +455,11 @@ async def test_a_debt_before_the_cut_takes_no_quick_check_through_the_runner(cut
     job, note, sent = await _cut_by_the_runner(
         cut, monkeypatch, "985", clean=False, why="pid 4242 of the job died from a signal", signals=[15]
     )
-    assert note["cut_quick"] is False
+    assert note["cut_quick"] is False and note["debt_before"] is True
     await _gate()
     assert not _named(cut["rows"], "cut_quick_check_passed")
-    assert cut["resets"] or cut["fabric"], "today's path ran: the deferral's full check or the reset"
+    assert cut["resets"], "the reset stays, and no full check runs ahead of it"
+    assert not _named(cut["rows"], "kill_reset_deferred")
     assert "CLEAN-GATE job 985 cut: after-cut check passed" not in cut["log"].text()
 
 
@@ -508,22 +512,20 @@ def test_the_post_kill_holder_rows_name_the_holder(monkeypatch):
         holders=[DeviceHolder(pid=2066690, uid=1234, scoped=False, contained=True)], gaps=[], gap_pids=[], complete=True
     )
     monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
-    monkeypatch.setattr(
-        srv, "holder_identity", lambda pid: {"pid": pid, "user": "bob", "cmdline": "python3 /srv/tool.py --token ****"}
-    )
     monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
+    monkeypatch.setattr(srv, "_runs_infra_exe", lambda pid, names: False)
     rows = srv._post_kill_blocking_holders(scan)
     assert len(rows) == 1
     row = rows[0]
-    assert (row["pid"], row["uid"], row["cmdline"], row["contained"], row["scoped"], row["infra"]) == (
+    assert (row["pid"], row["uid"], row["contained"], row["scoped"], row["infra"]) == (
         2066690,
         1234,
-        "python3 /srv/tool.py --token ****",
         True,
         False,
         False,
     )
-    assert row["verdict"] == "holds" and row["user"] == "bob" and row["telemetry"] is False
+    assert row["verdict"] == "holds" and row["telemetry"] is False
+    assert "user" not in row, "the poll reads no identity; the wait reads it once, off the loop"
 
 
 def _holders_after_the_cut(monkeypatch, *, infra, exe):
@@ -537,9 +539,11 @@ def _holders_after_the_cut(monkeypatch, *, infra, exe):
         complete=True,
     )
     monkeypatch.setattr(srv, "enumerate_device_holders", lambda: scan)
-    monkeypatch.setattr(srv, "holder_exe", lambda pid: exe)
+    monkeypatch.setattr(srv, "_runs_infra_exe", lambda pid, names: exe in names)
     monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
-    monkeypatch.setattr(srv, "holder_identity", lambda pid: {"pid": pid, "user": "root", "cmdline": exe})
+    monkeypatch.setattr(
+        srv, "read_holder_identities", lambda pids: [{"pid": p, "user": "root", "cmdline": exe} for p in pids]
+    )
     monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
     monkeypatch.setattr(srv, "POST_KILL_REAP_WAIT_SEC", 0)
 
@@ -587,6 +591,7 @@ async def test_the_settle_wait_skips_a_telemetry_reader_only_when_asked(cut, mon
         slept.clear()
         out = await srv._post_kill_quiesce(32, lambda msg: None, ignore_telemetry=ignore)
         assert [h["pid"] for h in out["holders"]] == [2066690], "the route still sees every holder"
+        assert out["holders"][0]["user"] == "root" and out["holders"][0]["cmdline"] == "tt_telemetry_server"
         assert (7 in slept) is ignore, f"the mesh settles only when the reader is ignored (ignore={ignore}): {slept}"
 
 

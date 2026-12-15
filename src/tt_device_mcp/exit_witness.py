@@ -24,6 +24,7 @@ caller's poll.
 import errno
 import os
 import select
+import signal
 import socket
 import struct
 import threading
@@ -46,7 +47,6 @@ _EXIT = struct.Struct("=iiII")  # process_pid, process_tgid, exit_code, exit_sig
 _EVENT_AT = _NLMSGHDR.size + _CN_MSG.size
 
 _RCVBUF = 8 << 20
-_SIGTERM = 15
 _PROC_PID_INIT_INO = 0xEFFFFFFC  # linux/proc_ns.h
 
 
@@ -250,7 +250,7 @@ class ExitWitness:
                 self.drain()
             except Exception:  # noqa: BLE001 - what was recorded before the failure still counts
                 pass
-            return any(sig != _SIGTERM for sig in self.signals.values())
+            return any(sig != signal.SIGTERM for sig in self.signals.values())
 
     def exit_status(self) -> Optional[int]:
         """The job's own exit status, 0 only when proven: the tree is clean(), at least one

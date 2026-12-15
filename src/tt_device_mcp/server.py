@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Tuple
 
 import yaml
 from mcp.server.mcpserver import Context, MCPServer
@@ -111,6 +111,7 @@ from tt_device_mcp.device_holders import (
     HolderScan,
     ReclaimResult,
     _read_proc_starttime,
+    _runs_infra_exe,
     descends_from,
     discount_broker_internal,
     enumerate_device_holders,
@@ -250,7 +251,7 @@ from tt_device_mcp.health import (
 from tt_device_mcp.health import (
     hugepages_shortfall as health_hugepages_shortfall,
 )
-from tt_device_mcp.holder_identity import describe_identity, holder_identity, read_holder_identities
+from tt_device_mcp.holder_identity import describe_identity, read_holder_identities
 from tt_device_mcp.job_log_store import exit_signal, find_job_log, prune_job_logs, read_log_tail
 from tt_device_mcp.job_preflight import preflight_output_dirs
 from tt_device_mcp.job_reap import (
@@ -5535,15 +5536,12 @@ def _post_kill_blocking_holders(scan) -> list:
     v = classify_gap_pids([*gaps, *zombie_held], [h.pid for h in scan.holders], zombie_of=zombie_info)
 
     def _who(row: dict) -> dict:
-        # Who the holder is, so a holder that is no tenant can be ruled on (spec 01 I76): user and command (redacted, by
-        # ``holder_identity``), and for a scanned holder its scope flags and whether it is the data centre's telemetry
-        # reader (infrastructure by ``make_holder``, by exact executable name).
-        ident = holder_identity(row["pid"])
-        row.update({k: ident[k] for k in ("user", "cmdline") if k in ident})
+        # For a scanned holder, its scope flags and whether it is the data centre's telemetry reader (infrastructure by
+        # ``make_holder``, by exact executable name). Who it is (user, command) is read once after the wait, off the loop.
         h = seen_holders.get(row["pid"])
         if h is not None:
             row.update(
-                telemetry=h.infra and holder_exe(h.pid) in INFRA_HOLDER_EXES,
+                telemetry=h.infra and _runs_infra_exe(h.pid, INFRA_HOLDER_EXES),
                 uid=h.uid,
                 scoped=h.scoped,
                 contained=h.contained,
@@ -5629,6 +5627,11 @@ async def _post_kill_quiesce(expected: int, log, ignore_telemetry: bool = False)
             break
         await asyncio.sleep(POST_KILL_POLL_SEC)
     reap_wait = loop.time() - start
+    if holders:
+        # Who each holder is (user and command, redacted), read once, off the loop, for the log and the decision record.
+        idents = await asyncio.to_thread(read_holder_identities, [h["pid"] for h in holders])
+        for h, ident in zip(holders, idents):
+            h.update({k: ident[k] for k in ("user", "cmdline") if k in ident})
     out = {
         "reap_wait_sec": round(reap_wait, 1),
         "settle_sec": 0.0,
@@ -5688,18 +5691,18 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     """Spec 03 I69: whether the open debt may run the full check before its reset, and why. Only a preempted or
     cancelled job (never a timeout, a hang or a runtime-init fault) whose stop ladder saw the whole tree gone before any
     SIGKILL, and whose post-kill wait (I89) then found no process of it left, none killed at the bound, no outside
-    holder and every chip readable after the settle. Where the core-state check runs, a job whose chip reset was still
-    running when it was cut (01 I76) keeps the reset first, whatever the check says. Anything else keeps the reset first.
+    holder and every chip readable after the settle. Where the core-state check runs, a preempted job whose chip reset
+    was still running when it was cut, or that met a debt or hold before its end (01 I76), keeps the reset first,
+    whatever the check says. Anything else keeps the reset first.
     """
     job = _kill_reset_job
     if q is None or not job.get("stop_requested"):
         return None
     j = jobs.get(job.get("job_id") or "")
-    if (
-        j is None
-        or not j.stopped_clean
-        or (j.cut_in_reset and health_monitor is not None and health_monitor.core_state_enabled())
-    ):
+    core_check = health_monitor is not None and health_monitor.core_state_enabled()
+    if j is None or not j.stopped_clean:
+        return None
+    if core_check and (j.cut_in_reset or (job.get("end") == "preempted" and job.get("debt_before"))):
         return None
     if q["killed"] or q["job_left"] or q["holders"] or q["off"]:
         return None
@@ -5710,59 +5713,33 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     }
 
 
-def _cut_quick_candidate(q: Optional[dict]) -> Optional[dict]:
+def _cut_quick_decision(q: Optional[dict]) -> Tuple[Optional[dict], str]:
     """Spec 01 I76: whether the open debt is a preempted job's cut that may take the quick after-cut check instead of the
-    reset. The job was cut by the broker's preempt kill with no chip reset still running at the cut and no debt or hold before it; its
-    stop ladder ended at SIGTERM (``Job.cut_sigterm``); the post-kill wait (03 I89) found no process of it left, none
-    killed at the bound, no outside holder but the telemetry reader, and every chip readable. Anything else keeps today's
-    path."""
-    job = _kill_reset_job
-    if q is None or not job.get("cut_quick"):
-        return None
-    j = jobs.get(job.get("job_id") or "")
-    if j is None or not j.stopped_clean or not j.cut_sigterm or j.cut_in_reset:
-        return None
-    if q["killed"] or q["job_left"] or _non_telemetry_holders(q["holders"]) or q["off"]:
-        return None
-    if not _only_cut_episode_open(j.id):
-        return None
-    return {"job": job.get("job_id"), "end": job.get("end")}
-
-
-def _cut_quick_declined(
-    q: Optional[dict], with_recover, eth_check_armed, core_job, isolated_chips, device_fault_reported
-) -> str:
-    """Spec 01 I76: the first condition a preempted cut did not meet for the after-cut check, in words for the log."""
+    reset, as (the cut, "") or (None, the first condition it did not meet, in words for the log). The job was cut by the
+    broker's preempt kill with no chip reset still running at the cut and no debt or hold before it; its stop ladder
+    ended at SIGTERM (``Job.cut_sigterm``); the post-kill wait (03 I89) found no process of it left, none killed at the
+    bound, no outside holder but the telemetry reader, and every chip readable. Anything else keeps today's path."""
     job = _kill_reset_job
     j = jobs.get(job.get("job_id") or "")
-    if not (with_recover and eth_check_armed and core_job is not None):
-        return "the core-state check is not armed on this pass"
-    if health_monitor is None or not health_monitor.core_state_enabled():
-        return "the core-state check is off on this host"
-    if isolated_chips or device_fault_reported:
-        return "a chip is isolated or a device fault was reported"
-    if _post_reset_debt():
-        return "a chip reset still owes a fabric pass"
     if j is None:
-        return "the job record is gone"
+        return None, "the job record is gone"
     if not j.stopped_clean or not j.cut_sigterm:
-        return "the cut needed SIGKILL or a process of the job died from another signal"
+        return None, "the cut needed SIGKILL or a process of the job died from another signal"
     if j.cut_in_reset:
-        return "a chip reset was running in the cut job"
+        return None, "a chip reset was running in the cut job"
     if not job.get("cut_quick"):
-        return "a debt or hold existed before the cut"
+        return None, "a debt or hold existed before the cut"
     if q is None:
-        return "no post-kill read of the mesh (under two trays)"
-    if _non_telemetry_holders(q["holders"]):
-        return "a process outside the broker holds a device node: " + ", ".join(
-            f"pid {h['pid']}" + (f" user {h['user']}" if h.get("user") else "")
-            for h in _non_telemetry_holders(q["holders"])[:4]
-        )
+        return None, "no post-kill read of the mesh (under two trays)"
+    others = _non_telemetry_holders(q["holders"])
+    if others:
+        who = ", ".join(f"pid {h['pid']}" + (f" user {h['user']}" if h.get("user") else "") for h in others[:4])
+        return None, f"a process outside the broker holds a device node: {who}"
     if q["job_left"] or q["killed"]:
-        return "a process of the job was left or killed at the bound"
+        return None, "a process of the job was left or killed at the bound"
     if q["off"]:
-        return "a chip is off the bus"
-    return "another episode or debt is open"
+        return None, "a chip is off the bus"
+    return {"job": job.get("job_id"), "end": job.get("end")}, ""
 
 
 def _release_cut_episode(job_id: str) -> bool:
@@ -8352,18 +8329,19 @@ async def device_health_gate(
         # has settled; the chips read after the settle route it (observe below reads them again).
         # Spec 01 I76: where the core-state check runs, a preempt cut that may take the quick after-cut check (it
         # decides below, from the post-kill read) is not held by the telemetry reader.
-        cut_quick_armed = bool(
-            kill_reset
-            and phase == "post-job"
-            and with_recover
-            and eth_check_armed
-            and core_job is not None
-            and health_monitor is not None
-            and health_monitor.core_state_enabled()
-            and not isolated_chips
-            and not device_fault_reported
-            and not _post_reset_debt()
-        )
+        if not (with_recover and eth_check_armed and core_job is not None):
+            cut_quick_unarmed = "the core-state check is not armed on this pass"
+        elif health_monitor is None or not health_monitor.core_state_enabled():
+            cut_quick_unarmed = "the core-state check is off on this host"
+        elif isolated_chips or device_fault_reported:
+            cut_quick_unarmed = "a chip is isolated or a device fault was reported"
+        elif _post_reset_debt():
+            cut_quick_unarmed = "a chip reset still owes a fabric pass"
+        elif not _only_cut_episode_open(_kill_reset_job.get("job_id") or ""):
+            cut_quick_unarmed = "another episode or debt is open"
+        else:
+            cut_quick_unarmed = ""
+        cut_quick_armed = kill_reset and phase == "post-job" and not cut_quick_unarmed
         post_kill = (
             await _post_kill_quiesce(
                 expected, _log, ignore_telemetry=cut_quick_armed and bool(_kill_reset_job.get("cut_quick"))
@@ -8376,12 +8354,9 @@ async def device_health_gate(
         # Spec 01 I76: where the core-state check runs, a preempt cut that ended at SIGTERM takes a quick check (chips,
         # ARC, heartbeats, eth heartbeats, cores idle; no fabric pass) instead of the reset. It comes before the
         # deferral and, on any failure, falls to the reset-first path below.
-        cut_quick = _cut_quick_candidate(post_kill) if cut_quick_armed else None
+        cut_quick, cut_declined = (None, cut_quick_unarmed) if not cut_quick_armed else _cut_quick_decision(post_kill)
         if cut_quick is None and kill_reset and phase == "post-job" and _kill_reset_job.get("end") == "preempted":
-            declined = _cut_quick_declined(
-                post_kill, with_recover, eth_check_armed, core_job, isolated_chips, device_fault_reported
-            )
-            _log(f"CLEAN-GATE job {_kill_reset_job.get('job_id')} cut: no after-cut check ({declined})")
+            _log(f"CLEAN-GATE job {_kill_reset_job.get('job_id')} cut: no after-cut check ({cut_declined})")
         deferral = _kill_reset_deferral(post_kill) if phase == "post-job" and cut_quick is None else None
         if deferral is not None:
             _log(
@@ -16128,6 +16103,9 @@ export {JOB_TAG_ENV}={job_tag}
                                 and not prior_debt
                                 and clear_before_end
                             ),
+                            # Spec 01 I76: the device owed a reset or was held before this job's end; the cut's reset
+                            # then runs first, with no full check ahead of it.
+                            "debt_before": prior_debt or not clear_before_end,
                         }
                     )
                 # Spec 01 I74: over on its own, not stopped by the broker or its recovery.

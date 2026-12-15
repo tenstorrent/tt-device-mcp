@@ -614,7 +614,8 @@ the queue and a running job outlive the broker process.
   whose debt does not take the check logs `CLEAN-GATE job N cut: no after-cut check (<why>)` naming the first condition not met.
   A kill that needed SIGKILL, a job whose chip reset was still running when the cut was sent (b), a device that already
   owed a reset or was held, a settle that found a survivor, and a host where the core-state check is off, all keep today's path
-  unchanged (spec 03 I69); where the core-state check runs, a job whose chip reset was still running when the cut was sent never takes the
+  unchanged (spec 03 I69); where the core-state check runs, a job whose chip reset was still running when the cut was sent, and a preempted job whose end met a
+  debt or hold that was already open before it (`debt_before` in the debt's job record), never take the
   full-check-first deferral either: the reset comes first. (b) At the preempt instant the broker looks at the job's own scope or process tree, and only there: it
   reads no job-side marker, socket or API. If a chip reset runs in it (tt-smi given `-r`, `-r0,1`, `--reset`, `--reset=0,1` or `-glx_reset`, behind any launcher such as
   `sudo -E env A=1`, or `tt_smi_rescan.sh`; a shell that only names tt-smi in its command string is none), it holds the SIGTERM and the scope stop until that process has exited, for `PREEMPT_RESET_WAIT_SEC` at most

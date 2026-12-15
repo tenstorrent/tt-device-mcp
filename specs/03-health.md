@@ -982,7 +982,7 @@ cooldown (spec 04 I65) holds longer.
   with no other debt open (spec 01 I20). A SIGKILL, any signal death or an
   unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. The one exception, where the core-state check runs, is spec 01 I76:
   there a process that died from the cut's own SIGTERM (`Job.cut_sigterm`) and a busy AI clock left by the killed job do
-  not keep the debt by themselves; the check's "no core still running" decides. A job that ends itself
+  not keep the debt by themselves; the check's "no core still running" decides. Where it runs, a preempted job whose chip reset was still running at the cut, or that met a debt or hold before its end, keeps the reset first: no full check ahead of it. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.
