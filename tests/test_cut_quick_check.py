@@ -370,7 +370,9 @@ async def _cut_by_the_runner(cut, monkeypatch, job_id, *, command="sleep 60", ki
     notes = _recording_notes(monkeypatch)
     _witness(monkeypatch, **witness)
     fsm_healthy(srv)
+    real_owe = srv._owe_kill_reset  # _preempt records the runner's debt instead of opening it: the gate needs it open
     job, sent, gate, dirty, owed = await _preempt(monkeypatch, job_id, command, kill_grace=kill_grace)
+    monkeypatch.setattr(srv, "_owe_kill_reset", real_owe)
     assert len(notes) == 1 and notes[0]["job_id"] == job_id, notes
     srv.jobs.pop(job_id, None)
     _cut_job(
@@ -445,7 +447,7 @@ async def test_a_cut_that_was_resetting_chips_keeps_the_reset_through_the_runner
 
 
 @pytest.mark.asyncio
-async def test_a_debt_before_the_cut_keeps_the_reset_through_the_runner(cut, monkeypatch, clear_job_state):
+async def test_a_debt_before_the_cut_takes_no_quick_check_through_the_runner(cut, monkeypatch, clear_job_state):
     srv._owe_kill_reset("job 1 timeout")
     job, note, sent = await _cut_by_the_runner(
         cut, monkeypatch, "985", clean=False, why="pid 4242 of the job died from a signal", signals=[15]
@@ -453,7 +455,8 @@ async def test_a_debt_before_the_cut_keeps_the_reset_through_the_runner(cut, mon
     assert note["cut_quick"] is False
     await _gate()
     assert not _named(cut["rows"], "cut_quick_check_passed")
-    assert cut["resets"], "the debt from before the cut is still paid"
+    assert cut["resets"] or cut["fabric"], "today's path ran: the deferral's full check or the reset"
+    assert "CLEAN-GATE job 985 cut: after-cut check passed" not in cut["log"].text()
 
 
 @pytest.mark.asyncio
