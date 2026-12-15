@@ -715,7 +715,7 @@ def runner_env(monkeypatch, tmp_path, clear_job_state):
     events = []
     monkeypatch.setattr(srv, "health_event", lambda name, *a, **k: events.append(name))
     groups = _record_job_groups(monkeypatch)
-    yield {"tmp": tmp_path, "events": events}
+    yield {"tmp": tmp_path, "events": events, "groups": groups}
     _kill_left_groups(groups)
 
 
@@ -1888,3 +1888,209 @@ async def test_a_preempted_readopted_job_owes_the_reset(monkeypatch, tmp_path, c
     assert srv.jobs["963"].status is srv.JobStatus.PREEMPTED
     assert srv._kill_reset_debt().startswith("re-adopted job 963")
     assert "963" not in srv.preempt_forced_job_ids, "the id leaked past the job's end"
+
+
+async def _kill(job) -> str:
+    """Ask the broker's kill tool to stop the job; the tool's reply, as text."""
+    mcp = srv.create_mcp_server()
+    result = await mcp.call_tool("tt_device_job_kill", {"params": {"job_id": job.id, "owner": job.owner}})
+    return str(result)
+
+
+def _record_spool_removals(monkeypatch):
+    """The ids whose spool the runner dropped: it does so only at the end of its own cancel or finish branch, so a runner
+    stopped (shut down) before that never appears."""
+    removed = []
+    real = srv.remove_job_spool
+    monkeypatch.setattr(srv, "remove_job_spool", lambda job_id: (removed.append(job_id), real(job_id))[1])
+    return removed
+
+
+def _hold_before_spawn(monkeypatch, fail=False):
+    """Hold a dequeued job at the last setup step before its spawn lock; returns (reached, release) threading events."""
+    reached, release = threading.Event(), threading.Event()
+    real = srv.open_job_spool
+
+    def _held_spool(job_id):
+        reached.set()
+        release.wait(10)
+        if fail:
+            raise OSError("no space left on device")
+        return real(job_id)
+
+    monkeypatch.setattr(srv, "open_job_spool", _held_spool)
+    return reached, release
+
+
+@pytest.mark.asyncio
+async def test_a_kill_between_dequeue_and_spawn_cancels_the_job_and_owes_nothing(runner_env, monkeypatch):
+    """01 I77: a kill that lands after the job was dequeued but before its process exists is not lost. The job never
+    spawns, never runs a byte of its command, ends as cancelled (the queued-cancel path), and owes no reset and no
+    device check."""
+    checks = []
+
+    async def _record_check(*a, **k):
+        checks.append(a)
+
+    monkeypatch.setattr(srv, "_verify_device_after_job", _record_check)
+    reached, release = _hold_before_spawn(monkeypatch)
+    removed = _record_spool_removals(monkeypatch)
+    marker = runner_env["tmp"] / "ran"
+    log = runner_env["tmp"] / "job-934.log"
+    job, runner = await _start("934", f"touch {marker}", log_file=str(log))
+    try:
+        assert await _until(reached.is_set)
+        assert job.status is srv.JobStatus.RUNNING and job.pid is None, "dequeued, not yet spawned"
+        await _kill(job)
+        assert job.status is srv.JobStatus.KILLED
+        release.set()
+        assert await _until(lambda: "934" in removed), "the runner reached the end of its cancel branch"
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED and job.pid is None and job.exit_code is None
+    assert job.started_at is None, "a job that never started has no start time"
+    assert not marker.exists(), "the command never ran"
+    assert runner_env["groups"] == [], "no process was spawned"
+    assert "934" not in srv.request_killed_job_ids
+    assert srv._kill_reset_debt() == "", "no reset is owed for a job that never ran"
+    assert "kill_reset_owed" not in runner_env["events"]
+    assert checks == [], "no post-job device check started"
+    assert srv.CANCELLED_QUEUED_MARKER in log.read_text(), "the log ends as a cancel, as for a queued job"
+
+
+@pytest.mark.asyncio
+async def test_a_kill_with_nothing_live_while_the_spawn_is_under_way_is_not_recorded(runner_env, monkeypatch):
+    """01 I77: a kill that finds no scope and no pid (the spawn is under way) sends no signal. It is refused, and the
+    job that then runs and exits 0 is COMPLETED with no reset owed; it is never marked killed."""
+    spawning, release = asyncio.Event(), asyncio.Event()
+    spawn_now = srv.asyncio.create_subprocess_shell
+
+    async def _held_spawn(*a, **k):
+        spawning.set()
+        await release.wait()
+        return await spawn_now(*a, **k)
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_shell", _held_spawn)
+    job, runner = await _start("935", "true")
+    try:
+        await asyncio.wait_for(spawning.wait(), timeout=5)
+        reply = await _kill(job)
+        assert "no signal was sent" in reply
+        assert job.status is srv.JobStatus.RUNNING, "the refused kill changed nothing"
+        assert "935" not in srv.request_killed_job_ids
+        release.set()
+        assert await _until(lambda: _runner_done(job))
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == "", "the exit-0 path owes no reset"
+    assert "kill_reset_owed" not in runner_env["events"]
+
+
+@pytest.mark.asyncio
+async def test_a_setup_step_failing_after_the_cancel_does_not_turn_it_into_a_failure(runner_env, monkeypatch):
+    """01 I77: the kill cancelled the job before its spawn; a setup step then raising leaves it cancelled, with no
+    post-job check, not FAILED."""
+    checks = []
+
+    async def _record_check(*a, **k):
+        checks.append(a)
+
+    monkeypatch.setattr(srv, "_verify_device_after_job", _record_check)
+    reached, release = _hold_before_spawn(monkeypatch, fail=True)
+    removed = _record_spool_removals(monkeypatch)
+    job, runner = await _start("937", "true")
+    try:
+        assert await _until(reached.is_set)
+        await _kill(job)
+        release.set()
+        assert await _until(lambda: "937" in removed), "the runner reached the end of its cancel branch"
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED
+    assert checks == [] and srv._kill_reset_debt() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_kill_of_a_job_whose_scope_is_up_but_whose_pid_is_not_yet_recorded_still_signals_it(
+    runner_env, monkeypatch
+):
+    """01 I77: the refusal is only for a job with no scope and no pid. A scope that is already live is signalled."""
+    spawning, release = asyncio.Event(), asyncio.Event()
+    spawn_now = srv.asyncio.create_subprocess_shell
+    signalled = []
+
+    async def _held_spawn(*a, **k):
+        spawning.set()
+        await release.wait()
+        return await spawn_now(*a, **k)
+
+    async def _record_terminate(job_id, pid, *a, **k):
+        signalled.append((job_id, pid))
+        return ""
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_shell", _held_spawn)
+    monkeypatch.setattr(srv, "_scope_active", lambda scope: True)
+    monkeypatch.setattr(srv, "_terminate_job", _record_terminate)
+    job, runner = await _start("938", "true")
+    try:
+        await asyncio.wait_for(spawning.wait(), timeout=5)
+        assert "no signal was sent" not in await _kill(job)
+    finally:
+        release.set()
+        await _stop(runner)
+    assert signalled == [("938", None)]
+    assert "938" in srv.request_killed_job_ids
+
+
+@pytest.mark.asyncio
+async def test_a_gone_client_whose_job_is_mid_spawn_has_its_kill_repeated_until_the_job_has_a_process(
+    runner_env, monkeypatch
+):
+    """01 I77: the kill refused while the spawn is under way is asked again for a gone client, so its job is still
+    stopped once it has a process, with the kill's reset owed."""
+    rec = _Recorded()
+    monkeypatch.setattr(srv, "_client_gone_kills", rec)
+    monkeypatch.setattr(srv, "CLIENT_GONE_KILL_RETRY_SEC", 0.01)
+    spawning, release = asyncio.Event(), asyncio.Event()
+    spawn_now = srv.asyncio.create_subprocess_shell
+
+    async def _held_spawn(*a, **k):
+        spawning.set()
+        await release.wait()
+        return await spawn_now(*a, **k)
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_shell", _held_spawn)
+    runner = asyncio.create_task(srv.job_runner())
+    try:
+        job = await _job_run_then_cancel(_params(runner_env["tmp"], "sleep 600"), lambda j: spawning.is_set())
+        assert await _until(lambda: rec.seen, tries=2400)
+        await asyncio.sleep(0.2)
+        assert job.status is srv.JobStatus.RUNNING and not rec.seen[0].done(), "refused, and still asking"
+        release.set()
+        await asyncio.wait_for(rec.seen[0], 60)
+        assert await _until(lambda: _runner_done(job), tries=2400)
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED
+    assert srv._kill_reset_debt().startswith(f"job {job.id}")
+
+
+@pytest.mark.asyncio
+async def test_a_kill_of_a_live_job_still_signals_it_and_owes_the_reset(runner_env):
+    """01 I77 leaves the live kill alone: a job with a pid gets its signal, ends KILLED and owes the one reset."""
+    job, runner = await _start("936", "sleep 600")
+    try:
+        assert await _until(lambda: job.status is srv.JobStatus.RUNNING and job.pid)
+        assert not job.spawn_pending, "the spawn flag is cleared once the process exists"
+        assert "no signal was sent" not in await _kill(job)
+        assert await _until(lambda: _runner_done(job))
+    finally:
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED
+    assert srv._kill_reset_debt().startswith("job 936")
+    assert "kill_reset_owed" in runner_env["events"]

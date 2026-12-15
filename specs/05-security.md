@@ -220,7 +220,7 @@ privsep targets the uid, never the label.
 tool): resolve `caller_owner` via `authz_owner` (peer uid wins; reported owner only over HTTP);
 refuse with "Permission denied: job belongs to \<owner\>" unless `owner_matches`. A RUNNING job is
 terminated scope-aware (`_terminate_job`, spec 01 I5 — a privsep job's scope is signalled, not the
-wrapper's process group); a QUEUED job is cancelled in place. The requester and the job's owner
+wrapper's process group); a QUEUED job, or a RUNNING one before the runner's spawn check (spec 01 I77), is cancelled in place; a RUNNING one past it with no pid and no live scope is refused (spec 01 I77). The requester and the job's owner
 are both logged and journalled.
 
 **Privsep job launch.** Before a job flips to RUNNING, the runner evaluates
