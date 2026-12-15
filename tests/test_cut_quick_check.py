@@ -509,7 +509,7 @@ def test_the_post_kill_holder_rows_name_the_holder(monkeypatch):
     from tt_device_mcp.device_holders import DeviceHolder
 
     scan = types.SimpleNamespace(
-        holders=[DeviceHolder(pid=2066690, uid=1234, scoped=False, contained=True)], gaps=[], gap_pids=[], complete=True
+        holders=[DeviceHolder(pid=4242, uid=1234, scoped=False, contained=True)], gaps=[], gap_pids=[], complete=True
     )
     monkeypatch.setattr(srv, "holder_state", lambda pid: "S")
     monkeypatch.setattr(srv, "pid_gap_rows", lambda scan: [])
@@ -518,7 +518,7 @@ def test_the_post_kill_holder_rows_name_the_holder(monkeypatch):
     assert len(rows) == 1
     row = rows[0]
     assert (row["pid"], row["uid"], row["contained"], row["scoped"], row["infra"]) == (
-        2066690,
+        4242,
         1234,
         True,
         False,
@@ -533,7 +533,7 @@ def _holders_after_the_cut(monkeypatch, *, infra, exe):
     from tt_device_mcp.device_holders import DeviceHolder
 
     scan = types.SimpleNamespace(
-        holders=[DeviceHolder(pid=2066690, uid=0, scoped=False, contained=False, infra=infra)],
+        holders=[DeviceHolder(pid=4242, uid=0, scoped=False, contained=False, infra=infra)],
         gaps=[],
         gap_pids=[],
         complete=True,
@@ -556,6 +556,10 @@ async def test_a_telemetry_reader_holding_the_device_does_not_keep_the_reset(cut
     assert cut["resets"] == [] and cut["fabric"] == []
     assert len(_named(cut["rows"], "cut_quick_check_passed")) == 1
     assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
+    (settle,) = _named(cut["rows"], "post_kill_settle")
+    assert settle["route"] == "no_reset", "the reader the wait ignored is no holder left"
+    assert [h["pid"] for h in settle["holders"]] == [4242], "the event still names it"
+    assert "post_kill_settle: route no_reset" in cut["log"].text()
 
 
 @pytest.mark.asyncio
@@ -572,8 +576,32 @@ async def test_any_other_holder_after_the_cut_keeps_the_reset(cut, monkeypatch, 
     _cut_job(cut)
     await _gate()
     assert not _named(cut["rows"], "cut_quick_check_passed")
-    assert "no after-cut check (a process outside the broker holds a device node: pid 2066690" in cut["log"].text()
+    assert "no after-cut check (a process outside the broker holds a device node: pid 4242" in cut["log"].text()
     assert cut["resets"], "the reset stays"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened", ["hold", "debt"])
+async def test_a_hold_or_debt_opened_during_the_post_kill_wait_keeps_the_reset(cut, monkeypatch, opened):
+    _cut_job(cut)
+    owed = []
+    monkeypatch.setattr(srv, "_post_reset_debt", lambda: "a reset owes a fabric pass" if owed else "")
+    quiesce = srv._post_kill_quiesce
+
+    async def wait_then_open(expected, log, ignore_telemetry=False):
+        out = await quiesce(expected, log, ignore_telemetry=ignore_telemetry)
+        if opened == "hold":
+            fsm_dirty(srv, "fabric could not run", why="fabric_unverified", dirty=False)
+        else:
+            owed.append(1)
+        return out
+
+    monkeypatch.setattr(srv, "_post_kill_quiesce", wait_then_open)
+    await _gate()
+    assert not _named(cut["rows"], "cut_quick_check_passed")
+    reason = "a chip reset still owes a fabric pass" if opened == "debt" else "another episode or debt is open"
+    assert f"CLEAN-GATE job 9 cut: no after-cut check ({reason})" in cut["log"].text()
+    assert cut["resets"] or cut["fabric"] or srv.fsm.state is not ServerState.HEALTHY
 
 
 @pytest.mark.asyncio
@@ -590,7 +618,7 @@ async def test_the_settle_wait_skips_a_telemetry_reader_only_when_asked(cut, mon
     for ignore in (True, False):
         slept.clear()
         out = await srv._post_kill_quiesce(32, lambda msg: None, ignore_telemetry=ignore)
-        assert [h["pid"] for h in out["holders"]] == [2066690], "the route still sees every holder"
+        assert [h["pid"] for h in out["holders"]] == [4242], "the route still sees every holder"
         assert out["holders"][0]["user"] == "root" and out["holders"][0]["cmdline"] == "tt_telemetry_server"
         assert (7 in slept) is ignore, f"the mesh settles only when the reader is ignored (ignore={ignore}): {slept}"
 
