@@ -1016,7 +1016,7 @@ cooldown (spec 04 I65) holds longer.
   latch (`tt-smi -glx_reset` on a Galaxy, `tt-smi -r` per target
   elsewhere). Only when every chip reads present and ARC healthy: anything else is a different
   fault and takes its own rung on the same evidence. Only the full post-reset check (fabric
-  traffic and dispatch included, spec 04 I32) releases the device; a failed one keeps it held
+  traffic included, spec 04 I32) releases the device; a failed one keeps it held
   and climbs the bounded ladder, never a release. One case checks before it resets (I89,
   multi-tray mesh only): a job that ended PREEMPTED, or KILLED by a requested kill, whose broker
   stop ladder saw its whole tree gone with no SIGKILL (`Job.stopped_clean`; a `systemctl stop`
@@ -2214,7 +2214,7 @@ cooldown (spec 04 I65) holds longer.
   (post-job, more than one chip, not dirty, no device fault or isolated chip, no spent reset latch, no cooldown; the
   reset path itself refuses a tenant),
   the gate takes the existing post-job reset path:
-  `kill_mesh_reset` with `cause="core_state"`, one reset on the shared I55/I69 latch, then the full check with
+  `kill_mesh_reset` with `cause="core_state"`, one reset on the per-episode reset latch (`_dispatch_reset_spent`), then the full check with
   fabric, which alone decides release (I11, I78); the reset also skips the fabric pass a hit would otherwise run
   before it (only when those guards hold; the monitor is told them, so a bare hit never skips the pass on its own).
   When any guard fails the device is not healthy (`core_state_unhealthy`) and the failed-check ladder
@@ -3127,7 +3127,7 @@ refuses.
 | I72 (read-only: no rung clock moves, the hold and FSM state stay, no job admitted, never called healthy) | `tests/test_health_hold_report.py::test_the_report_is_read_only` |
 | I69 (a timeout always resets with no pre-reset fabric pass, then the full check, fabric included, before release) | `tests/test_job_kill_reset.py::test_a_timeout_resets_then_runs_the_full_check_before_release`, `tests/test_job_kill_reset.py::test_a_requested_kill_of_a_running_job_owes_the_reset` |
 | I69 (a failed post-kill check stays held and climbs the bounded ladder, never released) | `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_stays_held_and_climbs`, `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_without_a_host_rung_stays_held`, `tests/test_job_kill_reset.py::test_a_preemption_debt_whose_full_check_fails_stays_held` |
-| I69 (latch shared with I55; a spent latch skips it onto today's path; a reset since settles it; a reset-killed or completed job owes none) | `tests/test_job_kill_reset.py::test_a_spent_latch_skips_the_kill_reset_onto_todays_path`, `tests/test_job_kill_reset.py::test_a_reset_since_the_kill_settles_the_debt`, `tests/test_job_kill_reset.py::test_no_debt_for_a_reset_killed_or_completed_job` |
+| I69 (the per-episode reset latch, `_dispatch_reset_spent`; a spent latch skips it onto today's path; a reset since settles it; a reset-killed or completed job owes none) | `tests/test_job_kill_reset.py::test_a_spent_latch_skips_the_kill_reset_onto_todays_path`, `tests/test_job_kill_reset.py::test_a_reset_since_the_kill_settles_the_debt`, `tests/test_job_kill_reset.py::test_no_debt_for_a_reset_killed_or_completed_job` |
 | I69 (router: the kill reset takes STAGE_SMI_RESET only on a present, unfrozen mesh) | `tests/test_job_kill_reset.py::test_router_kill_reset_needs_a_present_unfrozen_mesh` |
 | I69 (HUNG, runner and REST run-bg timeouts, and a re-adopted job's timeout or requested kill each owe the reset; the re-adopted path leaves no requested-kill id) | `tests/test_job_kill_reset.py::test_a_hung_job_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_runner_timeout_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_rest_run_bg_timeout_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_readopted_job_past_its_timeout_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_requested_kill_of_a_readopted_job_owes_the_reset_and_leaves_no_id` |
 | I69 (a debt open at the next job is paid by the post-job gate before its door, the job still QUEUED) | `tests/test_job_kill_reset.py::test_the_runner_pays_an_owed_debt_before_a_queued_job` |
