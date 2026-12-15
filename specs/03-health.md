@@ -2454,7 +2454,13 @@ cooldown (spec 04 I65) holds longer.
   never started twice. While any chip reset runs on the host (a process `link_guard.is_reset_argv` names, from the
   process table alone, whoever started it: a tt-smi chip reset as `job_reap.is_chip_reset_argv` reads it, a Galaxy
   tray reset flag on any option word as `ipmi_guard.is_mesh_reset` reads it, so a wrapper given the flag counts and a
-  file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one)
+  file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one;
+  a process whose program (`link_guard._program`: argv[0], or the script after a launcher or interpreter; inline
+  `python -c` code runs argv[0]) resolves under `link_guard.SCRATCH_DIRS` (`/dev/shm`, `/tmp`, `/run/user`) is a
+  sandboxed stub and counts only while it, a descendant, or a process of its group or session
+  (`job_reap.job_processes`) has a `/dev/tenstorrent` fd open, read from `/proc/<pid>/fd` links alone, an unreadable fd
+  directory counting as open; any other, the installed tt-smi waiting on the BMC with no device open included, always
+  counts, a bare program name and an unreadable cwd included, and only a path already under those trees is resolved)
   it reads and removes nothing and forgets each chip's last reading, and it watches again on the next tick after the
   last one exits, with no settle except after a bare UBB reset: an ipmitool seen with no other reset running returns
   while the BMC still holds the tray's links down, so nothing is removed for `UBB_RESET_SETTLE_SEC` (90 s) after it
