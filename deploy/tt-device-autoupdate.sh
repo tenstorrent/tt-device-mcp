@@ -766,7 +766,7 @@ validator_wait() {
 # deploy files are extracted beside the build, which outlives the lap (the pin finds its patches next to
 # itself), and its own installer runs the build: the staged one belongs to the installed commit and may not
 # read the new pin. It builds in its own slot and leaves `current` on the old key (`--no-flip`), as the old
-# broker, the fabric check and the dispatch probe still use it. The unit runs at the priority of
+# broker and the fabric check still use it. The unit runs at the priority of
 # tt-device-fabric-validator.service and is bounded by its timeout. The old pin's hourly timer is stopped
 # meanwhile, so no second run of the installer competes for the build lock. The install's apply-host-config
 # enables it again.
