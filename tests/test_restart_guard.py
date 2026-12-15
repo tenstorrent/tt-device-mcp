@@ -92,7 +92,7 @@ def test_a_missing_or_old_full_pass_keeps_normal_recovery():
         {"kind": "post_job_pre_pass_reset", "ran": False, "job_exit": 1},
     ],
 )
-def test_a_reset_hold_power_cycle_or_failed_job_since_the_pass_is_doubt(row):
+def test_a_red_gate_a_post_job_reset_or_a_failed_job_since_the_pass_is_doubt(row):
     g = _decide(_rows(row, {"kind": "broker_start", "pid": PID}))
     assert not g.active and "since the last full pass" in g.reason
 
