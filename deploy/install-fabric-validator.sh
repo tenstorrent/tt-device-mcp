@@ -115,6 +115,19 @@ for slot in ${LIVE:+"$LIVE"} "$PREFIX" "$PREFIX.build"; do
         for other in "$PREFIX" "$PREFIX.build"; do
             [ "$other" = "$slot" ] || rm -rf "$other"
         done
+        # Slots of superseded pins are never reused, and a tt-metal tree each adds up. This run holds the
+        # build lock, so none is a build in progress; one touched within a day may be the next pin, built
+        # with --no-flip and waiting for its flip, and stays.
+        for stale in "$ROOT"/*/; do
+            stale="${stale%/}"
+            { [ -d "$stale" ] && [ ! -L "$stale" ]; } || continue
+            name="${stale##*/}"
+            case "${name%.build}" in "" | *[!0-9a-f-]*) continue ;; esac  # slots are named <hex key>[.build]; the root may hold more
+            real="$(readlink -m -- "$stale")"
+            case "$CUR_REAL" in "$real" | "$real"/*) continue ;; esac
+            [ -z "$(find "$stale" -maxdepth 0 -mtime -1)" ] || continue
+            rm -rf -- "$stale"
+        done
     fi
     log "pin $KEY already built at $slot"
     exit 0
