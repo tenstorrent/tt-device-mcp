@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -1023,7 +1024,8 @@ _DENIAL_BRANCHES = [
 ]
 
 
-def _denial_body(rel, func, marker):
+@functools.lru_cache(maxsize=None)
+def _denial_source(rel):
     import ast
     import inspect
 
@@ -1032,17 +1034,36 @@ def _denial_body(rel, func, marker):
     path = os.path.join(os.path.dirname(inspect.getfile(tt_device_mcp)), rel)
     src = open(path, encoding="utf-8").read()
     tree = ast.parse(src)
-    (fn,) = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func]
+    functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    # ast.get_source_segment's exact text, from lines split once: it re-splits the whole file per call.
+    # bytes.splitlines breaks only at \n, \r and \r\n, as ast does.
+    lines = src.encode().splitlines(keepends=True)
+
+    def segment(n):
+        first, last = n.lineno - 1, n.end_lineno - 1
+        if first == last:
+            return lines[first][n.col_offset : n.end_col_offset].decode()
+        return b"".join(
+            [lines[first][n.col_offset :], *lines[first + 1 : last], lines[last][: n.end_col_offset]]
+        ).decode()
+
+    segments = {n: segment(n) for n in ast.walk(tree) if isinstance(n, ast.stmt)}
+    return functions, segments
+
+
+def _denial_body(rel, func, marker):
+    import ast
+
+    functions, segments = _denial_source(rel)
+    (fn,) = [n for n in functions if n.name == func]
     # The statement block whose own log line (or return) names the refusal.
     for node in ast.walk(fn):
         for field in ("body", "orelse"):
             block = getattr(node, field, None)
             if not isinstance(block, list) or not block or not isinstance(block[0], ast.stmt):
                 continue
-            if any(
-                isinstance(st, (ast.Expr, ast.Return)) and marker in ast.get_source_segment(src, st) for st in block
-            ):
-                return "\n".join(ast.get_source_segment(src, st) for st in block)
+            if any(isinstance(st, (ast.Expr, ast.Return)) and marker in segments[st] for st in block):
+                return "\n".join(segments[st] for st in block)
     raise AssertionError(f"{rel}:{func}: no denial branch logging {marker!r}")
 
 

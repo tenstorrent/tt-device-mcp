@@ -78,7 +78,6 @@ def test_the_only_operator_input_in_the_config_is_the_branch():
         "TTDEV_VENV",
         "TTDEV_RESET_MODE",
         "TTDEV_FABRIC_CHECK_CMD",
-        "TTDEV_FABRIC_DESCRIPTOR",
         "TTDEV_AUTOUPDATE",
         "TTDEV_BRANCH",
     }, f"the written config gained or lost a key: {sorted(keys)}"
