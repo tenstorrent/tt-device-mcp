@@ -959,6 +959,7 @@ class Job:
     cut_sigterm: bool = (
         False  # the cut ended at SIGTERM: the tree was gone before any SIGKILL and no process died from another signal
     )
+    spawn_pending: bool = False  # RUNNING, its process not yet spawned: a kill now cancels it instead (01 I77)
     cut_in_reset: bool = (
         False  # a chip reset in the job's own tree was still running when its cut was sent (spec 01 I76)
     )
@@ -3487,6 +3488,15 @@ CANCELLED_QUEUED_MARKER = "[CANCELLED before it started]"
 # The line a persisted queued job's log gets when a restart expires it instead of requeueing it
 # (spec 01 I6): its client went down with the host, so nobody is left to read its result.
 EXPIRED_QUEUED_MARKER = "[EXPIRED before it started]"
+
+
+KILL_REFUSED_STARTING = "Job is starting: nothing to stop yet and no signal was sent. Ask again once it runs."
+CLIENT_GONE_KILL_RETRY_SEC = 0.5
+CLIENT_GONE_KILL_TRIES = 240  # 2 min: past the longest spawn setup
+
+
+class _CancelledBeforeSpawn(Exception):
+    """The runner's own signal that a kill cancelled the job before its process was spawned (spec 01 I77)."""
 
 
 def write_cancelled_job_log_footer(job_log_file: Path, job: Job, requested_by: str) -> None:
@@ -15295,13 +15305,10 @@ async def _job_runner_loop():
             if not killed_while_waiting:
                 job.status = JobStatus.RUNNING
                 job.started_at = datetime.now().isoformat()
-                _note_hold_carry_job("start")  # spec 04 I82
+                job.spawn_pending = True
                 if job.verification:
                     job.reset_clock_at_start = recovery_mechanism.last_reset_monotonic
                 _update_queue_depth_metric()
-                # Track device became busy
-                if stats:
-                    stats.update_device_state(now_busy=True)
         if killed_while_waiting:
             if logger:
                 logger.info(f"JOB_RUNNER skipping job_id={job_id}, cancelled while waiting for the lock")
@@ -15315,6 +15322,7 @@ async def _job_runner_loop():
         sampler.mark_job_window()
 
         cancelled = False  # set if the broker is shutting down (don't kill the job)
+        cancelled_before_spawn = False  # a kill cancelled it before its process existed: nothing ran (spec 01 I77)
         terminal_note = ""  # timeout/exception marker, appended to error at the end
         runner_error = False  # the broker, not the job, ended it: never a clean software exit (03 I36)
         exit_status = None  # spec 01 I70: the status the exit gave a job recovery then marked KILLED
@@ -15332,16 +15340,6 @@ async def _job_runner_loop():
         # Everything from here on is inside the try: the job is RUNNING, so an error in any
         # setup step (a full disk is enough) must end it FAILED, never kill the runner.
         try:
-            # Write "started" marker to log. Best effort: the log is the broker's record, and a
-            # full log disk must not fail the job before it starts.
-            if job_log_file:
-                try:
-                    with open(job_log_file, "a") as f:
-                        f.write(f"[Started at {job.started_at}]\n\n")
-                except OSError as e:
-                    if logger:
-                        logger.warning(f"JOB_RUNNER job_id={job_id} could not write its start marker: {e}")
-
             if logger:
                 logger.info(f"JOB_RUNNER starting job_id={job_id}, log={job_log_file}")
 
@@ -15366,9 +15364,6 @@ export {JOB_TAG_ENV}={job_tag}
 {job.command}
 """
 
-            # Spec 03 I91: per-chip AER and link counts at job start (read-only sysfs, never a lost chip).
-            await _pcie_job_start(job_id)
-
             # Create process in new session (os.setsid) so all child processes share the same process group ID. This
             # enables reliable cleanup of nested processes via killpg() in the finally block, preventing orphaned child
             # processes from holding device locks. Under privsep (root + opt-in) the command runs as the submitting user
@@ -15378,6 +15373,31 @@ export {JOB_TAG_ENV}={job_tag}
             spool = await asyncio.to_thread(open_job_spool, job_id)
             out_target = spool["stdout"] if spool else asyncio.subprocess.PIPE
             err_target = spool["stderr"] if spool else asyncio.subprocess.PIPE
+            # The last step before the process exists. A kill that landed since the job went RUNNING found nothing to
+            # stop and cancelled it (_kill_job): it never starts and never opens the device. Past this lock a kill
+            # finds no pid yet and is refused, not recorded as a kill the job never got (spec 01 I77).
+            async with get_lock():
+                cancelled_before_spawn = job.status == JobStatus.KILLED
+                if not cancelled_before_spawn:
+                    job.spawn_pending = False
+                    _note_hold_carry_job("start")  # spec 04 I82
+                    if stats:
+                        stats.update_device_state(now_busy=True)
+            if cancelled_before_spawn:
+                for fd in (spool or {}).values():
+                    os.close(fd)
+                raise _CancelledBeforeSpawn()
+            # Spec 03 I91: per-chip AER and link counts at job start (read-only sysfs, never a lost chip).
+            await _pcie_job_start(job_id)
+            # Write "started" marker to log. Best effort: the log is the broker's record, and a
+            # full log disk must not fail the job before it starts.
+            if job_log_file:
+                try:
+                    with open(job_log_file, "a") as f:
+                        f.write(f"[Started at {job.started_at}]\n\n")
+                except OSError as e:
+                    if logger:
+                        logger.warning(f"JOB_RUNNER job_id={job_id} could not write its start marker: {e}")
             try:
                 if privsep_prefix:
                     if logger:
@@ -15826,14 +15846,24 @@ export {JOB_TAG_ENV}={job_tag}
             if logger:
                 logger.warning(f"JOB_RUNNER job_id={job_id} TIMEOUT after {job.timeout_sec}s")
 
-        except Exception as e:
-            runner_error = True
-            async with get_lock():
-                job.status = JobStatus.FAILED
-            terminal_note = f"\n[EXCEPTION: {e}]"
-
+        except _CancelledBeforeSpawn:
             if logger:
-                logger.error(f"JOB_RUNNER job_id={job_id} EXCEPTION: {e}")
+                logger.info(f"JOB_RUNNER job_id={job_id} cancelled before its process was spawned")
+
+        except Exception as e:
+            async with get_lock():
+                # A kill cancelled the job before its spawn and a setup step then failed: still a cancel (spec 01 I77).
+                cancelled_before_spawn = job.status == JobStatus.KILLED and job.spawn_pending
+                if not cancelled_before_spawn:
+                    job.status = JobStatus.FAILED
+            if cancelled_before_spawn:
+                if logger:
+                    logger.warning(f"JOB_RUNNER job_id={job_id} cancelled before its spawn; setup then failed: {e}")
+            else:
+                runner_error = True
+                terminal_note = f"\n[EXCEPTION: {e}]"
+                if logger:
+                    logger.error(f"JOB_RUNNER job_id={job_id} EXCEPTION: {e}")
 
             # The job may still be running: the error was the broker's (a full log disk), not the job's. Walk it down
             # the same SIGINT -> SIGTERM -> SIGKILL ladder as a timeout. The bare SIGKILL in the finally below is only a
@@ -15869,11 +15899,19 @@ export {JOB_TAG_ENV}={job_tag}
         finally:
             # The process is gone (or the broker is shutting down): the activity sampler ends
             # here, cancelled rather than awaited, before the sweep and the gate (spec 03 I54).
-            _stop_job_activity(job_id, job, logger)
+            if not cancelled_before_spawn:
+                _stop_job_activity(job_id, job, logger)
             # On shutdown leave the running job alive (it survives in its scope for
             # re-adoption) — skip the kill, the footer, and the completion bookkeeping.
             if cancelled:
                 pass
+            elif cancelled_before_spawn:
+                # Nothing ran and nothing opened the device: no sweep, no clean-gate debt, no post-job check, and
+                # the cooldown clock is not restarted. _kill_job already wrote the footer (spec 01 I77).
+                _forget_queued_job(job_id)
+                remove_job_spool(job_id)
+                clear_job_exit_file(job_id)
+                await cleanup_finished_jobs()
             else:
                 # The job is terminal. If the spawn itself raised, the forget after it never ran,
                 # and a surviving spec would make a restart run a job its owner was told failed.
@@ -18350,8 +18388,36 @@ def create_mcp_server() -> MCPServer:
             return {"error": f"Permission denied: job belongs to {job.owner}"}
 
         terminate = None  # (job_id, pid) to reap OUTSIDE the lock, or None
+        # A job with no pid yet may already have its scope up: that kill signals the scope, as before (spec 01 I77).
+        scope_live = (
+            job.status == JobStatus.RUNNING
+            and job.pid is None
+            and not job.spawn_pending
+            and await asyncio.to_thread(_scope_active, job_scope_unit(job_id))
+        )
         async with get_lock():
-            if job.status == JobStatus.RUNNING:
+            if job.status == JobStatus.QUEUED or (job.status == JobStatus.RUNNING and job.spawn_pending):
+                # A queued job, or one dequeued whose process is not spawned yet (the runner checks this status under
+                # the lock just before it spawns, spec 01 I77): nothing is live to stop. It never runs, never opens the
+                # device and owes no reset.
+                job.status = JobStatus.KILLED
+                job.started_at = None
+                job.finished_at = datetime.now().isoformat()
+                action = "cancelled"
+                # A cancelled job will never run: drop its on-disk spec now, or cleanup
+                # evicts it from `jobs` while the spec lingers and a restart re-queues the corpse.
+                _forget_queued_job(job_id)
+                _update_queue_depth_metric()
+            elif (
+                job.status == JobStatus.RUNNING
+                and job.pid is None
+                and not scope_live
+                and job_id not in readopted_scopes
+            ):
+                # Its spawn is under way and no scope or pid exists, so no signal can be sent. Refused, never recorded
+                # as a kill the job did not get; it then ends by its own exit (spec 01 I77).
+                return {"error": KILL_REFUSED_STARTING}
+            elif job.status == JobStatus.RUNNING:
                 # A live privsep job and a re-adopted one both run in a systemd scope,
                 # and killpg on the broker-held pid hits the systemd-run wrapper, not the
                 # reparented payload -- it wedges the eth mid-CCL. _terminate_job signals
@@ -18366,14 +18432,6 @@ def create_mcp_server() -> MCPServer:
                 action = "killed"
                 # Spec 03 I69: a kill mid-run owes the mesh one reset before the next job.
                 request_killed_job_ids.add(job_id)
-            elif job.status == JobStatus.QUEUED:
-                job.status = JobStatus.KILLED
-                job.finished_at = datetime.now().isoformat()
-                action = "cancelled"
-                # A cancelled queued job will never run: drop its on-disk spec now, or cleanup
-                # evicts it from `jobs` while the spec lingers and a restart re-queues the corpse.
-                _forget_queued_job(job_id)
-                _update_queue_depth_metric()
             else:
                 return {"error": f"Job not running or queued (status: {job.status.value})"}
 
@@ -18397,6 +18455,17 @@ def create_mcp_server() -> MCPServer:
             _log_job_tree_killed(job_id, f"kill requested by {caller_owner}", await _terminate_job(*terminate))
 
         return {"status": action, "job_id": job_id}
+
+    async def _kill_job_of_gone_client(job_id: str, owner: str) -> dict:
+        """Nobody is left to ask again, so a kill refused because the spawn is under way is repeated until the job has a
+        process to signal or has ended (spec 01 I77)."""
+        result = await _kill_job(job_id, owner)
+        for _ in range(CLIENT_GONE_KILL_TRIES):
+            if result.get("error") != KILL_REFUSED_STARTING:
+                break
+            await asyncio.sleep(CLIENT_GONE_KILL_RETRY_SEC)
+            result = await _kill_job(job_id, owner)
+        return result
 
     # ============== Helper for job queueing ==============
     async def _queue_job(
@@ -18745,7 +18814,7 @@ def create_mcp_server() -> MCPServer:
                     if logger:
                         logger.info(f"job_run {job_id}: client gone, killing the job")
                     health_event("job_run_client_gone", job_id=job_id, action="kill")
-                    task = asyncio.get_running_loop().create_task(_kill_job(job_id, job.owner))
+                    task = asyncio.get_running_loop().create_task(_kill_job_of_gone_client(job_id, job.owner))
                     _client_gone_kills.add(task)
                     task.add_done_callback(_client_gone_kills.discard)
             raise
