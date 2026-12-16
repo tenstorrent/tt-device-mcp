@@ -24,7 +24,7 @@ from tt_device_mcp.server import PowerCycleReason
 
 SIG = "B1:5"
 OTHER = "B1:6"
-LIVE = "D:5"  # what the hold report reads for one chip off the bus, the real signature read
+OLDER = "D:5"  # a fault already on record that the box no longer shows
 NOW = time.time()
 
 
@@ -258,10 +258,10 @@ async def test_a_different_chip_set_closes_the_record_and_the_next_cycle_is_norm
 
 
 async def test_another_fault_on_the_same_chips_opens_its_own_record_after_three_cycles(fault, fires):
-    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
-    fault.ledger(_row(12, sig=LIVE), _row(8), _row(4))  # two cycles for the new fault (B1:5): normal recovery
+    hf.write_open(fault.path, {"signature": OLDER, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
+    fault.ledger(_row(12, sig=OLDER), _row(8), _row(4))  # two cycles for the new fault (B1:5): normal recovery
     assert await srv._hardware_fault_blocks(_log()[1], context="x") is False
-    assert hf.read_open(fault.path)["signature"] == LIVE
+    assert hf.read_open(fault.path)["signature"] == OLDER
     fault.ledger(_row(12), _row(8), _row(4))  # three: it is held in the old record's place
     assert await srv._hardware_fault_blocks(_log()[1], context="x") is True
     assert hf.read_open(fault.path)["signature"] == SIG
@@ -372,11 +372,11 @@ async def test_the_gate_resets_nothing_and_the_device_stays_held_under_an_open_f
 # ``held`` comes last in these: its heartbeats must win over the broker fixture's.
 def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(fault, held):  # noqa: F811
     held["off"] = {5}
-    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START)
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=START)
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
     assert p["hold_class"] == "hardware_fault"
     assert p["hardware_fault"] == {
-        "signature": LIVE,
+        "signature": SIG,
         "cycles": 3,
         "first_at": datetime.fromtimestamp(1).isoformat(timespec="seconds"),
         "since": datetime.fromtimestamp(START).isoformat(timespec="seconds"),
@@ -388,7 +388,7 @@ def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(fault, 
 
 def test_health_shows_no_hardware_fault_for_another_fault_on_the_box(fault, held):  # noqa: F811
     held["off"] = {6}
-    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START)
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=START)
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
     assert p["hardware_fault"] is None and p["hold_class"] != "hardware_fault"
 
