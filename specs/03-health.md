@@ -1170,7 +1170,9 @@ cooldown (spec 04 I65) holds longer.
   the live off-bus count: `A` (whole UBB trays off, the rest on the bus, by the spec 04 I37
   classifier), `B1` (1-3 chips off, not whole trays), `B2` (4 or more chips off, not whole trays),
   `C` (every expected chip off), `D` (every expected chip on the bus: a fabric, eth, ARC or
-  dirty-job hold) or `AC-needed` (in-band power cycles did not heal it); it is `null` with no
+  dirty-job hold), `AC-needed` (in-band power cycles did not heal it) or `hardware_fault` (an open hardware-fault
+  record names this fault, spec 04 I122: it then also carries `hardware_fault` with `signature`, `cycles`, `first_at`
+  and `since`, and no next rung); it is `null` with no
   baseline chip count. `hold_started_at` is the hold episode's start. The next rung and its time
   come from spec 04 I75; for every class and latch, until the 10-min hold bound's ladder has run,
   that includes the bound's mark (spec 04 I76, source `hold bound (<ceiling>s)`), with the host rung
@@ -3130,6 +3132,7 @@ refuses.
 | I72 (the 10-min hold bound's mark, per class and latch, and its cooldown end) | `tests/test_health_hold_report.py::test_the_bound_mark_is_reported_for_each_fault_class`, `tests/test_health_hold_report.py::test_a_latched_hold_reports_the_same_mark`, `tests/test_health_hold_report.py::test_a_cooldown_hold_reports_the_ladder_at_the_mark_and_the_host_rung_at_its_end`, `tests/test_health_hold_report.py::test_a_healthy_device_reports_no_bound` |
 | I72 (only while RECOVERING or DOWN; unknown baseline or tables report null) | `tests/test_health_hold_report.py::test_recovering_reports_too_and_healthy_does_not`, `tests/test_health_hold_report.py::test_no_baseline_and_no_tables_report_unknown` |
 | I72 (read-only: no rung clock moves, the hold and FSM state stay, no job admitted, never called healthy) | `tests/test_health_hold_report.py::test_the_report_is_read_only` |
+| I72 (hold class `hardware_fault` with the signature, cycles tried and since-time; absent when none is open) | `tests/test_hardware_fault.py::test_health_shows_the_hold_class_the_signature_cycles_and_since_time`, `tests/test_hardware_fault.py::test_health_shows_no_hardware_fault_when_none_is_open` |
 | I69 (a timeout always resets with no pre-reset fabric pass, then the full check, fabric included, before release) | `tests/test_job_kill_reset.py::test_a_timeout_resets_then_runs_the_full_check_before_release`, `tests/test_job_kill_reset.py::test_a_requested_kill_of_a_running_job_owes_the_reset` |
 | I69 (a failed post-kill check stays held and climbs the bounded ladder, never released) | `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_stays_held_and_climbs`, `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_without_a_host_rung_stays_held`, `tests/test_job_kill_reset.py::test_a_preemption_debt_whose_full_check_fails_stays_held` |
 | I69 (the per-episode reset latch, `_dispatch_reset_spent`; a spent latch skips it onto today's path; a reset since settles it; a reset-killed or completed job owes none) | `tests/test_job_kill_reset.py::test_a_spent_latch_skips_the_kill_reset_onto_todays_path`, `tests/test_job_kill_reset.py::test_a_reset_since_the_kill_settles_the_debt`, `tests/test_job_kill_reset.py::test_no_debt_for_a_reset_killed_or_completed_job` |

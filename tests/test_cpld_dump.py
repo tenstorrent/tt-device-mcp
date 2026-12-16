@@ -962,9 +962,9 @@ async def test_the_power_cycle_is_not_recorded_or_announced_until_the_dump_is_do
     seen = []
     real = m.record_auto_recovery
 
-    def record(action, reason):
+    def record(action, reason, **kw):
         seen.append((len(_events("cpld_dump")), m.host_action_requested, len(_events("auto_power_cycle_request"))))
-        return real(action, reason)
+        return real(action, reason, **kw)
 
     m.record_auto_recovery = record
     await m._fire_recovery_escalation(
