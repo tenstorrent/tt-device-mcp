@@ -44,6 +44,7 @@ def fault(broker, monkeypatch):  # noqa: F811
     signature the test sets with ``fault.live``."""
     d = broker.root
     monkeypatch.setattr(recovery_base, "health_dir", lambda: d)
+    monkeypatch.setattr(srv, "health_dir", lambda: d)
     monkeypatch.setattr(srv.recovery_mechanism, "_current_boot_id", lambda: "boot-now")
     monkeypatch.setattr(srv.recovery_mechanism, "power_cycle_retry", None)
     broker.live = SIG
