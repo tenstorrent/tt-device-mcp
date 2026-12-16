@@ -24,6 +24,7 @@ from tt_device_mcp.server import PowerCycleReason
 
 SIG = "B1:5"
 OTHER = "B1:6"
+LIVE = "D:5"  # what the hold report reads for one chip off the bus, the real signature read
 NOW = time.time()
 
 
@@ -360,11 +361,11 @@ async def test_the_gate_resets_nothing_and_the_device_stays_held_under_an_open_f
 
 def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(held, fault):  # noqa: F811
     held["off"] = {5}
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=START, boot_id="b")
+    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START, boot_id="b")
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
     assert p["hold_class"] == "hardware_fault" == hf.HOLD_CLASS
     assert p["hardware_fault"] == {
-        "signature": SIG,
+        "signature": LIVE,
         "cycles": 3,
         "first_at": datetime.fromtimestamp(1).isoformat(timespec="seconds"),
         "since": datetime.fromtimestamp(START).isoformat(timespec="seconds"),
@@ -375,7 +376,7 @@ def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(held, f
 
 def test_health_shows_no_hardware_fault_for_another_fault_on_the_box(held, fault):  # noqa: F811
     held["off"] = {6}
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=START, boot_id="b")
+    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START, boot_id="b")
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
     assert p["hardware_fault"] is None and p["hold_class"] != "hardware_fault"
 
