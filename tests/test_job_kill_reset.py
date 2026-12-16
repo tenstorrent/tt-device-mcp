@@ -55,7 +55,7 @@ async def test_a_timeout_resets_then_runs_the_full_check_before_release(killed):
     assert killed["events"].count("kill_mesh_reset") == 1
     assert killed["captured"][0][0] == "job_killed"
     assert srv.fsm.state is ServerState.HEALTHY, "the full check after the reset released it"
-    assert srv._dispatch_reset_spent is True, "the reset spends the shared I55/I69 latch"
+    assert srv._dispatch_reset_spent is True, "the reset spends the per-episode reset latch"
     assert srv._kill_reset_debt() == ""
 
 
@@ -210,7 +210,7 @@ async def test_an_exit_0_job_with_a_log_marker_gets_the_reset_then_the_full_chec
     """The post-job gate for an exit-0 job whose log shows a fatal marker runs as for a failed job: one reset, then
     the full check with fabric, released only on that pass (03 I69)."""
     srv._owe_kill_reset("job 7 completed: job log: failed to initialize FW")
-    await srv._verify_device_after_job(None, job_failed=True, job_exit0=False, job_exit=0)
+    await srv._verify_device_after_job(None, job_failed=True, job_exit=0)
     assert fw_init_failed["resets"] == [["tt-smi", "-glx_reset"]], "one present-mesh reset"
     assert fw_init_failed["fabric"] == [1], "the full check after the reset ran the fabric pass"
     assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
@@ -320,17 +320,23 @@ async def test_a_failed_check_after_the_pre_pass_reset_stays_held(pre_pass):
 
 
 @pytest.mark.asyncio
-async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre_pass, caplog):
+@pytest.mark.parametrize("exit_code", [8, 126])
+async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre_pass, caplog, exit_code):
     """No traffic pass runs, so there is none for a reset to precede: the shortcut settles the debt and the gate
-    says the pre-pass reset was skipped."""
-    srv._owe_kill_reset(_PLAIN_DEBT)
+    says the pre-pass reset was skipped, and that the debt it logged as owed was settled with no reset."""
+    debt = f"job 7 failed (exit {exit_code})"
+    srv._owe_kill_reset(debt)
     srv._note_plain_exit_debt(False)
-    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=exit_code, job_exit=exit_code)
     assert pre_pass["resets"] == [] and pre_pass["fabric"] == []
+    assert "kill_mesh_reset" not in pre_pass["events"]
     assert "post_job_fabric_skipped" in pre_pass["events"]
     assert srv._kill_reset_debt() == ""
-    assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit 8, 0s)"]
+    assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit {exit_code}, 0s)"]
     assert _pre_pass_row(pre_pass)["ran"] is False
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"CLEAN-GATE {debt}: the mesh owes one reset, then the full check, before release" in text
+    assert f"CLEAN-GATE {debt}: the quick reads after its clean software exit all passed; debt settled" in text
 
 
 _JOB_ROW = {"chip": 18, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 3}
@@ -381,9 +387,25 @@ async def test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full
     assert pre_pass["events"].count("kill_mesh_reset") == 1
     assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
     assert srv._kill_reset_debt() == ""
+    assert "debt settled with no reset" not in "\n".join(r.getMessage() for r in caplog.records)
     (line,) = _pre_pass_lines(caplog)
     assert line.startswith(f"{_PRE_PASS}ran (job exit 8, ")
     assert _pre_pass_row(pre_pass)["ran"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_plain_exit_whose_pass_ran_with_the_reset_unavailable_is_not_logged_as_settled_by_quick_reads(
+    pre_pass, caplog, monkeypatch
+):
+    """The reset's guard refuses (the per-episode reset latch is spent), so the no-verdict eth read runs the traffic
+    pass: the quick reads did not settle the debt, and the log never says they did."""
+    monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
+    pre_pass["eth"] = TIMED_OUT
+    srv._owe_kill_reset(_PLAIN_DEBT)
+    srv._note_plain_exit_debt(False)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    assert pre_pass["resets"] == [] and pre_pass["fabric"], "the traffic pass ran with no reset ahead of it"
+    assert "debt settled with no reset" not in "\n".join(r.getMessage() for r in caplog.records)
 
 
 @pytest.fixture
@@ -578,7 +600,7 @@ async def test_a_broker_stop_debt_is_never_given_up_for_the_shortcut(pre_pass):
 
 @pytest.mark.asyncio
 async def test_an_exit_0_gate_runs_no_reset_and_logs_skipped(pre_pass, caplog):
-    await srv._verify_device_after_job(None, job_exit0=True, job_exit=0)
+    await srv._verify_device_after_job(None, job_exit=0)
     assert pre_pass["resets"] == []
     assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit 0, 0s)"]
     row = _pre_pass_row(pre_pass)
@@ -1307,7 +1329,7 @@ async def test_an_exit_0_job_whose_log_shows_a_fatal_device_marker_owes_the_rese
     assert srv._kill_reset_debt() == f"job 941 completed: job log: {marker}"
     assert not srv._kill_reset_plain
     assert "kill_reset_owed" in runner_env["events"]
-    assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
+    assert len(calls) == 1 and calls[0]["job_failed"] is True
     # The release before this job was not proven right by it (spec 04 I82).
     assert ("end", {"ok": True}) not in carry
 
@@ -1337,7 +1359,7 @@ async def test_an_exit_0_job_with_a_clean_log_keeps_the_quick_gate(runner_env, m
     assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
     assert srv._kill_reset_debt() == ""
     assert "kill_reset_owed" not in runner_env["events"]
-    assert len(calls) == 1 and calls[0]["job_failed"] is False and calls[0]["job_exit0"] is True
+    assert len(calls) == 1 and calls[0]["job_failed"] is False
 
 
 @pytest.mark.asyncio
@@ -1386,7 +1408,7 @@ async def test_a_fatal_marker_outside_the_log_tail_does_not_count(runner_env, mo
     )
     assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
     assert srv._kill_reset_debt() == ""
-    assert len(calls) == 1 and calls[0]["job_failed"] is False and calls[0]["job_exit0"] is True
+    assert len(calls) == 1 and calls[0]["job_failed"] is False
 
 
 @pytest.mark.asyncio
@@ -1399,7 +1421,7 @@ async def test_a_nonzero_job_with_the_exit_0_marker_keeps_its_own_path(runner_en
     assert (
         srv._kill_reset_debt() == "job 944 failed: runtime could not initialize the device ('failed to initialize fw')"
     )
-    assert len(calls) == 1 and calls[0]["job_failed"] is True and calls[0]["job_exit0"] is False
+    assert len(calls) == 1 and calls[0]["job_failed"] is True
 
 
 @pytest.mark.parametrize("signature", srv._RUNTIME_INIT_FAULT_SIGNATURES + srv._DEVICE_FAULT_SIGNATURES)

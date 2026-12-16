@@ -108,7 +108,7 @@ job log, so every "installed" claim below is verified, not assumed.
   them to read: health gating is on by default and the rungs are measured at boot (spec 04 I17).
 - **I14 — The fabric validator is pinned and flips atomically.** Every host builds
   `fabric-validator.pin`'s exact tt-metal SHA into a SHA-keyed prefix; `current` is flipped via
-  `ln -sfn` + `mv -Tf` only once both pinned binaries exist, so a health check can never
+  `ln -sfn` + `mv -Tf` only once the pinned binary exists, so a health check can never
   observe a half-built prefix. The build runs only out of band (systemd oneshot,
   retried hourly by its timer) — never inside the health gate or the updater — and it never
   competes with a box that serves: idle scheduling class on CPU and disk (`CPUSchedulingPolicy=idle`,
@@ -386,7 +386,7 @@ job log, so every "installed" claim below is verified, not assumed.
   is as written. It changes no recovery step and adds no fabric check.
 
 - **I25 — A fresh install builds the pinned validator before the broker's first start.**
-  `install-tt-device-broker.sh` checks that `validator/current` holds both pinned binaries
+  `install-tt-device-broker.sh` checks that `validator/current` holds the pinned binary
   after apply-host-config. If not, it runs
   `systemctl start tt-device-fabric-validator.service` in the foreground (it joins the run
   apply-host-config kicked with `--no-block`) and only then enables and restarts the broker. A failed
@@ -416,7 +416,10 @@ job log, so every "installed" claim below is verified, not assumed.
   that finds a complete slot `current` does not point at flips to it; one that finds the live slot
   complete changes nothing, so the link's own mtime stays the time of its last real flip. The other
   same-pin slot is removed only once `current` has pointed at the live one for an hour, far longer
-  than any fabric check. apply-host-config counts either slot as built. Reason: a same-pin repair
+  than any fabric check; at that point every other validator slot (a directory named by a hex key, with or without `.build`) under the root (slots of
+  superseded pins included) that `current` does not resolve to or into is removed too, except one touched within the
+  last day (the next pin may be built ahead with `--no-flip` and waiting for its flip). The run holds the build
+  lock, so no slot it removes belongs to a build in progress. apply-host-config counts either slot as built. Reason: a same-pin repair
   used to wipe and rebuild the live prefix, so every fabric check in the tens of minutes of the
   build ran a missing validator and returned 77. The live slot is found by resolved path (the
   link's target and both slots canonicalized), never by the link's text, so a root spelled
@@ -546,7 +549,7 @@ job log, so every "installed" claim below is verified, not assumed.
   leave that check on the previous pin's tool, or on none (exit 77, the device held for the whole build). The wait is
   decided before the install (I23), never after it: a broker left running on a new venv and scripts until the build lands
   would be a split version. The same goes for `current`: the broker still running, the staged fabric check, the health
-  monitor's validator paths and the pre-job dispatch probe all read it, so the pre-install build (`--no-flip`) never moves it. A lap that passed every deferral (the idle gates,
+  monitor's validator paths all read it, so the pre-install build (`--no-flip`) never moves it. A lap that passed every deferral (the idle gates,
   I18 and I20, and the recovery check) with the new key not built therefore does only this: it starts the new key's build
   from the pulled tree (its `deploy/` copied to `validator-pin` in the broker root) with that tree's own installer, never the
   staged one (the installed commit's, which may not read the new pin), as `<pin> --no-flip` in a transient unit with
@@ -601,7 +604,7 @@ table. Two key groups: pipeline config (`TTDEV_ROOT`, `TTDEV_VENV`, `TTDEV_AUTOU
 broker knobs (`TTDEV_RESET_MODE`, `TTDEV_FABRIC_CHECK_CMD`,
 `TTDEV_ETH_HEARTBEAT_CMD`, `TTDEV_RESET_MIN_DEAD_FRAC`, `TTDEV_SELFHEAL_RELIFT`,
 `TTDEV_EXPECTED_CHIPS`, `TTDEV_AUTO_POWER_CYCLE`, `TTDEV_AUTO_FABRIC`,
-`TTDEV_PREJOB_DISPATCH`, `TTDEV_PREJOB_CLOCK_LIFT`, `TTDEV_ETH_CHECK_PYTHON`, `TTDEV_POLLER_SERVICES`) that `apply-host-config.sh` renders into
+`TTDEV_PREJOB_CLOCK_LIFT`, `TTDEV_ETH_CHECK_PYTHON`, `TTDEV_POLLER_SERVICES`) that `apply-host-config.sh` renders into
 same-named `Environment=TT_DEVICE_MCP_*` (or `TTDEV_*`) unit lines. An unset knob renders **no
 line** (the code default rules); a set knob reaches the unit verbatim. This rendering is the ONLY
 route from `/etc/default` into the broker process — nothing else sources the file into the unit,
@@ -630,9 +633,8 @@ after a clean OS shutdown, spec 04 I88; also under `/lib/systemd/system-shutdown
 **The validator pin file** (`deploy/fabric-validator.pin`, staged to
 `$TTDEV_ROOT/fabric-validator.pin`): sourced shell defining `TTDEV_VALIDATOR_REPO`, a full
 40-char `TTDEV_VALIDATOR_SHA` (`git fetch --depth 1` cannot resolve an abbreviation),
-`TTDEV_VALIDATOR_TOOLCHAIN`, the patch list (`TTDEV_VALIDATOR_PATCHES`: the open-stagger, tray-open and RT-profiler-terminate patches), and two
-target/artifact pairs — the fabric check's open tool (`fabric_open_probe`, 03 I128) and the pre-job dispatch
-probe (`metal_example_add_2_integers_in_compute`). Bumping the SHA and pushing is the whole upgrade interface: hosts rebuild into a
+`TTDEV_VALIDATOR_TOOLCHAIN`, the patch list (`TTDEV_VALIDATOR_PATCHES`: the open-stagger, tray-open and RT-profiler-terminate patches), and one
+target/artifact pair — the fabric check's open tool (`fabric_open_probe`, 03 I128). Bumping the SHA and pushing is the whole upgrade interface: hosts rebuild into a
 new prefix on reconcile and flip atomically; a bad pin is a one-line revert.
 
 **Cron (per-user shape):** none is installed, and any `daemon start`/`self-update` entry present
@@ -771,13 +773,12 @@ self-update, no lock — the operator owns the box.
 `<user> ALL=(root) NOPASSWD: /usr/bin/ipmitool`; behavior in spec 04 I115.
 
 **Validator build/pin flow (`install-fabric-validator.sh`).** flock-serialized (concurrent
-tt-metal builds corrupt a tree; the timer refires long before a build ends). If both pinned
-binaries exist in a slot for the SHA (I27): flip `current` to it if it is not already live, prune the
-other slot once the live one is an hour old, and exit (idempotent — the timer polls freely; checking
-both is what keeps a pre-dispatch-probe host from reporting "already built" forever).
+tt-metal builds corrupt a tree; the timer refires long before a build ends). If the pinned
+binary exists in a slot for the SHA (I27): flip `current` to it if it is not already live, prune the
+other slots once the live one is an hour old, and exit (idempotent — the timer polls freely).
 Otherwise, in the slot `current` does not point at: shallow-fetch the exact SHA, verify the pinned toolchain and its compilers
 exist by name, configure from scratch (build dir *and* CPM cache — an interrupted download
-poisons the cache reproducibly), require ninja, build only the two named targets, verify each
+poisons the cache reproducibly), require ninja, build only the named target, verify its
 binary, flip `current` atomically (I14). The pin's patches are applied right after the checkout
 (I30). Consumption (`fabric-check.sh`, the 0/77/UNHEALTHY
 verdict split) is spec 03/04 behavior; deployment's contract is that the
@@ -914,7 +915,7 @@ script exists, the claim stands on the script (listed below).
 | I5/I6 (timers enabled AND verified active) | `tests/test_deploy_timer_enable_failclosed.py::test_reconcile_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_fabric_validator_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_is_active_check_follows_the_enable` |
 | I25 (validator built before the broker's first start) | `tests/test_deploy_validator_before_broker.py::test_validator_build_runs_before_the_broker_starts`, `tests/test_deploy_validator_before_broker.py::test_validator_build_is_blocking_and_failclosed`, `tests/test_deploy_validator_before_broker.py::test_incomplete_build_fails_the_install`, `tests/test_deploy_validator_before_broker.py::test_built_check_covers_the_pinned_binaries` |
 | I26 (live venv never removed: versioned venv built and verified beside it, one-rename flip before apply-host-config, prune after /health) | `tests/test_deploy_install_live_swap.py::test_installer_venv_step_never_removes_the_live_venv`, `tests/test_deploy_install_live_swap.py::test_fresh_install_builds_verifies_and_links_a_versioned_venv`, `tests/test_deploy_install_live_swap.py::test_upgrade_keeps_the_live_venv_until_prune`, `tests/test_deploy_install_live_swap.py::test_reinstall_of_the_same_commit_never_builds_over_the_live_venv`, `tests/test_deploy_install_live_swap.py::test_a_venv_that_fails_verification_is_discarded_and_the_live_one_kept`, `tests/test_deploy_install_live_swap.py::test_migration_from_a_real_dir_venv_has_only_the_two_rename_gap`, `tests/test_deploy_install_live_swap.py::test_installer_flips_before_host_config_and_prunes_after_health` |
-| I27 (validator repair builds in the slot `current` does not point at; stale slot pruned after an hour) | `tests/test_deploy_install_live_swap.py::test_validator_fresh_build_publishes_current`, `tests/test_deploy_install_live_swap.py::test_validator_upgrade_keeps_the_old_pin_live_until_the_flip`, `tests/test_deploy_install_live_swap.py::test_validator_same_pin_repair_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_second_repair_returns_to_the_first_slot`, `tests/test_deploy_install_live_swap.py::test_validator_already_built_pin_does_not_refresh_the_link`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_trailing_slash_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_refuses_when_current_resolves_inside_the_build_slot`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
+| I27 (validator repair builds in the slot `current` does not point at; stale slots pruned after an hour) | `tests/test_deploy_install_live_swap.py::test_validator_fresh_build_publishes_current`, `tests/test_deploy_install_live_swap.py::test_validator_upgrade_keeps_the_old_pin_live_until_the_flip`, `tests/test_deploy_install_live_swap.py::test_validator_same_pin_repair_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_second_repair_returns_to_the_first_slot`, `tests/test_deploy_install_live_swap.py::test_validator_already_built_pin_does_not_refresh_the_link`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_trailing_slash_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_refuses_when_current_resolves_inside_the_build_slot`, `tests/test_deploy_install_live_swap.py::test_validator_prunes_slots_of_superseded_pins_once_current_is_an_hour_old`, `tests/test_deploy_install_live_swap.py::test_validator_keeps_superseded_slots_while_current_is_under_an_hour_old`, `tests/test_deploy_install_live_swap.py::test_validator_flip_to_a_built_pin_prunes_nothing`, `tests/test_deploy_install_live_swap.py::test_validator_prune_waits_for_a_build_that_holds_the_lock`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | I28 (expected chip count from board type / DMI product / galaxy reset mode, never from the chips that answer; operator and unit win; cannot tell = unset + warning) | `tests/test_deploy_expected_chips.py::test_a_galaxy_board_type_maps_to_32`, `tests/test_deploy_expected_chips.py::test_the_count_never_follows_how_many_chips_answered`, `tests/test_deploy_expected_chips.py::test_a_card_board_cannot_tell`, `tests/test_deploy_expected_chips.py::test_no_source_that_can_tell_never_guesses`, `tests/test_deploy_expected_chips.py::test_the_operator_value_wins_over_every_derived_source`, `tests/test_deploy_expected_chips.py::test_the_existing_unit_value_wins_over_derivation`, `tests/test_deploy_expected_chips.py::test_cannot_tell_leaves_it_unset_and_says_so_loudly`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_writes_32_with_no_operator_input`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_with_a_tray_already_missing_still_gets_32`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_with_no_chip_answering_gets_32_from_dmi`, `tests/test_deploy_expected_chips.py::test_fewer_chips_than_the_declared_count_fails_the_check`, `tests/test_apply_host_config_render.py::test_expected_chips_unset_renders_no_line` |
 | I7 (device-op bar unconditional, separate from the I24 busy gate; a lap with an op in flight holds nothing, waits for nothing and restarts nothing, and the next lap retries) | `tests/test_deploy_autoupdate_idle_gate.py::test_an_in_flight_device_op_still_bars_the_update`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_device_op_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_reset_scope_at_the_restart_point_gets_no_restart` |
 | I8 (autoupdate required stages fail-closed; apply precedes installed.sha; staged sources exist, an older updater's too; a missing source changes nothing; apply removes the retired aiclk-ceiling orphan) | `tests/test_deploy_required_install_failclosed.py::test_autoupdate_required_stages_fail_closed`, `tests/test_deploy_required_install_failclosed.py::test_autoupdate_host_config_apply_fails_closed`, `tests/test_deploy_required_install_failclosed.py::test_autoupdate_host_config_apply_precedes_installed_sha`, `tests/test_deploy_required_install_failclosed.py::test_autoupdate_staged_sources_exist_in_deploy`, `tests/test_deploy_required_install_failclosed.py::test_apply_removes_the_retired_aiclk_ceiling_orphan`, `tests/test_deploy_required_install_failclosed.py::test_older_updater_stages_this_tree`, `tests/test_deploy_required_install_failclosed.py::test_a_tree_missing_a_required_source_changes_nothing` |
@@ -926,7 +927,7 @@ script exists, the claim stands on the script (listed below).
 | I13 (one daemon environment from every start path; nothing persisted) | `tests/test_install_modes.py::test_the_install_persists_no_authority_profile`, `tests/test_install_modes.py::test_the_daemon_env_declares_no_rung_policy`, `tests/test_install_modes.py::test_start_fg_gets_the_same_environment_as_start`, `tests/test_install_modes.py::test_the_per_user_daemon_health_gates_like_any_other` |
 | Cron contract (none installed; no self-update; stale entries removed) | `tests/test_install_modes.py::test_no_cron_entry_is_installed`, `tests/test_install_modes.py::test_the_self_update_command_is_gone_not_merely_unscheduled`, `tests/test_install_modes.py::test_a_stale_self_update_cron_is_removed` |
 | Branch defaults to `main` everywhere; no retired-branch default | `tests/test_deploy_default_branch.py::test_broker_installer_defaults_branch_to_main`, `tests/test_deploy_default_branch.py::test_user_installer_defaults_branch_to_main`, `tests/test_deploy_default_branch.py::test_no_in_repo_default_tracks_anything_but_main` |
-| Unit render: unset knob → no line; set knob reaches the unit; existing render preserved | `tests/test_apply_host_config_render.py::test_seam_preserves_the_existing_render`, `::test_eth_heartbeat_unset_renders_no_line`, `::test_eth_heartbeat_set_reaches_the_unit`, `::test_reset_floor_knobs_unset_render_no_line`, `::test_reset_floor_knobs_set_reach_the_unit`, `::test_expected_chips_unset_renders_no_line`, `::test_expected_chips_set_reaches_the_unit`, `::test_cold_rung_knobs_unset_render_no_line`, `::test_cold_rung_knobs_set_reach_the_unit`, `::test_an_unset_knob_renders_no_line`, `::test_prejob_dispatch_set_reaches_the_unit`, `::test_eth_check_python_reaches_the_unit` |
+| Unit render: unset knob → no line; set knob reaches the unit; existing render preserved | `tests/test_apply_host_config_render.py::test_seam_preserves_the_existing_render`, `::test_eth_heartbeat_unset_renders_no_line`, `::test_eth_heartbeat_set_reaches_the_unit`, `::test_reset_floor_knobs_unset_render_no_line`, `::test_reset_floor_knobs_set_reach_the_unit`, `::test_expected_chips_unset_renders_no_line`, `::test_expected_chips_set_reaches_the_unit`, `::test_cold_rung_knobs_unset_render_no_line`, `::test_cold_rung_knobs_set_reach_the_unit`, `::test_an_unset_knob_renders_no_line`, `::test_eth_check_python_reaches_the_unit` |
 | Unit never ordered after `tenstorrent-hugepages.service` (boot ordering cycle) | `tests/test_apply_host_config_render.py::test_the_unit_never_orders_after_the_vendor_hugepages_service` |
 | Installer 1G hugepage preflight (warns, never fails or waits; same rule as the broker's wait and the fabric-check wrapper) | `tests/test_install_hugepage_preflight.py::test_a_translating_iommu_needs_no_page_and_gets_no_warning`, `::test_an_identity_iommu_with_no_pool_warns_with_the_page_count`, `::test_a_function_with_no_iommu_group_needs_a_page`, `::test_an_installed_hugepages_service_gets_no_warning`, `::test_the_preflight_the_broker_and_the_wrapper_count_the_same_pages`, `::test_the_installer_warns_and_carries_on`, `::test_the_preflight_runs_before_the_broker_starts` |
 | Unit lifts `LimitMEMLOCK` so scoped jobs can pin host memory | `tests/test_apply_host_config_render.py::test_the_unit_lifts_the_memlock_limit_jobs_inherit` |

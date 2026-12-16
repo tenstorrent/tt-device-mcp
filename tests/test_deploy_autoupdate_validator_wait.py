@@ -29,7 +29,6 @@ _INSTALL = _DEPLOY / "install-fabric-validator.sh"
 _SHA_A = "a" * 40
 _SHA_B = "b" * 40
 _FABRIC = "build/fabric_open_probe"
-_PREJOB = "build/dispatch_probe"
 _NO_REPO = ("-c", "user.name=t", "-c", "user.email=t@example.com")
 
 
@@ -37,8 +36,8 @@ def _pin(sha):
     return (
         "TTDEV_VALIDATOR_REPO=none\n"
         f"TTDEV_VALIDATOR_SHA={sha}\n"
-        "TTDEV_VALIDATOR_TOOLCHAIN=none\nTTDEV_VALIDATOR_TARGET=none\nTTDEV_PREJOB_DISPATCH_TARGET=none\n"
-        f"TTDEV_VALIDATOR_BIN_REL={_FABRIC}\nTTDEV_PREJOB_DISPATCH_BIN_REL={_PREJOB}\n"
+        "TTDEV_VALIDATOR_TOOLCHAIN=none\nTTDEV_VALIDATOR_TARGET=none\n"
+        f"TTDEV_VALIDATOR_BIN_REL={_FABRIC}\n"
     )
 
 
@@ -77,11 +76,10 @@ def _stage(tmp_path):
 
 def _build(vroot, key=_SHA_B, slot="", flipped=True):
     """A finished build in a slot; `current` points at it once the build has flipped."""
-    for rel in (_FABRIC, _PREJOB):
-        f = vroot / (key + slot) / rel
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("#!/bin/sh\n")
-        f.chmod(0o755)
+    f = vroot / (key + slot) / _FABRIC
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("#!/bin/sh\n")
+    f.chmod(0o755)
     if flipped:
         (vroot / "current").unlink(missing_ok=True)
         (vroot / "current").symlink_to(vroot / (key + slot))

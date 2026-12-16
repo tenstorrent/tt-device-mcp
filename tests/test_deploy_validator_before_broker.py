@@ -44,14 +44,12 @@ def test_incomplete_build_fails_the_install():
 
 
 def test_built_check_covers_the_pinned_binaries():
-    """The installer's built check names the pin's two binaries: the fabric open tool and the pre-job
-    dispatch example."""
+    """The installer's built check names the pin's fabric open tool."""
     pin = {}
     for line in (_INSTALLER.parent / "fabric-validator.pin").read_text().splitlines():
         if "=" in line and not line.lstrip().startswith("#"):
             k, v = line.split("=", 1)
             pin[k] = v.strip('"')
     text = _INSTALLER.read_text()
-    for rel in (pin["TTDEV_VALIDATOR_BIN_REL"], pin["TTDEV_PREJOB_DISPATCH_BIN_REL"]):
-        assert rel in text
+    assert pin["TTDEV_VALIDATOR_BIN_REL"] in text
     assert "if ! validator_built; then" in text, "an already-built host (upgrade) must not wait"

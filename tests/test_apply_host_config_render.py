@@ -187,11 +187,6 @@ def test_a_stale_reboot_setting_renders_no_line(tmp_path):
 @pytest.mark.parametrize(
     "name",
     [
-        # Default: the pre-job dispatch probe is opted out. server.py's _prejob_dispatch_enabled() reads
-        # "0", so the gate never runs the probe and admits exactly as before this wiring. Pinned so the
-        # seam cannot start arming an untimed probe by accident — an untimed probe that runs slow reads as
-        # a false wedge and holds the box, the reboot-class failure the opt-in default exists to prevent.
-        "TT_DEVICE_MCP_PREJOB_DISPATCH",
         # Default: no line, so no job start reads or lifts the AICLK cap (spec 03 I130).
         "TT_DEVICE_MCP_PREJOB_CLOCK_LIFT",
         # Default: no line, so server.py's built-in poller list (no clock-cap keeper) rules.
@@ -226,18 +221,6 @@ def test_guest_idle_command_survives_an_update_without_the_caller_env(tmp_path):
     old_unit = _render(tmp_path, _GALAXY, env_extra={"TTDEV_GUEST_IDLE_CMD": _GUEST_IDLE})
     assert _GUEST_IDLE_LINE in old_unit.splitlines()
     assert _render(tmp_path, _GALAXY, unit_text=old_unit) == old_unit
-
-
-def test_prejob_dispatch_set_reaches_the_unit(tmp_path):
-    # A host that has timed the probe and opts in: the /etc/default value must reach the unit under the
-    # name _prejob_dispatch_enabled() reads, before ExecStart so it is in the broker's env — otherwise
-    # the only way to arm it is to hand-edit the unit, which the next auto-update re-render silently
-    # wipes, and clause G1 ("observed running in a real job log") can never durably hold.
-    opted = dict(_GALAXY, TTDEV_PREJOB_DISPATCH="1")
-    unit = _render(tmp_path, opted)
-    line = "Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=1"
-    assert line in unit
-    assert unit.index(line) < unit.index("ExecStart=")
 
 
 def test_prejob_clock_lift_set_reaches_the_unit(tmp_path):

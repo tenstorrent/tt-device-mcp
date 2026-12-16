@@ -455,7 +455,7 @@ cooldown (spec 04 I65) holds longer.
   The done-callback's own body — the log line, `_mark_device_dirty` (sysfs reads via
   `chip_snapshot_event`, `fsm.on_fault`'s durable persist) — does real work and can itself raise;
   asyncio swallows a done-callback's own exception into the loop's exception handler, so it never
-  propagates to anything that could notice or retry. The release (`_step_gate_tasks.discard` +
+  propagates to anything that could notice or retry. The release (`_step_background_tasks.discard` +
   `_release_external_step`) therefore runs in a `finally` around that body, not after it: a plain
   sequential release would skip both on exactly this kind of error and leak the reservation
   permanently, wedging `job_runner`'s dispatch until the broker restarts — a worse outcome than any
@@ -642,10 +642,7 @@ cooldown (spec 04 I65) holds longer.
   bound the deadline escalation resets neither (spec 04 I30); at the bound it runs the full ladder,
   then the power cycle (spec 04 I76). The validator's `Encountered
   unrecoverable state` (links still missing after its retrains) is a measured fault, never a 77.
-- **I42 — Removed: the check is one device open (I128).** It reads no cabling descriptor, so there is no
-  mismatch verdict, no traffic-only rerun, no `TOPOLOGY MISMATCH` marker, no mismatch lift or latch and no
-  `fabric_topology_mismatch` event. A missing or down link fails the open itself and the hold takes the ladder like
-  any measured fabric fault.
+- **I42 — Removed (I128).** No cabling descriptor, so no mismatch verdict, marker, lift or latch.
 - **I43 — A foreign-holder hold whose holder is gone is verified at once, not reset at the ceiling.**
   A hold placed only because a tenant held the device when the gate wanted to verify
   (`why == "foreign_holder"`) carries no measured fault. When the idle relift reaches it (the generic
@@ -808,7 +805,7 @@ cooldown (spec 04 I65) holds longer.
   less than one interval may be missing from it. It is status and evidence only: it never kills,
   signals or holds a job, and the only health path that reads it is that excuse (I123). The job keeps its total idle time
   (footer `DEVICE IDLE:`, `idle_total_sec`).
-- **I55 — Removed: a dispatch failure on a green fabric no longer exists (I128), so no gate reset follows one.**
+- **I55 — Removed (I128): no gate reset follows a dispatch failure.**
   What stays: The below-floor and frozen-eth hold messages promise an escalation only when
   it is armed, and the off-bus hold message promises the whole-tray power cycle (spec 04 I37) only
   while the auto power cycle is armed; otherwise it says the broker cannot power-cycle the drop.
@@ -953,7 +950,7 @@ cooldown (spec 04 I65) holds longer.
   healthy read answers in about 1 s. The retry's verdict stands: a measured one (advancing, frozen,
   link-drop skip) is handled exactly as a first-try measurement. One still unmeasured runs the full
   fabric traffic pass in the same probe pass, as every other no-verdict read does: a pass releases
-  the device, a fail holds it and goes to the bounded recovery (I55, I69 and the ladder, with the
+  the device, a fail holds it and goes to the bounded recovery (I69 and the ladder, with the
   full check after each reset deciding the release). A timeout never takes a present-mesh reset by
   itself: a reset the mesh did not need costs about 150 s and risks a chip dropping at the next
   all-link traffic start. A read whose host-pci is not OK is not retried. The added time on a
@@ -983,13 +980,9 @@ cooldown (spec 04 I65) holds longer.
   (a failed one holds the device for the bounded recovery). If that clean end's own exit status
   is a proven 0 (`Job.preempt_exit_status`), no post-job check runs at all, on a HEALTHY device
   with no other debt open (spec 01 I20). A SIGKILL, any signal death or an
-  unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. One narrow exception, only where the core-state check
-  runs (I123): a preempted job whose kill ended at SIGTERM with no SIGKILL, whose chip reset, if any, ended before the cut and that finds
-  the device with no other debt, hold or episode, takes a quick after-cut check in place of the reset (spec 01 I76): every chip
-  present with ARC healthy, chip and eth heartbeats advancing, no core running. A pass releases the device with no reset and no fabric
-  pass. Any other reading does not pass: a frozen eth heartbeat holds the device with no reset until the idle relift, a missing chip, a
-  bad ARC or a frozen chip heartbeat go to the failed-check ladder, and a core still running or an eth read with no verdict keeps the
-  reset, then the full check. A job whose chip reset was still running at the bound of the cut's wait (spec 01 I76) always keeps the reset first. A job that ends itself
+  unwitnessed exit (a re-adopted job is never witnessed) keeps the debt. The one exception, where the core-state check runs, is spec 01 I76:
+  there a process that died from the cut's own SIGTERM (`Job.cut_sigterm`) and a busy AI clock left by the killed job do
+  not keep the debt by themselves; the check's "no core still running" decides. Where it runs, a preempted job whose chip reset was still running at the cut, or that met a debt or hold before its end, keeps the reset first: no full check ahead of it. A job that ends itself
   inside the minute is not preempted and owes none. A kill mid-run is how a mesh is left wedged mid-collective, and
   a fabric pass that happens to pass does not clear what it cannot see. Every submit path (MCP,
   REST `tt_device_job_run_bg`, the CLI) runs through the same runner, so each owes it the same way.
@@ -1021,12 +1014,12 @@ cooldown (spec 04 I65) holds longer.
   (`ladder ended at SIGTERM (preempt kill)` or `ladder ended at SIGKILL (preempt kill)`) and a
   reset that stops a re-adopted job's scope (`reason=device reset`). The next post-job gate pays it: it skips the
   pre-reset fabric traffic pass and the passive eth read, captures the incident (`job_killed`),
-  logs one line and journals `kill_mesh_reset` (its `cause` field is `kill`, or `plain_exit` for the I116 debt), and fires `STAGE_SMI_RESET` through the same path
-  and per-episode latch as I55 (`tt-smi -glx_reset` on a Galaxy, `tt-smi -r` per target
+  logs one line and journals `kill_mesh_reset` (its `cause` field is `kill`, or `plain_exit` for the I116 debt), and fires `STAGE_SMI_RESET` through a per-episode
+  latch (`tt-smi -glx_reset` on a Galaxy, `tt-smi -r` per target
   elsewhere). Only when every chip reads present and ARC healthy: anything else is a different
   fault and takes its own rung on the same evidence. Only the full post-reset check (fabric
-  traffic and dispatch included, spec 04 I32) releases the device; a failed one keeps it held
-  and climbs the bounded ladder like I55, never a release. One case checks before it resets (I89,
+  traffic included, spec 04 I32) releases the device; a failed one keeps it held
+  and climbs the bounded ladder, never a release. One case checks before it resets (I89,
   multi-tray mesh only): a job that ended PREEMPTED, or KILLED by a requested kill, whose broker
   stop ladder saw its whole tree gone with no SIGKILL (`Job.stopped_clean`; a `systemctl stop`
   reap counts as a SIGKILL), when the I89 quiesce killed nothing, found no job process or holder
@@ -1092,7 +1085,10 @@ cooldown (spec 04 I65) holds longer.
   cases, against 3 of 49 abnormal ends with no reset; the 8-chip reset showed no such effect.
   The job's processes are found by its scope, by its tag (a child that called setsid or
   double-forked keeps both) and by the exact (pid, starttime) of each process its end's survivor
-  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own.
+  sweep left alive; a zombie counts as gone. A device holder counts unless it is the broker's own; the one
+  exception is a preempted cut job that may take the quick after-cut check (spec 01 I76), whose wait and settle ignore the
+  telemetry reader (an infrastructure holder whose executable basename is `tt_telemetry_server`), while the event's `holders`
+  still lists it, flagged `telemetry`.
   A pid the driver names that the scan could not attribute (root reads an exited process's fd
   table as empty, so the pid is a scan gap), and a holder that is a zombie, are ruled on by the
   pre-reset scan's own rules (spec 04 I92, `classify_gap_pids`), not a copy of them: a zombie whose
@@ -1117,7 +1113,7 @@ cooldown (spec 04 I65) holds longer.
   I76). Each such gate logs one `post_kill_settle` health event and one server.log line
   (`post_kill_settle: route <route>; ...`) with the route, the reap wait, the settle time, the
   seconds since the last job process was seen alive, the processes killed at the bound, the
-  holders left, the per-chip readability before the reset and the chips sent to their bridge
+  holders left (each with its pid, user and redacted command line, so a holder can be named), the per-chip readability before the reset and the chips sent to their bridge
   reset (`sbr_chips`). A clean stop of a preempted or cancelled job takes the
   `no_reset` route when the full check it runs first passes (I69). An 8-chip mesh and a job that
   ended itself are unchanged.
@@ -1165,9 +1161,7 @@ cooldown (spec 04 I65) holds longer.
   included) and the hold stays with the bounded escalation of I23 if that does not heal it.
   Time to recover (class J): from the release of the last holder to the gate's start is at most
   one recheck period plus one sampler tick, against waiting up to the 600 s ceiling before.
-- **I71 — Removed: the check is one device open (I128).** There is no cabling descriptor and no traffic-only rerun, so
-  no pass can carry missing ports; a missing or down link fails the open itself. The eth link mark is never lowered
-  to the links that are left (I28).
+- **I71 — Removed (I128).** No descriptor or traffic-only rerun; the eth link mark is never lowered (I28).
 
 - **I72 — While the device is held, `/health` says what the hold is and what fires next,
   read-only.** While the FSM is RECOVERING or DOWN, `/health` carries `hold_class`,
@@ -1967,8 +1961,7 @@ cooldown (spec 04 I65) holds longer.
   pass, the fabric pass) keeps its own reads live, in its own task and the threads it hands work to: they run one
   after another and never while its device start runs, as a reset step's own reads always did (I66), and a presence
   decision taken there from a stale cache could read a dead chip or power-cycle a live one. A job's start window has
-  no such owner. Nothing here lifts a hold: the full check with fabric (I78) still decides, and a fabric pass that
-  finds fewer links than the cabling expects still fails.
+  no such owner. Nothing here lifts a hold (I78).
 - **I114 — A non-root server's fabric check writes only under its own state dir, and a host-side
   file error is no verdict.** A root server runs the pinned validator from its own tree, with argv
   and env unchanged. A server that is not root (`os.geteuid() != 0`; a per-user server) cannot
@@ -1997,8 +1990,7 @@ cooldown (spec 04 I65) holds longer.
   no class gets a new wait; a validator crash on the fabric check now ends in seconds, not at the
   check's timeout.
 
-- **I115 — Removed: the check is one device open (I128).** There is no light post-job fabric check and no
-  `TT_DEVICE_MCP_FABRIC_LIGHT`: every fabric check, after a job or not, is the same one open.
+- **I115 — Removed (I128).** No light post-job fabric check and no `TT_DEVICE_MCP_FABRIC_LIGHT`.
 
 - **I116 — A job that did not exit 0 is followed by one reset, then the full check.** The I69 debt
   is also owed for a job that ended FAILED or KILLED with a nonzero exit code and no broker stop
@@ -2010,11 +2002,12 @@ cooldown (spec 04 I65) holds longer.
   that check releases the device. A failed reset or a failed post-reset check holds the device
   into the bounded ladder, never a release on a partial check. The exclusions are I69's: a job our
   own reset killed, one that named a known fabric or topology fault, and an exit-0 job, whose
-  path is unchanged. The debt rides I69's path: one shared I61/I69 latch, the same
+  path is unchanged. The debt rides I69's path: the per-episode reset latch (I69), the same
   cooldowns and deferral, the kill-reset settle, and the startup gate pays a debt it finds (I74).
   A nonzero exit does not by itself require the reset. The plain debt below is paid only when the post-job reads
   cannot show the mesh clean: a failed job whose reads are all clean (I36: host-pci, ARC heartbeat, snapshot, eth
-  heartbeat, Tensix core state, busy clock) is released with no reset and no full check, the same as an exit-0 job. A
+  heartbeat, Tensix core state, busy clock) is released with no reset and no full check, the same as an exit-0 job, and the
+  gate logs that the debt it announced at the job's end was settled that way. A
   job that left a core running, a core read that could not finish, a core read that came back unknown after a failed
   job (an exit-0 job and a clean self-yield, I123, with an unknown read owe none), a guest job on a serving box with an unknown
   layout (I123), a chip left at the busy AI clock, a missing chip or unhealthy ARC, a hold or a contained chip raised
@@ -2039,8 +2032,7 @@ cooldown (spec 04 I65) holds longer.
   the reset and its post-reset verify, not the reset alone, and the full-check time is in
   `gate_sec`. The exit-0 path logs `skipped`.
 
-- **I117 — Removed: the check is one device open (I128).** There is no dispatch stage, per-tray dispatch or ramp
-  patch; the pre-job single-kernel dispatch probe is a separate gate.
+- **I117 — Removed (I128).** No dispatch stage or ramp patch.
 
 - **I118 — The fabric check's open pauses on a corrected-AER rise on a chip endpoint or link noise on its root port.**
   A corrected-AER burst (Advisory Non-Fatal records) on a chip's own PCIe path while the broker's own
@@ -2144,7 +2136,7 @@ cooldown (spec 04 I65) holds longer.
   decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
   (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the open's output (`open.out`, and a failing check's `fabric-fail-<stamp>.log`) shows when each chip went BUSY. The added time is the gap times
   (chips - 1) per open: 0.775 s for the 32-chip open. The patch sits in the pinned build, so any binary of it that
-  opens the chips, the pre-job dispatch probe included, pays the same
+  opens the chips pays the same
   per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
 
@@ -2227,7 +2219,7 @@ cooldown (spec 04 I65) holds longer.
   (post-job, more than one chip, not dirty, no device fault or isolated chip, no spent reset latch, no cooldown; the
   reset path itself refuses a tenant),
   the gate takes the existing post-job reset path:
-  `kill_mesh_reset` with `cause="core_state"`, one reset on the shared I55/I69 latch, then the full check with
+  `kill_mesh_reset` with `cause="core_state"`, one reset on the per-episode reset latch (`_dispatch_reset_spent`), then the full check with
   fabric, which alone decides release (I11, I78); the reset also skips the fabric pass a hit would otherwise run
   before it (only when those guards hold; the monitor is told them, so a bare hit never skips the pass on its own).
   When any guard fails the device is not healthy (`core_state_unhealthy`) and the failed-check ladder
@@ -2253,8 +2245,7 @@ cooldown (spec 04 I65) holds longer.
   0.2-1.2 s on a flat layout, so about 0.4 s on 1 chip, 3 s on 8 and 12.4 s on 32, never more than the 20 s deadline;
   the 72-word ring block per core is not yet measured on hardware), plus the 1 s wait and re-read only when some core
   read not done the first time. A job whose layout is unknown reads no core and adds nothing beyond the eth read.
-- **I124 — Removed: the check is one device open (I128).** `deploy/tt-device-fabric-check.sh` takes no option, so
-  there is no partial run and no exit 79; a check that is not the whole open does not exist.
+- **I124 — Removed (I128).** The fabric check takes no option: no partial run, no exit 79.
 - **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check
   was doing.** The `fabric check KILLED by dead-chip isolation` line (I82) keeps its reason first (so the AER
   prefixes still classify it) and adds, per chip the reason names, its PCI address, its root complex and the seconds
@@ -2329,11 +2320,9 @@ cooldown (spec 04 I65) holds longer.
   before and gone now fails the check. Every failure line names the chip, its PCI address, its tray (PCI root complex)
   and the seconds into the check. No traffic round, per-chip program or per-tray dispatch exists, and no option,
   environment variable or setting turns one on: `deploy/tt-device-fabric-check.sh` and the broker's own command take no
-  argument, and an option is refused with exit 77 before any chip opens. Also gone with them: the cabling descriptor and
-  its compare, `run_cluster_validation`, the traffic-only rerun, the topology-mismatch marker and lift (I42, I45, I71),
-  the light post-job check (I115), the per-tray dispatch stage (I117), the partial run and exit 79 (I124), the
-  present-mesh reset on a dispatch failure (I55) and the ramp patches. Kept: exit 77 (cannot check) and 78 (hardware
-  fault, from an operator's own wrapper, I47), the pre-job single-kernel dispatch probe, the open-stagger patch (I121),
+  argument, and an option is refused with exit 77 before any chip opens. The ids I42, I45, I55, I71, I115, I117 and I124
+  record what went. Kept: exit 77 (cannot check) and 78 (hardware
+  fault, from an operator's own wrapper, I47), the open-stagger patch (I121),
   `TTDEV_FABRIC_BIN` and `TT_DEVICE_MCP_AUTO_FABRIC` (I119). Where an invariant says "fabric traffic pass" or "the
   pass" it means this check. Reason: a check that sends traffic, runs programs on every chip or opens the chips more
   than once adds device load of its own, and the open already proves the links.
@@ -2454,7 +2443,13 @@ cooldown (spec 04 I65) holds longer.
   never started twice. While any chip reset runs on the host (a process `link_guard.is_reset_argv` names, from the
   process table alone, whoever started it: a tt-smi chip reset as `job_reap.is_chip_reset_argv` reads it, a Galaxy
   tray reset flag on any option word as `ipmi_guard.is_mesh_reset` reads it, so a wrapper given the flag counts and a
-  file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one)
+  file named for it does not, or an ipmitool BMC UBB reset, any op_mode; an unreadable process table counts as one;
+  a process whose program (`link_guard._program`: argv[0], or the script after a launcher or interpreter; inline
+  `python -c` code runs argv[0]) resolves under `link_guard.SCRATCH_DIRS` (`/dev/shm`, `/tmp`, `/run/user`) is a
+  sandboxed stub and counts only while it, a descendant, or a process of its group or session
+  (`job_reap.job_processes`) has a `/dev/tenstorrent` fd open, read from `/proc/<pid>/fd` links alone, an unreadable fd
+  directory counting as open; any other, the installed tt-smi waiting on the BMC with no device open included, always
+  counts, a bare program name and an unreadable cwd included, and only a path already under those trees is resolved)
   it reads and removes nothing and forgets each chip's last reading, and it watches again on the next tick after the
   last one exits, with no settle except after a bare UBB reset: an ipmitool seen with no other reset running returns
   while the BMC still holds the tray's links down, so nothing is removed for `UBB_RESET_SETTLE_SEC` (90 s) after it
@@ -3137,7 +3132,7 @@ refuses.
 | I72 (read-only: no rung clock moves, the hold and FSM state stay, no job admitted, never called healthy) | `tests/test_health_hold_report.py::test_the_report_is_read_only` |
 | I69 (a timeout always resets with no pre-reset fabric pass, then the full check, fabric included, before release) | `tests/test_job_kill_reset.py::test_a_timeout_resets_then_runs_the_full_check_before_release`, `tests/test_job_kill_reset.py::test_a_requested_kill_of_a_running_job_owes_the_reset` |
 | I69 (a failed post-kill check stays held and climbs the bounded ladder, never released) | `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_stays_held_and_climbs`, `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_without_a_host_rung_stays_held`, `tests/test_job_kill_reset.py::test_a_preemption_debt_whose_full_check_fails_stays_held` |
-| I69 (latch shared with I55; a spent latch skips it onto today's path; a reset since settles it; a reset-killed or completed job owes none) | `tests/test_job_kill_reset.py::test_a_spent_latch_skips_the_kill_reset_onto_todays_path`, `tests/test_job_kill_reset.py::test_a_reset_since_the_kill_settles_the_debt`, `tests/test_job_kill_reset.py::test_no_debt_for_a_reset_killed_or_completed_job` |
+| I69 (the per-episode reset latch, `_dispatch_reset_spent`; a spent latch skips it onto today's path; a reset since settles it; a reset-killed or completed job owes none) | `tests/test_job_kill_reset.py::test_a_spent_latch_skips_the_kill_reset_onto_todays_path`, `tests/test_job_kill_reset.py::test_a_reset_since_the_kill_settles_the_debt`, `tests/test_job_kill_reset.py::test_no_debt_for_a_reset_killed_or_completed_job` |
 | I69 (router: the kill reset takes STAGE_SMI_RESET only on a present, unfrozen mesh) | `tests/test_job_kill_reset.py::test_router_kill_reset_needs_a_present_unfrozen_mesh` |
 | I69 (HUNG, runner and REST run-bg timeouts, and a re-adopted job's timeout or requested kill each owe the reset; the re-adopted path leaves no requested-kill id) | `tests/test_job_kill_reset.py::test_a_hung_job_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_runner_timeout_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_rest_run_bg_timeout_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_readopted_job_past_its_timeout_owes_the_reset`, `tests/test_job_kill_reset.py::test_a_requested_kill_of_a_readopted_job_owes_the_reset_and_leaves_no_id` |
 | I69 (a debt open at the next job is paid by the post-job gate before its door, the job still QUEUED) | `tests/test_job_kill_reset.py::test_the_runner_pays_an_owed_debt_before_a_queued_job` |

@@ -307,7 +307,6 @@ def wrapper(monkeypatch, tmp_path, eth_mesh):  # noqa: F811
     hdir = tmp_path / "health"
     hdir.mkdir()
     monkeypatch.setattr(monitor_mod, "health_dir", lambda: hdir)
-    monkeypatch.setattr(monitor_mod, "_asic_bus_map", lambda: {"a": 0xC1})
     monkeypatch.setattr(monitor_mod, "health_event", lambda ev, **f: None)
     monkeypatch.setattr(fabric, "build_command", lambda: (["fabric_open_probe"], {}))
     monkeypatch.setattr(fabric, "_validator_paths", lambda: ("bin", "root"))

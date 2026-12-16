@@ -593,9 +593,10 @@ def test_preempted_wedge_risk(exit_code):
     assert srv._is_wedge_risk_exit(srv.JobStatus.PREEMPTED, exit_code, preempt_clean=True) is False
 
 
-def _witness(monkeypatch, *, clean, ok=True, why="", status=None):
+def _witness(monkeypatch, *, clean, ok=True, why="", status=None, signals=()):
     """Stand in for the kernel's exit records: the verdict a test needs, without CAP_NET_ADMIN.
-    ``status`` is the job's own exit status the witness reports (None: it cannot say)."""
+    ``status`` is the job's own exit status the witness reports (None: it cannot say). ``signals`` are the signal
+    numbers the tree's processes died from."""
     made = []
 
     class _Witness:
@@ -611,6 +612,9 @@ def _witness(monkeypatch, *, clean, ok=True, why="", status=None):
 
         def exit_status(self):
             return status if (ok and clean) else None
+
+        def foreign_signal(self):
+            return any(sig != signal.SIGTERM for sig in signals)
 
         def close(self):
             self.closed = True
@@ -893,7 +897,7 @@ class _Sock:
 
 def _fed(tree, *bufs, error=None):
     w = ExitWitness.__new__(ExitWitness)
-    w.ok, w.why, w.tree, w.exits, w.signalled = True, "", set(tree), {}, set()
+    w.ok, w.why, w.tree, w.exits, w.signalled, w.signals = True, "", set(tree), {}, set(), {}
     w.pgid = min(tree) if tree else None
     w._lock, w._stop, w._reader = threading.RLock(), threading.Event(), None
     w._sock = _Sock(*bufs, error=error)
@@ -918,6 +922,22 @@ def test_the_witness_reads_kernel_exit_records():
     assert unseen.clean() is False and "no exit record" in unseen.why
     lost = _fed({10}, _exit(10, 0), error=errno.ENOBUFS)
     assert lost.clean() is False and "lost" in lost.why
+
+
+def test_the_witness_tells_a_death_from_the_sigterm_from_any_other_signal():
+    """Spec 01 I76: a process killed by the cut's own SIGTERM (15) is no foreign signal; a SIGKILL (9), a crash (11) or
+    an OOM kill is, wherever in the tree it died; a witness that saw no signal, or was voided, proves none."""
+    term = _fed({10}, _fork(10, 11), _exit(11, 15) + _exit(10, 143 << 8))
+    assert term.clean() is False and term.foreign_signal() is False
+    for sig in (9, 11, 6):
+        other = _fed({10}, _fork(10, 11) + _fork(11, 12), _exit(12, sig) + _exit(11, 15) + _exit(10, 143 << 8))
+        assert other.foreign_signal() is True, sig
+    thread = _fed({10}, _exit(12, 9, tgid=10) + _exit(10, 0))
+    assert thread.foreign_signal() is True
+    quiet = _fed({10}, _exit(10, 143 << 8))
+    assert quiet.foreign_signal() is False
+    lost = _fed({10}, _exit(10, 0), error=errno.ENOBUFS)
+    assert lost.foreign_signal() is False and lost.ok is False
 
 
 def test_the_witness_reports_the_jobs_own_exit_status():
@@ -2680,28 +2700,6 @@ async def test_one_hold_bound_tick_ends_a_readopted_preemptable_job_end_to_end(m
         if p.poll() is None:
             p.kill()  # a no-op on a child the broker's SIGKILL already ended: poll() is None until the reaper runs
         reaper.join(timeout=5)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("command,exit0", [("true", True), ("exit 1", False)])
-async def test_the_runner_marks_only_an_exit_0_job_for_the_light_fabric_check(
-    monkeypatch, clear_job_state, command, exit0
-):
-    """Spec 03 I115: the runner tells the post-job gate the job ended with exit 0 only when it
-    completed with exit 0; a failed job's gate keeps the traffic pass."""
-    _free_device_lock(monkeypatch)
-    _no_workspace_activation(monkeypatch)
-    seen = []
-
-    async def _gate(job_log_file, job_failed=False, job_exit0=False, **_):
-        seen.append(job_exit0)
-
-    monkeypatch.setattr(srv, "_verify_device_after_job", _gate)
-    job = srv.Job(id="990", owner="tenant", workspace="/tmp", command=command, queued_at="t", timeout_sec=30)
-    srv.jobs["990"] = job
-    await srv.get_job_queue().put("990")
-    await _run_until_finished(job, limit_sec=10)
-    assert seen == [exit0], seen
 
 
 # --- Spec 01 I73: a yield-at-once job gives the device back within seconds ---------------------------------------

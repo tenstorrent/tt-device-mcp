@@ -24,6 +24,7 @@ caller's poll.
 import errno
 import os
 import select
+import signal
 import socket
 import struct
 import threading
@@ -135,6 +136,7 @@ class ExitWitness:
         self.tree: Set[int] = set()
         self.exits: Dict[int, int] = {}  # tgid -> wait status of its leader's exit
         self.signalled: Set[int] = set()
+        self.signals: Dict[int, int] = {}  # tgid -> the signal number it died from
         self._sock: Optional[socket.socket] = None
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -218,6 +220,7 @@ class ExitWitness:
                         continue
                     if status & 0x7F:
                         self.signalled.add(tgid)
+                        self.signals[tgid] = status & 0x7F
                     if pid == tgid:
                         self.exits[tgid] = status
 
@@ -238,6 +241,16 @@ class ExitWitness:
             self.why = f"pid {min(unseen)} of the job left no exit record"
             return False
         return True
+
+    def foreign_signal(self) -> bool:
+        """True when a process of the tree was seen to die from a signal other than SIGTERM, the cut's own (a SIGKILL,
+        a crash, an OOM kill). A witness that saw nothing says False: it proves no such death."""
+        with self._lock:
+            try:
+                self.drain()
+            except Exception:  # noqa: BLE001 - what was recorded before the failure still counts
+                pass
+            return any(sig != signal.SIGTERM for sig in self.signals.values())
 
     def exit_status(self) -> Optional[int]:
         """The job's own exit status, 0 only when proven: the tree is clean(), at least one

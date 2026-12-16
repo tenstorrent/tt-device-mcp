@@ -74,9 +74,8 @@ gets through anyway.
     says so by patching `srv.shutil.which`. The four `privileges` probes
     (`is_root`, `has_systemd`, `can_setpci`, `can_ipmi`) are pinned True, so a rung's arming
     does not follow whether the suite ran as root on a box with setpci and a BMC; a test about
-    an unprivileged daemon patches them False. `_bmc_reachable` is
-    pinned True (the default-armed shape the ladder tests assert) and
-    `recovery_mechanism.scope_active` pinned False (unstubbed it asks the real host's
+    an unprivileged daemon patches them False. `recovery_mechanism.scope_active` is
+    pinned False (unstubbed it asks the real host's
     systemd, which failed three sampler tests on a box mid-incident and nowhere else).
   - **Holder scan**: `device_holders.DRIVER_PROC_DIR` (tt-kmd's holder record) and
     `device_holders.DEVICE_DIR` (the real `/dev/tenstorrent` that the `/proc` fd walk matches
@@ -121,7 +120,7 @@ gets through anyway.
 - **I3** — A test that needs a forbidden command MUST stub the function that composes the
   argv and assert on the argv itself — never on a mocked spawn. The established seams:
   `Recovery.reset_argv` (`health/recovery/__init__.py`), `systemd_run_prefix` (`privsep.py`), and the
-  stage fire fns (`_fire_host_reboot` in `stages/host_reboot.py`, `_fire_power_cycle` in
+  stage fire fn (`_fire_power_cycle` in
   `stages/power_cycle.py` — a test exercising a
   fire path re-patches the fire itself).
 - **I4** — The suite MUST pass device-free, with every `device`-marked test skipped and no
@@ -164,7 +163,7 @@ gets through anyway.
     sysfs/PCI/`TT_DEV_DIR` and `TT_DEVICE_MCP_EXPECTED_CHIPS`; the fabric and eth-heartbeat
     probe-resolution env (so the real probes resolve and run); `TT_DEVICE_MCP_RESET_ARGS` /
     `TT_DEVICE_MCP_RESET_MODE`; `device_holders._read_proc_starttime` (so reclaim reads real
-    `/proc/<pid>/stat` identity); the four `privileges` probes, `_bmc_reachable` and
+    `/proc/<pid>/stat` identity); the four `privileges` probes and
     `recovery_mechanism.scope_active` (under the marker they should report the host's truth,
     not a pinned shape).
   - **Never lifted — durable broker state.** `health.HEALTH_DIR`, the per-test `ServerFsm` on

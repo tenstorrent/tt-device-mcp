@@ -55,10 +55,8 @@ NOFLIP=0
 
 log() { echo "fabric-validator: $*" >&2; }
 
-# Both binaries, or a prefix is not done. Checking only the fabric tool would leave a host built
-# before the pre-job probe existed reporting "already built" forever, with that gate unable to run.
 built() {
-    [ -x "$1/$TTDEV_VALIDATOR_BIN_REL" ] && [ -x "$1/$TTDEV_PREJOB_DISPATCH_BIN_REL" ]
+    [ -x "$1/$TTDEV_VALIDATOR_BIN_REL" ]
 }
 # Flip atomically, so a health check can never observe a half-built prefix. `--no-flip` moves nothing.
 flip() { [ "$NOFLIP" = 1 ] || { ln -sfn "$1" "$CURRENT.tmp" && mv -Tf "$CURRENT.tmp" "$CURRENT"; }; }
@@ -116,6 +114,19 @@ for slot in ${LIVE:+"$LIVE"} "$PREFIX" "$PREFIX.build"; do
         # check, so no check still runs from the other slot: a stale repair source, removed.
         for other in "$PREFIX" "$PREFIX.build"; do
             [ "$other" = "$slot" ] || rm -rf "$other"
+        done
+        # Slots of superseded pins are never reused, and a tt-metal tree each adds up. This run holds the
+        # build lock, so none is a build in progress; one touched within a day may be the next pin, built
+        # with --no-flip and waiting for its flip, and stays.
+        for stale in "$ROOT"/*/; do
+            stale="${stale%/}"
+            { [ -d "$stale" ] && [ ! -L "$stale" ]; } || continue
+            name="${stale##*/}"
+            case "${name%.build}" in "" | *[!0-9a-f-]*) continue ;; esac  # slots are named <hex key>[.build]; the root may hold more
+            real="$(readlink -m -- "$stale")"
+            case "$CUR_REAL" in "$real" | "$real"/*) continue ;; esac
+            [ -z "$(find "$stale" -maxdepth 0 -mtime -1)" ] || continue
+            rm -rf -- "$stale"
         done
     fi
     log "pin $KEY already built at $slot"
@@ -198,12 +209,10 @@ log "prepared runtime/hw/toolchain for: $(echo $archs | tr '\n' ' ')"
 # the unit's idle scheduling class only yields a core, not the memory and cache a wide build fills.
 JOBS="${TTDEV_VALIDATOR_JOBS:-$(( ($(nproc) + 3) / 4 ))}"
 cmake --build "$BUILD/build" \
-    --target "$TTDEV_VALIDATOR_TARGET" "$TTDEV_PREJOB_DISPATCH_TARGET" \
+    --target "$TTDEV_VALIDATOR_TARGET" \
     -j "$JOBS" >&2
 
-for rel in "$TTDEV_VALIDATOR_BIN_REL" "$TTDEV_PREJOB_DISPATCH_BIN_REL"; do
-    [ -x "$BUILD/$rel" ] || { log "build finished but $rel is missing"; exit 1; }
-done
+[ -x "$BUILD/$TTDEV_VALIDATOR_BIN_REL" ] || { log "build finished but $TTDEV_VALIDATOR_BIN_REL is missing"; exit 1; }
 
 flip "$BUILD"
 if [ "$NOFLIP" = 1 ]; then

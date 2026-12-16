@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from tt_device_mcp import job_reap, link_guard
+from tt_device_mcp import device_holders, job_reap, link_guard
 from tt_device_mcp.health.monitors import pci
 
 ROOT_PORT, CHIP = "0000:80:01.6", "0000:86:00.0"
@@ -296,6 +296,112 @@ def test_a_tt_smi_galaxy_reset_and_its_ipmitool_child_add_no_settle(pair, guard)
     assert guard.tick() == []
     assert guard.tick() == [CHIP]
     assert (cdir / "remove").read_text() == "1"
+
+
+@pytest.fixture
+def chip_node(tmp_path, monkeypatch):
+    """A fake /dev/tenstorrent node (the suite points DEVICE_DIR away from the real one)."""
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    (dev / "0").write_text("")
+    monkeypatch.setattr(device_holders, "DEVICE_DIR", str(dev))
+    return dev / "0"
+
+
+def _stub_run(pair, guard, argv, device_fd=None):
+    """Two ticks with the chip's link down, a process running ``argv`` (holding a chip device if ``device_fd``)
+    from the second: the addresses removed."""
+    pair(link_up=False)
+    guard.tick()
+    pdir = pair.reset(4242, *argv)
+    if device_fd:
+        (pdir / "fd").mkdir()
+        (pdir / "fd" / "3").symlink_to(device_fd)
+    return guard.tick() + guard.tick()
+
+
+def test_a_real_tt_smi_reset_with_no_device_open_stands_the_guard_down(pair, guard):
+    assert _stub_run(pair, guard, ("/usr/local/bin/tt-smi", "-glx_reset")) == []
+    assert "/usr/local/bin/tt-smi" in guard._resets[4242]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("/dev/shm/shard3/bin/tt-smi", "-glx_reset"),
+        ("python3", "/tmp/stub/tt-smi", "-r", "0"),
+        ("sudo", "-E", "env", "A=1", "/dev/shm/x/tt-smi", "-glx_reset"),
+        ("bash", "/dev/shm/x/reset.sh", "-glx_reset"),
+        ("/dev/shm/x/../x/reset.sh", "-glx_reset"),
+    ],
+)
+def test_a_scratch_stub_with_no_device_open_does_not_stand_the_guard_down(pair, guard, chip_node, argv):
+    assert CHIP in _stub_run(pair, guard, argv)
+
+
+@pytest.mark.parametrize("argv", [("/dev/shm/shard3/bin/tt-smi", "-glx_reset"), ("python3", "/dev/shm/x/tt-smi", "-r")])
+def test_a_scratch_stub_holding_a_device_stands_the_guard_down(pair, guard, chip_node, argv):
+    assert _stub_run(pair, guard, argv, device_fd=chip_node) == []
+
+
+def test_a_relative_stub_path_is_read_against_the_processs_cwd(pair, guard, chip_node):
+    pair(link_up=False)
+    guard.tick()
+    pdir = pair.reset(4242, "./tt-smi", "-glx_reset")
+    (pdir / "cwd").symlink_to("/dev/shm/shard3")
+    assert CHIP in guard.tick() + guard.tick()
+    (pdir / "cwd").unlink()
+    (pdir / "cwd").symlink_to("/opt/lab")
+    assert guard.tick() + guard.tick() == []
+
+
+def test_inline_code_runs_the_interpreter_not_a_path_inside_the_code(pair, guard):
+    argv = ("/usr/bin/python3", "-c", "open('/dev/shm/x')", "-glx_reset")
+    assert _stub_run(pair, guard, argv) == []
+
+
+def test_a_launchers_option_value_is_no_program_so_the_process_counts(pair, guard):
+    assert _stub_run(pair, guard, ("timeout", "600", "/dev/shm/x/reset.sh", "-glx_reset")) == []
+
+
+def test_a_fd_directory_that_cannot_be_read_counts_as_holding_a_chip(pair, guard, monkeypatch):
+    def denied(fd_dir):
+        raise PermissionError(fd_dir)
+
+    monkeypatch.setattr(device_holders, "_fd_dir_holds_device", denied)
+    assert _stub_run(pair, guard, ("/dev/shm/x/tt-smi", "-glx_reset")) == []
+
+
+def test_a_path_outside_the_scratch_trees_is_never_resolved(pair, guard, monkeypatch):
+    def hung(path):
+        raise AssertionError(f"resolved {path}")
+
+    monkeypatch.setattr(link_guard.os.path, "realpath", hung)
+    assert _stub_run(pair, guard, ("/mnt/nfs/venv/bin/tt-smi", "-glx_reset")) == []
+
+
+def test_a_scratch_stub_whose_descendant_holds_a_device_stands_the_guard_down(pair, guard, chip_node, monkeypatch):
+    pair(link_up=False)
+    guard.tick()
+    pair.reset(4242, "/dev/shm/x/tt-smi", "-glx_reset")
+    child = pair.reset(4243, "tt-metal-child")
+    (child / "fd").mkdir()
+    (child / "fd" / "3").symlink_to(chip_node)
+    monkeypatch.setattr(link_guard.job_reap, "job_processes", lambda pid: {4243: None})
+    assert guard.tick() + guard.tick() == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("/opt/lab/run-reset.sh", "/tmp/out", "-glx_reset"),
+        ("bash", "/opt/lab/reset.sh", "/dev/shm/log", "-glx_reset"),
+        ("tt-smi", "-glx_reset"),
+        ("/usr/bin/ipmitool", "raw", "0x30", "0x8b", "0xff", "0xff", "0x1"),
+    ],
+)
+def test_a_reset_whose_program_is_outside_the_scratch_trees_stands_down_whatever_its_other_words(pair, guard, argv):
+    assert _stub_run(pair, guard, argv) == []
 
 
 @pytest.mark.parametrize(

@@ -558,7 +558,7 @@ each rung fires only when the gentler one failed or cannot apply.
   21600 s (the gate checks that
   ceiling whenever it is asked with no chip off the bus). While a chip is off the bus or sysfs cannot
   be read it lifts only where `TT_DEVICE_MCP_POWER_CYCLE_CMD` is unset, at the same ceiling: there no
-  I27 power cycle would ever end the hold. That expiry pages once (`offbus_reset_hold_expired_off_bus`,
+  I27 power cycle would ever end the hold. That expiry pages once (`offbus_reset_hold_expired`,
   host at risk), and the gate, which then checks the ceiling on every ask, goes back to
   the AER guard alone. Where a power cycle is configured the hold is the I27 power
   cycle's to end, and the boot after it drops the latch. A held gate names both boots: the one the
@@ -731,16 +731,7 @@ each rung fires only when the gentler one failed or cannot apply.
   present-mesh rung instead (spec 03 I40). The post-job gate runs the full pass while the debt is
   owed and settles it in place; a job boundary that followed no reset adds no time, and the pre-job
   gate never runs the pass (03 I12).
-  A job that ran its own reset may vouch for its fabric: the broker sets `TT_DEVICE_MCP_FABRIC_OK=<job exit
-  dir>/<job id>.fabric-ok` for every job, removes any stale file there before the job starts and removes it
-  after the post-job gate has read it. The file is one JSON object, epoch seconds: `reset_at` (the job's last
-  reset), `checked_at` (when its passing fabric open/close and DRAM/NOC checks ended) and `chips` (how many it
-  checked). The broker trusts it only when the job exited 0, every reset behind the debt is that job's own (a
-  broker reset, or another job's, keeps the full pass whatever the file says), the file is the job's own plain
-  file (no symlink, one link, owned by the broker or the submitter), it parses, `checked_at` is after `reset_at`
-  and after the last tenant reset the broker saw for that job, `checked_at` lies inside the job's run (5 s of
-  slack) and `chips` equals the box's expected chip count. A trusted marker no longer lightens the check: the debt settles only when the gate's own fabric open passes. The broker journals `tenant_fabric_ok_trusted` or `tenant_fabric_ok_rejected` (with the reason)
-  for each job whose debt a marker could have settled. The debt keeps the time of its newest reset (a tenant reset: when
+  The debt keeps the time of its newest reset (a tenant reset: when
   it was detected). On a multi-tray Galaxy (two or more trays) the full
   check the debt owes starts no sooner than `POST_RESET_SETTLE_SEC` (90 s) after that reset,
   except a broker start's debt, whose reset time is unknown: it owes the full check but no wait.
@@ -1144,7 +1135,7 @@ each rung fires only when the gentler one failed or cannot apply.
   poll, the retries then run serially per chip (30.2 s each), then the closing 3 s rescan:
   14 + 30.3 N s of waits (44.3 s for one chip, 74.6 s for two). A removed chip whose recorded-bridge
   resets all fired and left it off the bus reports `removed_not_reenumerated`, which
-  `_classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
+  `hold_report.classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
   its off-bus class (tray down, no window) and its budget instead of the generic one. A removed
   chip after a broker restart (class B1, partial off-bus) gets this recorded-bridge rung, at most
   14 + 30.3 N s of waits, instead of the full ladder. Other classes are unchanged; the I76 10-min bound (full ladder, then a power cycle) holds as
@@ -1743,7 +1734,7 @@ each rung fires only when the gentler one failed or cannot apply.
   with every expected chip on the bus (none isolated) whose cause is a known
   fabric fault (I30's causes other than a 77: the eth link count dropped, `fabric_links_unseen`;
   such a count is a failed check, never a pass), is the fabric link-short class. On the
-  hold's first watchdog tick the broker runs its full reset ladder once (`escalation_kind`
+  hold's first watchdog tick the broker runs its full reset ladder once (`device_hold_escalation_kind`
   `fabric_link_short`), lifting spec 03 I46's known-fabric-fault latch first as at the bound,
   and then the full health check, fabric included. Single flight: once that pass has run or is
   running, the idle relift's measured-fault present-mesh retries (spec 03 I56) run no other glx_reset
@@ -2001,7 +1992,7 @@ each rung fires only when the gentler one failed or cannot apply.
   | Hook's command fails 3 times | the live cycle may also fail | warm reboot after at most 86 s of hook time; then refuted: an I72 miss, the next request at the refuted request + 900 s pending + 0 s, then + 300 s per later miss, paged from the 2nd miss, no I65 cooldown, counted toward the backstop (3 restarts in 2 h, then a page); or unconfirmable: counted (one I65 cooldown, at most 30 min, at most 4 h after repeated cycles) |
 
 - **I89 — A below-floor off-bus hold gets its kept rungs at once, and the full ladder at the
-  10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, `HOLD_CLASS_GENERIC`, not a
+  10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, not a
   whole tray) no longer waits for the I76 bound for its gentle rungs. The gate's first pass runs
   them (`_below_floor_gate_rungs`): a PCI rescan (withheld while a removed chip still owes its I69
   reset), SBR of the chips the defaults allow, and, once every chip is back on the bus, the full
@@ -2045,7 +2036,7 @@ each rung fires only when the gentler one failed or cannot apply.
   already failed on the same chips, the sweep's SBR still runs if the drop is below the galaxy floor,
   is not class A or C (I37) and this hold has not SBR'd those chips (an isolated or removed chip, a node-present chip whose link reads down or whose heartbeat reads
   all-ones, or a gone chip with the opt-in), with the rescan and the full check with fabric after it; only a pass lifts, else the power
-  cycle follows (`reset_rung_skipped_failed_unchanged` carries `sbr_owed`). The climb logs that every
+  cycle follows. The climb logs that every
   rung below the host pair has run only when no such SBR is owed. The same SBR is owed when the mesh reset
   itself dropped the chip (off before [], off after [n]: a regressed reset, I31) or no reset failed at
   all. Below the floor and for neither class A nor C, the last-chance sweep first removes each off-bus
@@ -2947,8 +2938,7 @@ each rung fires only when the gentler one failed or cannot apply.
   failed reset with no off-bus sets on record (an operator reset) stays spent through the in-memory
   latch; the I102 late-chip second mesh reset is still not run while a chip is off the bus; classes A
   and C keep their direct power cycle (I37); the last-chance sweep, the I76 10-min bound's ladder and
-  removed rungs are unchanged. Nothing here lifts a hold: only a full health check with fabric over
-  every cabled link that has just passed does (I32). Cost: one more mesh reset and its check (about
+  removed rungs are unchanged. Nothing here lifts a hold (I32). Cost: one more mesh reset and its check (about
   70 s) on a drop that follows a failed reset in the same hold, in exchange for the full ladder
   before the power cycle.
 - **I109 — The vendor CPLD dump comes before recovery, once per fault episode.** A reset or
@@ -3064,8 +3054,7 @@ each rung fires only when the gentler one failed or cannot apply.
   set by a module parameter that changes only on a module reload; and a BMC's own board-side SMBUS
   polling, for which no documented control is used.
 
-  Unchanged: only a full health check with fabric over every cabled link that has just passed lifts
-  a hold (I32); the 10-min ladder and its power cycle (I76) keep their timing. Cost: on a host with no
+  Unchanged: the hold lifts as I32 says; the 10-min ladder and its power cycle (I76) keep their timing. Cost: on a host with no
   listed unit running, a few `systemctl` calls (milliseconds) per check or reset; with one running,
   its stop and start, bounded at 30 s each per unit as in I12, plus at most 5 s of verify per unit.
 
@@ -3151,8 +3140,7 @@ each rung fires only when the gentler one failed or cannot apply.
   keeps the `unshare` guard. The power-cycle argv written to the request file stays plain ipmitool:
   the shutdown hook and the fallback unit fire it as root. A per-user server that cannot write the
   request file or start the system fallback unit is never asked to fire it, since its host rung is
-  OFF. Nothing here lifts a hold: only a full health check with fabric over
-  every cabled link that has just passed does (I32).
+  OFF. Nothing here lifts a hold (I32).
 
 - **I111 — An idle hold whose fabric check the dead-chip isolation killed, with every chip on the
   bus, runs the forced ladder at the present-mesh grace.** Seen on a 32-chip Galaxy: a chip left the
@@ -3169,8 +3157,7 @@ each rung fires only when the gentler one failed or cannot apply.
   (I96). A run that stands down on a tenant gives the latch back, so the next idle tick retries it.
   The run claims no ceiling window and is not the bound's ladder (`_note_hold_bound_ladder` ignores
   a run below the bound): if the hold stands, the ceiling window, the I76 10-min ladder, its full
-  check and the host rung run on their own clocks, unchanged. Nothing here lifts a hold: only a
-  full check with fabric over every cabled link that has just passed does (I32); a 77, a check
+  check and the host rung run on their own clocks, unchanged. Nothing here lifts a hold (I32); a 77, a check
   with no fabric verdict, or fewer eth links than before keeps the hold. Cost: one mesh
   reset and its check (about 90 s) at 2 min instead of 10 min on this hold class.
 
@@ -3480,8 +3467,6 @@ sees a silent fabric pass.
   not known at startup and a degraded Galaxy reads as unknown). If each platform carried its own
   mechanism, a selection flip mid-incident would launder away an armed cooldown — the exact repeat
   reset the cooldown exists to prevent. Hence ONE mechanism, two persistent wrappers (I2).
-- **The Slurm grant is not a rung.** `sudo tt_reidle_downed_node.sh` is scheduler-state repair
-  after recovery; it resets no silicon and reboots no host.
 - **Privilege is measured, not declared.** What the ladder needs to know is what the kernel will
   permit this process, which no operator declaration can state reliably. Measuring also makes the
   refusal readable at boot rather than at the top of the ladder during a wedge.
@@ -3652,7 +3637,6 @@ sees a silent fabric pass.
 | I32 no rung outcome lifts the funnel's hold: the last-chance sweep on a fabric 77, no verdict or an unavailable check holds fabric-unverified with no host rung; a 77-only hold never goes DOWN | `tests/test_post_reset_gate.py::test_the_gate_ladders_last_chance_sweep`, `::test_no_rung_outcome_lifts_a_fabric_unverified_hold`, `::test_only_the_fold_helper_feeds_a_rung_outcome_to_the_fsm`, `::test_a_terminal_rung_on_a_measured_fault_still_goes_down` |
 | I32a a reset drops the pre-reset fabric FAIL: a post-reset 77 holds RECOVERING (bounded), never DOWN | `tests/test_post_reset_gate.py::test_the_measured_fabric_failure_reset_on_the_first_relift` |
 | I32 the post-job gate runs the pass only while a reset owes one, never pre-job; the I40 fallback climbs instead of releasing an owed reset | `tests/test_post_reset_gate.py::test_a_clean_post_job_gate_with_no_debt_runs_no_fabric_pass`, `::test_a_post_job_gate_owed_a_fabric_pass_runs_it_and_settles`, `::test_a_tenant_jobs_own_reset_owes_the_fabric_pass_at_the_post_job_gate`, `::test_a_reset_that_ends_the_job_owes_the_fabric_pass_at_its_post_job_gate`, `::test_a_clean_job_end_reads_no_reset_and_runs_no_fabric_pass`, `::test_a_pre_job_gate_never_runs_the_owed_pass`, `::test_the_77_fallback_never_releases_a_reset_with_no_passing_fabric_pass` |
-| I32 a job's fabric-ok marker: trusted only for an exit-0 job whose own reset is the whole debt, with a parsing plain file, `checked_at` after `reset_at` and the broker's noted reset, inside the run, and the box's chip count; it picks only the light check, a broker reset's debt and every rejection keep the full pass, a failed light check keeps the debt and the hold | `tests/test_post_reset_gate.py::test_a_fabric_ok_marker_that_fails_any_check_leaves_the_full_traffic_pass`, `tests/test_post_reset_gate.py::test_a_broker_or_another_jobs_reset_in_the_debt_forces_the_full_traffic_pass_whatever_the_marker_says`, `tests/test_post_reset_gate.py::test_the_gate_runs_light_only_for_the_job_whose_marker_was_trusted`, `tests/test_post_reset_gate.py::test_a_job_that_reset_nothing_judges_no_marker`, `tests/test_job_exit_file.py::test_the_runner_gives_every_job_a_fabric_ok_path_and_clears_a_stale_marker` |
 | I32 a multi-tray Galaxy settles `POST_RESET_SETTLE_SEC` after the newest owed reset before the full check: only the remainder, held, once per reset, inside the I76 bound; an off-bus chip skips or ends it; no wait otherwise | `tests/test_post_reset_settle.py::test_the_debt_stores_the_reset_time_and_keeps_the_latest`, `::test_a_young_tenant_reset_waits_only_the_remainder_then_runs_the_full_check`, `::test_no_wait`, `::test_one_reset_is_waited_for_once`, `::test_a_ladder_reset_inside_the_gate_adds_no_second_wait`, `::test_the_settle_ends_by_the_hold_bound`, `::test_the_bound_and_the_hold_clock_are_untouched_while_settling`, `::test_a_tray_off_the_bus_skips_the_settle_and_observe_runs_at_once`, `::test_a_chip_leaving_mid_settle_ends_the_wait`, `::test_a_broker_start_owes_the_pass_and_never_the_settle`, `::test_the_gate_reset_settles_after_it_ends_then_runs_the_full_check`, `::test_a_chip_off_the_bus_after_the_gate_reset_skips_the_settle`, `::test_a_startup_gate_reset_adds_no_settle`, `::test_a_reset_end_restarts_the_settle_of_a_known_reset_only` |
 | I33 no power cycle configured: the gated off-bus hold is handed to an operator once per episode (one page, `/health` `operator_handoff` with the operator as owner), which end with the hold; the manual-recovery check's view is named; a reset the gate refuses releases nothing | `tests/test_gated_hold_handoff.py::test_a_latched_hold_is_handed_to_an_operator_once`, `::test_an_operator_at_work_is_named_on_the_handoff`, `::test_a_reset_the_gate_refuses_releases_nothing` |
 | I34 a requested power cycle suppresses every hold-deadline tick and a forced escalation waiting on the lock; the device stays held with the check owed; one line per request | `tests/test_host_action_suppress.py::test_power_cycle_request_suppresses_every_deadline_tick`, `::test_escalation_waiting_on_the_lock_runs_no_rung` |
