@@ -10078,7 +10078,7 @@ def _hold_report(now: Optional[datetime] = None) -> dict:
             "signature": fault["signature"],
             "cycles": fault.get("cycles"),
             "first_at": _iso_or_none(fault.get("first_at")),
-            "since": datetime.fromtimestamp(float(fault.get("since") or 0)).isoformat(timespec="seconds"),
+            "since": _iso_or_none(fault.get("since")),
         }
         if fault is not None
         else None
@@ -17815,10 +17815,6 @@ async def run_startup_tasks() -> None:
     # Spec 03 I129, from the same record: a failed start check on a device that was healthy before this start is a
     # fault of this build, and holds the device instead of resetting it.
     _restart_guard = await asyncio.to_thread(_decide_restart_guard)
-    # Spec 04 I122: an open hardware-fault record survives the restart and the boot; a chip set that no longer matches it
-    # closes it here, so this start's full check runs under normal recovery.
-    if await asyncio.to_thread(hardware_fault.read_open, _hardware_fault_path()) is not None:
-        await _hardware_fault_blocks(logger.info if logger else (lambda _m: None), context="startup")
     # The orderly-stop row is spent: a crash of this broker leaves none.
     restart_guard.clear_marker(health_dir() / restart_guard.CLEAN_STOP_FILE)
     if logger:

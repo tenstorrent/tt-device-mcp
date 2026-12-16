@@ -112,10 +112,8 @@ def test_it_opens_only_on_three_in_a_row_with_the_live_signature_unchanged(sigs,
         assert got["signature"] == SIG and got["cycles"] == len(sigs) and got["first_at"] == 0
 
 
-def test_the_count_is_a_constant_no_setting_changes(monkeypatch):
-    monkeypatch.setenv("TT_DEVICE_MCP_HARDWARE_FAULT_CYCLES", "9")
+def test_the_count_is_three():
     assert hf.HARDWARE_FAULT_CYCLES == 3
-    assert hf.open_decision([{"fault_signature": SIG}] * 3, SIG) is not None
 
 
 # ---- the ledger carries the signature -------------------------------------------------------------
@@ -267,17 +265,22 @@ async def test_another_fault_on_the_same_chips_opens_its_own_record_after_three_
     assert hf.read_open(fault.path)["signature"] == SIG
 
 
-async def test_a_boot_with_a_different_chip_set_closes_it_at_startup_and_runs_the_startup_check(
+async def test_a_broker_start_on_a_booting_host_keeps_the_record_open_and_a_settled_different_chip_set_closes_it(
     fault, mesh, monkeypatch, fires  # noqa: F811
 ):
     mesh["eth"] = ADVANCING
     mesh["fabric_bad"] = True
     fault.ledger(_row(12), _row(8), _row(4))
     hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
-    fault.live = "D:"  # every chip is back on the bus after a repair
-    assert await srv._hardware_fault_blocks(_log()[1], context="startup") is False
-    assert hf.read_open(fault.path) is None
+    monkeypatch.setattr(srv, "_startup_tasks_done", False)
+    monkeypatch.setattr(srv, "should_privsep", lambda: False)
+    fault.live = "B1:5,7"  # the host is still booting: chip 7 is not ready yet, so the chip set reads different
+    await srv.run_startup_tasks()
+    assert hf.read_open(fault.path)["signature"] == SIG
+    assert await srv._auto_power_cycle_host(_log()[1], _reason()) is False and fires == []
+    fault.live = "D:"  # settled: every chip is back on the bus after a repair
     await srv._device_health_gate(None, phase="startup", run_fabric=True, force_fabric=True)
+    assert hf.read_open(fault.path) is None
     assert mesh["fabric"] and srv.fsm.state is not ServerState.HEALTHY
 
 

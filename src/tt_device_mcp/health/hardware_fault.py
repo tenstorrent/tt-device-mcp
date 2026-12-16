@@ -28,7 +28,7 @@ STATE_CLEARED = "cleared"
 
 def signature(family: str, chips: Iterable) -> str:
     """The fault: its class family and the chips off the bus, not answering or not ready, sorted so one read and
-    the next compare equal. ``present_mesh:`` is a fault with every chip on the bus."""
+    the next compare equal. ``D:`` with no chips is a fault with every chip on the bus."""
     ids = sorted({int(c) for c in chips if str(c).lstrip("-").isdigit()})
     return f"{family}:{','.join(str(i) for i in ids)}"
 
