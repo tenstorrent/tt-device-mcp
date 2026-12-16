@@ -44,7 +44,6 @@ def fault(broker, monkeypatch):  # noqa: F811
     signature the test sets with ``fault.live``."""
     d = broker.root
     monkeypatch.setattr(recovery_base, "health_dir", lambda: d)
-    monkeypatch.setattr(srv, "health_dir", lambda: d)
     monkeypatch.setattr(srv.recovery_mechanism, "_current_boot_id", lambda: "boot-now")
     monkeypatch.setattr(srv.recovery_mechanism, "power_cycle_retry", None)
     broker.live = SIG
@@ -226,7 +225,7 @@ async def test_a_reset_that_owns_the_chips_opens_nothing_and_closes_nothing(faul
     monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: "tt-reset.scope")
     fault.ledger(_row(12), _row(8), _row(4))
     assert await srv._hardware_fault_blocks(_log()[1], context="x") is False and hf.read_open(fault.path) is None
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0, boot_id="b")
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
     fault.live = "D:"  # every chip reads back mid-reset: no verdict
     assert await srv._hardware_fault_blocks(_log()[1], context="x") is True
     assert hf.read_open(fault.path) is not None
@@ -258,13 +257,23 @@ async def test_a_different_chip_set_closes_the_record_and_the_next_cycle_is_norm
     assert await srv._hardware_fault_blocks(_log()[1], context="x") is False
 
 
+async def test_another_fault_on_the_same_chips_opens_its_own_record_after_three_cycles(fault, fires):
+    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
+    fault.ledger(_row(12, sig=LIVE), _row(8), _row(4))  # two cycles for the new fault (B1:5): normal recovery
+    assert await srv._hardware_fault_blocks(_log()[1], context="x") is False
+    assert hf.read_open(fault.path)["signature"] == LIVE
+    fault.ledger(_row(12), _row(8), _row(4))  # three: it is held in the old record's place
+    assert await srv._hardware_fault_blocks(_log()[1], context="x") is True
+    assert hf.read_open(fault.path)["signature"] == SIG
+
+
 async def test_a_boot_with_a_different_chip_set_closes_it_at_startup_and_runs_the_startup_check(
     fault, mesh, monkeypatch, fires  # noqa: F811
 ):
     mesh["eth"] = ADVANCING
     mesh["fabric_bad"] = True
     fault.ledger(_row(12), _row(8), _row(4))
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0, boot_id="old")
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
     fault.live = "D:"  # every chip is back on the bus after a repair
     assert await srv._hardware_fault_blocks(_log()[1], context="startup") is False
     assert hf.read_open(fault.path) is None
@@ -289,7 +298,7 @@ async def test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold(faul
 
 
 def test_the_clear_command_fails_where_the_record_cannot_be_written(fault, monkeypatch, capsys):
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0, boot_id="b")
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
     monkeypatch.setattr("tt_device_mcp.health.evidence.health_dir", lambda: fault.root)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     monkeypatch.setattr(hf, "write_cleared", lambda path, now: False)
@@ -298,7 +307,7 @@ def test_the_clear_command_fails_where_the_record_cannot_be_written(fault, monke
 
 
 def test_the_clear_command_refuses_a_caller_that_is_not_root(fault, monkeypatch, capsys):
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0, boot_id="b")
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
     monkeypatch.setattr("tt_device_mcp.health.evidence.health_dir", lambda: fault.root)
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
     assert cli.cmd_clear_fault(SimpleNamespace()) == 1
@@ -306,7 +315,7 @@ def test_the_clear_command_refuses_a_caller_that_is_not_root(fault, monkeypatch,
 
 
 def test_the_record_survives_a_broker_restart_and_a_host_boot(fault, monkeypatch):
-    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0, boot_id="old")
+    hf.write_open(fault.path, {"signature": SIG, "cycles": 3, "first_at": 1, "last_at": 2}, since=1.0)
     fault.ledger()  # nothing in the ledger: the record alone holds
     monkeypatch.setattr(srv.recovery_mechanism, "_current_boot_id", lambda: "a-newer-boot")
     import asyncio
@@ -360,11 +369,12 @@ async def test_the_gate_resets_nothing_and_the_device_stays_held_under_an_open_f
 # ---- what /health and status show -------------------------------------------------------------------
 
 
-def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(held, fault):  # noqa: F811
+# ``held`` comes last in these: its heartbeats must win over the broker fixture's.
+def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(fault, held):  # noqa: F811
     held["off"] = {5}
-    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START, boot_id="b")
+    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START)
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
-    assert p["hold_class"] == "hardware_fault" == hf.HOLD_CLASS
+    assert p["hold_class"] == "hardware_fault"
     assert p["hardware_fault"] == {
         "signature": LIVE,
         "cycles": 3,
@@ -372,17 +382,18 @@ def test_health_shows_the_hold_class_the_signature_cycles_and_since_time(held, f
         "since": datetime.fromtimestamp(START).isoformat(timespec="seconds"),
     }
     assert p["next_rung"] is None and p["next_rung_at"] is None, "nothing is armed for it"
+    assert p["hold_bound"]["next_step"] == "hardware_fault", "the bound names no ladder or cycle"
     assert "hardware_fault" in srv.hold_report.HOLD_CLASSES
 
 
-def test_health_shows_no_hardware_fault_for_another_fault_on_the_box(held, fault):  # noqa: F811
+def test_health_shows_no_hardware_fault_for_another_fault_on_the_box(fault, held):  # noqa: F811
     held["off"] = {6}
-    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START, boot_id="b")
+    hf.write_open(fault.path, {"signature": LIVE, "cycles": 3, "first_at": 1, "last_at": 2}, since=START)
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
     assert p["hardware_fault"] is None and p["hold_class"] != "hardware_fault"
 
 
-def test_health_shows_no_hardware_fault_when_none_is_open(held, fault):  # noqa: F811
+def test_health_shows_no_hardware_fault_when_none_is_open(fault, held):  # noqa: F811
     p = srv._health_payload(now=datetime.fromtimestamp(T0))
     assert p["hardware_fault"] is None and p["hold_class"] != "hardware_fault"
 

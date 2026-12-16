@@ -10307,6 +10307,10 @@ def _health_payload(now: Optional[datetime] = None) -> dict:
     # Spec 03 I72: the hold's class, start, next rung and per-tray presence, read-only.
     if fsm.state in (ServerState.RECOVERING, ServerState.DOWN):
         payload.update(_hold_report(now))
+        if payload.get("hardware_fault") and payload.get("hold_bound"):
+            payload["hold_bound"][
+                "next_step"
+            ] = hold_report.CLASS_HARDWARE_FAULT  # spec 04 I122: no ladder, no host rung
     # Spec 03 I101: whether chip link reads are being served from the cache now (a check, reset or device start is
     # running), why, and the age of the oldest value served; the hold report's presence then comes from the ports.
     payload["pcie_quiet"] = pcie_quiet.status()
@@ -17470,8 +17474,7 @@ async def _fault_signature_now() -> Optional[str]:
 def _hardware_fault_close(why: str, log=None) -> None:
     """Close the record and restart the streak: the cycles tried so far no longer count. Normal recovery is back."""
     rec = hardware_fault.read_open(_hardware_fault_path())
-    hardware_fault.write_cleared(_hardware_fault_path(), time.time())
-    if rec is not None:
+    if hardware_fault.write_cleared(_hardware_fault_path(), time.time()) and rec is not None:
         health_event("hardware_fault_closed", signature=rec["signature"], reason=why)
         (log or (logger.info if logger else lambda _m: None))(f"hardware fault closed: {why}")
 
@@ -17487,8 +17490,7 @@ async def _hardware_fault_blocks(log, *, context: str) -> bool:
     try:
         path = _hardware_fault_path()
         rec = hardware_fault.read_open(path)
-        cand = None if rec else recovery_mechanism.hardware_fault_candidate()
-        if rec is None and cand is None:
+        if rec is None and recovery_mechanism.hardware_fault_candidate() is None:
             return False
         if await asyncio.to_thread(recovery_mechanism.scope_active):
             return rec is not None  # a reset owns the chips: no read decides, the record stays as it was
@@ -17500,11 +17502,11 @@ async def _hardware_fault_blocks(log, *, context: str) -> bool:
                 return True
             if hardware_fault.chips_of(live) != hardware_fault.chips_of(rec["signature"]):
                 _hardware_fault_close(f"{context}: the chip set changed from {rec['signature']} to {live}", log)
-            return False
+                return False
         decision = hardware_fault.open_decision(recovery_mechanism.hardware_fault_cycles(), live)
         if decision is None:
             return False
-        hardware_fault.write_open(path, decision, since=time.time(), boot_id=_boot_btime_id() or "")
+        hardware_fault.write_open(path, decision, since=time.time())
         health_event("hardware_fault_open", severity="high", **decision)
         log(
             f"HARDWARE FAULT: {decision['cycles']} broker power cycles in a row did not heal {decision['signature']}; "

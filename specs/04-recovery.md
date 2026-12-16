@@ -3248,11 +3248,12 @@ each rung fires only when the gentler one failed or cannot apply.
     full ladder (I89), the bounded boot cooldown (I65) and the I9 backstop: the rule only ends the repeats.
   - **While it is open**, for a read that still gives its signature: no power cycle is requested, and no reset
     ladder, `glx_reset`, last-chance sweep, bound ladder (I76) or host rung runs, wherever the request comes from
-    (the gate, the idle escalations, the hold watchdog, the direct class A/C paths). The one choke point is the
-    restart guard's (03 I129), so the fabric check runs in no new place. The device stays held, never released and
+    (the gate, the idle escalations, the hold watchdog, the direct class A/C paths): each asks the restart
+    guard's gate (03 I129) and this record, so the fabric check runs in no new place. The device stays held, never released and
     never served on fewer chips; the startup full check with fabric still runs on a boot, and only a just-passed one
     lifts the hold (03 I78). The same chips under another class family are a different signature: the record never holds
-    it, it gets the normal recovery, ladder and power cycle included, and the record stays open for the old one. A
+    it, it gets the normal recovery, ladder and power cycle included, and three of its own cycles open a record for it
+    in the old one's place. A
     different chip set closes the record (below). `/health` carries
     `hold_class` `hardware_fault` and `hardware_fault` (`signature`, `cycles`, `first_at`, `since`); it shows no
     next rung; `tt-device-mcp status` prints it.
@@ -3264,8 +3265,8 @@ each rung fires only when the gentler one failed or cannot apply.
     hold, the device stays held until a full check passes; it only re-arms recovery, so the broker requests cycles
     again and the record can open again after three more of them.
   - **Survives** a broker restart and a host boot: it is a file, read on each decision and at startup, never kept in
-    memory alone. A read that cannot decide (a reset step owns the chips, an unreadable file) never opens, closes or
-    lifts anything: the record stays as it was.
+    memory alone. A read that cannot decide (a reset step owns the chips) never opens, closes or lifts anything: the
+    record stays as it was. `/health` `hold_bound.next_step` reads `hardware_fault` while it is open.
 
 ## Interfaces
 

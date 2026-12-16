@@ -25,8 +25,6 @@ RECORD_FILE = "hardware_fault.json"
 STATE_OPEN = "open"
 STATE_CLEARED = "cleared"
 
-HOLD_CLASS = "hardware_fault"
-
 
 def signature(family: str, chips: Iterable) -> str:
     """The fault: its class family and the chips off the bus, not answering or not ready, sorted so one read and
@@ -105,9 +103,9 @@ def _write_atomic(path: Path, payload: dict) -> bool:
         return False
 
 
-def write_open(path: Path, decision: dict, *, since: float, boot_id: str) -> bool:
+def write_open(path: Path, decision: dict, *, since: float) -> bool:
     """Open the record. A failed write returns False and the caller holds this decision anyway: the next one opens it."""
-    return _write_atomic(path, {"state": STATE_OPEN, **decision, "since": since, "boot_id": boot_id})
+    return _write_atomic(path, {"state": STATE_OPEN, **decision, "since": since})
 
 
 def write_cleared(path: Path, now: float) -> bool:
