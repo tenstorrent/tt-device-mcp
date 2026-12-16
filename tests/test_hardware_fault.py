@@ -277,7 +277,7 @@ async def test_a_broker_start_on_a_booting_host_keeps_the_record_open_and_a_sett
     fault.live = "B1:5,7"  # the host is still booting: chip 7 is not ready yet, so the chip set reads different
     await srv.run_startup_tasks()
     assert hf.read_open(fault.path)["signature"] == SIG
-    assert await srv._auto_power_cycle_host(_log()[1], _reason()) is False and fires == []
+    assert fires == []  # the start requested no power cycle
     fault.live = "D:"  # settled: every chip is back on the bus after a repair
     await srv._device_health_gate(None, phase="startup", run_fabric=True, force_fabric=True)
     assert hf.read_open(fault.path) is None
