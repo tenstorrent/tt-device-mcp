@@ -206,6 +206,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     fabric,
     fabric_start_settle_sec,
     gone_chip_bridge_reset_enabled,
+    hardware_fault,
     health_dir,
     health_event,
     health_event_detached,
@@ -959,6 +960,7 @@ class Job:
     cut_sigterm: bool = (
         False  # the cut ended at SIGTERM: the tree was gone before any SIGKILL and no process died from another signal
     )
+    spawn_pending: bool = False  # RUNNING, its process not yet spawned: a kill now cancels it instead (01 I77)
     cut_in_reset: bool = (
         False  # a chip reset in the job's own tree was still running when its cut was sent (spec 01 I76)
     )
@@ -1302,7 +1304,7 @@ _recovery_deps = RecoveryDeps(
     write_action_log=lambda *a, **k: write_action_log(*a, **k),
     device_hold_episode_since=lambda: device_hold_episode_since,
     auto_power_cycle_enabled=lambda: _auto_power_cycle_enabled(),
-    restart_guard_blocks=lambda log, context: _restart_guard_blocks(log, context=context),
+    restart_guard_blocks=lambda log, context: _hold_blocks(log, context=context),
     terminate_process_group=lambda pid: _terminate_check_reader(pid),
     logger=lambda: logger,
     present_chip_indices=lambda: _present_chip_indices(),
@@ -1456,6 +1458,7 @@ def boot_broker(*, probe_platform: bool = False) -> Optional[str]:
         PCI_WRITER.on_latch = _on_pci_wedged
         recovery_mechanism.pre_reset_scan = _pre_reset_holder_scan
         recovery_mechanism.power_cycle_journal = _journal_power_cycle_foreign_holders
+        recovery_mechanism.fault_signature = _fault_signature_now
         set_pending_marker_context(_power_cycle_marker_context)
         recovery_mechanism.owe_device_pollers = lambda after: _owe_device_pollers(
             _pollers_unfit_reason() or f"{after} did not complete"
@@ -3487,6 +3490,15 @@ CANCELLED_QUEUED_MARKER = "[CANCELLED before it started]"
 # The line a persisted queued job's log gets when a restart expires it instead of requeueing it
 # (spec 01 I6): its client went down with the host, so nobody is left to read its result.
 EXPIRED_QUEUED_MARKER = "[EXPIRED before it started]"
+
+
+KILL_REFUSED_STARTING = "Job is starting: nothing to stop yet and no signal was sent. Ask again once it runs."
+CLIENT_GONE_KILL_RETRY_SEC = 0.5
+CLIENT_GONE_KILL_TRIES = 240  # 2 min: past the longest spawn setup
+
+
+class _CancelledBeforeSpawn(Exception):
+    """The runner's own signal that a kill cancelled the job before its process was spawned (spec 01 I77)."""
 
 
 def write_cancelled_job_log_footer(job_log_file: Path, job: Job, requested_by: str) -> None:
@@ -7896,8 +7908,9 @@ async def _auto_power_cycle_host(log, reason: PowerCycleReason) -> bool:
     broker's memory."""
     PowerCycleReason.require(reason)
     # spec 03 I129: the backstop for every caller: no power cycle while the restart guard holds (False: the device
-    # stays held and the caller asks again on its next pass; the guard re-reads the chips each time).
-    if await _restart_guard_blocks(log, context="power cycle"):
+    # stays held and the caller asks again on its next pass; the guard re-reads the chips each time). Spec 04 I122: so
+    # does an open hardware-fault record for the fault now on the box.
+    if await _hold_blocks(log, context="power cycle"):
         return False
     try:
         fault_class, bdfs, hold = _power_cycle_context()
@@ -8980,6 +8993,13 @@ async def device_health_gate(
 
         # spec 03 I129: a start that followed a healthy or in-use device, every chip on the bus with its heartbeat
         # advancing, failed this check: that is the new build's fault, not the chips'. Hold, page, never reset.
+        if await _hardware_fault_blocks(_log, context=f"gate/{phase}"):
+            # spec 04 I122: three broker power cycles did not heal this fault: no reset, the device stays held.
+            if fsm.state is ServerState.HEALTHY:
+                _mark_device_dirty(f"gate/{phase}: unhealthy under an open hardware fault", why="probe_unhealthy")
+            metrics.stage_fired("smi_reset", "blocked")
+            _note_tenant_gate_verdict(f"device unverified: gate/{phase}: hardware fault, held and not reset")
+            return
         if await _restart_guard_blocks(_log, context=f"gate/{phase}"):
             if fsm.state is ServerState.HEALTHY:
                 _mark_device_dirty(f"gate/{phase}: start check failed under the restart guard", why="probe_unhealthy")
@@ -9991,6 +10011,13 @@ def _dead_chip_watch_armed() -> bool:
         return True
 
 
+def _iso_or_none(epoch) -> Optional[str]:
+    try:
+        return datetime.fromtimestamp(float(epoch)).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _hold_report(now: Optional[datetime] = None) -> dict:
     """The read-only hold fields for /health while the FSM is RECOVERING or DOWN (spec 03 I72): ``hold_class``,
     ``hold_started_at``, ``next_rung``/``next_rung_at`` and ``trays_present``. Uses only the sysfs enumeration and
@@ -10044,8 +10071,29 @@ def _hold_report(now: Optional[datetime] = None) -> dict:
         if groups:
             read_at = now.isoformat(timespec="seconds")
             trays = hold_report.trays_present(present, alive, groups, read_at, UBB_CHIP_COUNT)
+    fault = hardware_fault.read_open(_hardware_fault_path())
+    if fault is not None:
+        try:
+            live = _hardware_fault_signature_read()
+        except Exception:  # noqa: BLE001 - /health must answer; no read keeps the record shown
+            live = None
+        if live is not None and live != fault["signature"]:
+            fault = None  # another fault is on the box: the record holds nothing and normal recovery shows
+    if fault is not None:
+        # Spec 04 I122: three broker power cycles did not heal this fault; nothing is armed for it.
+        hold_class = hold_report.CLASS_HARDWARE_FAULT
     out["hold_class"] = hold_class
-    rung = _hold_next_rung(now_epoch)
+    out["hardware_fault"] = (
+        {
+            "signature": fault["signature"],
+            "cycles": fault.get("cycles"),
+            "first_at": _iso_or_none(fault.get("first_at")),
+            "since": _iso_or_none(fault.get("since")),
+        }
+        if fault is not None
+        else None
+    )
+    rung = None if fault is not None else _hold_next_rung(now_epoch)
     out["next_rung"] = rung.rung if rung else None
     out["next_rung_at"] = datetime.fromtimestamp(rung.at).isoformat(timespec="seconds") if rung else None
     out["next_rung_source"] = rung.source if rung else None
@@ -10269,6 +10317,10 @@ def _health_payload(now: Optional[datetime] = None) -> dict:
     # Spec 03 I72: the hold's class, start, next rung and per-tray presence, read-only.
     if fsm.state in (ServerState.RECOVERING, ServerState.DOWN):
         payload.update(_hold_report(now))
+        if payload.get("hardware_fault") and payload.get("hold_bound"):
+            payload["hold_bound"][
+                "next_step"
+            ] = hold_report.CLASS_HARDWARE_FAULT  # spec 04 I122: no ladder, no host rung
     # Spec 03 I101: whether chip link reads are being served from the cache now (a check, reset or device start is
     # running), why, and the age of the oldest value served; the hold report's presence then comes from the ports.
     payload["pcie_quiet"] = pcie_quiet.status()
@@ -10505,6 +10557,9 @@ async def _force_escalate_stuck_hold() -> None:
     # Spec 03 I129: a hold the restart guard owns is never laddered or power cycled. At the bound its full check runs
     # again (outside the device lock: the check takes it); a pass lifts the hold, a fail pages again, and a chip off
     # the bus or a stopped heartbeat ends the guard so the next window runs the normal ladder.
+    # Spec 04 I122: an open hardware fault gets no ladder, sweep, power cycle or recheck; the hold stays.
+    if await _hardware_fault_blocks(log, context="hold-deadline escalation"):
+        return
     if await _restart_guard_blocks(log, context="hold-deadline escalation"):
         if past_bound:
             await _restart_guard_recheck(log)
@@ -15295,13 +15350,10 @@ async def _job_runner_loop():
             if not killed_while_waiting:
                 job.status = JobStatus.RUNNING
                 job.started_at = datetime.now().isoformat()
-                _note_hold_carry_job("start")  # spec 04 I82
+                job.spawn_pending = True
                 if job.verification:
                     job.reset_clock_at_start = recovery_mechanism.last_reset_monotonic
                 _update_queue_depth_metric()
-                # Track device became busy
-                if stats:
-                    stats.update_device_state(now_busy=True)
         if killed_while_waiting:
             if logger:
                 logger.info(f"JOB_RUNNER skipping job_id={job_id}, cancelled while waiting for the lock")
@@ -15315,6 +15367,7 @@ async def _job_runner_loop():
         sampler.mark_job_window()
 
         cancelled = False  # set if the broker is shutting down (don't kill the job)
+        cancelled_before_spawn = False  # a kill cancelled it before its process existed: nothing ran (spec 01 I77)
         terminal_note = ""  # timeout/exception marker, appended to error at the end
         runner_error = False  # the broker, not the job, ended it: never a clean software exit (03 I36)
         exit_status = None  # spec 01 I70: the status the exit gave a job recovery then marked KILLED
@@ -15332,16 +15385,6 @@ async def _job_runner_loop():
         # Everything from here on is inside the try: the job is RUNNING, so an error in any
         # setup step (a full disk is enough) must end it FAILED, never kill the runner.
         try:
-            # Write "started" marker to log. Best effort: the log is the broker's record, and a
-            # full log disk must not fail the job before it starts.
-            if job_log_file:
-                try:
-                    with open(job_log_file, "a") as f:
-                        f.write(f"[Started at {job.started_at}]\n\n")
-                except OSError as e:
-                    if logger:
-                        logger.warning(f"JOB_RUNNER job_id={job_id} could not write its start marker: {e}")
-
             if logger:
                 logger.info(f"JOB_RUNNER starting job_id={job_id}, log={job_log_file}")
 
@@ -15366,9 +15409,6 @@ export {JOB_TAG_ENV}={job_tag}
 {job.command}
 """
 
-            # Spec 03 I91: per-chip AER and link counts at job start (read-only sysfs, never a lost chip).
-            await _pcie_job_start(job_id)
-
             # Create process in new session (os.setsid) so all child processes share the same process group ID. This
             # enables reliable cleanup of nested processes via killpg() in the finally block, preventing orphaned child
             # processes from holding device locks. Under privsep (root + opt-in) the command runs as the submitting user
@@ -15378,6 +15418,31 @@ export {JOB_TAG_ENV}={job_tag}
             spool = await asyncio.to_thread(open_job_spool, job_id)
             out_target = spool["stdout"] if spool else asyncio.subprocess.PIPE
             err_target = spool["stderr"] if spool else asyncio.subprocess.PIPE
+            # The last step before the process exists. A kill that landed since the job went RUNNING found nothing to
+            # stop and cancelled it (_kill_job): it never starts and never opens the device. Past this lock a kill
+            # finds no pid yet and is refused, not recorded as a kill the job never got (spec 01 I77).
+            async with get_lock():
+                cancelled_before_spawn = job.status == JobStatus.KILLED
+                if not cancelled_before_spawn:
+                    job.spawn_pending = False
+                    _note_hold_carry_job("start")  # spec 04 I82
+                    if stats:
+                        stats.update_device_state(now_busy=True)
+            if cancelled_before_spawn:
+                for fd in (spool or {}).values():
+                    os.close(fd)
+                raise _CancelledBeforeSpawn()
+            # Spec 03 I91: per-chip AER and link counts at job start (read-only sysfs, never a lost chip).
+            await _pcie_job_start(job_id)
+            # Write "started" marker to log. Best effort: the log is the broker's record, and a
+            # full log disk must not fail the job before it starts.
+            if job_log_file:
+                try:
+                    with open(job_log_file, "a") as f:
+                        f.write(f"[Started at {job.started_at}]\n\n")
+                except OSError as e:
+                    if logger:
+                        logger.warning(f"JOB_RUNNER job_id={job_id} could not write its start marker: {e}")
             try:
                 if privsep_prefix:
                     if logger:
@@ -15826,14 +15891,24 @@ export {JOB_TAG_ENV}={job_tag}
             if logger:
                 logger.warning(f"JOB_RUNNER job_id={job_id} TIMEOUT after {job.timeout_sec}s")
 
-        except Exception as e:
-            runner_error = True
-            async with get_lock():
-                job.status = JobStatus.FAILED
-            terminal_note = f"\n[EXCEPTION: {e}]"
-
+        except _CancelledBeforeSpawn:
             if logger:
-                logger.error(f"JOB_RUNNER job_id={job_id} EXCEPTION: {e}")
+                logger.info(f"JOB_RUNNER job_id={job_id} cancelled before its process was spawned")
+
+        except Exception as e:
+            async with get_lock():
+                # A kill cancelled the job before its spawn and a setup step then failed: still a cancel (spec 01 I77).
+                cancelled_before_spawn = job.status == JobStatus.KILLED and job.spawn_pending
+                if not cancelled_before_spawn:
+                    job.status = JobStatus.FAILED
+            if cancelled_before_spawn:
+                if logger:
+                    logger.warning(f"JOB_RUNNER job_id={job_id} cancelled before its spawn; setup then failed: {e}")
+            else:
+                runner_error = True
+                terminal_note = f"\n[EXCEPTION: {e}]"
+                if logger:
+                    logger.error(f"JOB_RUNNER job_id={job_id} EXCEPTION: {e}")
 
             # The job may still be running: the error was the broker's (a full log disk), not the job's. Walk it down
             # the same SIGINT -> SIGTERM -> SIGKILL ladder as a timeout. The bare SIGKILL in the finally below is only a
@@ -15869,11 +15944,19 @@ export {JOB_TAG_ENV}={job_tag}
         finally:
             # The process is gone (or the broker is shutting down): the activity sampler ends
             # here, cancelled rather than awaited, before the sweep and the gate (spec 03 I54).
-            _stop_job_activity(job_id, job, logger)
+            if not cancelled_before_spawn:
+                _stop_job_activity(job_id, job, logger)
             # On shutdown leave the running job alive (it survives in its scope for
             # re-adoption) — skip the kill, the footer, and the completion bookkeeping.
             if cancelled:
                 pass
+            elif cancelled_before_spawn:
+                # Nothing ran and nothing opened the device: no sweep, no clean-gate debt, no post-job check, and
+                # the cooldown clock is not restarted. _kill_job already wrote the footer (spec 01 I77).
+                _forget_queued_job(job_id)
+                remove_job_spool(job_id)
+                clear_job_exit_file(job_id)
+                await cleanup_finished_jobs()
             else:
                 # The job is terminal. If the spawn itself raised, the forget after it never ran,
                 # and a surviving spec would make a restart run a job its owner was told failed.
@@ -17399,6 +17482,86 @@ async def _restart_guard_blocks(log, *, context: str) -> bool:
     return True
 
 
+def _hardware_fault_path() -> Path:
+    return health_dir() / hardware_fault.RECORD_FILE
+
+
+def _hardware_fault_signature_read() -> Optional[str]:
+    """Spec 04 I122: the fault's signature from the cheap reads that open no chip (sysfs listing, heartbeat): its class
+    family and the chips off the bus or not answering. None when no chip count is known. Blocking: run in a thread."""
+    expected = health_monitor.expected(0) if health_monitor is not None else 0
+    if expected <= 0:
+        return None
+    beats = read_heartbeats()
+    not_ready = arc_not_ready_chips(beats)
+    off_ids = {int(i) for i in offbus_chip_ids(beats, expected, not_ready)}
+    tray_map = galaxy_recovery._tray_map_now() if galaxy_recovery is not None else None
+    whole = bool(off_ids) and len(off_ids) < expected and bool(_whole_trays_off(off_ids, expected, tray_map))
+    family = hold_report.classify_hold(expected=expected, off_bus=len(off_ids), whole_trays=whole)
+    return hardware_fault.signature(family or "", off_ids | {int(i) for i in not_ready if str(i).isdigit()})
+
+
+async def _fault_signature_now() -> Optional[str]:
+    """The signature each power-cycle record carries; never raises, None when the read failed."""
+    try:
+        return await asyncio.to_thread(_hardware_fault_signature_read)
+    except Exception:  # noqa: BLE001 - an unsigned record never counts toward the rule
+        return None
+
+
+def _hardware_fault_close(why: str, log=None) -> None:
+    """Close the record and restart the streak: the cycles tried so far no longer count. Normal recovery is back."""
+    rec = hardware_fault.read_open(_hardware_fault_path())
+    if hardware_fault.write_cleared(_hardware_fault_path(), time.time()) and rec is not None:
+        health_event("hardware_fault_closed", signature=rec["signature"], reason=why)
+        (log or (logger.info if logger else lambda _m: None))(f"hardware fault closed: {why}")
+
+
+async def _hardware_fault_blocks(log, *, context: str) -> bool:
+    """Spec 04 I122: True while a hardware-fault record is open for the fault now on the box, so the caller starts no
+    power cycle, reset ladder, glx_reset or last-chance sweep and keeps the hold. Opens the record when three broker
+    power cycles in a row left this same fault. A chip set that differs from the record's closes it (a repair; the
+    startup check runs as for any boot); the same chips under another class family are a different fault and never
+    blocked. Reads only the ledger and the cheap chip read. Never raises; a read that fails opens nothing."""
+    if recovery_mechanism is None:
+        return False
+    try:
+        path = _hardware_fault_path()
+        rec = hardware_fault.read_open(path)
+        if rec is None and recovery_mechanism.hardware_fault_candidate() is None:
+            return False
+        if await asyncio.to_thread(recovery_mechanism.scope_active):
+            return rec is not None  # a reset owns the chips: no read decides, the record stays as it was
+        live = await _fault_signature_now()
+        if rec is not None:
+            if live is None:
+                return True  # no read: the record stands, the hold stays
+            if live == rec["signature"]:
+                return True
+            if hardware_fault.chips_of(live) != hardware_fault.chips_of(rec["signature"]):
+                _hardware_fault_close(f"{context}: the chip set changed from {rec['signature']} to {live}", log)
+                return False
+        decision = hardware_fault.open_decision(recovery_mechanism.hardware_fault_cycles(), live)
+        if decision is None:
+            return False
+        hardware_fault.write_open(path, decision, since=time.time())
+        health_event("hardware_fault_open", severity="high", **decision)
+        log(
+            f"HARDWARE FAULT: {decision['cycles']} broker power cycles in a row did not heal {decision['signature']}; "
+            "no further power cycle or reset ladder for it, the device stays held until a passing full check, a "
+            "repair that changes the chip set, or `tt-device-mcp clear-fault`"
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 - doubt keeps normal recovery
+        log(f"hardware fault check failed ({type(e).__name__}: {e}); normal recovery")
+        return False
+
+
+async def _hold_blocks(log, *, context: str) -> bool:
+    """Every reset-class step's one question: does the restart guard or an open hardware fault keep it from starting."""
+    return await _restart_guard_blocks(log, context=context) or await _hardware_fault_blocks(log, context=context)
+
+
 def _guard_failed_check(state: HealthState) -> str:
     """The failing check, named for the page: each unhealthy probe with its own detail."""
     bad = [f"{o.monitor}: {o.detail}" for o in state.observations if o.verdict is Verdict.UNHEALTHY]
@@ -18350,8 +18513,36 @@ def create_mcp_server() -> MCPServer:
             return {"error": f"Permission denied: job belongs to {job.owner}"}
 
         terminate = None  # (job_id, pid) to reap OUTSIDE the lock, or None
+        # A job with no pid yet may already have its scope up: that kill signals the scope, as before (spec 01 I77).
+        scope_live = (
+            job.status == JobStatus.RUNNING
+            and job.pid is None
+            and not job.spawn_pending
+            and await asyncio.to_thread(_scope_active, job_scope_unit(job_id))
+        )
         async with get_lock():
-            if job.status == JobStatus.RUNNING:
+            if job.status == JobStatus.QUEUED or (job.status == JobStatus.RUNNING and job.spawn_pending):
+                # A queued job, or one dequeued whose process is not spawned yet (the runner checks this status under
+                # the lock just before it spawns, spec 01 I77): nothing is live to stop. It never runs, never opens the
+                # device and owes no reset.
+                job.status = JobStatus.KILLED
+                job.started_at = None
+                job.finished_at = datetime.now().isoformat()
+                action = "cancelled"
+                # A cancelled job will never run: drop its on-disk spec now, or cleanup
+                # evicts it from `jobs` while the spec lingers and a restart re-queues the corpse.
+                _forget_queued_job(job_id)
+                _update_queue_depth_metric()
+            elif (
+                job.status == JobStatus.RUNNING
+                and job.pid is None
+                and not scope_live
+                and job_id not in readopted_scopes
+            ):
+                # Its spawn is under way and no scope or pid exists, so no signal can be sent. Refused, never recorded
+                # as a kill the job did not get; it then ends by its own exit (spec 01 I77).
+                return {"error": KILL_REFUSED_STARTING}
+            elif job.status == JobStatus.RUNNING:
                 # A live privsep job and a re-adopted one both run in a systemd scope,
                 # and killpg on the broker-held pid hits the systemd-run wrapper, not the
                 # reparented payload -- it wedges the eth mid-CCL. _terminate_job signals
@@ -18366,14 +18557,6 @@ def create_mcp_server() -> MCPServer:
                 action = "killed"
                 # Spec 03 I69: a kill mid-run owes the mesh one reset before the next job.
                 request_killed_job_ids.add(job_id)
-            elif job.status == JobStatus.QUEUED:
-                job.status = JobStatus.KILLED
-                job.finished_at = datetime.now().isoformat()
-                action = "cancelled"
-                # A cancelled queued job will never run: drop its on-disk spec now, or cleanup
-                # evicts it from `jobs` while the spec lingers and a restart re-queues the corpse.
-                _forget_queued_job(job_id)
-                _update_queue_depth_metric()
             else:
                 return {"error": f"Job not running or queued (status: {job.status.value})"}
 
@@ -18397,6 +18580,17 @@ def create_mcp_server() -> MCPServer:
             _log_job_tree_killed(job_id, f"kill requested by {caller_owner}", await _terminate_job(*terminate))
 
         return {"status": action, "job_id": job_id}
+
+    async def _kill_job_of_gone_client(job_id: str, owner: str) -> dict:
+        """Nobody is left to ask again, so a kill refused because the spawn is under way is repeated until the job has a
+        process to signal or has ended (spec 01 I77)."""
+        result = await _kill_job(job_id, owner)
+        for _ in range(CLIENT_GONE_KILL_TRIES):
+            if result.get("error") != KILL_REFUSED_STARTING:
+                break
+            await asyncio.sleep(CLIENT_GONE_KILL_RETRY_SEC)
+            result = await _kill_job(job_id, owner)
+        return result
 
     # ============== Helper for job queueing ==============
     async def _queue_job(
@@ -18745,7 +18939,7 @@ def create_mcp_server() -> MCPServer:
                     if logger:
                         logger.info(f"job_run {job_id}: client gone, killing the job")
                     health_event("job_run_client_gone", job_id=job_id, action="kill")
-                    task = asyncio.get_running_loop().create_task(_kill_job(job_id, job.owner))
+                    task = asyncio.get_running_loop().create_task(_kill_job_of_gone_client(job_id, job.owner))
                     _client_gone_kills.add(task)
                     task.add_done_callback(_client_gone_kills.discard)
             raise

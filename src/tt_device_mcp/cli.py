@@ -762,7 +762,22 @@ def last_power_cycle_line(last: Optional[dict], color: bool = False) -> str:
     return _style(f"Last power cycle: {last.get('requested_at', '?')}  {last['reason']}  [{outcome}]", "dim", color)
 
 
-def overview_lines(running, queued, rjobs, color: bool = False, last_power_cycle: Optional[dict] = None) -> list:
+def hardware_fault_line(fault: Optional[dict], color: bool = False) -> str:
+    """The `status` line for an open hardware fault (spec 04 I122): hold class, signature, cycles tried, since when.
+    Empty when none is open."""
+    if not isinstance(fault, dict) or not fault.get("signature"):
+        return ""
+    text = (
+        f"Hold class: hardware_fault  {fault['signature']}  {fault.get('cycles', '?')} power cycles tried, "
+        f"since {fault.get('since', '?')}; no further power cycle or reset until a passing full check "
+        "or `tt-device-mcp clear-fault`"
+    )
+    return _style(text, "hdr", color)
+
+
+def overview_lines(
+    running, queued, rjobs, color: bool = False, last_power_cycle: Optional[dict] = None, fault: Optional[dict] = None
+) -> list:
     """The full overview — RUNNING, QUEUED, RECENT — as text lines. The single
     renderer behind both `status` (one frame) and `watch` (looped). RUNNING/QUEUED
     keep the per-section icon+runtime layout; RECENT is the durable history table. The last host power cycle (time and
@@ -815,6 +830,9 @@ def overview_lines(running, queued, rjobs, color: bool = False, last_power_cycle
     cycle = last_power_cycle_line(last_power_cycle, color)
     if cycle:
         lines.extend(["", cycle])
+    held = hardware_fault_line(fault, color)
+    if held:
+        lines.extend(["", held])
     return lines
 
 
@@ -829,7 +847,8 @@ def _overview(port, limit=20, color=False):
     rjobs = recent.get("jobs", []) if isinstance(recent, dict) else []
     health = api_call(port, "/health", method="GET", timeout=10)
     last = health.get("last_power_cycle") if isinstance(health, dict) else None
-    return overview_lines(qs.get("running", []), qs.get("queued", []), rjobs, color, last), None
+    fault = health.get("hardware_fault") if isinstance(health, dict) else None
+    return overview_lines(qs.get("running", []), qs.get("queued", []), rjobs, color, last, fault), None
 
 
 def cmd_status(args) -> int:
@@ -1858,6 +1877,30 @@ def cmd_link_guard(args) -> int:
     return link_guard.main()
 
 
+def cmd_clear_fault(args) -> int:
+    """Spec 04 I122: re-arm recovery for an open hardware fault. Never lifts the hold. Local, root: it writes the
+    record in the broker's state dir."""
+    from tt_device_mcp.health import hardware_fault
+    from tt_device_mcp.health.evidence import health_dir
+
+    if os.geteuid() != 0:
+        print("Error: run with sudo")
+        return 1
+    path = health_dir() / hardware_fault.RECORD_FILE
+    rec = hardware_fault.read_open(path)
+    if rec is None:
+        print("No hardware fault is open.")
+        return 0
+    if not hardware_fault.write_cleared(path, time.time()):
+        print(f"Could not write {path}: run as root.", file=sys.stderr)
+        return 1
+    print(
+        f"Cleared the hardware fault {rec['signature']}: normal recovery resumes for it. "
+        "The device stays held until a full health check passes."
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="TT Device MCP - Tenstorrent device queue server",
@@ -2027,6 +2070,10 @@ Examples:
         "--no-reclaim", action="store_true", help="do not signal processes still holding the device"
     )
 
+    subparsers.add_parser(
+        "clear-fault",
+        help="[root]  — re-arm recovery for an open hardware fault (spec 04 I122); never lifts the hold",
+    )
     subparsers.add_parser("lock", help="[sudo]  — lock devices to the broker; deny bare-metal (shared hosts)")
     subparsers.add_parser("unlock", help="[sudo]  — remove the lock; restore bare-metal (cooperative)")
     tz_parser = subparsers.add_parser(
@@ -2105,6 +2152,7 @@ Examples:
         "timezone": cmd_timezone,
         "refresh-banner": cmd_refresh_banner,
         "link-guard": cmd_link_guard,
+        "clear-fault": cmd_clear_fault,
     }
 
     return handlers[args.command](args)

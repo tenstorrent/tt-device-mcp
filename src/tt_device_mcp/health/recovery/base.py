@@ -24,7 +24,7 @@ from typing import Awaitable, Callable, Optional
 
 from tt_device_mcp import aio, metrics, pre_reset_scan, privileges
 from tt_device_mcp.constants import DEVICE_RESET_OVERRUN_SEC, DEVICE_RESET_TIMEOUT_SEC
-from tt_device_mcp.health import chip_state, cpld_dump, pcie_quiet
+from tt_device_mcp.health import chip_state, cpld_dump, hardware_fault, pcie_quiet
 from tt_device_mcp.health import pci_writer as _pci_writer_mod
 from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.monitors import pci
@@ -577,6 +577,9 @@ class RecoveryMechanism:
         # Spec 04 I103: names the device holders outside every broker scope with each power-cycle request,
         # whatever road requests it. Bounded by its owner, never raises, never holds the cycle.
         self.power_cycle_journal: Optional[Callable[[str], Awaitable[None]]] = None
+        # Spec 04 I122: the fault signature each power-cycle record carries; the broker sets it. Bounded by its owner,
+        # never raises; None (no read) leaves the record unsigned, which never counts toward the hardware-fault rule.
+        self.fault_signature: Optional[Callable[[], Awaitable[Optional[str]]]] = None
         # Owes the pollers a step left stopped to the broker's next close to HEALTHY (spec 03 I66,
         # 04 I12); the broker sets it. Called with what the step was.
         self.owe_device_pollers: Optional[Callable[[str], None]] = None
@@ -2839,12 +2842,35 @@ class RecoveryMechanism:
             return 0.0
         return _past_epoch(at, now_epoch) or 0.0
 
+    def hardware_fault_cycles(self, now_epoch: Optional[float] = None) -> list[dict]:
+        """The broker power cycles that ran in the current streak, oldest first (spec 04 I122): after the last
+        verified release (the I65 streak) and after the last operator clear or repair, missed requests left out."""
+        now_epoch = time.time() if now_epoch is None else now_epoch
+        start = max(self._streak_start(now_epoch), hardware_fault.cleared_at(health_dir() / hardware_fault.RECORD_FILE))
+        return [
+            r
+            for r in self._cycles_that_ran(self.read_auto_recovery_ledger() or [], now_epoch)
+            if r.get("action") == "power-cycle" and _epoch_after(r.get("at_epoch"), start, now_epoch)
+        ]
+
+    def hardware_fault_candidate(self, now_epoch: Optional[float] = None) -> Optional[str]:
+        """The signature a hardware-fault record could open for, else None: the streak ends in at least
+        ``HARDWARE_FAULT_CYCLES`` cycles with one signature, and the host has booted since the last of them (a read
+        taken before that boot says nothing about whether the cycle healed). Reads the ledger only."""
+        cycles = self.hardware_fault_cycles(now_epoch)
+        sig, n = hardware_fault.trailing_run([c.get("fault_signature") for c in cycles])
+        boot = self._current_boot_id()
+        if sig is None or n < hardware_fault.HARDWARE_FAULT_CYCLES or not boot or cycles[-1].get("boot_id") == boot:
+            return None
+        return sig
+
     def note_mesh_verified(self, *, now_epoch: Optional[float] = None) -> None:
         """A verified release (a passing full health check, fabric included) ends any power-cycle
         backoff streak (spec 04 I65) and any cooldown retry waiting. Writes only when a broker power
         cycle is recorded after the last heal. Never raises."""
         self.power_cycle_retry = None
         self.power_cycle_cooldown_state = None
+        hardware_fault.remove(health_dir() / hardware_fault.RECORD_FILE)  # spec 04 I122: a passing full check closes it
         with contextlib.suppress(OSError):
             (health_dir() / POWER_CYCLE_DEADLINE_FILE).unlink(missing_ok=True)  # the hold episode is over
         self.whole_tray_off = None
@@ -2944,7 +2970,9 @@ class RecoveryMechanism:
     def clear_power_cycle_retry(self) -> None:
         self.power_cycle_retry = None
 
-    def record_auto_recovery(self, action: str, reason: str, *, now_epoch: Optional[float] = None) -> bool:
+    def record_auto_recovery(
+        self, action: str, reason: str, *, now_epoch: Optional[float] = None, signature: Optional[str] = None
+    ) -> bool:
         """Append one escalation to the durable ledger and fsync it BEFORE the action fires.
 
         Returns True ONLY if the record reached disk. The caller MUST NOT fire the action on False:
@@ -2960,6 +2988,8 @@ class RecoveryMechanism:
         }
         if action == "power-cycle" and self.whole_tray_off:
             rec["off_bus"] = list(self.whole_tray_off)  # spec 04 I73: which tray this cycle was for
+        if action == "power-cycle" and signature:
+            rec["fault_signature"] = signature  # spec 04 I122: the fault this cycle was requested for
         path = health_dir() / AUTO_RECOVERY_LEDGER
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -3141,7 +3171,13 @@ class RecoveryMechanism:
                 log(f"{label.upper()}: foreign holder journal failed ({exc!r}); going ahead")
         # The dump comes before the cycle is recorded or announced: while it runs nothing claims a cycle is pending.
         await self.cpld_dump_before_recovery(ev, log)
-        if not self.record_auto_recovery(action, reason):
+        signature = None
+        if action == "power-cycle" and self.fault_signature is not None:
+            try:
+                signature = await self.fault_signature()
+            except Exception as exc:  # noqa: BLE001 - an unsigned record only never counts toward the rule
+                log(f"{label.upper()}: fault signature unread ({exc!r}); the record goes unsigned")
+        if not self.record_auto_recovery(action, reason, signature=signature):
             log(
                 f"{label.upper()} ABORTED: could not persist the escalation record; refusing to act "
                 f"without the rate-limit entry that stops it looping"

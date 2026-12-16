@@ -29,7 +29,7 @@ start` is the only supported way to bring one up.
   (`python -m tt_device_mcp.server --socket <sock> --no-http --log-dir <state>`) and environment
   and spawns it detached; `daemon start-fg` imports `server.main` and runs it in-process with the
   same argv and environment (`per_user_daemon_env` is the single source for both, so they cannot
-  diverge). `smi`, `timezone`, `lock`/`unlock`, `refresh-banner` and `link-guard` are local-only and contact no
+  diverge). `smi`, `timezone`, `lock`/`unlock`, `refresh-banner`, `link-guard` and `clear-fault` are local-only and contact no
   server at all.
 - **I2 — Reachability before action.** Every server-touching command probes `GET /health` first
   (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between; the first waits up to 60 s
@@ -142,6 +142,7 @@ isolation knob).
 | `timezone` | `[City \| ±N \| pacific] [--list [TEXT]]` | none — local file | current zone + source, listing, or the new label | 0; 1 unknown/ambiguous zone, bad offset |
 | `lock` / `unlock` | — (sudo) | none — udev rule, unit edit, self-checks (mechanics: spec 05) | LOCKED/UNLOCKED or self-check verdict | 0 verified; 1 not root / no broker unit / self-check failed or inconclusive |
 | `refresh-banner` | — (sudo, hidden) | none | — | 0; 1 not root |
+| `clear-fault` | — (root) | none — removes the hardware-fault record in the health dir and writes the clear time (spec 04 I122); never lifts the hold | one line: the signature cleared, or that none is open | 0 cleared or none open; 1 not root / state dir unwritable |
 | `link-guard` | — (root, its unit) | none — the link guard alone (spec 03 I132) | one line per start, stand-down and resume; removals to its log | 0 stopped; 2 the broker is active |
 | `help` / bare tty | — | none | argparse help | 1 |
 
@@ -319,6 +320,7 @@ non-zero keeps that bit honest; `exec` propagates the real exit code because a d
 | `reset` hides keepalives and still reads the status | `tests/test_cli.py::test_reset_stream_hides_keepalives_and_still_reads_the_status` |
 | `watch` redraws every 1 s; `status` shows DEVICE IDLE (03 I54) | `tests/test_device_activity.py::test_watch_redraws_every_second`, `tests/test_device_activity.py::test_the_cli_overview_marks_only_an_idle_job`, `tests/test_device_activity.py::test_cli_status_of_one_job_prints_its_device_line` |
 | step verbs exist under the names a site scripts | `tests/test_cli.py::test_cli_step_commands_exist` |
+| `clear-fault` (root, local: removes the record, writes the clear time, never lifts the hold; names a failed write) | `tests/test_hardware_fault.py::test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold`, `tests/test_hardware_fault.py::test_the_clear_command_fails_where_the_record_cannot_be_written` |
 
 Unanchored (verified against `cli.py` directly, no test exercises them): I4's exit-code mapping
 (`_wait_and_stream` returns 0 iff `completed`), I6's allowlist capture and `-e` mutual exclusion,
