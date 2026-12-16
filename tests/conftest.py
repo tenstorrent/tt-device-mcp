@@ -96,6 +96,15 @@ def jobs_can_trap_sigint():
 
 
 @pytest.fixture(autouse=True)
+def sse_exit_flag_clear(monkeypatch):
+    """sse-starlette ends every open SSE stream once its process-wide ``AppStatus.should_exit`` is set, and nothing in
+    the process clears it. A test that drives a server's ``handle_exit`` sets it, so each test starts with it clear."""
+    from sse_starlette.sse import AppStatus
+
+    monkeypatch.setattr(AppStatus, "should_exit", False)
+
+
+@pytest.fixture(autouse=True)
 def host_not_shutting_down(monkeypatch):
     """A probe that exits by SIGTERM/SIGKILL asks systemd whether the host is going down (spec 03 I63). Tests never ask
     the host's systemd: its answer depends on the runner (a boot still settling, a guard that refuses the call). A test
