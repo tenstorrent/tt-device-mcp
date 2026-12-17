@@ -31,9 +31,8 @@ _VALIDATOR = _REPO / "deploy" / "install-fabric-validator.sh"
 _APPLY = _REPO / "deploy" / "apply-host-config.sh"
 
 _BINS = (
-    "build/tools/scaleout/run_cluster_validation",
-    "build/programming_examples/distributed/distributed_program_dispatch",
-    "build/programming_examples/metal_example_add_2_integers_in_compute",
+    "build/programming_examples/distributed/fabric_open_probe",
+    "build/programming_examples/distributed/example_probe",
 )
 
 _HOOK = """check_live() {
@@ -307,9 +306,7 @@ def _pin(tmp: Path, sha: str, patches: str = "") -> Path:
         + "TTDEV_VALIDATOR_REPO=https://example.invalid/tt-metal.git\n"
         f"TTDEV_VALIDATOR_SHA={sha}\n"
         "TTDEV_VALIDATOR_TOOLCHAIN=cmake/tc.cmake\n"
-        "TTDEV_VALIDATOR_TARGET=a\nTTDEV_DISPATCH_TARGET=b\nTTDEV_PREJOB_DISPATCH_TARGET=c\n"
-        f"TTDEV_VALIDATOR_BIN_REL={_BINS[0]}\nTTDEV_DISPATCH_BIN_REL={_BINS[1]}\n"
-        f"TTDEV_PREJOB_DISPATCH_BIN_REL={_BINS[2]}\n"
+        f"TTDEV_VALIDATOR_TARGET=a\nTTDEV_VALIDATOR_BIN_REL={_BINS[0]}\n"
     )
     return pin
 
@@ -369,8 +366,8 @@ def test_validator_upgrade_keeps_the_old_pin_live_until_the_flip(tmp_path):
 
 def test_validator_same_pin_repair_builds_beside_the_live_prefix(tmp_path):
     root = tmp_path / "validator"
-    present = _BINS[:2]
-    _prefix(root, "aaa", bins=present)  # the pre-job dispatch binary is missing
+    present = _BINS[1:]
+    _prefix(root, "aaa", bins=present)  # the fabric binary is missing
     os.symlink(root / "aaa", root / "current")
     res = _run_validator(tmp_path, "aaa", _live_bins(root, present))
     assert res.returncode == 0, res.stderr
@@ -390,6 +387,78 @@ def test_validator_same_pin_repair_builds_beside_the_live_prefix(tmp_path):
     assert not (root / "aaa").exists()
     assert os.readlink(root / "current") == str(root / "aaa.build") and _built(root / "current")
     assert _missing(tmp_path) == []
+
+
+def _stale_slots(root: Path, names: list[str], age_s: float = 3 * 86400) -> None:
+    for name in names:
+        _prefix(root, name)
+        old = time.time() - age_s
+        os.utime(root / name, (old, old))
+
+
+def _live_for_an_hour(root: Path, name: str) -> None:
+    _prefix(root, name)
+    os.symlink(root / name, root / "current")
+    old = time.time() - 3700
+    os.utime(root / "current", (old, old), follow_symlinks=False)
+
+
+def test_validator_prunes_slots_of_superseded_pins_once_current_is_an_hour_old(tmp_path):
+    root = tmp_path / "validator"
+    _live_for_an_hour(root, "ab12-1")
+    _stale_slots(root, ["cd34-1", "cd34-2", "cd34-3.build"])
+    (root / "lost+found").mkdir()  # not a slot: the root may be a mount point
+    _stale_slots(root, ["backup"])  # not a slot either, though it starts with a hex letter
+    _stale_slots(root, ["ee99"], age_s=60)  # maybe the next pin, built ahead and waiting for its flip
+    res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
+    assert res.returncode == 0, res.stderr
+    assert sorted(p.name for p in root.iterdir() if p.name != ".build.lock") == [
+        "ab12-1",
+        "backup",
+        "current",
+        "ee99",
+        "lost+found",
+    ]
+    assert _built(root / "current") and _missing(tmp_path) == []
+
+
+def test_validator_keeps_superseded_slots_while_current_is_under_an_hour_old(tmp_path):
+    root = tmp_path / "validator"
+    _prefix(root, "ab12-1")
+    os.symlink(root / "ab12-1", root / "current")
+    _stale_slots(root, ["cd34-1"])
+    res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
+    assert res.returncode == 0, res.stderr
+    assert (root / "cd34-1").is_dir()
+
+
+def test_validator_flip_to_a_built_pin_prunes_nothing(tmp_path):
+    root = tmp_path / "validator"
+    _live_for_an_hour(root, "aaa")
+    _stale_slots(root, ["bbb", "ccc.build"])
+    _prefix(root, "fed1")  # the pin's own key, built but not live: the run flips to it, prunes nothing
+    res = _run_validator(tmp_path, "fed1", _live_bins(root))
+    assert res.returncode == 0, res.stderr
+    assert os.readlink(root / "current") == str(root / "fed1")
+    assert all((root / n).is_dir() for n in ("aaa", "bbb", "ccc.build"))
+
+
+def test_validator_prune_waits_for_a_build_that_holds_the_lock(tmp_path):
+    root = tmp_path / "validator"
+    _live_for_an_hour(root, "ab12-1")
+    _stale_slots(root, ["cd34-1", "cd34-2.build"])
+    holder = subprocess.Popen(["flock", str(root / ".build.lock"), "sleep", "30"])
+    try:
+        deadline = time.monotonic() + 10
+        while subprocess.run(["flock", "-n", str(root / ".build.lock"), "true"]).returncode == 0:
+            assert time.monotonic() < deadline, "the holder never took the lock"
+            time.sleep(0.02)
+        res = _run_validator(tmp_path, "ab12-1", _live_bins(root))
+    finally:
+        holder.terminate()
+        holder.wait()
+    assert res.returncode == 0 and "already running" in res.stderr
+    assert (root / "cd34-1").is_dir() and (root / "cd34-2.build").is_dir()
 
 
 def test_validator_second_repair_returns_to_the_first_slot(tmp_path):
@@ -416,7 +485,7 @@ def test_validator_already_built_pin_does_not_refresh_the_link(tmp_path):
 
 def _repair_under_respelled_root(tmp: Path, spelled: str, root: Path) -> None:
     # `current` was written by a run that spelled the root as `root`; this run spells it `spelled`.
-    present = _BINS[:2]
+    present = _BINS[1:]
     _prefix(root, "aaa", bins=present)
     os.symlink(root / "aaa", root / "current")
     res = _run_validator(tmp, "aaa", _live_bins(root, present), root=spelled)
@@ -441,12 +510,12 @@ def test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_pref
 
 def test_validator_refuses_when_current_resolves_inside_the_build_slot(tmp_path):
     root = tmp_path / "validator"
-    _prefix(root, "aaa", bins=_BINS[:2])
+    _prefix(root, "aaa", bins=_BINS[1:])  # the fabric binary is missing
     os.symlink(root / "aaa" / "build", root / "current")  # not a slot root: the live slot is unknown
-    res = _run_validator(tmp_path, "aaa", [str(root / "aaa" / b) for b in _BINS[:2]])
+    res = _run_validator(tmp_path, "aaa", [str(root / "aaa" / b) for b in _BINS[1:]])
     assert res.returncode != 0 and "refusing" in res.stderr
     assert not [s for s in _log(tmp_path) if s.startswith(("step rm", "step cmake", "step git"))]
-    assert all((root / "aaa" / b).exists() for b in _BINS[:2])
+    assert all((root / "aaa" / b).exists() for b in _BINS[1:])
 
 
 def test_host_config_counts_either_build_slot_as_built():
@@ -497,6 +566,91 @@ def test_validator_patch_that_does_not_apply_fails_the_build(tmp_path, text):
     assert ("does not apply" if text is not None else "missing") in res.stderr, res.stderr
     assert not [s for s in _log(tmp_path) if s.startswith("step cmake")], "nothing built"
     assert not os.path.lexists(tmp_path / "validator" / "current")
+
+
+def _real_git(cwd: Path, *args: str) -> str:
+    env = dict(
+        os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t"
+    )
+    cfg = ["-c", "protocol.file.allow=always"]
+    return subprocess.run(["git", *cfg, *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout
+
+
+def test_validator_retry_after_an_interrupted_build_applies_the_patches_again(tmp_path):
+    """A build that died after its patches applied leaves a patched submodule file and a patch-added
+    directory; the retry must reset both, or `git apply` refuses the patches."""
+    sub, up = tmp_path / "umd-src", tmp_path / "metal-src"
+    for d in (sub, up):
+        d.mkdir()
+        _real_git(d, "init", "-q")
+    (sub / "cluster.cpp").write_text("int a;\n")
+    _real_git(sub, "add", ".")
+    _real_git(sub, "commit", "-qm", "umd")
+    (up / "cmake").mkdir()
+    (up / "cmake/tc.cmake").write_text("# stock\n")
+    (up / "tt_metal/hw").mkdir(parents=True)
+    (up / "tt_metal/hw/CMakeLists.txt").write_text("set(ARCHS\n    blackhole\n)\n")
+    _real_git(up, "submodule", "add", "-q", f"file://{sub}", "umd")
+    _real_git(up, "add", ".")
+    _real_git(up, "commit", "-qm", "metal")
+    sha = _real_git(up, "rev-parse", "HEAD").strip()
+    patch = (
+        "--- a/cmake/tc.cmake\n+++ b/cmake/tc.cmake\n@@ -1 +1,2 @@\n # stock\n+# patched\n"
+        "diff --git a/probe/main.cpp b/probe/main.cpp\nnew file mode 100644\n--- /dev/null\n+++ b/probe/main.cpp\n"
+        "@@ -0,0 +1 @@\n+int main;\n"
+    )
+    name = _patch(tmp_path, "p.patch", patch)
+
+    bindir = tmp_path / "rstubs"
+    bindir.mkdir()
+    _stub(bindir, "ninja", "#!/bin/sh\n")
+    bins = " ".join(_BINS)
+    _stub(
+        bindir,
+        "cmake",
+        "#!/bin/bash\n"
+        'if [ "$1" = --build ]; then\n'
+        '  [ -e "$FAIL_BUILD" ] && exit 1\n'
+        '  p="${2%/*}"\n'
+        f'  for b in {bins}; do mkdir -p "$p/${{b%/*}}"; printf "#!/bin/sh\\n" >"$p/$b"; chmod 755 "$p/$b"; done\n'
+        "else\n"
+        '  while [ $# -gt 0 ]; do [ "$1" = -B ] && mkdir -p "$2"; shift; done\n'
+        "fi\n",
+    )
+    env = _env(tmp_path, bindir, [])
+    env.update(
+        TTDEV_VALIDATOR_ROOT=str(tmp_path / "validator"),
+        FAIL_BUILD=str(tmp_path / "fail-build"),
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="protocol.file.allow",
+        GIT_CONFIG_VALUE_0="always",
+    )
+    pin = tmp_path / "pin"
+    pin.write_text(
+        _pin(tmp_path, sha, name).read_text().replace("https://example.invalid/tt-metal.git", f"file://{up}")
+    )
+
+    def run():
+        return subprocess.run(["bash", str(_VALIDATOR), str(pin)], env=env, capture_output=True, text=True, timeout=120)
+
+    (tmp_path / "fail-build").touch()
+    first = run()
+    assert first.returncode != 0 and "applied" in first.stderr, first.stderr
+    build = tmp_path / "validator" / _key(sha, patch)
+    # What the interrupted attempt left: a patched file in the submodule and the patch-added directory.
+    (build / "umd" / "cluster.cpp").write_text("int a;\nint patched;\n")
+    (build / "probe").mkdir(exist_ok=True)
+    (build / "probe" / "main.cpp").write_text("int main;\n")
+    (build / "tt_metal" / "left-over").mkdir()
+    (build / "tt_metal" / "left-over" / "f").write_text("x\n")
+
+    (tmp_path / "fail-build").unlink()
+    retry = run()
+    assert retry.returncode == 0, retry.stderr
+    assert _built(tmp_path / "validator" / "current")
+    assert (build / "cmake/tc.cmake").read_text() == "# stock\n# patched\n"
+    assert (build / "umd" / "cluster.cpp").read_text() == "int a;\n", "the submodule is reset to its pinned file"
+    assert not (build / "tt_metal" / "left-over").exists()
 
 
 def test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one(tmp_path):

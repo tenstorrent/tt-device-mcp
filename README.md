@@ -69,10 +69,10 @@ tt-device-mcp run-bg --no-timeout-except-on-contention -t 600 "python serve.py"
 ```
 
 `-t` (x) is the job's time limit. While no other job is waiting, the job is never
-stopped for time, before or after x. Once x has passed and another job is waiting,
+stopped for time, before or after x. Once x has passed and another job is waiting (or at any time, a job of a higher `--class`),
 the job has one minute to see the waiter and end itself; the broker sends it no
 signal in that minute. The minute starts at the later of x and the waiting job's
-arrival. If a job is still waiting when the minute runs out, the broker kills the
+arrival (inside x: the later of the job's start and that arrival). If a job is still waiting when the minute runs out, the broker kills the
 job's whole process tree (SIGTERM, then SIGKILL at most 10 s later). The job ends
 `preempted`. If the job returns 0, either by ending itself inside the minute or by
 handling SIGTERM so that every process exits through its own code with status 0 (read from
@@ -84,17 +84,19 @@ scan sees still holds the device. If every process of the job exits through its 
 another exit status, or one the broker cannot prove (it reads this from the kernel's exit
 records, which may need root), the usual fast between-jobs check runs. Otherwise (SIGKILL needed, any process killed by a
 signal, or the exits could not be witnessed) the device is reset and passes the full
-health check, fabric included, before the waiting job starts. If every waiting job
+health check, fabric included, before the waiting job starts. A job that ends itself
+inside the minute with exit code 75 (`EX_TEMPFAIL`) ends `handed_back`, not `failed`; it
+gets the same checks before the next job as a failed job. If every waiting job
 leaves inside the minute, nothing happens and a later one starts a fresh minute. A job
-that queues before x waits until x.
+that queues before x waits until x, unless its `--class` is higher.
 
 Status (`tt-device-mcp status`, the job's status, `/health`) shows the job as
 `PREEMPTABLE <x>min` while it runs, and `PREEMPTING <s>s`, the seconds left before
 the kill, during that minute.
 
 **If you use this option, you must watch the broker** (`tt-device-mcp status` or the
-job's status). As soon as a job queues after the limit, shut down gracefully within
-one minute or be killed. The MCP/REST field is `no_timeout_except_on_contention`
+job's status). As soon as a job queues after the limit (a job of a higher `--class`: at any time), shut down
+gracefully within one minute or be killed. The MCP/REST field is `no_timeout_except_on_contention`
 (its earlier name `preemptable` is still accepted); `--preemptable` is a short alias for
 the flag.
 
@@ -188,6 +190,15 @@ If other workloads share the host, an automatic power cycle cuts them too. The
 full reset ladder runs first. The cycle itself comes after a clean OS shutdown,
 with the reason in `TT_DEVICE_MCP_POWER_CYCLE_REASON`; if that cannot start,
 nothing fires and the device stays held (spec 04 I88).
+
+### Updates on a busy box
+
+When a job ends on its own and the updater has an update ready (it deferred only for a busy box), the
+broker starts the update lap at once and holds the next dispatch while it runs, at most
+`TTDEV_UPDATE_JOB_END_HOLD_SEC` seconds (default 90; `0` turns it off). Queued jobs stay queued and run
+after the update's restart; a running job is never ended. Spec 01 I74. A box that gives the updater a window
+(`TTDEV_UPDATE_WINDOW_FILE`) can set `TTDEV_UPDATE_WINDOW_ONLY=1` so that it installs only while the window
+file exists; outside it no update runs and no job end is held. Spec 08 I24.
 
 ## Reading chip state from other tools
 

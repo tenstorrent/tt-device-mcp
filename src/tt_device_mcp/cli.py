@@ -39,11 +39,13 @@ from typing import Optional
 from tt_device_mcp import __version__, device_lock
 from tt_device_mcp.constants import (
     BROKER_UNIT_PATH,
+    DEFAULT_JOB_CLASS,
     DEFAULT_PORT,
     DEFAULT_SOCKET,
     HUNG_IO_CAP_SEC,
     HUNG_SILENCE_MAX_SEC,
     HUNG_SILENCE_MIN_SEC,
+    JOB_CLASSES,
     POST_STEP_DEADLINE_DEFAULT_SEC,
     POST_STEP_DEADLINE_ENV,
     PRE_STEP_DEADLINE_DEFAULT_SEC,
@@ -78,17 +80,22 @@ def get_owner() -> str:
     return os.environ.get("USER", "unknown")
 
 
-def is_daemon_running(port: int, host: str = "localhost", *, retries: int = 3, timeout: int = 10) -> bool:
+# The standalone daemon's own lifecycle commands wait this long for a socket, not a broker restart's full budget.
+DAEMON_PROBE_WAIT_SEC = 5.0
+
+
+def is_daemon_running(port: int, host: str = "localhost", *, retries: int = 3, timeout: int = 10, wait=None) -> bool:
     """Reachable if /health answers ok, over the broker (or per-user) socket.
 
     Retries with a generous timeout: a busy broker can take seconds to answer, and
     a too-tight probe would falsely report 'not running' while it's just loaded. A
-    genuinely-absent server fails fast (no socket / connection refused), so the
-    retries only cost time when the server is up-but-slow — exactly when patience
-    is warranted.
+    genuinely-absent server (no socket / connection refused) is waited for once, on
+    the first try, for ``wait`` seconds (default: a broker restart's 60 s budget,
+    see utils.retry_unreachable); the later tries do not wait again, so the retries
+    only cost time when the server is up-but-slow — exactly when patience is warranted.
     """
     for attempt in range(retries):
-        result = api_call(port, "/health", method="GET", timeout=timeout)
+        result = api_call(port, "/health", method="GET", timeout=timeout, wait=wait if attempt == 0 else 0)
         # 'degraded' means the device is held, not that the broker is down — it is up and
         # serving, so a held box stays reachable (a tenant job queues and waits behind the hold).
         if isinstance(result, dict) and result.get("status") in ("ok", "degraded"):
@@ -222,7 +229,7 @@ def cmd_daemon_start(args) -> int:
         )
         return 1
     if not args.log_dir and os.path.exists(DEFAULT_SOCKET):
-        if is_daemon_running(args.port, retries=1):
+        if is_daemon_running(args.port, retries=1, wait=DAEMON_PROBE_WAIT_SEC):
             print(
                 f"A system broker is already running at {DEFAULT_SOCKET}; it serves "
                 f"all users here and the CLI uses it automatically. No per-user "
@@ -237,7 +244,7 @@ def cmd_daemon_start(args) -> int:
         return 1
     sock = _daemon_socket(args.log_dir)
     os.environ["TT_DEVICE_MCP_SOCKET"] = sock  # target this daemon for health
-    if is_daemon_running(args.port):
+    if is_daemon_running(args.port, wait=DAEMON_PROBE_WAIT_SEC):
         print(f"Already running (socket {sock})")
         return 0
     state = _daemon_state_dir(args.log_dir)
@@ -256,7 +263,7 @@ def cmd_daemon_start(args) -> int:
         except ProcessLookupError:
             print(f"Failed to start. Check {log_file}")
             return 1
-        if is_daemon_running(args.port):
+        if is_daemon_running(args.port, wait=DAEMON_PROBE_WAIT_SEC):
             print(f"Started (PID {proc.pid}) on {sock}")
             return 0
     print(f"Failed to start (timeout). Check {log_file}")
@@ -304,7 +311,7 @@ def cmd_daemon_status(args) -> int:
     """Health of this user's standalone daemon."""
     sock = _daemon_socket(args.log_dir)
     os.environ["TT_DEVICE_MCP_SOCKET"] = sock
-    if is_daemon_running(args.port):
+    if is_daemon_running(args.port, wait=DAEMON_PROBE_WAIT_SEC):
         print(f"Running (socket {sock})")
         return 0
     print("Not running")
@@ -350,6 +357,8 @@ def cmd_run(args) -> int:
             "inherited_env": inherited_env,
             "timeout_sec": timeout,
             "no_timeout_except_on_contention": bool(getattr(args, "preemptable", False)),
+            "yield_at_once": bool(getattr(args, "yield_at_once", False)),
+            "job_class": getattr(args, "job_class", DEFAULT_JOB_CLASS),
             "hung_silence_sec": getattr(args, "hung_silence", None),
         },
     )
@@ -437,6 +446,8 @@ def cmd_run_bg(args) -> int:
             "inherited_env": inherited_env,
             "timeout_sec": timeout,
             "no_timeout_except_on_contention": bool(getattr(args, "preemptable", False)),
+            "yield_at_once": bool(getattr(args, "yield_at_once", False)),
+            "job_class": getattr(args, "job_class", DEFAULT_JOB_CLASS),
             "hung_silence_sec": getattr(args, "hung_silence", None),
         },
     )
@@ -751,7 +762,22 @@ def last_power_cycle_line(last: Optional[dict], color: bool = False) -> str:
     return _style(f"Last power cycle: {last.get('requested_at', '?')}  {last['reason']}  [{outcome}]", "dim", color)
 
 
-def overview_lines(running, queued, rjobs, color: bool = False, last_power_cycle: Optional[dict] = None) -> list:
+def hardware_fault_line(fault: Optional[dict], color: bool = False) -> str:
+    """The `status` line for an open hardware fault (spec 04 I122): hold class, signature, cycles tried, since when.
+    Empty when none is open."""
+    if not isinstance(fault, dict) or not fault.get("signature"):
+        return ""
+    text = (
+        f"Hold class: hardware_fault  {fault['signature']}  {fault.get('cycles', '?')} power cycles tried, "
+        f"since {fault.get('since', '?')}; no further power cycle or reset until a passing full check "
+        "or `tt-device-mcp clear-fault`"
+    )
+    return _style(text, "hdr", color)
+
+
+def overview_lines(
+    running, queued, rjobs, color: bool = False, last_power_cycle: Optional[dict] = None, fault: Optional[dict] = None
+) -> list:
     """The full overview — RUNNING, QUEUED, RECENT — as text lines. The single
     renderer behind both `status` (one frame) and `watch` (looped). RUNNING/QUEUED
     keep the per-section icon+runtime layout; RECENT is the durable history table. The last host power cycle (time and
@@ -804,6 +830,9 @@ def overview_lines(running, queued, rjobs, color: bool = False, last_power_cycle
     cycle = last_power_cycle_line(last_power_cycle, color)
     if cycle:
         lines.extend(["", cycle])
+    held = hardware_fault_line(fault, color)
+    if held:
+        lines.extend(["", held])
     return lines
 
 
@@ -818,7 +847,8 @@ def _overview(port, limit=20, color=False):
     rjobs = recent.get("jobs", []) if isinstance(recent, dict) else []
     health = api_call(port, "/health", method="GET", timeout=10)
     last = health.get("last_power_cycle") if isinstance(health, dict) else None
-    return overview_lines(qs.get("running", []), qs.get("queued", []), rjobs, color, last), None
+    fault = health.get("hardware_fault") if isinstance(health, dict) else None
+    return overview_lines(qs.get("running", []), qs.get("queued", []), rjobs, color, last, fault), None
 
 
 def cmd_status(args) -> int:
@@ -1810,9 +1840,23 @@ def cmd_refresh_banner(args) -> int:
 # ============== Main ==============
 
 
+_YIELD_AT_ONCE_HELP = (
+    f"Implies --preemptable, with no wait: the job runs only while no other job wants the device. When a "
+    f"job that is not itself --yield-at-once is queued, the job gets SIGTERM at once and SIGKILL "
+    f"{PREEMPT_KILL_GRACE_SEC}s later at the latest; have it end itself on SIGTERM. You MUST watch the broker."
+)
+
+_JOB_CLASS_HELP = (
+    f"Queue class, lowest first: {', '.join(JOB_CLASSES)} (default {DEFAULT_JOB_CLASS}). A queued job goes ahead of every "
+    f"queued job of a lower class, first in, first out within a class. A --preemptable job is also ended by a queued "
+    f"job of a higher class, {PREEMPT_GRACE_SEC}s after that queues or this job began (the later), inside its -t as well. --yield-at-once ranks "
+    f"below all classes."
+)
+
 _NO_TIMEOUT_HELP = (
     f"No timeout except on contention: -t is the time limit, but while no other job waits the job "
-    f"is never stopped for time. Once the limit has passed and a job is waiting, it has "
+    f"is never stopped for time. Once the limit has passed and a job is waiting (a job of a higher --class: "
+    f"at any time), it has "
     f"{PREEMPT_GRACE_SEC}s to end itself (no signal is sent), then it gets SIGTERM and, "
     f"{PREEMPT_KILL_GRACE_SEC}s later, SIGKILL. Returning 0 (on its own or on SIGTERM) means no "
     f"check and no reset; ending cleanly on SIGTERM with another status gets the fast check; a "
@@ -1825,6 +1869,36 @@ _HUNG_SILENCE_HELP = (
     f"host's, 300 unless changed): reaped as hung after this long with neither output nor storage IO. "
     f"Storage IO keeps a silent job for at most {HUNG_IO_CAP_SEC}s (or this limit, if longer); CPU use never does."
 )
+
+
+def cmd_link_guard(args) -> int:
+    from tt_device_mcp import link_guard
+
+    return link_guard.main()
+
+
+def cmd_clear_fault(args) -> int:
+    """Spec 04 I122: re-arm recovery for an open hardware fault. Never lifts the hold. Local, root: it writes the
+    record in the broker's state dir."""
+    from tt_device_mcp.health import hardware_fault
+    from tt_device_mcp.health.evidence import health_dir
+
+    if os.geteuid() != 0:
+        print("Error: run with sudo")
+        return 1
+    path = health_dir() / hardware_fault.RECORD_FILE
+    rec = hardware_fault.read_open(path)
+    if rec is None:
+        print("No hardware fault is open.")
+        return 0
+    if not hardware_fault.write_cleared(path, time.time()):
+        print(f"Could not write {path}: run as root.", file=sys.stderr)
+        return 1
+    print(
+        f"Cleared the hardware fault {rec['signature']}: normal recovery resumes for it. "
+        "The device stays held until a full health check passes."
+    )
+    return 0
 
 
 def main() -> int:
@@ -1871,6 +1945,19 @@ Examples:
         action="store_true",
         help=_NO_TIMEOUT_HELP,
     )
+    run_parser.add_argument(
+        "--yield-at-once",
+        dest="yield_at_once",
+        action="store_true",
+        help=_YIELD_AT_ONCE_HELP,
+    )
+    run_parser.add_argument(
+        "--class",
+        dest="job_class",
+        choices=JOB_CLASSES,
+        default=DEFAULT_JOB_CLASS,
+        help=_JOB_CLASS_HELP,
+    )
     run_parser.add_argument("--hung-silence", type=int, default=None, metavar="SEC", help=_HUNG_SILENCE_HELP)
     run_parser.add_argument(
         "-o", "--output-lines", type=int, default=0, help="Show last N lines summary at end (default: 0 = no summary)"
@@ -1902,6 +1989,19 @@ Examples:
         dest="preemptable",
         action="store_true",
         help=_NO_TIMEOUT_HELP,
+    )
+    run_bg_parser.add_argument(
+        "--yield-at-once",
+        dest="yield_at_once",
+        action="store_true",
+        help=_YIELD_AT_ONCE_HELP,
+    )
+    run_bg_parser.add_argument(
+        "--class",
+        dest="job_class",
+        choices=JOB_CLASSES,
+        default=DEFAULT_JOB_CLASS,
+        help=_JOB_CLASS_HELP,
     )
     run_bg_parser.add_argument("--hung-silence", type=int, default=None, metavar="SEC", help=_HUNG_SILENCE_HELP)
 
@@ -1970,6 +2070,10 @@ Examples:
         "--no-reclaim", action="store_true", help="do not signal processes still holding the device"
     )
 
+    subparsers.add_parser(
+        "clear-fault",
+        help="[root]  — re-arm recovery for an open hardware fault (spec 04 I122); never lifts the hold",
+    )
     subparsers.add_parser("lock", help="[sudo]  — lock devices to the broker; deny bare-metal (shared hosts)")
     subparsers.add_parser("unlock", help="[sudo]  — remove the lock; restore bare-metal (cooperative)")
     tz_parser = subparsers.add_parser(
@@ -1992,6 +2096,9 @@ Examples:
         help="List timezone names matching TEXT (e.g. --list bel)",
     )
     subparsers.add_parser("refresh-banner", help=argparse.SUPPRESS)  # internal: reconcile login banner on update
+    subparsers.add_parser(
+        "link-guard", help="[root]  — only PCI-remove chips whose link dropped (no broker on this host; spec 03 I132)"
+    )
     subparsers.add_parser("help", help="  — show this help (same as --help)")
 
     # `smi` forwards everything after it to tt-smi verbatim, including -flags
@@ -2044,6 +2151,8 @@ Examples:
         "unlock": cmd_unlock,
         "timezone": cmd_timezone,
         "refresh-banner": cmd_refresh_banner,
+        "link-guard": cmd_link_guard,
+        "clear-fault": cmd_clear_fault,
     }
 
     return handlers[args.command](args)

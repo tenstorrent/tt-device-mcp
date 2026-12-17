@@ -138,6 +138,13 @@ that did not come through the broker at all.
   (1000) divides tenants from infrastructure: holders below it (root, telemetry daemons) never
   count as foreign, unless they sit in a broker job or exec scope or their uid is named in
   `TT_DEVICE_MCP_TENANT_UIDS` (`device_holders.is_tenant`, 04 I6).
+- **I14 — A UMD lock file never locks the next job out.** Before each job is spawned the broker sets
+  every regular file `/dev/shm/TT_UMD_LOCK.*` that is not mode `0666` to `0666`
+  (`privsep.make_umd_locks_world_rw`): the first job to open the device creates these under its own
+  umask, and under privsep the next job runs as another user. It lstat-skips symlinks and anything
+  that is not a regular file, changes the file through an `O_NOFOLLOW` descriptor, skips a file that
+  vanishes, logs one INFO line with the count and up to five names, and on a file it may not change
+  logs a warning and goes on. It never fails or holds up the job, and touches nothing else.
 
 ## Interfaces
 
@@ -164,7 +171,8 @@ Consumed by other subsystems and by tests:
   `privsep_prefix_for(peer_uid, env, unit) -> list | None` — the prefix, or `None` meaning "run
   directly" (privsep off, no peer, caller is root, or no passwd entry);
   `privsep_refusal(peer_uid, env) -> str | None` — the refusal reason when `None` from
-  `privsep_prefix_for` must NOT be read as "run it anyway". Env knobs: `TT_DEVICE_MCP_PRIVSEP`
+  `privsep_prefix_for` must NOT be read as "run it anyway";
+  `make_umd_locks_world_rw(lock_dir=None) -> list` — I14, the directory `UMD_LOCK_DIR` read at call time. Env knobs: `TT_DEVICE_MCP_PRIVSEP`
   (opt-in), `TT_DEVICE_MCP_DEVICE_GROUP` (lockdown gid; `DEFAULT_DEVICE_GROUP = "ttdev"`),
   `TT_DEVICE_MCP_DEVICE_LOCK=1` (the broker applies the mode flip between jobs; rendered from
   `TTDEV_LOCK=1`).
@@ -176,7 +184,8 @@ Consumed by other subsystems and by tests:
 - **`device_holders.MIN_TENANT_UID`** (= 1000): the tenant/infrastructure boundary, used by the
   reset gate (spec 04) and the health gate's holder checks (spec 03) through
   `device_holders.is_tenant`, which also counts a broker-scoped holder, a holder in a
-  container's cgroup (docker, containerd, podman; any uid) and a `TT_DEVICE_MCP_TENANT_UIDS`
+  container's cgroup (docker, containerd, podman; any uid, except infrastructure such as the
+  telemetry server and its pod, which nothing signals, 04 I6) and a `TT_DEVICE_MCP_TENANT_UIDS`
   uid. A container still holding the device after a job ends holds it (`foreign_holder`) until
   the 10-min bound's ladder clears it and a full check passes (04 I103).
 - **Lock surface** (`cli.py`): `cmd_lock` / `cmd_unlock` (sudo; `tt-device-mcp lock|unlock`);
@@ -211,7 +220,7 @@ privsep targets the uid, never the label.
 tool): resolve `caller_owner` via `authz_owner` (peer uid wins; reported owner only over HTTP);
 refuse with "Permission denied: job belongs to \<owner\>" unless `owner_matches`. A RUNNING job is
 terminated scope-aware (`_terminate_job`, spec 01 I5 — a privsep job's scope is signalled, not the
-wrapper's process group); a QUEUED job is cancelled in place. The requester and the job's owner
+wrapper's process group); a QUEUED job, or a RUNNING one before the runner's spawn check (spec 01 I77), is cancelled in place; a RUNNING one past it with no pid and no live scope is refused (spec 01 I77). The requester and the job's owner
 are both logged and journalled.
 
 **Privsep job launch.** Before a job flips to RUNNING, the runner evaluates
@@ -379,5 +388,6 @@ job-side record to the one case with no alternative.
 | I10 (streaming smi allowlist) | `tests/test_reset.py::test_smi_args_ok_allows_readonly_rejects_reset` |
 | I11 (anonymous fails closed) | `tests/test_reset.py::test_privsep_http_reset_refuses_over_a_foreign_holder`, `tests/test_reset.py::test_privsep_http_reset_allows_a_provably_idle_device`, `tests/test_reset.py::test_non_privsep_http_reset_keeps_the_legacy_skip`, `tests/test_reset.py::test_privsep_streaming_reset_refuses_over_a_foreign_holder` |
 | I11 (tenant boundary) | `tests/test_reset_gate.py::TestForeignHolders::test_ignores_system_holders`, `tests/test_reset_gate.py::TestForeignHolders::test_foreign_holders_filters_caller` |
+| I14 | `tests/test_umd_locks.py::test_a_lock_file_is_made_world_rw_and_one_line_names_it`, `tests/test_umd_locks.py::test_the_log_line_names_at_most_five_files`, `tests/test_umd_locks.py::test_symlinks_directories_and_fifos_are_skipped`, `tests/test_umd_locks.py::test_a_symlink_swapped_in_after_the_lstat_is_not_followed`, `tests/test_umd_locks.py::test_a_file_that_vanishes_is_skipped_quietly`, `tests/test_umd_locks.py::test_permission_denied_warns_and_goes_on`, `tests/test_umd_locks.py::test_the_runner_opens_the_lock_files_before_it_spawns_the_job`, `tests/test_umd_locks.py::test_a_failure_in_the_lock_step_never_fails_the_job` |
 | B-Privsep launch (gid modes) | `tests/test_privsep.py::test_systemd_run_prefix_cooperative_keeps_user_gid`, `tests/test_privsep.py::test_systemd_run_prefix_lockdown_uses_device_gid_and_keeps_groups`, `tests/test_privsep.py::test_lockdown_prefix_for_keeps_the_submitters_groups_and_login_env`, `tests/test_privsep.py::test_groups_for_includes_primary_and_supplementary`, `tests/test_privsep.py::test_cooperative_mode_keeps_user_gid`, `tests/test_privsep.py::test_lockdown_uses_device_gid_via_env` |
 | B-Kill (scope-aware terminate) | `tests/test_reset.py::test_a_live_privsep_kill_signals_the_scope_not_the_pgroup`, `tests/test_reset.py::test_terminate_job_falls_back_to_killpg_without_a_scope` |

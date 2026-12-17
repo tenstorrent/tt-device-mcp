@@ -6,7 +6,9 @@
 import asyncio
 import errno
 import fnmatch
+import functools
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -26,7 +28,7 @@ if str(src_path) not in sys.path:
 import tt_device_mcp.device_holders as device_holders
 import tt_device_mcp.job_reap as job_reap
 import tt_device_mcp.server as srv
-from tt_device_mcp import pre_reset_scan, privileges
+from tt_device_mcp import pre_reset_scan, privileges, privsep
 from tt_device_mcp.fsm import ServerFsm
 from tt_device_mcp.health import bmc_capture, post_reset
 from tt_device_mcp.health import evidence as health
@@ -74,6 +76,13 @@ def old_host_boot(monkeypatch):
     monkeypatch.setattr(srv, "_boot_btime_id", lambda: str(int(time.time()) - 86400))
 
 
+@pytest.fixture(autouse=True)
+def umd_lock_dir_is_private(monkeypatch, tmp_path_factory):
+    """Every job a test runs passes the runner's UMD lock step (spec 05 I14): point it at an empty temp dir so the
+    suite never changes the modes of the host's real lock files."""
+    monkeypatch.setattr(privsep, "UMD_LOCK_DIR", str(tmp_path_factory.mktemp("umd-locks")))
+
+
 @pytest.fixture(autouse=True, scope="session")
 def jobs_can_trap_sigint():
     """A suite started in the background of a script (a detached or CI run) inherits SIGINT ignored, and every job it
@@ -84,6 +93,15 @@ def jobs_can_trap_sigint():
         signal.signal(signal.SIGINT, signal.default_int_handler)
     yield
     signal.signal(signal.SIGINT, prev)
+
+
+@pytest.fixture(autouse=True)
+def sse_exit_flag_clear(monkeypatch):
+    """sse-starlette ends every open SSE stream once its process-wide ``AppStatus.should_exit`` is set, and nothing in
+    the process clears it. A test that drives a server's ``handle_exit`` sets it, so each test starts with it clear."""
+    from sse_starlette.sse import AppStatus
+
+    monkeypatch.setattr(AppStatus, "should_exit", False)
 
 
 @pytest.fixture(autouse=True)
@@ -108,17 +126,37 @@ def quick_post_kill_settle(monkeypatch):
 def reset_post_reset_fabric_debt():
     """Clear the process-wide post-reset fabric debt (spec 04 I32) around every test: a reset one
     test drove must not hold a release in the next."""
-    from tt_device_mcp.health.post_reset import FABRIC_DEBT
+    from tt_device_mcp.health.post_reset import DEVICE_CLOSE_CLOCK, FABRIC_DEBT, LAST_ENDED
 
+    LAST_ENDED.__init__()
+    DEVICE_CLOSE_CLOCK.__init__()  # a start-up test arms it: the next fabric pass must not wait its 60 s (03 I120)
     FABRIC_DEBT.owed = ""
     FABRIC_DEBT.pass_monotonic = 0.0
     FABRIC_DEBT.reset_monotonic = FABRIC_DEBT.settle_served = 0.0
-    FABRIC_DEBT.tenant_job, FABRIC_DEBT.tenant_wall = "", 0.0
     yield
+    DEVICE_CLOSE_CLOCK.__init__()
     FABRIC_DEBT.owed = ""
     FABRIC_DEBT.pass_monotonic = 0.0
     FABRIC_DEBT.reset_monotonic = FABRIC_DEBT.settle_served = 0.0
-    FABRIC_DEBT.tenant_job, FABRIC_DEBT.tenant_wall = "", 0.0
+
+
+@pytest.fixture(autouse=True)
+def no_wall_settle_sleep(monkeypatch):
+    """The post-reset settle (spec 04 I32, 90 s) and the fabric start settle (03 I120, 60 s) take no wall time: the
+    same slices, chip checks and seconds returned. A ladder test that resets a 32-chip mesh otherwise sleeps the whole
+    settle. The settle's own tests ask for ``wall_settle_sleep`` and run the real ``_settle_sleep``."""
+    real_sleep = asyncio.sleep
+
+    async def zero_wait(_step):
+        await real_sleep(0)
+
+    monkeypatch.setattr(srv, "_settle_sleep", functools.partial(srv._settle_sleep, sleep=zero_wait))
+
+
+@pytest.fixture
+def wall_settle_sleep(monkeypatch, no_wall_settle_sleep):
+    """Undo ``no_wall_settle_sleep``: the test stubs ``asyncio.sleep`` and counts the settle's slices."""
+    monkeypatch.setattr(srv, "_settle_sleep", srv._settle_sleep.func)
 
 
 @pytest.fixture(autouse=True)
@@ -370,6 +408,9 @@ def pytest_configure(config):
         "device: needs real Tenstorrent hardware; skipped without /dev/tenstorrent (spec 09 I8)",
     )
     config.addinivalue_line("markers", "xdist_group(name): under -n, tests of one group run on one worker")
+    config.addinivalue_line(
+        "markers", "post_land: slower CLI or transport coverage that runs with the full suite after landing"
+    )
     # Under -n, the short fork-heavy deploy-script tests (marked xdist_group("forks")) share one
     # worker, so they no longer start their shell processes on every worker at once. Set here, not in
     # addopts: a run without xdist (-p no:xdist) would refuse --dist. An explicit --dist is kept.
@@ -392,7 +433,22 @@ def pytest_configure_node(node):
 # about 400 / (1 + FORKS_PACE) processes/s, which leaves room for the other workers' share of the
 # under-100/s budget while they keep running the rest of the suite. A serial run (no xdist, or
 # -p no:xdist) has no other workers to make room for and does not pause.
+# The run time paced is the CPU time the test and its finished child processes used, capped at its wall
+# time. The processes a test starts follow the work it does, not the time it waits for a busy host: on an
+# idle host the two are close, and on a loaded one a wall-time pause would grow with the load while
+# the test starts no more processes, which made this one worker the longest part of a parallel run.
+# Measured on a 32-core host at load ~100 under -n 8: the group starts about 3,800 processes, and paced
+# this way it took about 200 s on its worker, about 19 processes/s.
 FORKS_PACE = 6
+
+
+def cpu_seconds():
+    kids = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time() + kids.ru_utime + kids.ru_stime
+
+
+def fork_pace_pause(wall, cpu):
+    return FORKS_PACE * max(0.0, min(wall, cpu))
 
 
 @pytest.fixture(autouse=True)
@@ -404,9 +460,9 @@ def pace_fork_heavy_tests(request):
     if not paced or mark is None or "forks" not in (*mark.args, mark.kwargs.get("name")):
         yield
         return
-    start = time.monotonic()
+    start, cpu_start = time.monotonic(), cpu_seconds()
     yield
-    time.sleep(FORKS_PACE * (time.monotonic() - start))
+    time.sleep(fork_pace_pause(time.monotonic() - start, cpu_seconds() - cpu_start))
 
 
 # The real /dev/tenstorrent, hardcoded here rather than read from srv.TT_DEV_DIR, because the
@@ -478,10 +534,10 @@ def _seal_real_hardware(monkeypatch, tmp_dirs):
     # A host running this suite may have the real pinned fabric validator installed at the
     # default TTDEV_VALIDATOR_ROOT (see health.monitors.fabric.build_command) — point it at an
     # empty dir so an unset TT_DEVICE_MCP_FABRIC_CHECK_CMD reliably resolves to "no built-in
-    # validator either", never to a real binary that would push traffic across a live mesh.
-    # TTDEV_FABRIC_BIN/_RUNTIME_ROOT/_DESCRIPTOR each override VROOT-derived resolution outright,
+    # validator either", never to a real binary that would open a live mesh.
+    # TTDEV_FABRIC_BIN/_RUNTIME_ROOT each override VROOT-derived resolution outright,
     # so clearing VROOT alone is not a real sandbox while any of them could be ambient (a leaked
-    # setenv from another test, a host-level env file) — clear all three, and the override
+    # setenv from another test, a host-level env file) — clear both, and the override
     # command itself, so every test starts from the same "nothing configured or installed" floor.
     monkeypatch.setenv("TTDEV_VALIDATOR_ROOT", str(tmp_dirs.mktemp("no-fabric-validator")))
     # A fabric check stops the host's device readers first (a real `systemctl stop`, which the spawn
@@ -489,7 +545,6 @@ def _seal_real_hardware(monkeypatch, tmp_dirs):
     monkeypatch.setattr(srv._recovery_deps, "quiesce_readers", None)
     monkeypatch.delenv("TTDEV_FABRIC_BIN", raising=False)
     monkeypatch.delenv("TTDEV_FABRIC_RUNTIME_ROOT", raising=False)
-    monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
     monkeypatch.delenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", raising=False)
     # Same sandboxing for the eth-heartbeat probe (health.monitors.eth) — a host running this
     # suite may have a REAL tt-metal python_env somewhere that can `import ttexalens` (this box
@@ -716,7 +771,14 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     # broker holds during its resets. A test that took it there would stall that broker's device op.
     monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_FLOCK", str(tmp_dirs.mktemp("flock") / "device-op.flock"))
     monkeypatch.setenv("TT_DEVICE_MCP_DISPATCH_HOLD", str(tmp_dirs.mktemp("hold") / "dispatch-hold"))
+    # A natural job end with an update pending starts the host's real update lap (spec 01 I74): off for every
+    # test; test_update_job_end_hold turns it on against a fake lap and its own broker root.
+    monkeypatch.setenv("TTDEV_UPDATE_JOB_END_HOLD_SEC", "0")
     monkeypatch.setenv("TT_DEVICE_MCP_JOB_SPOOL_DIR", str(tmp_dirs.mktemp("spool") / "spool"))
+    # A job's exit file defaults to the host broker's shared /run/tt-device-broker/jobexit, named by job id alone: tests
+    # on other xdist workers that run a job of the same id would write and read one file, and the host's own broker reads
+    # that dir too.
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_dirs.mktemp("jobexit")))
     # The gate's history lives in module globals — whether a reset just failed, when the
     # fabric was last proved. A test that leaves those set silently changes what the NEXT
     # test's gate decides to do, which is a debugging session nobody wants.
@@ -802,6 +864,8 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(srv, "eth_rearm_no_reader", False, raising=False)
     monkeypatch.setattr(srv, "eth_check_armed_late", None, raising=False)
     monkeypatch.setattr(srv, "_eth_selftest_runs", 0, raising=False)
+    monkeypatch.setattr(srv, "_eth_full_check_retry_owed", False, raising=False)
+    monkeypatch.setattr(srv, "_eth_selftest_deferred", False, raising=False)
     # The owed startup fabric pass (spec 03 I39): left set, a later test's 77-only hold that
     # happened to share its `since` would arm a relift it never asked for.
     monkeypatch.setattr(srv, "_startup_fabric_owed_since", None, raising=False)
@@ -872,6 +936,10 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(srv.sampler, "_storm_capped", False, raising=False)
     monkeypatch.setattr(srv, "_last_dispatch_recheck_at", None, raising=False)
     monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", None)
+    # The last fabric verdict on the singleton: an AER kill a test noted would make the next test's 77 hold
+    # owe an immediate re-check (spec 04 I119).
+    monkeypatch.setattr(srv.health_monitor, "_fabric_verdict", {})
+    monkeypatch.setattr(srv.health_monitor, "_fabric_outcome", (0.0, ""))
     # A link drop an eth test measured on the singleton would turn the next test's 77 hold into a fault.
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "", raising=False)
     monkeypatch.setattr(srv, "_fabric_ok_retire_monotonic", 0.0)

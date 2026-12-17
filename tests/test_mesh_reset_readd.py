@@ -283,7 +283,7 @@ def _arm_sbr(
 
     monkeypatch.setattr(bridge_reset, "bridge_reset_enabled", lambda: True)
     monkeypatch.setattr(bridge_reset, "reset_removed_chip", reset_removed_chip)
-    monkeypatch.setattr(recovery_base.FABRIC_DEBT, "note_reset", lambda why: None)
+    monkeypatch.setattr(recovery_base.FABRIC_DEBT, "note_reset", lambda why, **_: None)
     return sbrs
 
 

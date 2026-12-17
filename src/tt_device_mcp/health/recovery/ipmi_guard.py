@@ -104,6 +104,26 @@ def _ipmi_byte(token: str) -> Optional[int]:
     return None
 
 
+def _ubb_resets(low: list[str]):
+    """The words after each ``raw`` in ``low`` (lower-case ipmitool arguments) that sends the UBB reset (OEM netfn 0x30,
+    UBB reset cmd 0x8B), whatever its op_mode."""
+    for i, tok in enumerate(low):
+        rest = low[i + 1 :]
+        if (
+            tok == "raw"
+            and len(rest) >= 2
+            and _ipmi_byte(rest[0]) == _NETFN_OEM
+            and _ipmi_byte(rest[1]) == _CMD_UBB_RESET
+        ):
+            yield rest
+
+
+def is_ubb_reset(argv: list[str]) -> bool:
+    """Whether ``argv`` runs ipmitool (any word of it) with a BMC UBB reset, any op_mode: it drops every link behind it."""
+    low = [str(a).strip().lower() for a in argv]
+    return any(os.path.basename(a) == "ipmitool" for a in low) and next(_ubb_resets(low), None) is not None
+
+
 def refusal(args: list[str]) -> Optional[str]:
     """Why the guard refuses ``ipmitool <args>``, or None when the real binary may run it.
 
@@ -113,12 +133,7 @@ def refusal(args: list[str]) -> Optional[str]:
     for verb in ("exec", "shell"):
         if verb in low:
             return f"ipmitool {verb} could carry a BMC legacy retimer reset the guard cannot see"
-    for i, tok in enumerate(low):
-        if tok != "raw":
-            continue
-        rest = low[i + 1 :]
-        if len(rest) < 2 or _ipmi_byte(rest[0]) != _NETFN_OEM or _ipmi_byte(rest[1]) != _CMD_UBB_RESET:
-            continue
+    for rest in _ubb_resets(low):
         op = _ipmi_byte(rest[4]) if len(rest) > 4 else None
         if op is None:
             return (

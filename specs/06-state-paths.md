@@ -119,8 +119,6 @@ and job exit statuses never hit disk.
 | Power-cycle fallback pid (the I88 fallback records it; the hook stops that pid after checking its cmdline) | `/run/tt-device-mcp-power-cycle.fallback.pid` | same (needs root) | beside the request |
 | Pending power-cycle marker for other users of the box (spec 04 I88: `possible` while a step that can end in a cycle runs, `requested` once the cycle is asked for, removed when the hold lifts; in the unit's `RuntimeDirectory=`, so gone when the broker stops) | `/run/tt-device-broker/power-cycle-pending.json` (0644, atomic rename) | same (needs root; a daemon that cannot write it logs and goes on) | fixed |
 | Remembered Tenstorrent root ports and chip archs (`tt_pci_topology.json`, spec 04 I23) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
-| Chip-to-PCI-bus map at the last clean fabric pass (`fabric_ok_asic_bus.json`, spec 03 I42) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
-| Topology mismatch cached per chip-to-bus map and descriptor (`fabric_topology_mismatch.json`, spec 03 I45) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Killed holders stuck on a dead chip, with the boot id and the episode start (`dead_chip_stuck.json`, spec 04 I77) | `/var/lib/tt-device-broker/health/` | `<state>/health/` | follows the health dir |
 | Server log + job logs | `/var/log/tt-device-broker/` (the unit passes `--log-dir`; the bare server defaults to CWD) | `<state>/` | `--log-dir` |
 | Stats | `<log-dir>/stats/` → `/var/log/tt-device-broker/stats/` | `<state>/stats/` | follows `--log-dir` |
@@ -129,6 +127,8 @@ and job exit statuses never hit disk.
 | Device-op inhibit lock | `/run/tt-device-broker/device-op.lock` | `<state>/device-op.lock` (exported by the CLI) | `TT_DEVICE_MCP_DEVICE_OP_LOCK` |
 | Job output spool | `/run/tt-device-broker-spool/` (0700; outside the unit's RuntimeDirectory, so it survives a broker restart) | `<state>/jobspool/` (exported by the CLI) | `TT_DEVICE_MCP_JOB_SPOOL_DIR` |
 | Dispatch hold (autoupdate) | `/run/tt-device-broker/dispatch-hold` | `<state>/dispatch-hold` (sibling of the inhibit lock) | `TT_DEVICE_MCP_DISPATCH_HOLD` |
+| Job-end update hold mark (broker) | `/run/tt-device-broker/update-job-end-hold` | `<state>/update-job-end-hold` (beside the dispatch hold) | follows `TT_DEVICE_MCP_DISPATCH_HOLD` |
+| Update-ready record (updater) | `/opt/tt-device-broker/update-ready` | n/a (system autoupdate only) | follows `TTDEV_ROOT` |
 | Autoupdate decision log (spec 08 I22) | `/var/log/tt-device-broker/autoupdate.log` (+ `.1`), and the journal tag `tt-device-autoupdate` | n/a (system autoupdate only) | follows `TTDEV_LOG_DIR` |
 | Device-op advisory flock (I8) | `/run/tt-device-broker/device-op.flock` | `<state>/device-op.flock` (sibling of the inhibit lock) | `TT_DEVICE_MCP_DEVICE_OP_FLOCK` |
 | Chip state (published, 03 I66) | `/run/tt-device-broker/chip-state.json` (0644, atomic rename) | `<state>/chip-state.json` (sibling of the inhibit lock) | `TT_DEVICE_MCP_CHIP_STATE_FILE` |
@@ -190,7 +190,7 @@ path unless the operator points node_exporter's own `--collector.textfile.direct
 ## Environment variable reference
 
 The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defined ones —
-65 total. One line each; behavioral detail lives in the owning spec
+one line each; behavioral detail lives in the owning spec
 (01 jobs, 02 tools/transports, 03 health, 04 recovery, 05 identity/privsep, 06 this spec,
 07 CLI, 08 install/deploy). "1"/"0" defaults are the effective on/off state when unset.
 
@@ -201,7 +201,6 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_HEALTH_DIR` | euid-split (matrix) | Health journal dir (and via it the FSM file); must be set pre-import (I5) | 06 |
 | `TT_DEVICE_MCP_TEXTFILE_DIR` | euid-split (matrix) | Prometheus textfile directory | 06 |
 | `TT_DEVICE_MCP_JOB_EXIT_DIR` | `/run/tt-device-broker/jobexit` | Where jobs record their own exit status | 06 |
-| `TT_DEVICE_MCP_FABRIC_OK` | set per job: `<jobexit dir>/<job id>.fabric-ok` | Where a job may write its fabric-ok marker (04 I32) | 04 |
 | `TT_DEVICE_MCP_DEVICE_OP_LOCK` | `/run/tt-device-broker/device-op.lock` | Restart-inhibit file for in-flight device ops | 06 |
 | `TT_DEVICE_MCP_JOB_SPOOL_DIR` | `/run/tt-device-broker-spool` | Where a job's stdout/stderr are spooled so they outlive a broker restart (01 I17); unusable → pipes | 06 |
 | `TT_DEVICE_MCP_DISPATCH_HOLD` | sibling `dispatch-hold` of the inhibit file | Autoupdate's hold on dispatch across its busy check and restart (01 I18, 08 I18) | 06 |
@@ -222,16 +221,15 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_FABRIC_CHECK_CMD` | unset (built-in validator) | Operator override for the fabric traffic check | 03 |
 | `TT_DEVICE_MCP_FABRIC_CHECK_INTERVAL_SEC` | 1200 | Staleness window before the gate re-runs the fabric pass | 03 |
 | `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD` | unset (built-in probe) | Operator override for the passive eth-heartbeat read | 03 |
-| `TT_DEVICE_MCP_EXPECTED_CHIPS` | unset (baseline/hwm-derived); a Galaxy install renders 32 (spec 08 I28) | Authoritative chip count for this host | 03 |
+| `TT_DEVICE_MCP_EXPECTED_CHIPS` | unset (baseline/hwm-derived); a Galaxy install renders 32 (spec 08 I28) | Authoritative chip count for this host; the fabric open tool judges the host by it (32 when unset; 03 I128) | 03 |
 | `TT_DEVICE_MCP_SYSFS_DIR` | `/sys/class/tenstorrent` | Sysfs class dir (test seam) | 03 |
 | `TT_DEVICE_MCP_PCI_DIR` | `/sys/bus/pci/devices` | PCI devices dir (test seam) | 03 |
 | `TT_DEVICE_MCP_SAMPLE_INTERVAL_SEC` | 10 | Telemetry sampler cadence | 03 |
 | `TT_DEVICE_MCP_SAMPLE_RING` | 120 | Sampler ring size | 03 |
 | `TT_DEVICE_MCP_SAMPLER_STALL_SEC` | 120 | Sampler-stall watchdog threshold | 03 |
 | `TT_DEVICE_MCP_BOOT_PROBE_TIMEOUT_SEC` | 20 | Boot platform-probe timeout | 03 |
-| `TT_DEVICE_MCP_PREJOB_DISPATCH` | 0 | Opt-in pre-job single-kernel dispatch proof | 03 |
-| `TT_DEVICE_MCP_DISPATCH_BIN` | validator's `metal_example_add_2_integers_in_compute` | Pre-job dispatch probe binary | 03 |
-| `TT_DEVICE_MCP_DISPATCH_TIMEOUT_SEC` | 90 | Pre-job dispatch probe timeout | 03 |
+| `TT_DEVICE_MCP_AUTO_FABRIC` | unset (automatic fabric pass on) | `0` turns the automatic fabric pass off: every check the broker starts runs PCI, ARC heartbeat and telemetry only; an explicit fabric request runs on an idle box only (spec 03 I119, spec 01 I72, spec 08 I32) | 03 |
+| `TT_DEVICE_MCP_PREJOB_CLOCK_LIFT` | 0 | Opt-in pre-job step that lifts a leftover AICLK cap below stock (enable-only) | 03 I130 |
 | `TT_DEVICE_MCP_SELFHEAL_RELIFT` | 1 | Idle relift of a self-healed hold | 03 |
 | `TT_DEVICE_MCP_SELFHEAL_RELIFT_SEC` | 120 | Idle relift cadence | 03 |
 | `TT_DEVICE_MCP_FABRIC_RELIFT` | 0 | Opt-in relift of fabric-unverified holds | 03 |
@@ -239,6 +237,7 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_TENANT_HOLD_POLL_SEC` | 60 | Held-job re-check cadence when no release wakes it (03 I65) | 03 |
 | `TT_DEVICE_MCP_TENANT_HOLD_MAX_SEC` | hold deadline (1200) | Longest a held job waits before it fails and the hold escalates; no value disables it | 01 |
 | `TT_DEVICE_MCP_TENANT_UIDS` | unset | Comma-separated uids or user names below 1000 whose device holders count as tenants. Root is ignored; a name that does not resolve is retried on the next scan | 04 |
+| `TT_DEVICE_MCP_INFRA_HOLDERS` | unset | Comma-separated executable names added to the built-in `tt_telemetry_server`: a holder running one, or sharing a pod with one, is infrastructure under a uid below 1000 and is never signalled. A broker job or exec scope and a tenant uid still make a tenant | 04 |
 | `TT_DEVICE_MCP_HOLD_DEADLINE_SEC` | 2× stuck ceiling (1200) | Hold age flagged STUCK to the durable timeline | 03 |
 | `TT_DEVICE_MCP_STUCK_HOLD_SEC` | 600 | General hold ceiling before forced escalation; values above 600 read as 600 (04 I76) | 03 |
 | `TT_DEVICE_MCP_STUCK_HOLD_RESET` | 1 | Kill switch: idle escalation may reset a stuck hold | 03 |
@@ -264,6 +263,19 @@ The index of every `TT_DEVICE_MCP_*` variable in `src/` plus the two deploy-defi
 | `TT_DEVICE_MCP_POST_RESET_FABRIC_SLEEP_SEC` | 60 | Sleep between post-reset fabric retries | 04 |
 | `TT_DEVICE_MCP_BOOT_ATTRIBUTION_WINDOW_SEC` | 900 | Window to attribute a boot to our own power cycle | 04 |
 | `TT_DEVICE_MCP_POLLER_SERVICES` | `tt-telemetry.service,tt-metrics-exporter.service,prometheus-node-exporter.service` | Pollers quiesced around a reset, a fabric check and a power-cycle request (04 I12, I112); a unit the host lacks is skipped. The idle-time probe re-arms the same list, with the same default | 04, 08 |
+| `TT_DEVICE_MCP_CPLD_DUMP` | 1 | `0` switches off the vendor CPLD dump that comes before the first recovery rung of a fault episode | 04 |
+| `TT_DEVICE_MCP_CPLD_DUMP_CAP_SEC` | 40 | Bound on the dump script's run (the DIAG cap) | 04 |
+| `TT_DEVICE_MCP_CPLD_DUMP_LOCK_WAIT_SEC` | 30 | How long the dump waits for the host-wide CPLD lock | 04 |
+| `TT_DEVICE_MCP_CPLD_DUMP_SCRIPT` | unset | Path of the dump script to run first; unset: the host copy, else the pinned copy | 04 |
+| `TT_DEVICE_MCP_CPLD_LOCK` | `/run/lock/tt-cpld.lock` | The host-wide CPLD lock file the dump takes | 04 |
+| `TT_DEVICE_MCP_FW_MIN_VERSION` | `19.11` | Firmware bundle floor; a chip below it gets a startup warning, never a refusal | 03 |
+| `TT_DEVICE_MCP_KMD_MIN_VERSION` | `2.9.0` | tt-kmd floor; a driver below it gets a startup warning, never a refusal | 03 |
+| `TT_DEVICE_MCP_HOST_ACTION_PENDING_SEC` | 900 (at most 3600) | How long a requested host power cycle holds the forced ladder off before the request reads as failed; a bad value reads as the default | 04 |
+| `TT_DEVICE_MCP_JOB_TAG` | set per job | Value unique to each run, exported into the job's shell so the survivor sweep can find its processes (not a setting) | 01 |
+| `TT_DEVICE_MCP_OPERATOR_UIDS` | unset (root only) | Comma- or space-separated uids that may submit operator verification jobs besides root | 01 |
+| `TT_DEVICE_MCP_POWER_CYCLE_MIN_INTERVAL_SEC` | 1800 | Minimum spacing between power cycles (I65) | 04 |
+| `TT_DEVICE_MCP_POWER_CYCLE_REASON` | set per cycle | Why the cycle was requested; given to the power-cycle command and the shutdown hook (not a setting) | 04 |
+| `TT_DEVICE_MCP_SETTLE_BEFORE_HOST_RUNG_SEC` | 60 | Seconds the mesh gets to re-enumerate after the last reset before the one verify that decides a power cycle; a bad value reads as the default | 04 |
 | `TT_DEVICE_MCP_PRE_STEP_DEADLINE_SEC` | `120` | Wall-clock cap on the reply to an external read-only health pass, **and** the base the CLI derives its pre-step client timeout from (+60 s margin) | 03/07 |
 | `TT_DEVICE_MCP_POST_STEP_DEADLINE_SEC` | `600` | Wall-clock cap on the reply to the whole post-step route — the straggler reclaim and the recovering health pass together, not the pass alone — **and** the base the CLI derives its post-step client timeout from (+60 s margin) | 03/07 |
 
@@ -275,9 +287,6 @@ those hooks never inherit (Slurm builds Prolog/Epilog a fresh one deliberately).
 that ONE file is what a site edits for the CLI/hooks side; the broker side is still a separate
 systemd drop-in. Setting the variable on only one side changes only that side's number — see
 `deploy/README.md`'s Slurm section for what a one-sided raise actually does.
-
-`TT_DEVICE_MCP_DEVICE_ALLOW` appears only in `deploy/README.md` (udev-lock documentation); nothing
-in `src/` or the shipped rules reads it — a doc/code gap, not a variable.
 
 ### Deploy-owned variables (`TTDEV_*`)
 
@@ -298,8 +307,12 @@ Behavior).
 | `TTDEV_BRANCH` | `main` | Branch autoupdate tracks — the **only** settable part of the update source (08 I16); the repository itself is a constant in `autoupdate.sh`, not configuration |
 | `TTDEV_AUTOUPDATE` | `1` | Autoupdate master switch. Read at install to seed the config file, and by every lap; `sudo TTDEV_AUTOUPDATE=0 ./install.sh` turns a host off outright (after `sudo`, which resets the environment) |
 | `TTDEV_UPDATE_IDLE_CMD` | unset | Optional. A command the updater runs (root, via `bash`, 15 s limit) when the only running job is a preemptable serving worker: exit 0 = its holder has no work in flight and nothing holds the box, so the update may take the broker's preempt; anything else, a timeout or unset = busy (spec 08 I24) |
+| `TTDEV_UPDATE_WINDOW_FILE` | unset | Optional. Path of a file the serving owner creates to give the update a window and removes to take it back. While it exists, an update may end a running preemptable serving worker, if `TTDEV_UPDATE_IDLE_CMD` says idle. Unset or absent: a running job is never ended by an update (spec 08 I24) |
+| `TTDEV_UPDATE_WINDOW_ONLY` | unset (`0`) | Optional, needs `TTDEV_UPDATE_WINDOW_FILE`. `1`: an update installs only while the window file exists and `TTDEV_UPDATE_IDLE_CMD`, when set, exits 0, on an idle box and at a job-end lap too; outside the window the lap defers, takes no hold and clears `update-ready`. Set without a window file: ignored with a warning (spec 08 I24) |
+| `TTDEV_GUEST_IDLE_CMD` | unset | Optional. A command the broker runs (root, via `bash`, 15 s limit, at most every 5 s) only while a yield-at-once job is queued behind a running preemptable job: exit 0 = that job's holder has no work in flight, so the guest may end it (after its grace); anything else, a timeout or unset = busy and the guest waits (spec 01 I73) |
+| `TTDEV_UPDATE_JOB_END_HOLD_SEC` | 90 (0 = off; garbage reads as 90) | How long the broker holds dispatch after a natural job end while an update is ready, while it runs the update lap (spec 01 I74, 08 I33) |
 | `TTDEV_RECOVERY_DEFER_SEC` | 1200 (capped at 1800; 0 off) | Seconds an update waits while the broker is held or recovering: it applies once the hold is that old or the update has waited that long (spec 08 I23). Delays only the update's restart, never a recovery step |
-| `TTDEV_MIN_APPLY_INTERVAL_SEC` | 1800 (0 = off) | Minimum seconds between autoupdate applies (each one restarts the broker and runs the startup fabric pass); a newer sha waits, so a burst of pushes is one restart. Last apply kept in `$ROOT/last-apply`, its `NRestarts` baseline in `$ROOT/last-apply-nrestarts`; a broken broker (not active, crash-looping, held, failing health) is never rate-limited; one in its startup check stays limited for at most 600 s after the apply. By-hand escape: `rm $ROOT/last-apply` (the sourced config file wins over an env override) (spec 08 I21) |
+| `TTDEV_MIN_APPLY_INTERVAL_SEC` | 1800 (0 = off) | Minimum seconds between autoupdate applies (each one restarts the broker and runs the startup fabric pass unless spec 03 I127 lets it skip; the file is that rule's restart mark); a newer sha waits, so a burst of pushes is one restart. Last apply kept in `$ROOT/last-apply`, its `NRestarts` baseline in `$ROOT/last-apply-nrestarts`; a broken broker (not active, crash-looping, held, failing health) is never rate-limited; one in its startup check stays limited for at most 600 s after the apply. By-hand escape: `rm $ROOT/last-apply` (the sourced config file wins over an env override) (spec 08 I21) |
 | `TTDEV_APPLY_QUIET_SEC` | 600 (0 = coalescing off) | Burst coalescing: a new autoupdate sha waits until the branch head has stayed the same this long, or `TTDEV_APPLY_BOUND_SEC` has passed since the oldest unapplied sha was first seen, whichever is first; record in `$ROOT/pending-head`; a broken broker is not coalesced. A code default for tests; boxes set nothing (spec 08 I21) |
 | `TTDEV_APPLY_STAGGER_SEC` | 2700 (0 = stagger off) | Per-host apply stagger: FNV-1a of the hostname mod this window, added to both burst-coalescing deadlines, so boxes on one branch do not restart together; a broken broker is not staggered. A code default for tests; boxes set nothing (spec 08 I31) |
 | `TTDEV_APPLY_STAGGER_OFFSET_SEC` | 0 | Added to the hostname-hash stagger delay, mod `TTDEV_APPLY_STAGGER_SEC`, to move one box's apply slot; no effect when the stagger is off; a non-number counts as 0 (spec 08 I31) |
@@ -309,23 +322,19 @@ Behavior).
 | `TTDEV_HEALTH_PROBE` | 1 | Read by `apply-host-config.sh` from the config file: `0` disables `tt-device-health-probe.timer` (spec 08 I17), anything else enables it |
 | `TTDEV_NO_LOCK` | unset | Back-compat: force cooperative (no lock) |
 | `TTDEV_LOCK` | unset (0) | Read by `apply-host-config.sh`: `1` opts the host into the device lock (spec 05 I9) — renders `TT_DEVICE_MCP_DEVICE_GROUP=ttdev` and `TT_DEVICE_MCP_DEVICE_LOCK=1` into the unit, empties `ttdev` of people and installs the udev rule; unset or `0` leaves the host as it was; `tt-device-mcp unlock` sets it to `0` |
-| `TTDEV_RESET_MODE`, `TTDEV_FABRIC_CHECK_CMD`, `TTDEV_ETH_HEARTBEAT_CMD`, `TTDEV_RESET_MIN_DEAD_FRAC`, `TTDEV_SELFHEAL_RELIFT`, `TTDEV_EXPECTED_CHIPS`, `TTDEV_AUTO_POWER_CYCLE`, `TTDEV_PREJOB_DISPATCH`, `TTDEV_POLLER_SERVICES` | unset | Per-host config keys; each renders the same-named `TT_DEVICE_MCP_*` unit env line (values already in the unit survive an update; an unset `TTDEV_EXPECTED_CHIPS` is derived from the machine type, spec 08 I28) |
-| `TTDEV_FABRIC_DESCRIPTOR` | galaxy: shipped descriptor; else unset | Cabling descriptor for the fabric check (src, fabric.py) |
-| `TTDEV_FABRIC_BIN` | validator `run_cluster_validation` | Fabric validator binary override (src) |
+| `TTDEV_RESET_MODE`, `TTDEV_FABRIC_CHECK_CMD`, `TTDEV_ETH_HEARTBEAT_CMD`, `TTDEV_RESET_MIN_DEAD_FRAC`, `TTDEV_SELFHEAL_RELIFT`, `TTDEV_EXPECTED_CHIPS`, `TTDEV_AUTO_POWER_CYCLE`, `TTDEV_AUTO_FABRIC`, `TTDEV_PREJOB_CLOCK_LIFT`, `TTDEV_POLLER_SERVICES` | unset | Per-host config keys; each renders the same-named `TT_DEVICE_MCP_*` unit env line (values already in the unit survive an update; an unset `TTDEV_EXPECTED_CHIPS` is derived from the machine type, spec 08 I28) |
+| `TTDEV_FABRIC_BIN` | validator `build/programming_examples/distributed/fabric_open_probe` | Fabric check tool override (src and the wrapper; 03 I128) |
 | `TTDEV_FABRIC_RUNTIME_ROOT` | validator `current/` | `TT_METAL_HOME` for the fabric check (src) |
 | `TTDEV_FABRIC_CACHE` | `/var/cache/tt-device-broker/fabric-tt-metal-cache` | `TT_METAL_CACHE` for the fabric check (src) |
-| `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Validator output dir (src) |
-| `TTDEV_FABRIC_ITERS` | 1 | Traffic iterations (src) |
-| `TTDEV_FABRIC_RAMP_CHIPS`, `TTDEV_FABRIC_RAMP_GAP_MS` | 1, 100 | Pinned validator (deploy/fabric-validator-ramp.patch): chips whose traffic starts together, and ms between those groups, with the trays interleaved (one chip of each tray per round, PCIe order within a tray, so one tray's chips start a round of trays apart); gap 0 starts every chip at once. Read from the broker's environment, which the fabric check inherits |
-| `TTDEV_FABRIC_LAST_RUN_MAX_BYTES` | 4194304 | Fabric-check wrapper: size past which `last-run.log` keeps only the head and tail of a validator run's output (per run); not a byte count >= 1024 reads as the default |
+| `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Fabric-check wrapper output dir (`open.out`, `fabric-fail-<stamp>.log`, `last-run.log`) |
+| `TTDEV_FABRIC_OPEN_GAP_MS` | 25 (more than 8 chips open), 100 (8 or fewer) | Pinned validator (deploy/fabric-validator-open-stagger.patch, 03 I121): ms between one chip's move to the BUSY power state and the next's when the devices open, with the trays interleaved; 0 keeps the stock loop; a value that is not a whole number up to 60000 is ignored. Read from the broker's environment, which the fabric check inherits |
+| `TTDEV_FABRIC_OPEN_TIMEOUT` | 180 | Fabric-check wrapper: seconds the open may take before the check reports CANNOT CHECK (77) |
+| `TTDEV_FABRIC_POLL_MS` | 100 (at least 20) | Fabric-check wrapper: how often it reads the AER counters while the open runs (03 I118) |
+| `TTDEV_FABRIC_LAST_RUN_MAX_BYTES` | 4194304 | Fabric-check wrapper: size past which `last-run.log` keeps only the head and tail of the open's output; not a byte count >= 1024 reads as the default |
 | `TTDEV_HUGEPAGES_1G_NR`, `TTDEV_PCI_DEVICES_DIR` | `/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages`, `/sys/bus/pci/devices` | Fabric-check wrapper: where its hugepage-pool check reads (tests point them at stand-ins) |
 | `TTDEV_VALIDATOR_ROOT` | `/opt/tt-device-broker/validator` | Pinned-validator install root (src + installer) |
-| `TTDEV_VALIDATOR_REPO`, `TTDEV_VALIDATOR_SHA`, `TTDEV_VALIDATOR_TOOLCHAIN`, `TTDEV_VALIDATOR_TARGET`, `TTDEV_VALIDATOR_BIN_REL`, `TTDEV_VALIDATOR_DESCRIPTOR_REL`, `TTDEV_VALIDATOR_PATCHES` | `deploy/fabric-validator.pin` | Validator build pin (repo, SHA, toolchain, target, artifact paths, patches) |
-| `TTDEV_DISPATCH_TARGET`, `TTDEV_DISPATCH_BIN_REL`, `TTDEV_PREJOB_DISPATCH_TARGET`, `TTDEV_PREJOB_DISPATCH_BIN_REL` | pin file | Dispatch-probe build targets/artifacts |
-| `TTDEV_DISPATCH_BIN` | validator `distributed_program_dispatch` | Fabric-check dispatch stage binary (run once per 8-chip PCI bridge, 03 I117) |
-| `TTDEV_DISPATCH_TIMEOUT` | 90 | Fabric-check dispatch stage timeout, shared by all its runs |
-| `TTDEV_DISPATCH_OP_TIMEOUT` | 25 | `TT_METAL_OPERATION_TIMEOUT_SECONDS` for the dispatch stage |
-| `TTDEV_DISPATCH_RUNTIME_ROOT`, `TTDEV_DISPATCH_CACHE` | validator `current/`, broker cache | Runtime root/cache for the pre-job dispatch probe (src, server.py) |
+| `TTDEV_VALIDATOR_REPO`, `TTDEV_VALIDATOR_SHA`, `TTDEV_VALIDATOR_TOOLCHAIN`, `TTDEV_VALIDATOR_TARGET`, `TTDEV_VALIDATOR_BIN_REL`, `TTDEV_VALIDATOR_PATCHES` | `deploy/fabric-validator.pin` | Validator build pin (repo, SHA, toolchain, target, artifact paths, patches) |
+| `TT_DEVICE_MCP_FABRIC_START_SETTLE_SEC` | 60 | Broker: seconds since the start-up device reads closed the chips that the first fabric pass waits for before it spawns; 0 turns it off (03 I120) |
 | `TTDEV_ETH_CHECK_PYTHON` | unset (validator env, then fallbacks) | Interpreter for the eth probe (src) |
 | `TTDEV_ETH_CHECK_PROBE` | built-in staged probe | Eth probe script override (src) |
 | `TTDEV_ETH_CHECK_TIMEOUT` | src-defined budget | Eth probe timeout (src) |

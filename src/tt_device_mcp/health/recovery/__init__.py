@@ -28,8 +28,8 @@ from typing import Any, Awaitable, Callable, Optional
 from tt_device_mcp import constants, metrics
 from tt_device_mcp.device_holders import HolderScan, is_tenant
 from tt_device_mcp.health.evidence import health_event
-from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION
-from tt_device_mcp.health.monitors import fabric, pci
+from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION, fabric_killed_by_aer
+from tt_device_mcp.health.monitors import eth, fabric, pci
 from tt_device_mcp.health.monitors.heartbeat import (
     arc_live_chips,
     arc_not_ready_chips,
@@ -99,6 +99,12 @@ def _sysfs_rescan() -> None:
 # is what turns a ~13 min recovery into a ~seconds one.
 BRIDGE_RESET_MAX_TRIES = 3
 BRIDGE_RESET_SETTLE_SEC = 4
+# Polling for the batch bridge reset's endpoints to re-enumerate after its rescan:
+# up to SBR_ENUM_POLL_TRIES polls, SBR_ENUM_POLL_SEC apart.
+SBR_ENUM_POLL_TRIES = 20
+SBR_ENUM_POLL_SEC = 0.5
+# Settle after the bare rescan of dead chips, before re-reading the bus.
+BARE_RESCAN_SETTLE_SEC = 3
 # The bridge rung's reason for a removed chip whose every recorded-bridge SBR fired and left it off
 # the bus (spec 04 I69): no SBR brings it back, the same no-window fact as no_bridge.
 NO_WINDOW_REMOVED_REASON = "removed_not_reenumerated"
@@ -179,11 +185,8 @@ class Evidence:
     reset_exit_nonzero: bool
     holding_fabric_unverified: bool = False
     # Spec 03 I69: a job the broker stopped mid-run (its timeout, or a requested kill) owes the mesh
-    # one reset before release, on the same unspent latch. Routed like dispatch_reset_due.
+    # one reset before release, on the same unspent latch.
     kill_reset_due: bool = False
-    # Spec 03 I55: the fabric passed traffic but mesh dispatch failed over a present mesh, and this
-    # hold episode has not had its one present-mesh reset yet.
-    dispatch_reset_due: bool = False
     # Chips on the bus whose ARC is not ready (ENODATA on a bound, link-up endpoint, spec 04 I24): counted neither off
     # the bus nor frozen. On a present mesh they take the mesh reset at once (spec 04 I105), never the below-floor hold.
     arc_not_ready: int = 0
@@ -325,6 +328,10 @@ class RecoveryDeps:
     # leaves them stopped for the dead-chip valve (I94). None: no watch.
     broker_check_readers: Optional[Callable[[], list]] = None
     stop_check_readers_on_aer: Optional[Callable[..., list]] = None
+    # Spec 03 I118: the fabric check's AER pause latch, read live by the check's abort closure.
+    # The watch thread sets it on a chip endpoint's corrected-only AER rise below the stop count,
+    # or a root port's link-noise rise, while the broker's own fabric check runs; None: no AER pause guard.
+    fabric_ramp_latch: Optional[Callable[[], dict]] = None
     # Spec 03 I92: SIGKILL, of the readers an earlier stop left stopped (its ``[{"pid", "user"}]``),
     # only those still running; never a reader started after it (server._kill_stopped_check_readers).
     kill_stopped_check_readers: Optional[Callable[[list], list]] = None
@@ -337,6 +344,9 @@ class RecoveryDeps:
     stop_device_users: Optional[Callable[[str], list]] = None
     signal_device_holders: Optional[Callable[..., tuple]] = None
     record_holders_killed: Optional[Callable[[str, list, list], None]] = None
+    # Spec 03 I129: ``(log, context=...)`` -> True while a restart guard holds the device, so no reset, rung or power
+    # cycle starts (it re-reads the chips itself and drops the guard when one is off the bus). None: no guard.
+    restart_guard_blocks: Optional[Callable[..., Awaitable[bool]]] = None
     # A journal append the journal's own writer thread fsyncs, so the caller never waits on it.
     health_event_detached: Optional[Callable[..., None]] = None
     # Spec 03 I95: queue one record for the journal's writer and wait, bounded, for its fsync.
@@ -374,19 +384,24 @@ class RecoveryDeps:
     # I84), so the 10-min bound sends them to the host rung instead of reading them as tenants.
     note_kill_refused: Optional[Callable[[str, list], list]] = None
     mark_device_dirty: Optional[Callable[..., None]] = None
+    # Called by the sampler with the chips and the expected count when it confirms a blackout of every chip
+    # (server._on_all_chips_blackout, spec 04 I121): a running job is ended and the class C power cycle requested.
+    all_chips_blackout: Optional[Callable[[set, int], None]] = None
     # Places a not-dirty fabric-unverified hold (server._hold_device_fabric_unverified): a reset whose
     # fabric stayed a 77 settles there, never as a failed reset.
     hold_device_fabric_unverified: Optional[Callable[[str], None]] = None
     # Counts a reset's post-reset 77 passes toward the open episode's I40 bound (server._note_fabric_77_reset_passes),
     # so the next relift falls back at once instead of re-running the passes the reset just spent.
     note_fabric_77_reset_passes: Optional[Callable[[int], None]] = None
+    # Waits out the spec 04 I32 settle of the reset that just ended before its verify's full check
+    # (server._post_reset_settle: expected chips, the recovery, the log; returns the seconds waited).
+    post_reset_settle: Optional[Callable[[int, Any, Callable[[str], None]], Awaitable[float]]] = None
     # The open hold's fabric link-short cause (server._fabric_link_short_hold; "" when none): a lost
-    # link, a latched topology mismatch or missing descriptor ports. Spec 04 I79/I83 send those holds
+    # link or a known cable fault. Spec 04 I79/I83 send those holds
     # to the power cycle after one ladder pass, so the sweep never waits to space its mesh reset (I93).
     fabric_link_short_hold: Optional[Callable[[], str]] = None
-    # Whether the open hold's fabric 77 has a cause no reset or reboot fixes — a known cable fault (a 78), a topology
-    # mismatch, hugepages not yet allocated, the validator missing (server._fabric_77_no_reset_cause; never the I42
-    # latch, which takes the ladder). Such a 77 never climbs to a host rung (spec 04 I29).
+    # Whether the open hold's fabric 77 has a cause no reset or reboot fixes — a known cable fault (a 78),
+    # hugepages not yet allocated, the validator missing (server._fabric_77_no_reset_cause). Such a 77 never climbs to a host rung (spec 04 I29).
     fabric_77_no_reset_cause: Optional[Callable[[], bool]] = None
     refresh_idle_hold_ledger: Optional[Callable[[], None]] = None
     spawn_idle_relift: Optional[Callable[[], None]] = None
@@ -411,6 +426,9 @@ class RecoveryDeps:
     # bounded) for the block and restores them on every exit (server._pollers_quiesced_for). The
     # fabric check runs inside it. None (the conftest deps fixture) runs the check without it.
     quiesce_readers: Optional[Callable[[str, Callable[[str], None]], Any]] = None
+    # Waits out the idle gap the broker's first fabric pass owes since the start-up device reads closed the chips
+    # (server._fabric_start_settle: the log; returns the seconds waited). None (the conftest deps fixture) waits for nothing.
+    fabric_start_settle: Optional[Callable[[Callable[[str], None]], Awaitable[float]]] = None
 
 
 class Recovery(ABC):
@@ -431,6 +449,9 @@ class Recovery(ABC):
         # after selection later resolves to the other.
         self.mechanism = mechanism
         self.deps = deps
+        # Set around the reset the post-job gate fires (spec 04 I32): its verify settles first. A flag, not an
+        # argument, because tests and callers wrap _reset_and_verify_device with (indices, log) callables.
+        self.settle_next_verify = False
         # Set fresh by every _recover_isolated_chips call; defined here so the gate can read it
         # even when no bridge rung has run on this instance yet.
         self.last_bridge_reset_reasons: dict = {}
@@ -500,7 +521,8 @@ class Recovery(ABC):
         run_eth: bool = False,
         fabric_stale: bool = True,
         eth_no_verdict_reset: bool = False,
-        fabric_light: bool = False,
+        core_reset_ok: bool = False,
+        core_job: Optional[eth.CoreStateJob] = None,
     ) -> tuple[bool, dict]:
         """Is the mesh usable? A thin adapter over :meth:`HealthMonitor.update` — the ONE probe
         pass implementation (see monitor.py); this method exists only as the seam
@@ -522,7 +544,8 @@ class Recovery(ABC):
             run_eth=run_eth,
             fabric_stale=fabric_stale,
             eth_no_verdict_reset=eth_no_verdict_reset,
-            fabric_light=fabric_light,
+            core_reset_ok=core_reset_ok,
+            core_job=core_job,
             expected=expected,
             log=log,
         )
@@ -707,8 +730,8 @@ class Recovery(ABC):
                     await pci_rescan("bridge reset batch rescan", _sysfs_rescan)
                 except (OSError, asyncio.TimeoutError) as e:
                     log(f"PCI rescan after the bridge reset could not run ({e})")
-                for _ in range(20):
-                    await asyncio.sleep(0.5)
+                for _ in range(SBR_ENUM_POLL_TRIES):
+                    await asyncio.sleep(SBR_ENUM_POLL_SEC)
                     if all((pci.SYSFS_CLASS_DIR / f"tenstorrent!{i}").exists() for i in removed):
                         break
         for idx in targets:
@@ -872,7 +895,7 @@ class Recovery(ABC):
             # downtime; both times it restored 8/8. Try it before anything that costs a tenant.
             try:
                 await pci_rescan("bare rescan of dead chips", _sysfs_rescan)
-                await asyncio.sleep(3)
+                await asyncio.sleep(BARE_RESCAN_SETTLE_SEC)
             except (OSError, asyncio.TimeoutError) as e:
                 log(f"PCI rescan could not run ({e}); falling through to the heavier rungs")
             else:
@@ -961,7 +984,11 @@ class Recovery(ABC):
         that on the mechanism: a chip off the bus later dropped after this reset's own check, a new drop
         and not a regression of it (spec 04 I31). A pass whose fabric reached no verdict because a chip
         was lost under it (dead-chip isolation killed the check, spec 03 I82, or isolated a chip during
-        it) is a failed verify, never a 77 the eth-training wait could settle (spec 04 I84): returns False."""
+        it) is a failed verify, never a 77 the eth-training wait could settle (spec 04 I84): returns False. A pass
+        the AER stop killed with no chip lost is that same failed verify; it is also noted on the mechanism
+        (``verify_aer_killed``), so the sweep need not space itself from a reset that measured no settling mesh (I119).
+        """
+        self.mechanism.verify_aer_killed = False
         if not healthy:
             return healthy
         self.mechanism.verified_present_reset_at = self.mechanism.last_reset_monotonic
@@ -969,6 +996,11 @@ class Recovery(ABC):
             return healthy
         detail = str(evidence["fabric"].get("detail") or "")
         lost = sorted(set(map(str, self.deps.isolated_chips())) - isolated_before, key=int)
+        if fabric_killed_by_aer(detail) and not lost:
+            self.mechanism.verify_aer_killed = True
+            log("post-reset fabric check killed by an AER burst, no chip lost, no verdict — the verify failed")
+            health_event("post_reset_verify_aer_killed", reason=detail[:200])
+            return False
         if detail.startswith(FABRIC_KILLED_BY_ISOLATION):
             why = "dead-chip isolation killed the fabric check"
         elif lost:
@@ -993,7 +1025,7 @@ class Recovery(ABC):
         isolation) is a failed verify at once, with no retry and no wait (:meth:`_note_post_reset_pass`). Returns
         ``(healthy, evidence, fabric_retries)``."""
         isolated_before = set(map(str, self.deps.isolated_chips()))
-        healthy, evidence = await self._verify_device(expected, log)
+        healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
         healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         retries = 0
         not_built = None
@@ -1012,20 +1044,12 @@ class Recovery(ABC):
                 )
                 break
             retries += 1
-            if fabric.names_dispatch_cap(evidence["fabric"].get("detail", "")):
-                # I84: the validator already moved traffic across every link, so they were trained;
-                # only the dispatch probe ran out its cap. The eth-training wait buys nothing here.
-                log(
-                    f"post-reset fabric passed its links but the dispatch probe hit its cap (77) — "
-                    f"re-checking now, no eth-training wait (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
-                )
-            else:
-                log(
-                    f"post-reset fabric found no trained link (77) — waiting {POST_RESET_FABRIC_RETRY_SLEEP_SEC:.0f}s "
-                    f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
-                )
-                await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
-            healthy, evidence = await self._verify_device(expected, log)
+            log(
+                f"post-reset fabric found no trained link (77) — waiting {POST_RESET_FABRIC_RETRY_SLEEP_SEC:.0f}s "
+                f"for eth training, then re-checking (retry {retries}/{POST_RESET_FABRIC_RETRIES})"
+            )
+            await asyncio.sleep(POST_RESET_FABRIC_RETRY_SLEEP_SEC)
+            healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             healthy = self._note_post_reset_pass(healthy, evidence, isolated_before, log)
         if healthy and expected > 1 and self._fabric_ran_but_unverified(evidence):
             log(
@@ -1058,6 +1082,7 @@ class Recovery(ABC):
         the device verified healthy, None when the reset ran, enum+ARC verify and only the fabric stayed unverifiable (a
         persistent 77: held fabric-unverified, the caller must not climb on it), False otherwise."""
         started = time.monotonic()
+        self.mechanism.verify_aer_killed = False
         try:
             return await self._reset_and_verify_device_once(indices, log)
         finally:
@@ -1070,6 +1095,8 @@ class Recovery(ABC):
                     "started": started,
                     # The reset command's end, not its check's: the sweep's gap counts from here.
                     "ended": max(started, self.mechanism.last_reset_ended_monotonic),
+                    # Its check was killed by an AER burst that lost no chip: the sweep need not space (I119).
+                    "aer_killed": self.mechanism.verify_aer_killed,
                 }
 
     async def _arc_not_ready_retry_due(self, argv: list, expected: int, log) -> bool:
@@ -1125,7 +1152,7 @@ class Recovery(ABC):
             # a dead endpoint the cooldown exists to prevent.
             self.mechanism.last_reset_monotonic = time.monotonic()
             self.monitor.last_fabric_ok = None  # the pre-reset verdict describes a mesh that is gone
-            healthy, evidence = await self._verify_device(expected, log)
+            healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             FABRIC_DEBT.note_evidence(evidence)
             self.mechanism.last_reset_failed = not healthy
             return healthy
@@ -1208,6 +1235,11 @@ class Recovery(ABC):
         # terminal DOWN no idle path re-checks, instead of the bounded 77 relift (spec 04 I32a). The
         # release is still the debt's: only a passing pass after this reset settles it.
         self.monitor.last_fabric_ok = None
+        if self.settle_next_verify and self.deps.post_reset_settle is not None:
+            # Spec 04 I32: the gate fires this reset after the gate's own settle was decided, so the verify's full
+            # check would start ~30s after the reset ended, the window where a multi-tray mesh has lost chips.
+            FABRIC_DEBT.note_reset_ended()
+            await self.deps.post_reset_settle(expected, self, log)
         healthy, evidence, retries = await self._verify_device_after_reset(expected, log)
         if healthy is None:
             # A persistent post-reset 77 is UNKNOWN, not a failed recovery: the chips came back, and the

@@ -17,6 +17,7 @@ import pytest
 from mcp.shared.exceptions import MCPError
 
 import tt_device_mcp.constants as constants
+from tests.test_socket_transport import _start_unix_socket_server, _stop_server_and_runner
 from tt_device_mcp import stdio_shim
 
 
@@ -132,14 +133,7 @@ class _FakeBroker:
         return mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=False, host="0.0.0.0")
 
     async def start(self):
-        from tt_device_mcp.socket_transport import serve_unix_socket
-
-        server = await serve_unix_socket(self._app(), self.socket_path)
-        for _ in range(100):
-            if server.started:
-                return server
-            await asyncio.sleep(0.02)
-        raise AssertionError("unix-socket server did not start")
+        return await _start_unix_socket_server(self._app(), self.socket_path)
 
     @staticmethod
     async def stop(server):
@@ -168,7 +162,7 @@ async def test_a_broker_restart_mid_call_does_not_re_send_the_call(tmp_path, mon
     call = asyncio.ensure_future(handlers["call_tool"](None, _call_params("slow_reset")))
     await asyncio.wait_for(broker.entered.wait(), timeout=10)
     await broker.stop(first)
-    second = await broker.start()  # back well inside the shim's reconnect budget
+    second = await broker.start()  # a broker it could re-send to: the shim must not
     try:
         result = await asyncio.wait_for(call, timeout=20)
     finally:
@@ -186,13 +180,26 @@ async def test_a_call_made_while_the_broker_is_down_is_sent_once_it_is_back(tmp_
     and reaches it exactly once."""
     sock = tmp_path / "broker.sock"
     sock.write_text("")  # resolve against the path, then take it away: the broker is mid-restart
-    handlers = await _shim_handlers(monkeypatch, *stdio_shim.resolve_upstream(cli_socket=str(sock)))
+    url, factory = stdio_shim.resolve_upstream(cli_socket=str(sock))
+    tries = 0
+    retried = asyncio.Event()
+
+    def counting_factory():
+        nonlocal tries
+        tries += 1
+        if tries > 1:
+            retried.set()
+        return factory()
+
+    handlers = await _shim_handlers(monkeypatch, url, counting_factory)
+    # The broker's start time on a loaded host is not the shim's retry budget under test.
+    monkeypatch.setattr(stdio_shim, "_RECONNECT_WAIT_SEC", 3600.0)
     sock.unlink()
     broker = _FakeBroker(str(sock))
     broker.received.append("warm")  # the fake's first call blocks; this one should not
 
     call = asyncio.ensure_future(handlers["call_tool"](None, _call_params("slow_reset")))
-    await asyncio.sleep(0.3)  # a few failed connects
+    await asyncio.wait_for(retried.wait(), timeout=10)  # a connect failed and the shim tries again
     assert not call.done()
     server = await broker.start()
     try:
@@ -202,6 +209,19 @@ async def test_a_call_made_while_the_broker_is_down_is_sent_once_it_is_back(tmp_
 
     assert broker.received == ["warm", "slow_reset"]
     assert not result.is_error, result
+
+
+@pytest.mark.asyncio
+async def test_a_broker_gone_for_the_whole_budget_raises_on_that_call_only(tmp_path, monkeypatch):
+    """The connect retry stops at its time budget: the call raises, the shim's session stays up."""
+    sock = tmp_path / "broker.sock"
+    sock.write_text("")
+    handlers = await _shim_handlers(monkeypatch, *stdio_shim.resolve_upstream(cli_socket=str(sock)))
+    sock.unlink()
+    monkeypatch.setattr(stdio_shim, "_RECONNECT_WAIT_SEC", 0.5)
+
+    with pytest.raises(RuntimeError, match="broker unreachable after 0.5 s"):
+        await asyncio.wait_for(handlers["call_tool"](None, _call_params("slow_reset")), timeout=10)
 
 
 def _scripted_session(monkeypatch, replies: list) -> list:
@@ -293,6 +313,7 @@ async def test_a_wrapped_failure_is_retried_only_if_every_part_says_never_delive
     assert result.is_error and "not re-sent" in result.content[0].text
 
 
+@pytest.mark.post_land
 @pytest.mark.asyncio
 async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(tmp_path, monkeypatch, clear_job_state):
     """The shim's SSE read timeout bounds the gap between reads, not the call: a reset on a mesh can run for minutes
@@ -303,7 +324,6 @@ async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(
 
     from tt_device_mcp import server
     from tt_device_mcp.device_holders import HolderScan
-    from tt_device_mcp.socket_transport import serve_unix_socket
 
     read_timeout = 4.0
     monkeypatch.setattr(stdio_shim, "_SSE_READ_TIMEOUT_SEC", read_timeout)
@@ -323,12 +343,7 @@ async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(
     monkeypatch.setattr(server.recovery_mechanism, "reset_with_quiesce", slow_reset)
 
     socket_path = str(tmp_path / "broker.sock")
-    uv_server = await serve_unix_socket(server.build_asgi_app(server.create_mcp_server()), socket_path)
-    for _ in range(400):  # up to 20 s: a loaded host starts uvicorn slowly
-        if uv_server.started:
-            break
-        await asyncio.sleep(0.05)
-    assert uv_server.started, "unix-socket server did not start"
+    uv_server = await _start_unix_socket_server(server.build_asgi_app(server.create_mcp_server()), socket_path)
 
     url, factory = stdio_shim.resolve_upstream(cli_socket=socket_path)
     try:
@@ -342,13 +357,7 @@ async def test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives(
                     )
                     elapsed = time.monotonic() - t0
     finally:
-        uv_server.should_exit = True
-        task = getattr(uv_server, "_tt_serve_task", None)
-        if task is not None:
-            try:
-                await asyncio.wait_for(task, timeout=5)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                task.cancel()
+        await _stop_server_and_runner(uv_server)
 
     assert not result.is_error, result
     payload = result.structured_content or json.loads(result.content[0].text)
