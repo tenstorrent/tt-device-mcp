@@ -365,21 +365,22 @@ async def test_a_post_job_wrapper_pass_with_a_port_missing_holds_and_admits_no_j
 @pytest.mark.asyncio
 async def test_a_kill_reset_whose_full_check_still_finds_the_port_missing_never_releases(wrapper, monkeypatch):
     """(b) A job the broker stopped mid-run owes one reset (spec 03 I69): the kill mesh reset runs glx_reset, and the
-    full check after it still finds the cabled port missing."""
+    full check after it still finds the cabled port missing. Every chip is back with ARC ready, so the failed reset
+    climbs in that pass: the last-chance sweep's reset and its full check, then one power cycle (spec 04 I79)."""
     wrapper["reset_heals"] = False
     monkeypatch.setenv("TT_DEVICE_MCP_AUTO_POWER_CYCLE", "1")
     cycles = _stub_power_cycle(monkeypatch)
     fsm_dirty(srv, "job 7 ended timeout")
     srv._owe_kill_reset("job 7 timeout")
     await srv._device_health_gate(None, phase="post-job", run_fabric=False)
-    assert wrapper["events"].count("kill_mesh_reset") == 1 and wrapper["resets"] == [["tt-smi", "-glx_reset"]]
-    assert min(wrapper["fabric"]) >= 1, "every fabric pass ran after the reset"
+    assert wrapper["events"].count("kill_mesh_reset") == 1 and wrapper["resets"] == [["tt-smi", "-glx_reset"]] * 2
+    assert min(wrapper["fabric"]) >= 1, "every fabric pass ran after a reset"
     assert "reset_ineffective" in wrapper["events"]
-    assert srv.fsm.state is ServerState.RECOVERING and srv._device_unavailable_for_tenant()
-    assert not _released(wrapper) and not cycles
+    assert srv.fsm.state is not ServerState.HEALTHY and srv._device_unavailable_for_tenant()
+    assert not _released(wrapper)
+    assert len(cycles) == 1, "the ladder did not heal it: one power cycle, not waited to the bound"
     _past_the_bound(monkeypatch)
     await srv._force_escalate_stuck_hold()
-    assert len(cycles) == 1, "the bound's ladder did not heal it: one power cycle"
     assert srv.fsm.state is not ServerState.HEALTHY and not _released(wrapper)
     await srv._force_escalate_stuck_hold()
     assert len(cycles) == 1 and not _released(wrapper)

@@ -4821,6 +4821,7 @@ def _note_operator_reset_outcome(rc: Optional[int], verdict: Optional[bool], beg
         return
     recovery_mechanism.last_reset_monotonic = max(recovery_mechanism.last_reset_monotonic, began)
     recovery_mechanism.last_reset_failed = rc != 0 or verdict is False
+    recovery_mechanism.last_reset_exit_nonzero = rc != 0
     if recovery_mechanism.last_reset_failed and any(a in ("-glx_reset", "-glx_reset_auto") for a in argv):
         recovery_mechanism.mark_mesh_reset_failed()
 
@@ -8399,14 +8400,32 @@ async def device_health_gate(
         # Spec 03 I78: a dirty hold lifts only on a fresh passing full check, fabric included. Pre-job, with no such
         # pass on record, the funnel would refuse this gate's release on every job, and nothing else runs a fabric pass
         # on a dirty hold with jobs queued until the 10-min bound (04 I76). So a held, dirty device with no fresh pass
-        # runs the full check here (~45-100 s), once the 1G hugepages exist (a pass before them can only 77). A HEALTHY
-        # mesh, a clean hold and a host with no fabric check never get here: the fast pre-job check stays fast.
+        # runs the full check here (~45-100 s), once the 1G hugepages exist (a pass before them can only 77), and not
+        # inside the backoff of the hold's own failed mesh reset (below). A HEALTHY mesh, a clean hold and a host with
+        # no fabric check never get here: the fast pre-job check stays fast.
         held_unproven = prejob and with_recover and dirty and bool(_hold_lift_unproven())
+        failed_verdict_reused = False
         if held_unproven:
             short = await asyncio.to_thread(_hugepages_shortfall)
             if short is not None:
                 _log(f"full check waits: hugepages not yet allocated: {short[0]}/{short[1]} — holding")
                 held_unproven = False
+        if (
+            held_unproven
+            and recovery_mechanism.cooling()
+            and not recovery_mechanism.last_reset_exit_nonzero
+            and recovery_mechanism.mesh_reset_spent(device_hold_episode_since)
+        ):
+            # This hold's mesh reset exited 0 and failed its own full check, which opened a backoff. That failed
+            # verdict stands for it: a waiting job does not pay another fabric pass to re-measure it, and the pass
+            # never runs from this gate.
+            _log(
+                "full check waits: this hold's reset failed its own full check and its backoff still stands — "
+                "reusing that failed verdict, the job keeps waiting"
+            )
+            health_event("prejob_full_check_skipped_backoff", phase=phase)
+            held_unproven = False
+            failed_verdict_reused = True
         # with_recover=False never pays for the traffic pass: it is the one thing in this
         # function that costs real time, and a read-only pass has no rung to spend it on.
         # A reset with no passing fabric pass since (04 I32) runs the pass here too, so the gate
@@ -8843,6 +8862,10 @@ async def device_health_gate(
             holding_fabric_unverified=bool(fsm.record and fsm.record.why == "fabric_unverified"),
         )
         stage = galaxy_recovery.next_stage(ev)
+        if failed_verdict_reused and stage in (HOLD_FABRIC_UNVERIFIED, RELEASE):
+            # No fabric pass ran, so enum+ARC alone cannot read as a verdict: the hold stays the dirty hold its failed
+            # reset left, waiting out the backoff, never a fabric-unverified hold with its own relift.
+            stage = WAIT
 
         if stage == RELEASE and offbus_hold and fabric_ok is not True and fabric.auto_enabled():
             # Every chip is back and enum+ARC read healthy, but no fabric pass cleared the return
@@ -9249,6 +9272,7 @@ async def device_health_gate(
         else:
             reset_clock = recovery_mechanism.last_reset_monotonic
             fire_began = time.monotonic()
+            fire_began_wall = datetime.now()
             recovered = await _fire(stage)
             # The latch is spent only once a reset actually started (the clock moves at reset begin):
             # one the per-host gate refused leaves the episode's reset unspent.
@@ -9283,12 +9307,37 @@ async def device_health_gate(
         # own all-ones. The sampler and the galaxy-reset floor guard this same signal the same way.
         reset_cycling = bool(await asyncio.to_thread(recovery_mechanism.scope_active))
         off_bus_before = ev.off_bus
+        # A mesh reset that ran this pass and exited 0, left every expected chip on the bus with ARC ready and
+        # failed its own full check on the fabric (a fabric pass measured after the reset began) is the failed reset
+        # the router's second strike stands for. Another pass cannot change that verdict, so the backoff is not
+        # waited out; the ladder's last-chance sweep and the power cycle follow now, as the idle escalation does
+        # for the same hold (spec 04 I87, I79). Anything else keeps the two-strike rule and the backoff.
+        present_reset_failed = (
+            stage == STAGE_SMI_RESET
+            and expected > 1
+            and not episode_regressed
+            and off_bus == 0
+            and not reset_cycling
+            and recovery_mechanism.last_reset_monotonic != reset_clock
+            and recovery_mechanism.last_reset_failed
+            and not recovery_mechanism.last_reset_exit_nonzero
+            and not await asyncio.to_thread(arc_not_ready_chips, beats_now)
+            and recovery_mechanism.mesh_reset_spent(device_hold_episode_since)
+            and health_monitor.last_fabric_ok is False
+            and (health_monitor.last_fabric_output_at or datetime.min) >= fire_began_wall
+        )
+        if present_reset_failed:
+            _log(
+                "the gate's mesh reset left every chip on the bus and failed its full check — not waiting out the backoff"
+            )
+            health_event("host_rung_not_deferred", phase=phase, reason="present_mesh_reset_failed")
         ev = replace(
             ev,
             off_bus=off_bus,
             off_bus_before=off_bus_before,
             scope_active=reset_cycling,
             reset_exit_nonzero=recovery_mechanism.last_reset_exit_nonzero,
+            was_failing=ev.was_failing or present_reset_failed,
             last_action=STAGE_SMI_RESET,
             last_action_recovered=False,
         )
