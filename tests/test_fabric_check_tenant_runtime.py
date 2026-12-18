@@ -132,6 +132,19 @@ def test_an_unwritable_kernel_cache_moves_into_the_private_tree(tmp_path):
     assert seen["cache"] == f"{Path(seen['home']).parent}/cache"
 
 
+def test_a_tenants_failed_run_keeps_its_log_beside_the_configured_cache(tmp_path):
+    root, tool = _setup(tmp_path, body="echo tool-said-this; exit 1")
+    logs = tmp_path / "cache" / "cluster_validation_logs"
+    logs.mkdir(parents=True)
+    (tmp_path / "cache").chmod(0o555)
+    r, seen = _run(tmp_path, root, tool)
+    assert r.returncode == 1
+    assert seen["cache"] != str(tmp_path / "cache"), "the kernel cache moved"
+    (kept,) = logs.glob("fabric-fail-*.log")
+    assert "run exit 1" in kept.read_text()
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
 def test_no_private_tree_is_cannot_check_before_the_tool_starts(tmp_path):
     root, tool = _setup(tmp_path)
     r, seen = _run(tmp_path, root, tool, TMPDIR=str(tmp_path / "missing"))

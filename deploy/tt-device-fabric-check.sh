@@ -19,8 +19,8 @@
 #
 #   exit 0   => fabric verified healthy.
 #   exit 77  => the check could not run at all (tool absent, runtime root absent, no private runtime tree, 1G hugepage
-#               pool not ready, or the tool hit its time cap without a verdict). The broker records this and SKIPS — it does not
-#               reset, because nothing about the device was learned.
+#               pool not ready, or the tool hit its time cap without a verdict). The broker records this and SKIPS —
+#               it does not reset, because nothing about the device was learned.
 #   exit 78  => HARDWARE FAULT, for an operator's own wrapper to report: the broker holds it as a known fabric
 #               fault and pages once. This script never returns it.
 #   exit *   => fabric UNHEALTHY -> the broker holds the device and recovers it.
@@ -45,6 +45,7 @@
 #   TTDEV_VALIDATOR_ROOT       pinned-build root (default /opt/tt-device-broker/validator)
 #   TTDEV_FABRIC_BIN        override the tool binary outright
 #   TTDEV_FABRIC_OPEN_TIMEOUT  seconds the open may take before the check reports CANNOT CHECK (default 180)
+#   TMPDIR                     where a tenant run's private runtime tree goes (default /tmp)
 #   TTDEV_FABRIC_POLL_MS       how often the AER counters are read while the open runs (default 100, at least 20)
 #
 # No command-line options: what the broker's own check runs must not change by environment or flag.
@@ -90,6 +91,10 @@ CURRENT="$VROOT/current"
 export TT_METAL_CACHE="${TTDEV_FABRIC_CACHE:-/var/cache/tt-device-broker/fabric-tt-metal-cache}"
 mkdir -p "$TT_METAL_CACHE" 2>/dev/null || true
 
+# The log dir stays under the configured cache: a private cache below must not take the run's logs with it.
+OUT="${TTDEV_FABRIC_OUTPUT:-$TT_METAL_CACHE/cluster_validation_logs}"
+mkdir -p "$OUT" 2>/dev/null || true
+
 BIN="${TTDEV_FABRIC_BIN:-$CURRENT/build/programming_examples/distributed/fabric_open_probe}"
 [ -x "$BIN" ] || cannot_check "pinned fabric open tool not built yet ('$BIN'); see tt-device-fabric-validator.service"
 
@@ -104,10 +109,12 @@ gen="$RUNTIME_ROOT/generated"
 if [ "$(id -u)" -ne 0 ] || ! writable "$gen"; then
     SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/fabric-check.XXXXXX")" ||
         cannot_check "no private runtime tree could be made under '${TMPDIR:-/tmp}'"
-    mkdir "$SCRATCH/root" "$SCRATCH/root/generated" || cannot_check "cannot create a private runtime tree under '$SCRATCH'"
+    mkdir "$SCRATCH/root" "$SCRATCH/root/generated" ||
+        cannot_check "cannot create a private runtime tree under '$SCRATCH'"
     shopt -s dotglob nullglob
     for e in "$RUNTIME_ROOT"/*; do
-        [ "${e##*/}" = generated ] || ln -s "$e" "$SCRATCH/root/${e##*/}" || cannot_check "cannot link '$e' into the private runtime tree"
+        [ "${e##*/}" = generated ] || ln -s "$e" "$SCRATCH/root/${e##*/}" ||
+            cannot_check "cannot link '$e' into the private runtime tree"
     done
     shopt -u dotglob nullglob
     RUNTIME_ROOT="$SCRATCH/root"
@@ -120,8 +127,6 @@ fi
 export TT_METAL_RUNTIME_ROOT="$RUNTIME_ROOT"
 export TT_METAL_HOME="$RUNTIME_ROOT"
 
-OUT="${TTDEV_FABRIC_OUTPUT:-$TT_METAL_CACHE/cluster_validation_logs}"
-mkdir -p "$OUT" 2>/dev/null || true
 # The whole output of each run, so a 77 shows its cause and not only its last line. Overwritten each
 # run; a run whose output passes TTDEV_FABRIC_LAST_RUN_MAX_BYTES (default 4 MiB) keeps both ends.
 # Spec 03 I125: a failed run's whole log is kept as fabric-fail-<UTC stamp>.log beside last-run.log, the
