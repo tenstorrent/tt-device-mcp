@@ -50,7 +50,9 @@ def _top():
 
 def _tail():
     text = _SCRIPT.read_text()
-    return text[text.index("# Last look before the restart") :]
+    # The owner's-window and idle-command definitions the last look calls, defined at the top of the script.
+    window = text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")]
+    return window + text[text.index("# Last look before the restart") :]
 
 
 def _run(tmp_path, body, *, health=(), env=None, pending=None, curl_fails=False, stand_ins=""):
@@ -72,8 +74,8 @@ def _run(tmp_path, body, *, health=(), env=None, pending=None, curl_fails=False,
         (root / "recovery.defer").write_text(pending)
     body = body.replace("INHIBIT=/run/tt-device-broker/device-op.lock\n", f"INHIBIT={tmp_path / 'device-op.lock'}\n")
     prelude = f"""set -u
-BR=main; ROOT={root}; VENV={venv}; STATE={root}/installed.sha; src_desc=test
-installed_sha={_OLD}; remote_sha={_NEW}
+BR=main; ROOT={root}; VENV={venv}; STATE={root}/installed.sha; READY={root}/update-ready; src_desc=test
+installed_sha={_OLD}; remote_sha={_NEW}; PREVIOUS_SHA={root}/previous.sha
 echo {_OLD} > "$STATE"
 HOLD={tmp_path}/dispatch-hold
 {_clock(_SCRIPT.read_text())}curl() {{
@@ -347,7 +349,8 @@ def test_a_hold_that_began_during_the_install_does_not_stop_the_restart(tmp_path
 
 def test_no_recovery_deferral_comes_after_the_install_starts():
     """Every recovery deferral is decided before pip runs. The only stop after it is the last look
-    (I24): a busy box or a device op at the restart point, which a restart may never cross."""
+    (I24): a busy box, a device op, a closed window or an idle command saying busy at the restart point, which a
+    restart may never cross."""
     text = _SCRIPT.read_text()
     install = text.index('"$VENV/bin/pip" install')
     # The restart path's reset (the last one); a no-restart apply's reset never reaches a restart.
@@ -357,7 +360,10 @@ def test_no_recovery_deferral_comes_after_the_install_starts():
     deferrals = re.findall(r'au_log deferred "([^"]*)"', after)
     assert deferrals == [
         "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; "
-        "no drain, preempt or restart, the next lap retries"
+        "no drain, preempt or restart, the next lap retries",
+        "outside the owner's update window at the restart point; no drain, preempt or restart, the next lap retries",
+        "$idle_why at the restart point; no drain, preempt or restart, the next lap retries"
+        "${idle_verdict:+; idle_verdict=$idle_verdict}",
     ], deferrals
 
 

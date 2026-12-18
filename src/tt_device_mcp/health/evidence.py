@@ -157,7 +157,9 @@ def health_event_flushed(kind: str, timeout: float, **fields) -> bool:
     return done.event.wait(timeout) and done.ok
 
 
-def read_health_events(since_ts: float | None = None, kinds: "set[str] | None" = None) -> list[dict]:
+def read_health_events(
+    since_ts: float | None = None, kinds: "set[str] | None" = None, *, strict: bool = False
+) -> list[dict]:
     """Records from the durable journal, oldest first.
 
     The journal is written on every device decision and fsync'd per record, precisely so it
@@ -166,7 +168,8 @@ def read_health_events(since_ts: float | None = None, kinds: "set[str] | None" =
     holder-kill that followed, and then answered the question with a shrug.
 
     Never raises: a report that cannot be produced must not take down the caller that only
-    wanted a job list.
+    wanted a job list. ``strict`` is for a caller that must not act on a journal with a hole in it:
+    a line that is not a JSON object raises ValueError instead of being skipped.
     """
     out: list[dict] = []
     # The current file, plus the one roll behind it: a busy hour can push a reboot's own
@@ -181,10 +184,12 @@ def read_health_events(since_ts: float | None = None, kinds: "set[str] | None" =
                         continue
                     try:
                         rec = json.loads(line)
+                        if not isinstance(rec, dict):
+                            raise ValueError("not a journal row")
                     except ValueError:
+                        if strict:
+                            raise
                         continue  # a torn tail line is expected; skip it, keep the rest
-                    if not isinstance(rec, dict):
-                        continue
                     if kinds is not None and rec.get("kind") not in kinds:
                         continue
                     if since_ts is not None and float(rec.get("ts") or 0) < since_ts:

@@ -153,6 +153,10 @@ class JobActivitySource:
         self.scope = scope
         self.tag = tag
         self._prev_cpu: Optional[dict] = None
+        # The chips the job's processes were seen holding, over every sample so far; the record is only
+        # usable (``opened_chips()``) when every sample that saw a holder could say which chips it held.
+        self._opened: set = set()
+        self._opened_blind = False
 
     def _is_member(self, p: int) -> bool:
         if p in (os.getpid(), 0, 1):
@@ -188,8 +192,28 @@ class JobActivitySource:
             return sorted(held)
         return None if blind else []
 
+    def _note_chips(self, holders: list) -> None:
+        """Fold the chips ``holders`` hold into the job's opened set, from the driver's own per-chip record (a host
+        read, no device access); a record that is missing or incomplete makes the set unknown."""
+        held = device_holders._driver_holder_map()
+        if held is None or not held[1]:
+            self._opened_blind = True
+            return
+        mine = set(holders)
+        self._opened.update(idx for idx, pids in held[0].items() if mine & pids)
+
+    def opened_chips(self) -> Optional[frozenset]:
+        """The kernel chip indices the job was seen holding, or None when that cannot be told: no sample saw a holder,
+        or one saw a holder it could not place on a chip. A job that held a chip for less than one sample interval
+        may be missing from it."""
+        if self._opened_blind or not self._opened:
+            return None
+        return frozenset(self._opened)
+
     def __call__(self) -> tuple:
         holders = self.job_holders()
+        if holders:
+            self._note_chips(holders)
         if holders is None:
             self._prev_cpu = None
             return None, "device holders unreadable"

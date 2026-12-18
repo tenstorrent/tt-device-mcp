@@ -31,8 +31,8 @@ _VALIDATOR = _REPO / "deploy" / "install-fabric-validator.sh"
 _APPLY = _REPO / "deploy" / "apply-host-config.sh"
 
 _BINS = (
-    "build/tools/scaleout/run_cluster_validation",
-    "build/programming_examples/distributed/distributed_program_dispatch",
+    "build/programming_examples/distributed/fabric_open_probe",
+    "build/programming_examples/distributed/example_probe",
     "build/programming_examples/metal_example_add_2_integers_in_compute",
 )
 
