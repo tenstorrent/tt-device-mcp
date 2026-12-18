@@ -369,6 +369,10 @@ the queue and a running job outlive the broker process.
   bounded recovery (`verification_not_lifted`): a differing environment, an unhealthy read, a reset
   since the start, a fault landing during the read, a topology marker or a refused release. A
   failed check never releases the device. An `eth` job never lifts it.
+  A submitter who is not an operator runs the same script as an ordinary job
+  (`tt-device-mcp run "/opt/tt-device-broker/fabric-check.sh"`): it is no verification job, and as a
+  non-root uid the script runs the validator against a private per-run tree under `$TMPDIR`, because
+  the pinned tree is not writable to it (spec 03 I114).
 - **I66** — A `tt_device_job_run` whose client goes away kills its job. A client cancel
   (`notifications/cancelled`) and a dropped HTTP stream both cancel the tool's handler; the
   handler then stops the job through the same path as `tt_device_job_kill` (a running job gets

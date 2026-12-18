@@ -41,6 +41,11 @@
 # check. If the pinned build has not landed yet, we report CANNOT CHECK and the
 # broker leaves the device alone.
 #
+# A tenant runs it as an ordinary broker job (`tt-device-mcp run "/opt/tt-device-broker/fabric-check.sh"`).
+# The pinned tree is root-owned, so a run that is not root, or cannot write that tree, runs the
+# validator against a private per-run tree under $TMPDIR (removed at exit) and, if none can be made,
+# exits 77 before the device is opened.
+#
 # Config (env):
 #   TTDEV_VALIDATOR_ROOT      pinned-build root (default /opt/tt-device-broker/validator)
 #   TTDEV_FABRIC_BIN          override the validator binary outright
@@ -86,6 +91,42 @@ BIN="${TTDEV_FABRIC_BIN:-$CURRENT/build/tools/scaleout/run_cluster_validation}"
 # not against whatever tt-metal happens to be on the host.
 RUNTIME_ROOT="${TTDEV_FABRIC_RUNTIME_ROOT:-$CURRENT}"
 [ -d "$RUNTIME_ROOT" ] || cannot_check "validator runtime root '$RUNTIME_ROOT' missing"
+
+# tt-metal writes generated/{fabric,inspector,watcher} under the runtime root as it runs. The pinned
+# tree is root-owned, so a run as another user (a tenant's broker job) dies on the first of them with
+# "Failed to open output file" and reads as a fabric fault. A run that is not root, or whose runtime
+# root cannot be written, runs against a private per-run tree instead: a symlink to every top-level
+# entry of the pinned tree except generated/, which is a real directory of its own (fabric/, inspector/
+# and watcher/ made), with the kernel cache there too when the configured one is not writable. Removed
+# at exit. A root run that can write its tree is not touched. If the tree cannot be made, say so
+# before the device is opened: nothing was measured.
+SCRATCH=""
+cleanup() {
+    rm -f "${RUNLOG:-}" "${DOUT:-}"
+    [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+writable() { [ -w "$1" ] && [ -x "$1" ]; }
+unwritable="$RUNTIME_ROOT/generated"
+[ -d "$unwritable" ] || unwritable="$RUNTIME_ROOT"
+if [ "$(id -u)" -ne 0 ] || ! writable "$unwritable"; then
+    SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/fabric-check.XXXXXX")" ||
+        cannot_check "cannot run without a writable output dir: no private tree could be made under '${TMPDIR:-/tmp}'"
+    trap 'exit 143' HUP INT TERM
+    mkdir -p "$SCRATCH/root/generated"/{fabric,inspector,watcher} || cannot_check "cannot create a private runtime tree under '$SCRATCH'"
+    shopt -s dotglob nullglob
+    for e in "$RUNTIME_ROOT"/*; do
+        [ "${e##*/}" = generated ] || ln -s "$e" "$SCRATCH/root/${e##*/}" || cannot_check "cannot link '$e' into the private runtime tree"
+    done
+    shopt -u dotglob nullglob
+    log "running as uid $(id -u) against a private runtime tree under $SCRATCH instead of '$RUNTIME_ROOT'"
+    RUNTIME_ROOT="$SCRATCH/root"
+    export TT_METAL_LOGS_PATH="$RUNTIME_ROOT"
+    if ! writable "$TT_METAL_CACHE"; then
+        mkdir "$SCRATCH/cache" || cannot_check "cannot create a private kernel cache under '$SCRATCH'"
+        export TT_METAL_CACHE="$SCRATCH/cache"
+    fi
+fi
 export TT_METAL_RUNTIME_ROOT="$RUNTIME_ROOT"
 export TT_METAL_HOME="$RUNTIME_ROOT"
 
@@ -114,6 +155,12 @@ fi
 
 OUT="${TTDEV_FABRIC_OUTPUT:-$TT_METAL_CACHE/cluster_validation_logs}"
 mkdir -p "$OUT" 2>/dev/null || true
+# A private run whose output dir cannot be written (the validator dies writing --output-path) keeps it,
+# and so its last-run.log, in the private tree.
+if [ -n "$SCRATCH" ] && ! writable "$OUT"; then
+    OUT="$SCRATCH/out"
+    mkdir "$OUT" || cannot_check "cannot create a private output dir under '$SCRATCH'"
+fi
 # The whole output of each run, so a 77 shows its cause and not only its last line. Overwritten each
 # run; a run whose output passes TTDEV_FABRIC_LAST_RUN_MAX_BYTES (default 4 MiB) keeps both ends.
 if : >"$OUT/last-run.log" 2>/dev/null; then
@@ -167,7 +214,6 @@ fi
 
 cd "$RUNTIME_ROOT" || cannot_check "cannot cd to '$RUNTIME_ROOT'"
 RUNLOG="$(mktemp)" || cannot_check "cannot create a temp file for the validator output"
-trap 'rm -f "$RUNLOG"' EXIT
 run_validator() {
     # Light mode (TT_DEVICE_MCP_FABRIC_LIGHT=1): the broker's post-job check opens the fabric
     # and counts every inter-chip link against the cabling without pushing traffic — the traffic
@@ -279,7 +325,7 @@ else
     grep -q "Failed to pin pages for hugepage" "$RUNLOG" && reason="hugepage pool not ready: $reason"
     # The reason goes on the FINAL line: an operator's wrapper is summarized by its last line, and
     # a cause printed above it was dropped from every log that quoted the check.
-    log "no link was tested, so this says nothing about the fabric -- see $OUT/last-run.log"
+    log "no link was tested, so this says nothing about the fabric -- $([ -n "$SCRATCH" ] && [ "${OUT#"$SCRATCH"/}" != "$OUT" ] && echo "the whole output is above (this run's log is removed with its private tree)" || echo "see $OUT/last-run.log")"
     [ -z "$TOPO" ] || reason="topology mismatch, traffic-only rerun: $reason"
     if [ -n "$TOPO" ] && [ "$n_missing" -gt 0 ] && [ "$n_extra" -eq 0 ]; then
         # Links the descriptor names are missing and nothing extra was found, so no tray moved: a
@@ -321,7 +367,6 @@ DBIN="${TTDEV_DISPATCH_BIN:-$CURRENT/build/programming_examples/distributed/dist
 DTMO="${TTDEV_DISPATCH_TIMEOUT:-90}"
 [[ "$DTMO" =~ ^[0-9]+$ ]] || DTMO=90  # whole seconds: the shared cap below counts them
 DOUT="$(mktemp)" || cannot_check "cannot create a temp file for the dispatch probe"
-trap 'rm -f "$RUNLOG" "$DOUT"' EXIT
 
 # One run of the probe. $1: the TT_VISIBLE_DEVICES list of one tray; none = the whole mesh.
 # Every run shares one cap of DTMO seconds and gets the time left of it, so the stage never outlasts
