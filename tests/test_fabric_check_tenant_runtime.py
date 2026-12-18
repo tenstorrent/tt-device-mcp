@@ -95,7 +95,9 @@ def test_a_tenant_run_writes_under_a_private_tree_removed_at_exit(tmp_path):
 
 
 def test_the_private_tree_links_every_pinned_entry_but_generated(tmp_path):
-    root, tool = _setup(tmp_path, body='ls -A "$TT_METAL_HOME" >"%s"; test -L "$TT_METAL_HOME/tt_metal"' % (tmp_path / "ls"))
+    root, tool = _setup(
+        tmp_path, body='ls -A "$TT_METAL_HOME" >"%s"; test -L "$TT_METAL_HOME/tt_metal"' % (tmp_path / "ls")
+    )
     r, _ = _run(tmp_path, root, tool)
     assert r.returncode == 0, r.stderr
     assert sorted((tmp_path / "ls").read_text().split()) == [".hidden", "generated", "tt_metal"]
