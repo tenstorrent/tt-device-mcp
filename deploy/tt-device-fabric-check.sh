@@ -102,7 +102,6 @@ writable() { [ -w "$1" ] && [ -x "$1" ]; }
 gen="$RUNTIME_ROOT/generated"
 [ -d "$gen" ] || gen="$RUNTIME_ROOT"
 if [ "$(id -u)" -ne 0 ] || ! writable "$gen"; then
-    trap 'exit 143' HUP INT TERM
     SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/fabric-check.XXXXXX")" ||
         cannot_check "no private runtime tree could be made under '${TMPDIR:-/tmp}'"
     mkdir "$SCRATCH/root" "$SCRATCH/root/generated" || cannot_check "cannot create a private runtime tree under '$SCRATCH'"
