@@ -18,8 +18,8 @@
 # on the exit code alone:
 #
 #   exit 0   => fabric verified healthy.
-#   exit 77  => the check could not run at all (tool absent, runtime root absent, 1G hugepage pool not ready, or
-#               the tool hit its time cap without a verdict). The broker records this and SKIPS — it does not
+#   exit 77  => the check could not run at all (tool absent, runtime root absent, no private runtime tree, 1G hugepage
+#               pool not ready, or the tool hit its time cap without a verdict). The broker records this and SKIPS — it does not
 #               reset, because nothing about the device was learned.
 #   exit 78  => HARDWARE FAULT, for an operator's own wrapper to report: the broker holds it as a known fabric
 #               fault and pages once. This script never returns it.
@@ -102,9 +102,9 @@ writable() { [ -w "$1" ] && [ -x "$1" ]; }
 gen="$RUNTIME_ROOT/generated"
 [ -d "$gen" ] || gen="$RUNTIME_ROOT"
 if [ "$(id -u)" -ne 0 ] || ! writable "$gen"; then
+    trap 'exit 143' HUP INT TERM
     SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/fabric-check.XXXXXX")" ||
         cannot_check "no private runtime tree could be made under '${TMPDIR:-/tmp}'"
-    trap 'exit 143' HUP INT TERM
     mkdir "$SCRATCH/root" "$SCRATCH/root/generated" || cannot_check "cannot create a private runtime tree under '$SCRATCH'"
     shopt -s dotglob nullglob
     for e in "$RUNTIME_ROOT"/*; do

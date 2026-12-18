@@ -1975,8 +1975,8 @@ cooldown (spec 04 I65) holds longer.
   child runs with `RLIMIT_CORE=0`, so a crashing validator ends at once rather than run into the
   check's timeout while it writes a core, which would read as a wedge. An operator's own
   `TT_DEVICE_MCP_FABRIC_CHECK_CMD` keeps its argv, env and exit-code verdict (no scratch root, no
-  `classify()`); only the core limit applies to it too. The shipped wrapper `deploy/tt-device-fabric-check.sh` (a tenant also runs it as a broker job under
-  its own uid) gives the tool the same layout, under `$TMPDIR` for the run and removed at exit (also
+  `classify()`); only the core limit applies to it too. The shipped wrapper
+  `deploy/tt-device-fabric-check.sh` (a tenant also runs it as a broker job under its own uid) gives the tool the same layout, under `$TMPDIR` for the run and removed at exit (also
   on SIGTERM), when it is not root or its runtime root's `generated/` (the root itself where there
   is none) is not writable, with the kernel cache there when the configured one is not writable. If
   no tree can be made it reports cannot check (77) before the tool starts. A root run that can write
