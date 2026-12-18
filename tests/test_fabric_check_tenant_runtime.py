@@ -66,6 +66,12 @@ def _env(tmp_path, root, tool, as_root=False, **extra):
     }
 
 
+def _trees(tmp_path):
+    """What the wrapper itself left under TMPDIR: its private trees and any bare mktemp file (another tool's
+    scratch there, such as a stdbuf directory, is not its)."""
+    return sorted([*(tmp_path / "tmp").glob("fabric-check.*"), *(tmp_path / "tmp").glob("tmp.*")])
+
+
 def _run(tmp_path, root, tool, **kw):
     r = subprocess.run(
         ["bash", str(_SCRIPT)], env=_env(tmp_path, root, tool, **kw), capture_output=True, text=True, timeout=60
@@ -91,7 +97,7 @@ def test_a_tenant_run_writes_under_a_private_tree_removed_at_exit(tmp_path):
     assert private != root and private.parent.parent == tmp_path / "tmp"
     assert seen["logs"] == seen["home"]
     assert not (root / "generated" / "fabric").exists(), "nothing is written to the pinned tree"
-    assert list((tmp_path / "tmp").iterdir()) == [], "the private tree is gone"
+    assert _trees(tmp_path) == [], "the private tree is gone"
 
 
 def test_the_private_tree_links_every_pinned_entry_but_generated(tmp_path):
@@ -107,7 +113,7 @@ def test_a_failing_tool_still_removes_the_private_tree(tmp_path):
     root, tool = _setup(tmp_path, body="exit 1")
     r, _ = _run(tmp_path, root, tool)
     assert r.returncode == 1
-    assert list((tmp_path / "tmp").iterdir()) == []
+    assert _trees(tmp_path) == []
 
 
 def test_a_terminated_run_removes_the_private_tree(tmp_path):
@@ -121,7 +127,7 @@ def test_a_terminated_run_removes_the_private_tree(tmp_path):
     assert (tmp_path / "seen").exists(), "the tool never started"
     os.killpg(p.pid, signal.SIGTERM)
     p.wait(timeout=30)
-    assert list((tmp_path / "tmp").iterdir()) == []
+    assert _trees(tmp_path) == []
 
 
 def test_an_unwritable_kernel_cache_moves_into_the_private_tree(tmp_path):
@@ -142,7 +148,7 @@ def test_a_tenants_failed_run_keeps_its_log_beside_the_configured_cache(tmp_path
     assert seen["cache"] != str(tmp_path / "cache"), "the kernel cache moved"
     (kept,) = logs.glob("fabric-fail-*.log")
     assert "run exit 1" in kept.read_text()
-    assert list((tmp_path / "tmp").iterdir()) == []
+    assert _trees(tmp_path) == []
 
 
 def test_no_private_tree_is_cannot_check_before_the_tool_starts(tmp_path):
@@ -166,4 +172,4 @@ def test_a_root_run_with_a_writable_tree_uses_it_as_it_is(tmp_path):
     assert r.returncode == 0, r.stderr
     assert seen["home"] == str(root) and seen["logs"] == "unset"
     assert (root / "generated" / "fabric" / "m.yaml").exists()
-    assert list((tmp_path / "tmp").iterdir()) == []
+    assert _trees(tmp_path) == []
