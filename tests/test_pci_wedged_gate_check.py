@@ -59,15 +59,20 @@ def signals(monkeypatch):
 
 @pytest.fixture
 def started():
-    """The pids this test started; each is killed by pid at the end (a stopped one included)."""
+    """The pids this test started; each still alive is killed by pid at the end (a stopped one included).
+
+    One SIGKILL, which ends a stopped process too: a second signal sent after it can land once the event loop's
+    child watcher has reaped the pid, which the kill guard reads as a signal to a stranger.
+    """
     pids = []
     yield pids
     for pid in pids:
-        for sig in (signal.SIGKILL, signal.SIGCONT):
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+        if _proc_state(pid) in ("", "Z"):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 @pytest.fixture

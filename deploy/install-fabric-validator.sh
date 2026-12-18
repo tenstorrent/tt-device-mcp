@@ -14,7 +14,7 @@
 # minutes is not a health check. Until a build lands, the fabric check reports CANNOT CHECK
 # and the broker simply does not use it — it never guesses.
 #
-# The whole checkout+build tree is kept, not just the binary: run_cluster_validation has an
+# The whole checkout+build tree is kept, not just the binary: the fabric open tool has an
 # RPATH into the build tree (libtt_metal, libtt-umd, libtt_stl, libtracy) and resolves its
 # kernels from the runtime root, so a lone binary is useless.
 set -euo pipefail
@@ -56,12 +56,10 @@ if ! flock -n 9; then
     exit 0
 fi
 
-# All three binaries, or a prefix is not done. Checking only the validator would leave a host that
-# was built before the dispatch probe existed reporting "already built" forever, and the fabric
-# check silently skipping its dispatch stage.
+# Both binaries, or a prefix is not done. Checking only the fabric tool would leave a host built
+# before the pre-job probe existed reporting "already built" forever, with that gate unable to run.
 built() {
-    [ -x "$1/$TTDEV_VALIDATOR_BIN_REL" ] && [ -x "$1/$TTDEV_DISPATCH_BIN_REL" ] \
-        && [ -x "$1/$TTDEV_PREJOB_DISPATCH_BIN_REL" ]
+    [ -x "$1/$TTDEV_VALIDATOR_BIN_REL" ] && [ -x "$1/$TTDEV_PREJOB_DISPATCH_BIN_REL" ]
 }
 # Flip atomically, so a health check can never observe a half-built prefix.
 flip() { ln -sfn "$1" "$CURRENT.tmp" && mv -Tf "$CURRENT.tmp" "$CURRENT"; }
@@ -148,7 +146,7 @@ rm -rf "$BUILD/build" "$BUILD/.cpmcache"
 # target rather than `all` — the build dies on "No rule to make target wh_hal.cpp.o".
 # Ninja is what tt-metal's own build uses, and it gets this right.
 command -v ninja >/dev/null || { log "ninja is required to build tt-metal and is not installed"; exit 1; }
-# BUILD_PROGRAMMING_EXAMPLES is off by default and the dispatch probe is one of them: without it
+# BUILD_PROGRAMMING_EXAMPLES is off by default and the fabric open tool is one of them: without it
 # the target is not configured at all and the build fails with "no rule to make target".
 cmake -S "$BUILD" -B "$BUILD/build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
@@ -173,10 +171,10 @@ log "prepared runtime/hw/toolchain for: $(echo $archs | tr '\n' ' ')"
 # the unit's idle scheduling class only yields a core, not the memory and cache a wide build fills.
 JOBS="${TTDEV_VALIDATOR_JOBS:-$(( ($(nproc) + 3) / 4 ))}"
 cmake --build "$BUILD/build" \
-    --target "$TTDEV_VALIDATOR_TARGET" "$TTDEV_DISPATCH_TARGET" "$TTDEV_PREJOB_DISPATCH_TARGET" \
+    --target "$TTDEV_VALIDATOR_TARGET" "$TTDEV_PREJOB_DISPATCH_TARGET" \
     -j "$JOBS" >&2
 
-for rel in "$TTDEV_VALIDATOR_BIN_REL" "$TTDEV_DISPATCH_BIN_REL" "$TTDEV_PREJOB_DISPATCH_BIN_REL"; do
+for rel in "$TTDEV_VALIDATOR_BIN_REL" "$TTDEV_PREJOB_DISPATCH_BIN_REL"; do
     [ -x "$BUILD/$rel" ] || { log "build finished but $rel is missing"; exit 1; }
 done
 

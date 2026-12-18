@@ -703,10 +703,11 @@ def test_the_bound_mark_is_reported_for_each_fault_class(held, monkeypatch, cls)
     assert "ceiling_window" in _fires(START + 600, monkeypatch)
 
 
-@pytest.mark.parametrize("latch", ["fabric_known_fault", "topology_hardware_fault"])
-def test_a_latched_hold_reports_the_same_mark(held, monkeypatch, latch):
-    """Spec 03 I42/I46 latches change what the check after the ladder sees, never when the bound fires."""
-    monkeypatch.setattr(srv.health_monitor, latch, "1 port missing vs the cabling descriptor", raising=False)
+def test_a_latched_hold_reports_the_same_mark(held, monkeypatch):
+    """Spec 03 I46's latch changes what the check after the ladder sees, never when the bound fires."""
+    monkeypatch.setattr(
+        srv.health_monitor, "fabric_known_fault", "1 port missing vs the cabling descriptor", raising=False
+    )
     monkeypatch.setattr(srv, "_fabric_77_only_hold", lambda: True)
     p = _payload()
     assert (p["next_rung_source"], p["next_rung_at"]) == ("hold bound (600s)", _iso(START + 600))

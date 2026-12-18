@@ -156,6 +156,95 @@ def test_an_unreadable_holder_record_is_unknown(proc, monkeypatch):
     assert JobActivitySource(4001)()[0] is None
 
 
+# --- the chips a job opened (spec 03 I123) ------------------------------------------------------
+
+
+@pytest.fixture
+def chips(proc, monkeypatch):
+    """The driver's per-chip holder record, in ``proc.by_chip`` ({chip index: pids}, complete)."""
+    proc.by_chip = ({}, True)
+    monkeypatch.setattr(device_holders, "_driver_holder_map", lambda: proc.by_chip)
+    return proc
+
+
+def test_the_opened_chips_are_the_ones_the_jobs_own_processes_held(chips):
+    chips.driver = ({4001, 9999}, True)
+    chips.by_chip = ({0: {4001}, 1: {9999}, 2: {4001, 9999}, 3: set()}, True)
+    src = JobActivitySource(4001)
+    src()
+    assert src.opened_chips() == frozenset({0, 2}), "a foreign holder's chip is not the job's"
+
+
+def test_the_opened_chips_accumulate_over_every_sample(chips):
+    chips.driver = ({4001}, True)
+    src = JobActivitySource(4001)
+    chips.by_chip = ({0: {4001}}, True)
+    src()
+    chips.by_chip = ({1: {4001}}, True)
+    src()
+    chips.driver = (set(), True)  # the job let go before the last sample
+    src()
+    assert src.opened_chips() == frozenset({0, 1})
+
+
+@pytest.mark.parametrize("record", [None, ({0: {4001}}, False)], ids=["no-record", "incomplete-record"])
+def test_a_holder_the_sampler_cannot_place_on_a_chip_makes_the_set_unknown(chips, record):
+    chips.driver = ({4001}, True)
+    src = JobActivitySource(4001)
+    chips.by_chip = ({0: {4001}}, True)
+    src()
+    chips.by_chip = record
+    src()
+    assert src.opened_chips() is None
+
+
+def test_a_job_that_was_never_seen_holding_a_chip_has_no_opened_set(chips):
+    chips.driver = ({9999}, True)
+    chips.by_chip = ({0: {9999}}, True)
+    src = JobActivitySource(4001)
+    src()
+    assert src.opened_chips() is None
+
+
+def test_the_runner_keeps_the_opened_chips_as_pci_addresses_until_the_post_job_read(monkeypatch, clear_job_state):
+    job = _running_idle_job(monkeypatch)
+    monkeypatch.setattr(srv._job_activity["970"].source, "opened_chips", lambda: frozenset({0, 2}), raising=False)
+    srv._stop_job_activity("970", job)
+    monkeypatch.setattr(srv, "chip_pci_bdfs", lambda: {0: "0000:01:00.0", 1: "0000:02:00.0", 2: "0000:03:00.0"})
+    assert srv._opened_chip_bdfs(srv._job_opened_chips.pop("970")) == frozenset({"0000:01:00.0", "0000:03:00.0"})
+    assert "970" not in srv._job_opened_chips
+
+
+@pytest.mark.parametrize(
+    "opened, bdfs",
+    [(None, {0: "0000:01:00.0"}), (frozenset({5}), {0: "0000:01:00.0"})],
+    ids=["no-set", "chip-without-an-address"],
+)
+def test_an_opened_set_that_cannot_be_named_by_address_is_unknown(monkeypatch, opened, bdfs):
+    monkeypatch.setattr(srv, "chip_pci_bdfs", lambda: bdfs)
+    assert srv._opened_chip_bdfs(opened) is None
+
+
+def test_every_finished_job_tells_the_monitor_which_chips_it_opened(monkeypatch, clear_job_state):
+    told = []
+    monkeypatch.setattr(srv, "health_monitor", SimpleNamespace(note_job_opened=told.append))
+    monkeypatch.setattr(srv, "chip_pci_bdfs", lambda: {0: "0000:01:00.0", 2: "0000:03:00.0"})
+    job = _running_idle_job(monkeypatch)
+    monkeypatch.setattr(srv._job_activity["970"].source, "opened_chips", lambda: frozenset({0, 2}), raising=False)
+    srv._stop_job_activity("970", job)
+    srv._stop_job_activity("973", None)  # a job with no sampler: not known
+    assert told == [frozenset({"0000:01:00.0", "0000:03:00.0"}), None]
+
+
+def test_a_new_job_with_a_recycled_id_starts_with_no_opened_set(monkeypatch, clear_job_state):
+    monkeypatch.setitem(srv._job_opened_chips, "972", frozenset({0}))
+    srv._start_job_activity("972", 1234, None, None)
+    try:
+        assert "972" not in srv._job_opened_chips
+    finally:
+        srv._stop_job_activity("972", None)
+
+
 # --- cadence and lifetime ------------------------------------------------------------------------
 
 

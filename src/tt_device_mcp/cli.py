@@ -350,6 +350,7 @@ def cmd_run(args) -> int:
             "inherited_env": inherited_env,
             "timeout_sec": timeout,
             "no_timeout_except_on_contention": bool(getattr(args, "preemptable", False)),
+            "yield_at_once": bool(getattr(args, "yield_at_once", False)),
             "hung_silence_sec": getattr(args, "hung_silence", None),
         },
     )
@@ -437,6 +438,7 @@ def cmd_run_bg(args) -> int:
             "inherited_env": inherited_env,
             "timeout_sec": timeout,
             "no_timeout_except_on_contention": bool(getattr(args, "preemptable", False)),
+            "yield_at_once": bool(getattr(args, "yield_at_once", False)),
             "hung_silence_sec": getattr(args, "hung_silence", None),
         },
     )
@@ -1810,6 +1812,12 @@ def cmd_refresh_banner(args) -> int:
 # ============== Main ==============
 
 
+_YIELD_AT_ONCE_HELP = (
+    f"Implies --preemptable, with no wait: the job runs only while no other job wants the device. When a "
+    f"job that is not itself --yield-at-once is queued, the job gets SIGTERM at once and SIGKILL "
+    f"{PREEMPT_KILL_GRACE_SEC}s later at the latest; have it end itself on SIGTERM. You MUST watch the broker."
+)
+
 _NO_TIMEOUT_HELP = (
     f"No timeout except on contention: -t is the time limit, but while no other job waits the job "
     f"is never stopped for time. Once the limit has passed and a job is waiting, it has "
@@ -1871,6 +1879,12 @@ Examples:
         action="store_true",
         help=_NO_TIMEOUT_HELP,
     )
+    run_parser.add_argument(
+        "--yield-at-once",
+        dest="yield_at_once",
+        action="store_true",
+        help=_YIELD_AT_ONCE_HELP,
+    )
     run_parser.add_argument("--hung-silence", type=int, default=None, metavar="SEC", help=_HUNG_SILENCE_HELP)
     run_parser.add_argument(
         "-o", "--output-lines", type=int, default=0, help="Show last N lines summary at end (default: 0 = no summary)"
@@ -1902,6 +1916,12 @@ Examples:
         dest="preemptable",
         action="store_true",
         help=_NO_TIMEOUT_HELP,
+    )
+    run_bg_parser.add_argument(
+        "--yield-at-once",
+        dest="yield_at_once",
+        action="store_true",
+        help=_YIELD_AT_ONCE_HELP,
     )
     run_bg_parser.add_argument("--hung-silence", type=int, default=None, metavar="SEC", help=_HUNG_SILENCE_HELP)
 

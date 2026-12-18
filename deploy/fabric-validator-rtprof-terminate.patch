@@ -1,0 +1,32 @@
+Make the dispatch_s kernel send the RT-profiler terminate when the mesh closes, so the fabric validator's
+close leaves no Tensix core running (tt-device-mcp, deploy/fabric-validator.pin).
+
+The host enables the real-time profiler while dispatch_s waits for a command, after dispatch_s read
+rt_profiler_enabled at the top of its loop. If the mesh then closes before another command arrives (as
+fabric_open_probe does: open, synchronize, close), dispatch_s takes its terminate path with the stale
+flag, never writes TERMINATE to the profiler core, and that core (one per chip) stays at RUN_MSG_GO
+after the close. This re-reads the mailbox after invalidating the L1 cache: the terminate is sent when
+the flag is set or when the host has put a profiler core in the mailbox. A kernel that already saw the
+flag behaves as before.
+
+Adapted from upstream tt-metal commit 7521c0d87053 (Apache-2.0). That commit targets the newer
+ring-buffer profiler; the pinned tree still has the state-based one, so only the idea carries over.
+
+install-fabric-validator.sh applies this with `git apply` after checking out the pinned SHA and
+fails the build if it does not apply. The kernel is compiled on device at first use, not in the build.
+
+--- a/tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp
++++ b/tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp
+@@ -583,7 +583,11 @@
+                 }
+ 
+                 rt_profiler_msg->realtime_profiler_state = REALTIME_PROFILER_STATE_TERMINATE;
+-                if (rt_profiler_enabled) {
++                // The host enables the RT profiler while this kernel waits for a command, so the flag read at the
++                // loop top is stale when the mesh closes before any command follows. Re-read the mailbox, or the
++                // RT-profiler core never sees the terminate and keeps running after close.
++                invalidate_l1_cache();
++                if (rt_profiler_enabled || rt_profiler_msg->realtime_profiler_core_noc_xy != 0) {
+                     uint64_t realtime_profiler_terminate_addr = get_noc_addr_helper(
+                         rt_profiler_msg->realtime_profiler_core_noc_xy,
+                         rt_profiler_msg->realtime_profiler_remote_state_addr);
