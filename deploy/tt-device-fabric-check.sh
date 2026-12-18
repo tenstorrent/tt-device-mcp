@@ -68,6 +68,18 @@ log() {
 step() { log "step $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }
 cannot_check() { log "$* -> CANNOT CHECK (exit $EXIT_CANNOT_CHECK; broker will not reset on this)"; exit "$EXIT_CANNOT_CHECK"; }
 
+RUNLOG=""
+SCRATCH=""
+on_exit() {
+    if [ -n "$LAST" ]; then
+        echo "fabric-check: run exit $1 $(date -Is)" >>"$LAST"
+        [ "$1" = 0 ] || keep_fail_log "$(date -u +%Y%m%dT%H%M%SZ)" "$LAST"
+    fi
+    rm -f ${RUNLOG:+"$RUNLOG"}
+    [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
+}
+trap 'on_exit $?' EXIT
+
 [ "$#" -eq 0 ] || cannot_check "unknown option '$1' (this check takes none)"
 
 VROOT="${TTDEV_VALIDATOR_ROOT:-/opt/tt-device-broker/validator}"
@@ -85,6 +97,27 @@ BIN="${TTDEV_FABRIC_BIN:-$CURRENT/build/programming_examples/distributed/fabric_
 # against the checkout it was built from — not against whatever tt-metal happens to be on the host.
 RUNTIME_ROOT="${TTDEV_FABRIC_RUNTIME_ROOT:-$CURRENT}"
 [ -d "$RUNTIME_ROOT" ] || cannot_check "runtime root '$RUNTIME_ROOT' missing"
+# Not root, or a runtime root tt-metal cannot write: a private per-run tree under $TMPDIR (spec 03 I114).
+writable() { [ -w "$1" ] && [ -x "$1" ]; }
+gen="$RUNTIME_ROOT/generated"
+[ -d "$gen" ] || gen="$RUNTIME_ROOT"
+if [ "$(id -u)" -ne 0 ] || ! writable "$gen"; then
+    SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/fabric-check.XXXXXX")" ||
+        cannot_check "no private runtime tree could be made under '${TMPDIR:-/tmp}'"
+    trap 'exit 143' HUP INT TERM
+    mkdir "$SCRATCH/root" "$SCRATCH/root/generated" || cannot_check "cannot create a private runtime tree under '$SCRATCH'"
+    shopt -s dotglob nullglob
+    for e in "$RUNTIME_ROOT"/*; do
+        [ "${e##*/}" = generated ] || ln -s "$e" "$SCRATCH/root/${e##*/}" || cannot_check "cannot link '$e' into the private runtime tree"
+    done
+    shopt -u dotglob nullglob
+    RUNTIME_ROOT="$SCRATCH/root"
+    export TT_METAL_LOGS_PATH="$RUNTIME_ROOT"
+    if ! writable "$TT_METAL_CACHE"; then
+        mkdir "$SCRATCH/cache" || cannot_check "cannot create a private kernel cache under '$SCRATCH'"
+        export TT_METAL_CACHE="$SCRATCH/cache"
+    fi
+fi
 export TT_METAL_RUNTIME_ROOT="$RUNTIME_ROOT"
 export TT_METAL_HOME="$RUNTIME_ROOT"
 
@@ -112,15 +145,6 @@ if : >"$OUT/last-run.log" 2>/dev/null; then
     LAST="$OUT/last-run.log"
     echo "fabric-check: run started $(date -Is)" >>"$LAST"
 fi
-RUNLOG=""
-on_exit() {
-    if [ -n "$LAST" ]; then
-        echo "fabric-check: run exit $1 $(date -Is)" >>"$LAST"
-        [ "$1" = 0 ] || keep_fail_log "$(date -u +%Y%m%dT%H%M%SZ)" "$LAST"
-    fi
-    rm -f ${RUNLOG:+"$RUNLOG"}
-}
-trap 'on_exit $?' EXIT
 # A cap that is not a plain byte count (e.g. "4M") would break the arithmetic below after the
 # tool ran and turn its verdict into a fault: say so and use the default.
 LAST_MAX="${TTDEV_FABRIC_LAST_RUN_MAX_BYTES:-4194304}"
