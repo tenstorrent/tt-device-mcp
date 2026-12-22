@@ -112,6 +112,7 @@ from tt_device_mcp.device_holders import (
     ReclaimResult,
     _read_proc_starttime,
     _runs_infra_exe,
+    broker_owned,
     descends_from,
     discount_broker_internal,
     enumerate_device_holders,
@@ -126,6 +127,7 @@ from tt_device_mcp.device_holders import (
     read_proc_cpu,
     read_proc_starttime,
     reclaim_foreign_holders,
+    step_owned,
     wait_device_released,
     zombie_info,
 )
@@ -222,6 +224,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     link_signals,
     load_removed_chips,
     mark_boot,
+    mixed_fw_bundles,
     note_broker_stopping,
     note_cycle_possible,
     note_power_cycle_trigger,
@@ -2904,7 +2907,7 @@ async def _run_step_reclaim(deadline_at: float, handoff: dict, token: int) -> tu
     still needs it.
     """
     started = datetime.now()
-    task = asyncio.ensure_future(asyncio.to_thread(reclaim_foreign_holders))
+    task = asyncio.ensure_future(asyncio.to_thread(reclaim_foreign_holders, owned=step_owned))
     _step_background_tasks.add(task)
 
     def _hand_off() -> None:
@@ -3144,7 +3147,7 @@ def _reset_for_testing():
     global _dispatch_reset_spent, _kill_reset_owed, _kill_reset_owed_at, _pre_reset_blocker
     global _kill_reset_plain, _pre_pass_reset_sec
     global _fabric_77_recheck_since, _fabric_77_rechecks, _fabric_77_recheck_monotonic
-    global _fabric_aer_kills
+    global _fabric_aer_kills, _version_mismatch_logged
     global device_op_stage_started_at, device_held_since, device_hold_escalated_monotonic, tenant_job_degraded_since
     global device_hold_deadline_bucket
     global device_hold_escalate_bucket, device_hold_offbus_escalated, device_hold_offbus_tenant_wait
@@ -3160,6 +3163,7 @@ def _reset_for_testing():
     _job_end_hold_since = None
     _job_end_hold_task = None
     _pre_reset_blocker = None
+    _version_mismatch_logged = ""
     job_queue = None
     lock = None
     _action_row = None
@@ -6960,7 +6964,7 @@ def _stop_device_users(reason: str) -> list:
     except Exception:  # noqa: BLE001 - the groups above are stopped; the kill rescans
         holders = []
     for h in holders:
-        if h.pid in (os.getpid(), 0, 1) or h.infra:  # an infrastructure holder is never stopped (spec 04 I6)
+        if h.pid in (os.getpid(), 0, 1) or not broker_owned(h):  # only the broker's own (spec 05 I15, 04 I6)
             continue
         try:
             os.kill(h.pid, signal.SIGSTOP)
@@ -6980,6 +6984,7 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     killed = []
     survivors = []
     infra_left = []
+    foreign_left = []
     try:
         scan = enumerate_device_holders()
     except Exception:  # noqa: BLE001 - never let the scan block the rescue
@@ -6990,6 +6995,9 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
         if h.infra:
             infra_left.append(h.pid)
             continue  # nor an infrastructure holder (spec 04 I6)
+        if not broker_owned(h):
+            foreign_left.append(h.pid)
+            continue  # nor any process that is not the broker's own (spec 05 I15)
         try:
             if not is_tenant(h):
                 # Infrastructure we kill here can sit mid-exit for seconds, named by the driver with
@@ -7061,6 +7069,9 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
         # last, with the exe reads, so no disk write or /proc read comes ahead of a kill.
         left = [{"pid": pid, "exe": holder_exe(pid)} for pid in infra_left]
         (journal or health_event)("infra_holder_not_signalled", reason=reason, infra_left=left, host_at_risk=True)
+    if foreign_left:
+        left = [{"pid": pid, "exe": holder_exe(pid)} for pid in foreign_left]
+        (journal or health_event)("foreign_holder_not_signalled", reason=reason, foreign_left=left, host_at_risk=True)
     return killed, survivors
 
 
@@ -9023,6 +9034,14 @@ async def device_health_gate(
             metrics.stage_fired("smi_reset", "blocked")
             _note_tenant_gate_verdict(f"device unverified: gate/{phase}: hardware fault, held and not reset")
             return
+        mismatch = _version_mismatch_blocks(_log, context=f"gate/{phase}")
+        if mismatch:
+            # spec 03 I133: the validator cannot verify this firmware; no reset changes either version.
+            if fsm.state is ServerState.HEALTHY:
+                _mark_device_dirty(f"gate/{phase}: {mismatch}", why="probe_unhealthy")
+            metrics.stage_fired("smi_reset", "blocked")
+            _note_tenant_gate_verdict(f"device unverified: gate/{phase}: {mismatch}; held and not reset")
+            return
         if await _restart_guard_blocks(_log, context=f"gate/{phase}"):
             if fsm.state is ServerState.HEALTHY:
                 _mark_device_dirty(f"gate/{phase}: start check failed under the restart guard", why="probe_unhealthy")
@@ -10609,6 +10628,8 @@ async def _force_escalate_stuck_hold() -> None:
     # Spec 04 I122: an open hardware fault gets no ladder, sweep, power cycle or recheck; the hold stays.
     if await _hardware_fault_blocks(log, context="hold-deadline escalation"):
         return
+    if _version_mismatch_blocks(log, context="hold-deadline escalation"):
+        return  # spec 03 I133: the hold stays; the idle relift's re-checks lift it once a pass verifies
     if await _restart_guard_blocks(log, context="hold-deadline escalation"):
         if past_bound:
             await _restart_guard_recheck(log)
@@ -17606,9 +17627,42 @@ async def _hardware_fault_blocks(log, *, context: str) -> bool:
         return False
 
 
+# The version-mismatch detail last logged as blocking a reset, so each mismatch logs and journals once.
+_version_mismatch_logged = ""
+
+
+def _version_mismatch_blocks(log, *, context: str) -> str:
+    """Spec 03 I133: the detail while the chips run mixed firmware bundles (read off the chips, or the last fabric pass
+    stopped on it), so the caller starts no reset, ladder rung, sweep, power cycle or holder scan and keeps the hold;
+    "" otherwise, and "" once a chip is off the bus. Logs once per distinct detail."""
+    global _version_mismatch_logged
+    why = mixed_fw_bundles()
+    if why:
+        why += "; a configuration state, not a device fault: flash every chip to one bundle"
+    elif health_monitor is not None:
+        why = getattr(health_monitor, "fabric_version_mismatch", "")
+    if why:
+        # Only while the bus is whole: a chip that left it since is a fault of its own, recovered as usual.
+        present = _present_chip_indices()
+        if not present or health_monitor is None or len(present) < health_monitor.expected(len(present)):
+            why = ""
+    if not why:
+        _version_mismatch_logged = ""
+    elif why != _version_mismatch_logged:
+        _version_mismatch_logged = why
+        health_event("reset_suppressed_version_mismatch", context=context, detail=why)
+        log(f"{context}: no reset, ladder or power cycle: {why}; the device stays held until a fabric pass verifies it")
+    return why
+
+
 async def _hold_blocks(log, *, context: str) -> bool:
-    """Every reset-class step's one question: does the restart guard or an open hardware fault keep it from starting."""
-    return await _restart_guard_blocks(log, context=context) or await _hardware_fault_blocks(log, context=context)
+    """Every reset-class step's one question: does the restart guard, an open hardware fault or a validator/firmware
+    version mismatch keep it from starting."""
+    return (
+        await _restart_guard_blocks(log, context=context)
+        or await _hardware_fault_blocks(log, context=context)
+        or bool(_version_mismatch_blocks(log, context=context))
+    )
 
 
 def _guard_failed_check(state: HealthState) -> str:

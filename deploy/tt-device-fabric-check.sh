@@ -330,6 +330,13 @@ if [ -n "$gone" ]; then
     exit 1
 fi
 
+# Spec 03 I133: the open tool refused chips that run different firmware bundles before it touched the fabric. That
+# measured nothing, and no reset or power cycle changes a chip's firmware.
+if [ "$rc" -ne 0 ] && fw="$(grep -m1 -oE '[Ff]irmware bundle version mismatch.*' "$RUNLOG")"; then
+    save_to_last "$RUNLOG"
+    cannot_check "$fw (the chips run different firmware bundles; no link was tested, no reset fixes it)"
+fi
+
 case "$rc" in
     0)   save_to_last "$RUNLOG"; log "fabric open OK: FABRIC_1D open, synchronize and close"; exit 0 ;;
     # Killed at the cap. We did NOT measure a fault — we failed to measure at all, and this is the verdict that

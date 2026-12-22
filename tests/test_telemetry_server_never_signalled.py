@@ -20,6 +20,12 @@ from tt_device_mcp import device_holders as dh
 from tt_device_mcp import pre_reset_scan as prs
 from tt_device_mcp import server as srv
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """These tests cover how the broker signals its own holders (spec 05 I15 keeps it off any other)."""
+
+
 SERVER = 3927038
 POD_HELPER = 3927100
 TENANT = 144208

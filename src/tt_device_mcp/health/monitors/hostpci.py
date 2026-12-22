@@ -35,7 +35,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from tt_device_mcp.health import evidence, pcie_quiet
+from tt_device_mcp.health import chip_state, evidence, pcie_quiet
 from tt_device_mcp.health.monitors import pci
 
 # Tenstorrent's PCI vendor id, as sysfs renders it.
@@ -632,12 +632,31 @@ def fw_bundle_versions() -> dict:
         return out
     for ent in entries:
         idx = ent.name.rsplit("!", 1)[-1]
-        if not idx.isdigit():
+        if not idx.isdigit() or chip_state.read_blocked(idx):  # spec 03 I66: a lost or fenced chip is not read
             continue
         val = _read(ent / "tt_fw_bundle_ver")
         if val:
             out[idx] = val
     return out
+
+
+def mixed_fw_bundles() -> str:
+    """Spec 03 I133: '' while every chip read runs one firmware bundle; otherwise the plain statement, e.g.
+    'mixed firmware: 8 chips 19.11.0.0 (0000:01:00.0, ...), 24 chips 19.17.1.0'. Every group but the largest
+    names its chips by PCI address. The driver's sysfs attribute only."""
+    by_ver: dict[str, list[str]] = {}
+    for idx, ver in fw_bundle_versions().items():
+        by_ver.setdefault(ver, []).append(idx)
+    if len(by_ver) < 2:
+        return ""
+    groups = sorted(by_ver.items(), key=lambda kv: (len(kv[1]), kv[0]))
+    parts = []
+    for i, (ver, idxs) in enumerate(groups):
+        part = f"{len(idxs)} chip{'' if len(idxs) == 1 else 's'} {ver}"
+        if i < len(groups) - 1:
+            part += f" ({', '.join(pci.chip_pci_bdf(x) or f'chip {x}' for x in sorted(idxs, key=int))})"
+        parts.append(part)
+    return "mixed firmware: " + ", ".join(parts)
 
 
 def version_floor_warnings() -> list[str]:
@@ -663,5 +682,11 @@ def version_floor_warnings() -> list[str]:
             f"{len(below)} chip(s) on firmware bundle {', '.join(seen)}, below the "
             f"{FW_BUNDLE_VERSION_FLOOR} floor — eth link-status telemetry is unpopulated below "
             f"19.9, so the eth probe cannot answer on this host"
+        )
+    mixed = mixed_fw_bundles()
+    if mixed:
+        warns.append(
+            f"{mixed} — the fabric check cannot open a mesh of mixed bundles, so the device stays held and is "
+            "never reset for it (spec 03 I133); flash every chip to one bundle"
         )
     return warns

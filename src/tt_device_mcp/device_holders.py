@@ -187,6 +187,23 @@ def is_infra_holder(pid: int, scan: InfraScan | None = None) -> bool:
     return _runs_infra_exe(pid, scan.names) or scan.shares_infra_pod(pid)
 
 
+def broker_owned(h: DeviceHolder, own_pid: int | None = None) -> bool:
+    """Spec 05 I15: whether the broker may signal holder ``h`` at all. Only its own processes: one in a broker job or
+    exec scope (``scoped``), its own device work (:func:`note_broker_internal`), or a descendant of the broker
+    (``own_pid``, default this process; a job without privsep runs as its child). Every other holder, a container or
+    cluster pod, another user's process or a root tool, is named and left alone by every kill, stop, reclaim and
+    pre-reset path, whatever its uid; infrastructure never is either."""
+    own_pid = os.getpid() if own_pid is None else own_pid
+    return not h.infra and (h.scoped or is_broker_internal(h.pid) or descends_from(h.pid, own_pid))
+
+
+def step_owned(h: DeviceHolder, own_pid: int | None = None) -> bool:
+    """Spec 05 I15: what the root-authenticated post-step reclaim may signal: the broker's own, or a non-container
+    holder, which on a step host is the ended allocation's straggler its root caller declared over. Never a container
+    or cluster pod, never infrastructure."""
+    return broker_owned(h, own_pid) or not (h.infra or h.contained)
+
+
 def make_holder(pid: int, uid: int, infra_scan: InfraScan | None = None) -> DeviceHolder:
     """The one place a holder is classified: every scan and every direct holder row comes through here. It is
     infrastructure (``infra``) when it is an infrastructure process (``is_infra_holder``) under a uid below
@@ -917,8 +934,12 @@ def reclaim_foreign_holders(
     getpgid=os.getpgid,
     read_starttime=None,
     select=None,
+    owned=None,
 ) -> ReclaimResult:
     """Signal every tenant process still holding the device, then re-scan.
+
+    ``owned`` (default :func:`broker_owned`, spec 05 I15) decides which selected holders may be signalled at all; the
+    rest are logged and left alone. Only the root-authenticated post-step reclaim widens it (05 I15).
 
     ``select`` replaces the tenant rule for the targets (and the survivors reported): a caller that must also clear
     infrastructure, such as the in-flight cut of spec 03 I83, says so itself. This process and its group stay excluded
@@ -945,11 +966,14 @@ def reclaim_foreign_holders(
     # already sandboxes `rescan`'s default (`enumerate_device_holders`) and `TT_DEV_DIR`.
     read_starttime = read_starttime or _read_proc_starttime
     chosen = select or is_tenant
-
-    def wanted(h: DeviceHolder) -> bool:
-        return chosen(h) and not h.infra  # infrastructure is never signalled, whoever selects
+    owned = owned or broker_owned
 
     own_pid = getpid()
+
+    def wanted(h: DeviceHolder) -> bool:
+        # Only the broker's own processes are ever signalled, whoever selects (spec 05 I15).
+        return chosen(h) and owned(h, own_pid)
+
     try:
         own_pgid = getpgid(own_pid)
     except OSError:
@@ -967,6 +991,12 @@ def reclaim_foreign_holders(
 
     scan = rescan()
     targets = [h for h in scan.holders if wanted(h) and not _is_self(h)]
+    foreign = [h for h in scan.holders if chosen(h) and not h.infra and not owned(h, own_pid)]
+    if foreign:
+        logger.warning(
+            "device-holder reclaim: left alone, not the broker's: %s",
+            ", ".join(f"pid {h.pid} uid {h.uid} {holder_exe(h.pid)}" for h in foreign),
+        )
     if not targets:
         return ReclaimResult(signalled=[], survivors=[], scan_complete=scan.complete)
 

@@ -91,6 +91,7 @@ from tt_device_mcp.health.monitors.hostpci import (
     hugepages_shortfall,
     link_below_speed,
     link_down,
+    mixed_fw_bundles,
     version_floor_warnings,
 )
 
@@ -280,6 +281,7 @@ __all__ = [
     "hugepages_counts",
     "hugepages_shortfall",
     "IPMI_SUDO_RULE",
+    "mixed_fw_bundles",
     "version_floor_warnings",
     "SAMPLE_INTERVAL_SEC",
     "SAMPLE_RING_SIZE",

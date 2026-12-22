@@ -5819,7 +5819,7 @@ def test_mark_boot_separates_the_counts():
 
 
 @pytest.mark.asyncio
-async def test_a_dead_chip_kills_the_processes_that_still_map_it(monkeypatch):
+async def test_a_dead_chip_kills_the_processes_that_still_map_it(broker_owned_holders, monkeypatch):
     from tt_device_mcp.device_holders import DeviceHolder
 
     srv.device_op_lock = None
@@ -13809,7 +13809,7 @@ async def test_post_job_gate_error_marks_the_device_dirty(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_kill_device_holders_journals_a_survivor_loudly(monkeypatch):
+async def test_kill_device_holders_journals_a_survivor_loudly(broker_owned_holders, monkeypatch):
     """U3: this is the rescue that converts 'the host dies in two minutes' into 'one chip is
     offline'. A holder it could NOT kill still maps the dead endpoint and will still stall a
     core — swallowing the failure read as 'all holders cleared'. The survivor must land in the

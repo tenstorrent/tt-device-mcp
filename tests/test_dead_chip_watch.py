@@ -47,6 +47,11 @@ ROW_FIELDS = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """The holders here stand for the broker's own job processes; spec 05 I15 keeps every signal off any other."""
+
+
 class _Reader:
     def __init__(self, pid):
         self.pid, self.returncode = pid, None
@@ -299,7 +304,7 @@ def test_a_blackout_keeps_the_class_a_c_path(watch, monkeypatch, fault):  # noqa
 # --- foreign holders --------------------------------------------------------------------------
 
 
-def test_a_foreign_holder_is_stopped_before_the_remove_and_killed_only_after_it(watch, monkeypatch):  # noqa: F811
+def test_a_job_holder_is_stopped_before_the_remove_and_killed_only_after_it(watch, monkeypatch):  # noqa: F811
     _w, log, _detach_ok, burst = watch
     _idle(monkeypatch)
     _sample("13")
@@ -308,7 +313,7 @@ def test_a_foreign_holder_is_stopped_before_the_remove_and_killed_only_after_it(
     assert [u for u in _contained()["users_stopped"] if u.get("pid") == TENANT], "the holder is named as stopped"
 
 
-def test_a_failed_remove_leaves_the_foreign_holder_stopped(watch, monkeypatch):  # noqa: F811
+def test_a_failed_remove_leaves_the_job_holder_stopped(watch, monkeypatch):  # noqa: F811
     """The remove failed: the chip stays attached, so nothing is killed and nothing resumed; the
     holder stays stopped for the power cycle the latch asks for."""
     _w, log, detach_ok, burst = watch

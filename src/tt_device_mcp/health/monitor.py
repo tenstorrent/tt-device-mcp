@@ -324,6 +324,9 @@ class HealthMonitor:
         self.last_fabric_skipped: bool = False
         self.fabric_known_fault: str = ""
         self._fabric_known_fault_at: float = 0.0
+        # Set while the last fabric pass that reached an exit stopped on chips with mixed firmware bundles (spec
+        # 03 I133): the detail naming both versions. No automatic reset, ladder or power cycle runs while it is set.
+        self.fabric_version_mismatch: str = ""
         # The last measured eth link count's drop below the high-water mark ("" when it met the mark).
         # A 77 on a mesh with links measured down is a fault a reset can fix, not a missing verdict.
         self.last_eth_link_drop: str = ""
@@ -1509,6 +1512,7 @@ class HealthMonitor:
         # the journal carries truncates exactly the part naming them.
         self.last_fabric_output = text
         self.last_fabric_output_at = _t0
+        self.fabric_version_mismatch = ""  # spec 03 I133: only this run's own line sets it again, below
         if wedged["why"]:
             return self._fabric_no_verdict(cmd, None, text, dt, wedged["why"])
         if self._fabric_killed:
@@ -1528,6 +1532,23 @@ class HealthMonitor:
                 reason = f"{fabric.CABLE_FAULT} (fabric check exit {rc}): {lines[-1] if lines else '(no output)'}"
         else:
             ok, reason = fabric.classify(rc, text)
+        # Spec 03 I133: on either path, a run that stopped on mixed firmware bundles measured nothing.
+        mismatch = fabric.version_mismatch(text) if rc not in (0, None) else None
+        if mismatch:
+            self.fabric_version_mismatch = fabric.version_mismatch_detail(*mismatch)
+            chips = hostpci.mixed_fw_bundles()  # names every chip's bundle, which the validator's line does not
+            ok, reason = None, f"{chips + '; ' if chips else ''}{self.fabric_version_mismatch} (rc={rc})"
+            log = self._logger()
+            if log:
+                log.error(f"FABRIC-CHECK {reason}; the device stays held, nothing is reset")
+            health_event(
+                "fabric_version_mismatch",
+                device=mismatch[0],
+                first=mismatch[1],
+                other=mismatch[2],
+                chips=chips,
+                cmd=cmd,
+            )
         # Derived from ok, not rc: on the built-in path a measured-bad verdict can exit 77 (the
         # collision guard classify() applies), and a did-not-measure run can exit some other
         # code entirely — status must agree with the verdict actually being returned below, not
