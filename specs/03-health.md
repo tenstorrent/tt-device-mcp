@@ -805,8 +805,9 @@ cooldown (spec 04 I65) holds longer.
   held, from the same per-chip driver record (`device_holders._driver_holder_map`, a host read); the union over the
   job is its opened set, kept for the post-job core read (I123). It is unknown (`None`) when no sample saw a job
   holder, or a sample saw one it could not place on a chip (no or incomplete record), and a job that held a chip for
-  less than one interval may be missing from it. It is status and evidence only: it never kills,
-  signals or holds a job, and the only health path that reads it is that excuse (I123). The job keeps its total idle time
+  less than one interval may be missing from it. For the same read it also notes the tt-metal tree each holder runs
+  from (I123), on a thread of its own, so a slow read never delays a sample. It is status and evidence only: it never kills,
+  signals or holds a job, and the only health path that reads it is the post-job core read (I123). The job keeps its total idle time
   (footer `DEVICE IDLE:`, `idle_total_sec`).
 - **I55 — Removed (I128): no gate reset follows a dispatch failure.**
   What stays: The below-floor and frozen-eth hold messages promise an escalation only when
@@ -2171,8 +2172,8 @@ cooldown (spec 04 I65) holds longer.
 - **I123 — A Tensix core a job left running owes the post-job reset.** A job whose process tree is gone can leave a
   Tensix core still running its kernel: the core's run signal (the top byte of its `go_msg` word in L1) is then not
   `RUN_MSG_DONE`, and the next tenant's dispatch hangs on it. Where that word sits depends on the tt-metal build the
-  finished job ran, so the broker reads the layout class from the job's own
-  `<TT_METAL_HOME>/tt_metal/hw/inc/hostdev/dev_msgs.h` (a plain file read of a regular file only, bounded in time, never a device read; the tree is the job's `TT_METAL_HOME`, or the broker's own for a job that runs as the broker) and hands it to the
+  finished job ran, so the broker reads the layout class from the job's own tree,
+  `<tree>/tt_metal/hw/inc/hostdev/dev_msgs.h` (a plain file read of a regular file only, never a device read) and hands it to the
   probe as `TTDEV_CORE_STATE_LAYOUT`: `ring` (the header has `struct go_ring_t`: `go_messages` at mailbox offset +1168,
   9 rows of 8 slots of 4 bytes, read as one 72-word block), `flat144` (no ring, `cross_node_dfb_offset` present: one
   word at +1168) or `flat112` (neither: one word at +912); the mailbox base is 96. The live ring word is
@@ -2259,6 +2260,16 @@ cooldown (spec 04 I65) holds longer.
   0.2-1.2 s on a flat layout, so about 0.4 s on 1 chip, 3 s on 8 and 12.4 s on 32, never more than the 20 s deadline;
   the 72-word ring block per core is not yet measured on hardware), plus the 1 s wait and re-read only when some core
   read not done the first time. A job whose layout is unknown reads no core and adds nothing beyond the eth read.
+  **Which tree.** A job may run from another tree than its environment names (its command sets its own), so the tree its
+  processes really use comes first. While the job runs, the activity sampler (I54) looks at each of its processes that
+  holds the device: the tree is the one around the `libtt_metal.so` the process maps (the directory above its build
+  directory), or, when that has no readable header, the process's own `TT_METAL_HOME`. Paths are read through the process's root, and under a root other than the
+  broker's one with a symlink in it is refused, so a path in a container is not taken for the host's. A holder that maps no such library, a tool, says nothing. When every other
+  holder gives the same layout class, that is the job's. When none does (no holder seen, one that could not be told,
+  a sample that could not see every holder, or two that differ) the tree is the job's `TT_METAL_HOME`, or the broker's own for a job that runs as the broker, read
+  bounded in time after the job; if that is unknown too, the layout is unknown and everything above holds.
+  Limit: a process that held the device for less than one sample interval, or that replaced itself (`exec`) after it was
+  read, may have run from a tree with another layout and is not seen.
 - **I124 — Removed (I128).** The fabric check takes no option: no partial run, no exit 79.
 - **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check
   was doing.** The `fabric check KILLED by dead-chip isolation` line (I82) keeps its reason first (so the AER
@@ -3244,7 +3255,7 @@ refuses.
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |
 | I122 | `tests/test_post_job_fabric_reuse.py` (all) |
-| I123 | `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the guest-job refusal at submit and the admission of readable-tree and non-guest jobs, the classifier fixtures, the one-reader deadline, the address check on each chip's first core only, the reason an unknown layout names in the log; the per-chip counts on the probe line and the parser, the excuse for chips no job opened since the broker's own fabric check, a chip an earlier job opened since it, and every case that keeps counting, its INFO line), `tests/test_slurm_steps.py::test_a_pre_step_ends_the_fabric_checks_excuse_so_a_later_read_counts_every_chip`, `tests/test_device_activity.py::test_every_finished_job_tells_the_monitor_which_chips_it_opened`, `tests/test_eth_heartbeat_probe.py` (the probe's stub reads), `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset` (and the other clean self-yield and failed-job cases next to it), `tests/test_job_kill_reset.py::test_the_runner_tells_the_core_read_a_job_failed_only_for_a_clean_failure` |
+| I123 | `tests/test_device_activity.py::test_the_layout_is_the_one_of_the_tree_the_holder_mapped_its_library_from` (and the layout cases next to it), `tests/test_core_state_post_job.py` (all: the three layout classes and their addresses, the ring block and its unused slots, at most two reads per core, the unknown layout and the guest-job reset, the guest-job refusal at submit and the admission of readable-tree and non-guest jobs, the classifier fixtures, the tree the job's processes ran from ahead of the one its environment names, the one-reader deadline, the address check on each chip's first core only, the reason an unknown layout names in the log; the per-chip counts on the probe line and the parser, the excuse for chips no job opened since the broker's own fabric check, a chip an earlier job opened since it, and every case that keeps counting, its INFO line), `tests/test_slurm_steps.py::test_a_pre_step_ends_the_fabric_checks_excuse_so_a_later_read_counts_every_chip`, `tests/test_device_activity.py::test_every_finished_job_tells_the_monitor_which_chips_it_opened`, `tests/test_eth_heartbeat_probe.py` (the probe's stub reads), `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset` (and the other clean self-yield and failed-job cases next to it), `tests/test_job_kill_reset.py::test_the_runner_tells_the_core_read_a_job_failed_only_for_a_clean_failure` |
 | I125 | `tests/test_fabric_fail_logs.py` (all); `tests/test_fabric_killed_by_dead_chip.py::test_the_killed_line_names_each_chips_address_root_complex_seconds_and_last_step`, `::test_an_aer_reason_keeps_its_prefix_first_with_the_chip_suffix`, `::test_an_unknown_chip_reads_question_marks_and_a_reason_without_ids_is_unchanged` |
 | I126 | `tests/test_fabric_check_context.py` (all); `tests/test_job_exit_file.py::test_the_runner_stamps_the_end_of_every_job_for_the_checks_context_log`, `tests/test_auto_fabric_setting.py::test_a_reset_through_the_funnel_stamps_its_start_and_its_end_for_the_checks_context_log`; `tests/test_startup_check_skip.py` (the funnel-stamp and runner-error tests); `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0` |
 | I127 | `tests/test_startup_check_skip.py` (all) |

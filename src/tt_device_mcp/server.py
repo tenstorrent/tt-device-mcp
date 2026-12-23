@@ -1010,6 +1010,8 @@ _job_activity: dict[str, device_activity.DeviceActivitySampler] = {}
 # job_id -> the chip indices the finished job held open (its sampler's record, None when unknown), kept from the sampler's
 # stop until the post-job core read takes it (spec 03 I123).
 _job_opened_chips: dict[str, Optional[frozenset]] = {}
+# job_id -> the go_messages layout class of the tt-metal tree the job's own processes ran from; kept the same way.
+_job_ran_layout: dict[str, Optional[str]] = {}
 # True from a job's exit until its post-job gate returns. current_process is already None in that
 # window, so idle-only device work (the eth self-test retry) checks this too.
 post_job_gate_pending: bool = False
@@ -3423,6 +3425,7 @@ def _start_job_activity(job_id: str, pid: Optional[int], scope: Optional[str], t
     """Start the job's 1 s device-activity sampler (spec 03 I54). Best effort: a sampler that
     cannot start leaves the job's activity unknown and never touches the job itself."""
     _job_opened_chips.pop(job_id, None)
+    _job_ran_layout.pop(job_id, None)
     try:
         sampler = device_activity.DeviceActivitySampler(device_activity.JobActivitySource(pid, scope, tag))
         sampler.start()
@@ -3453,6 +3456,8 @@ def _stop_job_activity(job_id: str, job: Optional["Job"], log=None) -> None:
     view = sampler.stop()
     opened = getattr(sampler.source, "opened_chips", None)
     _job_opened_chips[job_id] = opened() if opened else None
+    core_layout = getattr(sampler.source, "core_layout", None)
+    _job_ran_layout[job_id] = core_layout() if core_layout else None
     _note_job_opened(_job_opened_chips[job_id])
     if job is not None:
         job.idle_total_sec = view.get("idle_total_sec")
@@ -13675,10 +13680,12 @@ async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) ->
 
 async def _core_state_job(job: "Job", clean_exit_code: Optional[int] = None) -> eth.CoreStateJob:
     """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
-    tt-metal tree it ran from, whether it was a guest job on a serving box, and whether it ``failed`` in a clean
+    tt-metal tree its processes were seen running from (else the one its environment names), whether it was a guest job on a serving box, and whether it ``failed`` in a clean
     software exit (``clean_exit_code``). A clean self-yield (HANDED_BACK: the job's own exit 75 under contention, never
     a stop by the broker) is not a failure here."""
-    layout, why = await _job_core_layout(job.peer_uid, job.env_vars)
+    layout, why = _job_ran_layout.pop(job.id, None), ""
+    if layout is None:
+        layout, why = await _job_core_layout(job.peer_uid, job.env_vars)
     return eth.CoreStateJob(
         layout=layout,
         layout_why=why,
@@ -18807,6 +18814,12 @@ def create_mcp_server() -> MCPServer:
                 logger.warning("  -> GUEST JOB REFUSED: no readable tt-metal tree (TT_METAL_HOME)")
             return {"error": GUEST_LAYOUT_REFUSAL}
 
+        # Only a warning: a job that sets its own tree in its command runs fine with a wrong one here (01 I11).
+        home = resolved_env_vars.get("TT_METAL_HOME")
+        warning = f"TT_METAL_HOME={home} does not exist on this host" if home and not os.path.isdir(home) else None
+        if warning and logger:
+            logger.warning(f"  -> {warning}")
+
         now = datetime.now()
         queued_at = now.isoformat()
 
@@ -18848,6 +18861,8 @@ def create_mcp_server() -> MCPServer:
                 for key, value in sorted(resolved_env_vars.items()):
                     f.write(f"  {key}={value}\n")
                 f.write("=" * 70 + "\n")
+                if warning:
+                    f.write(f"WARNING: {warning}\n")
                 f.write("\n[Waiting to start...]\n\n")
 
         job = Job(
@@ -18924,6 +18939,7 @@ def create_mcp_server() -> MCPServer:
             "log_file": job_log_file,
             "owner": owner,
             "env_vars": resolved_env_vars,
+            **({"warning": warning} if warning else {}),
         }
 
     @mcp.tool(
@@ -18952,6 +18968,7 @@ def create_mcp_server() -> MCPServer:
                 - log_file (str): Absolute path to log file - TAIL THIS TO MONITOR
                 - owner (str): Job owner
                 - env_vars (dict): Resolved environment variables
+                - warning (str): Only when TT_METAL_HOME names a directory that does not exist
 
             On error: {"error": str, "hint": str}
         """
@@ -19032,6 +19049,8 @@ def create_mcp_server() -> MCPServer:
             # Report queue status prominently
             await ctx.info(f"Job {job_id}: {result.get('message', 'submitted')}")
             await ctx.info(f"Log file: {log_file}")
+            if result.get("warning"):
+                await ctx.info(f"Warning: {result['warning']}")
 
             # Wait for completion with log streaming
             return await _wait_for_job_impl(job_id, ctx, stream_logs=True, output_lines=params.output_lines)
