@@ -8,6 +8,7 @@ it has done none for more than the threshold. Unknown is never shown as idle."""
 
 import asyncio
 import json
+import os
 import threading
 from types import SimpleNamespace
 
@@ -232,6 +233,9 @@ def holders(chips, monkeypatch, tmp_path):
         line = "7f00-7f01 r-xp 00000000 08:01 12 "
         (d / "maps").write_text("7f02-7f03 rw-p 00000000 00:00 0 \n" + (f"{line}  {lib}\n" if lib else ""))
         (d / "environ").write_text(f"A=1\0TT_METAL_HOME={home}\0" if home else "A=1\0")
+        (d / "ns").mkdir(exist_ok=True)
+        if not (d / "ns/mnt").is_symlink():
+            (d / "ns/mnt").symlink_to(os.readlink("/proc/self/ns/mnt"))
         if not (d / "root").is_symlink():
             (d / "root").symlink_to(root)
         chips.members.add(pid)
@@ -276,6 +280,45 @@ def test_a_symlink_in_a_container_is_never_followed_to_a_host_tree(holders, tmp_
     (tmp_path / "rootfs/work").symlink_to(host_tree)
     holders(4001, "/out/build/lib/libtt_metal.so", home="/work", root=tmp_path / "rootfs")
     assert _layout(JobActivitySource(4001)) is None
+
+
+def test_a_process_with_its_own_mounts_gets_no_symlink_followed_either(holders, tmp_path):
+    (tmp_path / "link").symlink_to(_tree(tmp_path / "ran", RING))
+    holders(4001, "/out/build/lib/libtt_metal.so", home=tmp_path / "link")
+    assert _layout(JobActivitySource(4001)) == "ring", "the broker's own view: a symlink means the same"
+    mnt = tmp_path / "proc/4001/ns/mnt"
+    mnt.unlink()
+    mnt.symlink_to("mnt:[1]")
+    assert _layout(JobActivitySource(4001)) is None
+
+
+def test_a_home_with_dot_dot_is_refused_and_the_runtime_root_comes_first(holders, tmp_path):
+    ran, other = _tree(tmp_path / "ran", RING), _tree(tmp_path / "other", FLAT)
+    holders(4001, "/out/build/lib/libtt_metal.so", home=f"{tmp_path}/x/../ran")
+    assert _layout(JobActivitySource(4001)) is None
+    (tmp_path / "proc/4001/environ").write_text(f"TT_METAL_HOME={other}\0TT_METAL_RUNTIME_ROOT={ran}\0")
+    assert _layout(JobActivitySource(4001)) == "ring"
+
+
+def test_without_the_drivers_record_an_exited_child_does_not_hide_the_layout(holders, chips, monkeypatch, tmp_path):
+    holders(4001, _tree(tmp_path / "ran", RING) / "build/lib/libtt_metal.so")
+    chips.driver = None
+    monkeypatch.setattr(job_reap, "job_processes", lambda pid, scope, tag: {4001: None, 4002: None})
+    monkeypatch.setattr(job_reap, "_holds_device", lambda p: True if p == 4001 else None)
+    monkeypatch.setattr(job_reap, "_read_stat", lambda p: None)
+    src = JobActivitySource(4001)
+    assert _layout(src) == "ring"
+    monkeypatch.setattr(job_reap, "_read_stat", lambda p: SimpleNamespace(state="S"))
+    assert _layout(src) is None, "a live process whose fds cannot be read may hold the device"
+
+
+def test_samples_that_stalled_give_no_layout(holders, monkeypatch, tmp_path):
+    holders(4001, _tree(tmp_path / "ran", RING) / "build/lib/libtt_metal.so")
+    src = JobActivitySource(4001)
+    assert _layout(src) == "ring"
+    src._sampled_at -= 6
+    assert src.core_layout() is None, "the last sample is too old"
+    assert _layout(src) is None, "a gap stays a gap once the samples go on"
 
 
 def test_trees_that_differ_or_cannot_be_told_give_no_layout(holders, tmp_path):

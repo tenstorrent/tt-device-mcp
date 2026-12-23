@@ -18816,9 +18816,16 @@ def create_mcp_server() -> MCPServer:
 
         # Only a warning: a job that sets its own tree in its command runs fine with a wrong one here (01 I11).
         home = resolved_env_vars.get("TT_METAL_HOME")
-        warning = f"TT_METAL_HOME={home} does not exist on this host" if home and not os.path.isdir(home) else None
-        if warning and logger:
-            logger.warning(f"  -> {warning}")
+        warning = None
+        try:
+            if home:  # the submitter's path: off the loop and bounded, as in _job_core_layout
+                await aio.wait_for(asyncio.to_thread(os.stat, home), timeout=JOB_OUTPUT_PREFLIGHT_TIMEOUT_SEC)
+        except (FileNotFoundError, NotADirectoryError):
+            warning = f"TT_METAL_HOME={home} does not exist on this host"
+            if logger:
+                logger.warning(f"  -> {warning}")
+        except Exception:  # noqa: BLE001 - slow or not readable by the broker: nothing to say
+            pass
 
         now = datetime.now()
         queued_at = now.isoformat()

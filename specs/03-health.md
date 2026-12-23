@@ -2263,12 +2263,13 @@ cooldown (spec 04 I65) holds longer.
   **Which tree.** A job may run from another tree than its environment names (its command sets its own), so the tree its
   processes really use comes first. While the job runs, the activity sampler (I54) looks at each of its processes that
   holds the device: the tree is the one around the `libtt_metal.so` the process maps (the directory above its build
-  directory), or, when that has no readable header, the process's own `TT_METAL_HOME`. Paths are read through the process's root, and under a root other than the
-  broker's one with a symlink in it is refused, so a path in a container is not taken for the host's. A holder that maps no such library, a tool, says nothing. When every other
+  directory), or, when that has no readable header, the process's own
+  `TT_METAL_RUNTIME_ROOT`, else its `TT_METAL_HOME`. Paths are read through the process's root, and for a process whose root or
+  mounts are not the broker's one with a symlink in it is refused (as is any with `..`), so a path in a container is not taken for the host's. A holder that maps no such library, a tool, says nothing. When every other
   holder gives the same layout class, that is the job's. When none does (no holder seen, one that could not be told,
-  a sample that could not see every holder, or two that differ) the tree is the job's `TT_METAL_HOME`, or the broker's own for a job that runs as the broker, read
+  a sample that could not see every holder, samples more than `STALE_INTERVALS` intervals apart, or two that differ) the tree is the job's `TT_METAL_HOME`, or the broker's own for a job that runs as the broker, read
   bounded in time after the job; if that is unknown too, the layout is unknown and everything above holds.
-  Limit: a process that held the device for less than one sample interval, or that replaced itself (`exec`) after it was
+  Limit: a process that held the device only between two samples (1 s apart, never more than 5 s), or that replaced itself (`exec`) after it was
   read, may have run from a tree with another layout and is not seen.
 - **I124 — Removed (I128).** The fabric check takes no option: no partial run, no exit 79.
 - **I125 — A chip lost inside the fabric check leaves a readable trail: where the chip sat, when, and what the check

@@ -145,22 +145,27 @@ TT_METAL_LIB = "libtt_metal.so"
 
 
 def _layout_at(root: str, tree: str) -> Optional[str]:
-    """The go_messages layout class of ``tree`` as the process with root directory ``root`` names it. A symlink resolves
-    from the broker's own root, so under another root (a container) a path with one in it is refused."""
-    path = root + os.path.normpath(tree)
-    if not os.path.samestat(os.stat(root), os.stat("/")):
+    """The go_messages layout class of ``tree`` as the process whose root is ``root`` (``/proc/<pid>/root``) names it. A
+    symlink resolves from the broker's own root and mounts, so for a process with others (a container) a path with one in
+    it is refused; so is any path with ``..``, which can leave that root."""
+    if ".." in tree.split("/"):
+        return None
+    own_view = os.path.samestat(os.stat(root), os.stat("/")) and (
+        os.readlink(f"{os.path.dirname(root)}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
+    )
+    if not own_view:
         at = root
-        for part in os.path.join(os.path.normpath(tree), eth.DEV_MSGS_HEADER).strip("/").split("/"):
+        for part in os.path.join(tree, eth.DEV_MSGS_HEADER).strip("/").split("/"):
             at = f"{at}/{part}"
             if os.path.islink(at):
                 return None
-    return eth.classify_core_state_layout(path)
+    return eth.classify_core_state_layout(root + tree)
 
 
 def _process_layout(pid: int) -> tuple[bool, Optional[str]]:
     """Whether ``pid`` runs tt-metal (it maps ``libtt_metal.so``, or its maps cannot be read), and the go_messages layout
-    class of the tree it runs from: the tree around the mapped library, else the process's own ``TT_METAL_HOME`` (a build
-    kept outside its tree)."""
+    class of the tree it runs from: the tree around the mapped library, else the one the process's own environment
+    names, as tt-metal reads it (a build kept outside its tree)."""
     maps = job_reap._read_leftover(pid, "maps")
     if not maps:  # an exiting process reads empty: it may have run tt-metal
         return True, None
@@ -173,9 +178,10 @@ def _process_layout(pid: int) -> tuple[bool, Optional[str]]:
         # <tree>/build*/lib/ or <tree>/build*/tt_metal/ holds the library; no further up, where another tree may be.
         layouts = {_layout_at(root, os.path.dirname(os.path.dirname(os.path.dirname(p)))) for p in libs}
         if layouts == {None}:
-            env = (job_reap._read_leftover(pid, "environ") or "").split("\0")
-            home = next((e.partition("=")[2] for e in env if e.startswith("TT_METAL_HOME=/")), None)
-            layouts = {_layout_at(root, home) if home else None}
+            environ = (job_reap._read_leftover(pid, "environ") or "").split("\0")
+            env = dict(e.split("=", 1) for e in environ if "=" in e)
+            home = env.get("TT_METAL_RUNTIME_ROOT") or env.get("TT_METAL_HOME") or ""
+            layouts = {_layout_at(root, home) if home.startswith("/") else None}
     except OSError:  # the process is gone, or its root may not be read
         return True, None
     return True, layouts.pop() if len(layouts) == 1 else None
@@ -204,6 +210,7 @@ class JobActivitySource:
         self._layout_reads: dict = {}
         # A sample that could not see every holder: one of them may have run from another tree.
         self._layout_blind = False
+        self._sampled_at: Optional[float] = None  # when the last sample began
 
     def _is_member(self, p: int) -> bool:
         if p in (os.getpid(), 0, 1):
@@ -234,9 +241,11 @@ class JobActivitySource:
             holds = job_reap._holds_device(p)
             if holds is None:
                 blind = True
+                info = job_reap._read_stat(p)
+                # One that has exited since the listing is no unseen holder: any job that forks has those.
+                self._layout_blind |= info is not None and info.state != "Z"
             elif holds:
                 held.append(p)
-        self._layout_blind |= blind
         if held:
             return sorted(held)
         return None if blind else []
@@ -278,15 +287,21 @@ class JobActivitySource:
             self._layout_reads[key] = t = threading.Thread(target=read, args=(key,), daemon=True)
             t.start()
 
+    def _sampling_stalled(self) -> bool:
+        limit = STALE_INTERVALS * INTERVAL_DEFAULT_SEC
+        return self._sampled_at is not None and time.monotonic() - self._sampled_at > limit
+
     def core_layout(self) -> Optional[str]:
         """The one go_messages layout class (spec 03 I123) of the trees the job's device-holding processes ran from, or
-        None when none was seen, one could not be told or two differ."""
-        if self._layout_blind:
+        None when none was seen, one could not be told, two differ or the samples stalled."""
+        if self._layout_blind or self._sampling_stalled():
             return None
         layouts = set(self._layouts.copy().values())
         return layouts.pop() if len(layouts) == 1 else None
 
     def __call__(self) -> tuple:
+        self._layout_blind |= self._sampling_stalled()
+        self._sampled_at = time.monotonic()
         holders = self.job_holders()
         if holders:
             self._note_chips(holders)
