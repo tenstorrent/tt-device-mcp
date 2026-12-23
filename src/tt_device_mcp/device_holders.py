@@ -44,6 +44,14 @@ MIN_TENANT_UID = 1000
 # ttdev-exec-<pid>-<n>.scope. A process cannot leave its scope, so one still holding the device after its job was marked
 # killed or finished is that job's straggler, and a reset under it is a reset under the job, whatever its uid.
 BROKER_SCOPE_PREFIXES = ("ttdev-job-", "ttdev-exec-")
+# In every job's environment with a value unique to that run (``note_job_tag``); children inherit it, and a
+# container the job starts carries it when the job passes it in (``docker run -e TT_DEVICE_MCP_JOB_TAG``).
+JOB_TAG_ENV = "TT_DEVICE_MCP_JOB_TAG"
+# The tags of the job now running or being swept (``note_job_tag``); a finished job's are dropped.
+_job_tags: set[str] = set()
+# How long one read of a holder's /proc/<pid>/environ may take: the read waits on the process's mmap lock, which one
+# stuck in the kernel can hold, so it runs on its own thread and an unanswered read counts as no tag.
+JOB_TAG_READ_SEC = 0.5
 # A device container (docker, containerd, podman) runs in its own cgroup, outside any broker scope, often as root, and
 # outlives the job that started it. Its cgroup alone says it is tenant work, not infrastructure.
 CONTAINER_SCOPE_PREFIXES = ("docker-", "cri-containerd-", "libpod-")
@@ -70,8 +78,9 @@ class DeviceHolder:
 
     pid: int
     uid: int
-    # Sits in a broker job or exec scope (BROKER_SCOPE_PREFIXES). Read once, at scan time; not part
-    # of the holder's identity, so holders from two scans still compare by (pid, uid).
+    # Sits in a broker job or exec scope (BROKER_SCOPE_PREFIXES), or carries a running job's tag
+    # (``carries_job_tag``: a container a job started). Read once, at scan time; not part of the holder's identity, so
+    # holders from two scans still compare by (pid, uid).
     scoped: bool = field(default=False, compare=False)
     # Sits in a container's cgroup (CONTAINER_SCOPE_PREFIXES); read like ``scoped``.
     contained: bool = field(default=False, compare=False)
@@ -88,6 +97,31 @@ def in_broker_scope(pid: int, prefixes: tuple = BROKER_SCOPE_PREFIXES) -> bool:
     scope such as a reset's). Unreadable reads as False: the uid rule still applies, and
     /proc/<pid>/cgroup is world-readable, so only an exited pid gets here."""
     return any(part.endswith(".scope") and part.startswith(prefixes) for part in _cgroup_parts(pid))
+
+
+def note_job_tag(tag: str) -> None:
+    """Record the tag of a job the broker starts, so a holder that carries it is that job's own (``carries_job_tag``)."""
+    _job_tags.add(tag)
+
+
+def drop_job_tag(tag: str) -> None:
+    """Forget a job's tag once its sweep and gate are done."""
+    _job_tags.discard(tag)
+
+
+def carries_job_tag(pid: int) -> bool:
+    """Spec 05 I15: True when ``pid``'s environment holds JOB_TAG_ENV set to the tag of a job this broker is running or
+    sweeping. This is what ties a container a job started (whose parent is the container runtime, outside the job's
+    scope) to that job: the tag is random per run and reaches the job through its environment only, so only a process
+    given it by the job carries it. Unreadable (gone, not readable to the broker, or no answer within
+    JOB_TAG_READ_SEC) reads as False: the holder stays foreign."""
+    if not _job_tags:
+        return False
+    from tt_device_mcp import job_reap  # job_reap imports this module
+
+    raw = job_reap._bounded_read(pid, "environ", JOB_TAG_READ_SEC)
+    prefix = f"{JOB_TAG_ENV}="
+    return bool(raw) and any(v.startswith(prefix) and v[len(prefix) :] in _job_tags for v in raw.split("\0"))
 
 
 def in_container(pid: int) -> bool:
@@ -189,7 +223,7 @@ def is_infra_holder(pid: int, scan: InfraScan | None = None) -> bool:
 
 def broker_owned(h: DeviceHolder, own_pid: int | None = None) -> bool:
     """Spec 05 I15: whether the broker may signal holder ``h`` at all. Only its own processes: one in a broker job or
-    exec scope (``scoped``), its own device work (:func:`note_broker_internal`), or a descendant of the broker
+    exec scope or carrying a job's tag (``scoped``), its own device work (:func:`note_broker_internal`), or a descendant of the broker
     (``own_pid``, default this process; a job without privsep runs as its child). Every other holder, a container or
     cluster pod, another user's process or a root tool, is named and left alone by every kill, stop, reclaim and
     pre-reset path, whatever its uid; infrastructure never is either."""
@@ -210,7 +244,7 @@ def make_holder(pid: int, uid: int, infra_scan: InfraScan | None = None) -> Devi
     MIN_TENANT_UID that TENANT_UIDS_ENV does not name, outside a broker job or exec scope: it is then no tenant, container
     or not, and no kill, stop or reclaim path signals it (they all read ``infra``, none re-derives it). A scan passes
     one ``infra_scan`` for all its holders, so the pod match walks /proc once."""
-    scoped = in_broker_scope(pid)
+    scoped = in_broker_scope(pid) or carries_job_tag(pid)
     infra = (
         not scoped and uid < MIN_TENANT_UID and uid not in configured_tenant_uids() and is_infra_holder(pid, infra_scan)
     )

@@ -115,6 +115,7 @@ from tt_device_mcp.device_holders import (
     broker_owned,
     descends_from,
     discount_broker_internal,
+    drop_job_tag,
     enumerate_device_holders,
     evaluate_reset_gate,
     holder_exe,
@@ -123,6 +124,7 @@ from tt_device_mcp.device_holders import (
     is_broker_internal,
     is_tenant,
     note_broker_internal,
+    note_job_tag,
     proc_uid,
     read_proc_cpu,
     read_proc_starttime,
@@ -15452,6 +15454,7 @@ async def _job_runner_loop():
         # Unique to this run (ids recycle): what still finds a child that left the job's
         # session after its parent exited, for the survivor sweep in the finally below.
         job_tag = f"{job_id}-{os.urandom(6).hex()}"
+        note_job_tag(job_tag)
         # Everything from here on is inside the try: the job is RUNNING, so an error in any
         # setup step (a full disk is enough) must end it FAILED, never kill the runner.
         try:
@@ -15475,7 +15478,6 @@ async def _job_runner_loop():
             full_command = f"""
 {_exit_trap_preamble(str(exit_file))}set -e
 {activation_script}
-export {JOB_TAG_ENV}={job_tag}
 {job.command}
 """
 
@@ -15513,6 +15515,9 @@ export {JOB_TAG_ENV}={job_tag}
                 except OSError as e:
                     if logger:
                         logger.warning(f"JOB_RUNNER job_id={job_id} could not write its start marker: {e}")
+            # The tag goes in through the environment, never the command line, which every user can read: only the job
+            # and what it passes the tag to carry it (spec 05 I15). systemd-run --scope hands its environment on.
+            job_env = {**os.environ, JOB_TAG_ENV: job_tag}
             try:
                 if privsep_prefix:
                     if logger:
@@ -15525,6 +15530,7 @@ export {JOB_TAG_ENV}={job_tag}
                         stdout=out_target,
                         stderr=err_target,
                         preexec_fn=os.setsid,
+                        env=job_env,
                     )
                 else:
                     proc = await asyncio.create_subprocess_shell(
@@ -15533,6 +15539,7 @@ export {JOB_TAG_ENV}={job_tag}
                         stderr=err_target,
                         preexec_fn=os.setsid,
                         executable="/bin/bash",
+                        env=job_env,
                     )
             finally:
                 for fd in (spool or {}).values():
@@ -16397,6 +16404,8 @@ export {JOB_TAG_ENV}={job_tag}
 
                 if logger:
                     logger.info(f"JOB_RUNNER job_id={job_id} cleanup complete")
+            # Spec 05 I15: past its sweep and gate, a holder carrying this run's tag is no longer its job's.
+            drop_job_tag(job_tag)
 
 
 # ============== Create MCP Server ==============

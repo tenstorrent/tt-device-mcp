@@ -53,7 +53,8 @@ the queue and a running job outlive the broker process.
   The sweep (`job_reap.reap_job_survivors`) then takes what is left. A process
   belongs to the job when it shares its process group or session, sits in its scope's
   cgroup, carries the run's `TT_DEVICE_MCP_JOB_TAG` value (exported into every job's shell,
-  so a child that started its own session is still found after its parent exits), or
+  so a child that started its own session is still found after its parent exits, and so is a
+  container the job started with that value passed in: 05 I15), or
   descends from any of those. An empty environ does not rule the tag out: a process inside
   execve reads empty until its new image's is mapped, so a live user process (not a kernel
   thread or zombie) that reads empty is re-read, at most `job_reap.TAG_REREAD_SEC` (0.1 s)

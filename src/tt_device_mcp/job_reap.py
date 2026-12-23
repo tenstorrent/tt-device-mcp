@@ -39,8 +39,7 @@ from tt_device_mcp.constants import HOLDER_RELEASE_WAIT_SEC, SURVIVOR_KILL_WAIT_
 logger = logging.getLogger("tt-device-mcp")
 
 PROC_DIR = "/proc"
-# Exported into every job's shell with a value unique to that run; children inherit it.
-JOB_TAG_ENV = "TT_DEVICE_MCP_JOB_TAG"
+JOB_TAG_ENV = device_holders.JOB_TAG_ENV
 # An empty /proc/<pid>/environ does not prove the tag absent: a process inside execve reads empty until the new image's
 # environment is mapped, and one past exit_mm reads empty for good. Such a process (not a kernel thread or zombie, which
 # never have one) is re-read, bounded for the whole scan, before it is ruled out.
