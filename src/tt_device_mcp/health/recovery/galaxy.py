@@ -1202,8 +1202,8 @@ class GalaxyRecovery(Recovery):
         ``bound`` (spec 04 I89) marks the I76 10-min bound's own ladder: a below-floor off-bus hold then runs its full
         kept ladder even when an earlier forced run already failed its mesh reset on the same chips. A whole tray whose
         power cycle the cooldown refuses gets its full ladder only in this run, once per cycle or boot (I73). In that
-        run a holder outside every broker job or exec scope never defers a rung: its pre-reset scan clears it like a
-        reader (spec 04 I103)."""
+        run a holder outside every broker job or exec scope is never signalled: its pre-reset scan names it as foreign
+        and the reset refuses (spec 04 I103, 05 I15)."""
         self._stand_down = stand_down
         self._bound = bound
         self.startup_verify_deferred = False

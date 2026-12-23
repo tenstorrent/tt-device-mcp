@@ -26,6 +26,12 @@ from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import HolderScan
 from tt_device_mcp.health.recovery import galaxy, offbus_power_cycle
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """The holders here stand for the broker's own job processes; spec 05 I15 keeps every signal off any other."""
+
+
 PID = 6300
 CHIP = "3"
 BDF = "0000:46:00.0"

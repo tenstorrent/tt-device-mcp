@@ -532,25 +532,17 @@ async def _climb(bound: bool):
 @pytest.mark.parametrize(
     "i97, bound", [(False, True), (True, True), (False, False)], ids=["plain-sweep", "i97", "sweep-outside-bound"]
 )
-async def test_the_late_chip_second_reset_clears_a_foreign_holder_and_keeps_its_bound(
+async def test_the_late_chip_second_reset_never_signals_a_foreign_holder(
     monkeypatch, tmp_path, clear_job_state, i97, bound
 ):
-    """Spec 04 I102 under I103: the second mesh reset runs inside the last-chance sweep right before the power cycle, so
-    its pre-reset scan runs with foreign holders yielding."""
+    """Spec 04 I102 under I103 and 05 I15: a holder outside every broker scope refuses the second mesh reset and is
+    never signalled; the hold goes on to the cycle as with a job holder, and the cycle's journal names it."""
     order, events, counters, box = _scanned_late(
         monkeypatch, tmp_path, i97=i97, holders=[FOREIGN] if bound else [], late_holder=None if bound else FOREIGN
     )
     assert await _climb(bound) == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "mesh reset", "full check", "power cycle"]
-    assert _after_sweep_mesh(order) == tail
-    assert counters["scans"][-2:] == [(True, ""), (True, "")], "both resets scanned under the yield, none refused"
-    assert box.sent[FOREIGN.pid][0] == "TERM"
-    scans = [k for n, k in events if n == "pre_reset_holder_scan"]
-    assert scans[-1]["outcome"] == "killed" and [r["pid"] for r in scans[-1]["killed"]] == [FOREIGN.pid]
-    assert [k["fired"] for k in _step(events)] == [True]
-    assert [k["fired"] for k in _i97(events)] == ([True] if i97 else []), "the sweep's reset ran as the I97 one"
-    started, wait_until = counters["rescanned_at"][-1], counters["waits"][-1]
-    assert wait_until == pytest.approx(started + galaxy.LATE_CHIP_STEP_SEC, abs=1.0)
+    assert "mesh reset refused" in order and order[-1] == "power cycle"
+    assert "pid 4242" in counters["scans"][-1][1] and box.sent == {}
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0, "the failed full check keeps the hold"
     journal = [k for n, k in events if n == "power_cycle_foreign_holders"]
     assert len(journal) == 1 and [r["pid"] for r in journal[0]["holders"]] == [FOREIGN.pid]

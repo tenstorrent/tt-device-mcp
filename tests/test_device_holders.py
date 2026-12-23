@@ -9,6 +9,12 @@ import pytest
 
 import tt_device_mcp.device_holders as dh
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """These tests cover how the broker signals its own holders (spec 05 I15 keeps it off any other)."""
+
+
 # Stubbed scans use small made-up pids. The reclaim's self-exclusion reads the real process group of each pid, so in a
 # pid namespace (a sandboxed run) a made-up pid can be a real process in this test's own group and be dropped as "self".
 # Calls that do not test the self-exclusion get an identity no stubbed pid can match.

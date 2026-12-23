@@ -29,6 +29,12 @@ from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import read_health_events
 from tt_device_mcp.health.monitors import heartbeat
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """The holders here stand for the broker's own job processes; spec 05 I15 keeps every signal off any other."""
+
+
 ALL_ONES = heartbeat.ALL_ONES
 TENANT = 4242
 FABRIC = 9999

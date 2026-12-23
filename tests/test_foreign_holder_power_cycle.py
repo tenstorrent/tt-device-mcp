@@ -97,15 +97,19 @@ async def test_a_waiting_or_queued_job_does_not_defer_the_cycle(rig, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_the_pre_cycle_scan_clears_a_foreign_holder_and_refuses_a_job_holder(monkeypatch):
-    foreign = DeviceHolder(pid=4202, uid=1001)
-    box = _Box(monkeypatch, [foreign, READER], tenants=[foreign])
+async def test_the_pre_cycle_scan_signals_no_foreign_holder_and_refuses_the_reset(monkeypatch):
+    """Spec 05 I15 over 04 I103: right before a power cycle, a container process outside every broker
+    scope (the pod case: uid 1001, a kubepods cgroup) and a root reader are named and never signalled;
+    they refuse the reset. A broker job's own holder still refuses it as a tenant."""
+    pod = DeviceHolder(pid=15497, uid=1001, contained=True)
+    box = _Box(monkeypatch, [pod, READER], tenants=[pod])
     result = await box.run(tenants_block=True, foreign_yield=True)
-    assert box.sent == {foreign.pid: ["TERM"], READER.pid: ["TERM"]}
-    assert result.outcome == "killed" and result.refusal() == ""
+    assert box.sent == {}
+    assert result.outcome == "foreign_holder" and len(result.foreign) == 2
+    assert f"pid {pod.pid}" in result.refusal() and "never signals" in result.refusal()
 
     job_holder = DeviceHolder(pid=4303, uid=1001, scoped=True)
-    box = _Box(monkeypatch, [job_holder, READER], tenants=[job_holder])
+    box = _Box(monkeypatch, [job_holder], tenants=[job_holder])
     result = await box.run(tenants_block=True, foreign_yield=True)
     assert box.sent == {} and result.outcome == "tenant_blocked"
     assert f"pid {job_holder.pid}" in result.refusal()
@@ -157,10 +161,10 @@ FOREIGN_FD = DeviceHolder(pid=4242, uid=1000)  # FOREIGN as the pre-reset scan r
 
 
 @pytest.mark.asyncio
-async def test_the_bound_ladder_and_sweep_resets_clear_a_foreign_holder_then_the_cycle(rig, monkeypatch):
-    """Spec 04 I103 at the 10-min bound: the bound's own ladder (escalate bound=True) and the sweep
-    run their resets through the real pre-reset scan, which TERMs the unscoped holder and refuses
-    neither reset; the full check still fails, so the cycle fires and nothing is released."""
+async def test_at_the_bound_a_foreign_holder_is_never_signalled_and_no_cycle_runs_without_the_ladder(rig, monkeypatch):
+    """Spec 04 I103 with 05 I15 at the 10-min bound: the bound's own ladder (escalate bound=True) and the
+    sweep run their resets through the real pre-reset scan, which never signals the unscoped holder and
+    so refuses both resets; with the ladder not run, no power cycle fires (I100) and nothing is released."""
     monkeypatch.setattr(srv, "device_hold_episode_since", (datetime.now() - timedelta(minutes=10)).isoformat())
     _holders(rig, monkeypatch, FOREIGN)
     box = _Box(monkeypatch, [FOREIGN_FD], tenants=[FOREIGN_FD])
@@ -168,17 +172,14 @@ async def test_the_bound_ladder_and_sweep_resets_clear_a_foreign_holder_then_the
     rig["beats"] = _beats_without(_off(rig["map"], {3: 1}))
     off = sorted(set(map(str, range(EXPECTED))) - set(rig["beats"]), key=int)
     await rig["g"].escalate("offbus-forced", off, EXPECTED, lambda m: None, bound=True)
-    assert rig["order"] == ["glx_reset", "sweep", "power_cycle"]
-    assert [name for name, refused in rig["refusals"] if refused] == []
-    assert {name for name, _ in rig["refusals"]} == {"glx_reset", "sweep"}
-    assert box.sent[FOREIGN_FD.pid][0] == "TERM"
-    assert "released" not in rig["order"]
+    assert rig["order"] == ["glx_reset:refused", "sweep:refused"]
+    assert box.sent == {} and "released" not in rig["order"]
 
 
 @pytest.mark.asyncio
-async def test_a_reset_outside_a_pre_cycle_run_is_refused_and_the_sweep_clears_the_holder(rig, monkeypatch):
-    """The gate's own mesh reset (no bound, no cycle next) still refuses under the unscoped holder;
-    the last-chance sweep right before the cycle clears it and runs."""
+async def test_every_reset_under_a_foreign_holder_is_refused_and_no_cycle_follows(rig, monkeypatch):
+    """The gate's own mesh reset and the last-chance sweep both refuse under the unscoped holder and
+    never signal it (05 I15); with the ladder not run, the host rung holds (04 I100, I103)."""
     monkeypatch.setattr(srv, "device_hold_episode_since", (datetime.now() - timedelta(minutes=10)).isoformat())
     _holders(rig, monkeypatch, FOREIGN)
     box = _Box(monkeypatch, [FOREIGN_FD], tenants=[FOREIGN_FD])
@@ -188,15 +189,15 @@ async def test_a_reset_outside_a_pre_cycle_run_is_refused_and_the_sweep_clears_t
     assert rig["order"] == ["glx_reset:refused"] and box.sent == {}
     assert f"pid {FOREIGN_FD.pid}" in rig["refusals"][0][1]
     await _gate(rig, galaxy.STAGE_POWER_CYCLE)
-    assert rig["order"] == ["glx_reset:refused", "sweep", "power_cycle"]
-    assert box.sent == {FOREIGN_FD.pid: ["TERM"]}
+    assert rig["order"] == ["glx_reset:refused", "sweep:refused"]
+    assert box.sent == {}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("who", ["scoped", "running-job"])
 async def test_the_pre_cycle_scan_still_refuses_a_job_holder_through_the_broker(monkeypatch, who):
-    """Through the broker's own scan, inside a pre-cycle run: an unscoped holder is cleared, while a
-    holder inside a broker scope or the running job's own process refuses the reset."""
+    """Through the broker's own scan, in a pre-cycle run or not: a holder inside a broker scope or the
+    running job's own process refuses the reset, and so does an unscoped one, which is never signalled."""
     events: list = []
     holder = DeviceHolder(pid=4303, uid=1001, scoped=who == "scoped")
     box = _Box(monkeypatch, [FOREIGN_FD, holder], tenants=[FOREIGN_FD, holder])
@@ -230,10 +231,8 @@ async def test_the_pre_cycle_scan_still_refuses_a_job_holder_through_the_broker(
 
     box.holders = [FOREIGN_FD]
     with prs.foreign_holders_yield():
-        assert await scan() == ""
-    assert box.sent == {FOREIGN_FD.pid: ["TERM"]}
-    box.sent.clear()
-    assert f"pid {FOREIGN_FD.pid}" in await scan(), "outside a pre-cycle run the unscoped holder still refuses"
+        assert f"pid {FOREIGN_FD.pid}" in await scan()
+    assert f"pid {FOREIGN_FD.pid}" in await scan(), "outside a pre-cycle run the unscoped holder refuses too"
     assert box.sent == {}
 
 
@@ -251,7 +250,7 @@ def _gap_seams(monkeypatch, *, scoped=False):
     [("visible", "killed"), ("no-proc", "scan_incomplete"), ("scoped", "tenant_blocked"), ("d-state", "unkillable")],
 )
 async def test_a_pre_cycle_reset_runs_past_a_visible_gap_but_not_an_unseen_scoped_or_stuck_one(
-    monkeypatch, case, outcome
+    monkeypatch, broker_owned_holders, case, outcome
 ):
     """Spec 04 I103: in a pre-cycle run, a gap pid /proc shows here outside every broker scope is run
     past, unsignalled, and recorded; one with no /proc entry here (another pid namespace) still refuses,

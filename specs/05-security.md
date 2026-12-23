@@ -145,6 +145,31 @@ that did not come through the broker at all.
   that is not a regular file, changes the file through an `O_NOFOLLOW` descriptor, skips a file that
   vanishes, logs one INFO line with the count and up to five names, and on a file it may not change
   logs a warning and goes on. It never fails or holds up the job, and touches nothing else.
+- **I15 — The broker signals only its own processes.** A device holder is the broker's own when it
+  sits in a broker job or exec scope (`ttdev-job-*` / `ttdev-exec-*`), carries in its environment
+  the tag of a job the broker is running or still sweeping (`TT_DEVICE_MCP_JOB_TAG`, random per
+  run, handed to the job through its environment, never its command line:
+  `device_holders.carries_job_tag`), is device work the broker registered
+  (`note_broker_internal`), or descends from the broker process (`device_holders.broker_owned`);
+  infrastructure (04 I6) never is. The tag is what ties a container a job started to that job:
+  its parent is the container runtime, outside the job's scope, and nothing else links it back.
+  So a job's container is its own only when the job passes the tag in (`docker run -e
+  TT_DEVICE_MCP_JOB_TAG ...`); it is then counted as the job's (`scoped`) on every path below
+  and by the job-end sweep (01). A container without a live job's tag (a cluster pod, another
+  user's `docker run`, a finished job's container, a tag the broker never issued), or whose
+  environment the broker cannot read within `JOB_TAG_READ_SEC` (0.5 s; the read waits on the
+  process's mmap lock), stays foreign. Tags live in memory only: after a restart a container of
+  a re-adopted job is foreign. Every path that signals a
+  device holder asks this first: the pre-reset holder scan (04 I92, I103), the step and in-flight
+  reclaims (`reclaim_foreign_holders`) and the dead-chip stop and kill (`_stop_device_users`,
+  `_signal_device_holders`). Any other holder (another user's process, a container pod, a root
+  tool) is named and left alone: the reclaim logs it, the dead-chip kill journals
+  `foreign_holder_not_signalled`, and the pre-reset scan lists it as `foreign` and refuses an
+  automatic reset under it. Whatever uid it runs as and whichever escalation is under way, the
+  broker sends it no signal. One exception, never automatic: the post-step reclaim, which only a
+  root peer declaring the allocation over can trigger, may also signal a holder outside any
+  container (`device_holders.step_owned`: that allocation's straggler); a container or cluster pod
+  is left alone there too.
 
 ## Interfaces
 
@@ -389,5 +414,6 @@ job-side record to the one case with no alternative.
 | I11 (anonymous fails closed) | `tests/test_reset.py::test_privsep_http_reset_refuses_over_a_foreign_holder`, `tests/test_reset.py::test_privsep_http_reset_allows_a_provably_idle_device`, `tests/test_reset.py::test_non_privsep_http_reset_keeps_the_legacy_skip`, `tests/test_reset.py::test_privsep_streaming_reset_refuses_over_a_foreign_holder` |
 | I11 (tenant boundary) | `tests/test_reset_gate.py::TestForeignHolders::test_ignores_system_holders`, `tests/test_reset_gate.py::TestForeignHolders::test_foreign_holders_filters_caller` |
 | I14 | `tests/test_umd_locks.py::test_a_lock_file_is_made_world_rw_and_one_line_names_it`, `tests/test_umd_locks.py::test_the_log_line_names_at_most_five_files`, `tests/test_umd_locks.py::test_symlinks_directories_and_fifos_are_skipped`, `tests/test_umd_locks.py::test_a_symlink_swapped_in_after_the_lstat_is_not_followed`, `tests/test_umd_locks.py::test_a_file_that_vanishes_is_skipped_quietly`, `tests/test_umd_locks.py::test_permission_denied_warns_and_goes_on`, `tests/test_umd_locks.py::test_the_runner_opens_the_lock_files_before_it_spawns_the_job`, `tests/test_umd_locks.py::test_a_failure_in_the_lock_step_never_fails_the_job` |
+| I15 | `tests/test_foreign_holder_never_signalled.py` (all), `tests/test_job_container_owned.py` (all), `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_signals_no_foreign_holder_and_refuses_the_reset`, `tests/test_foreign_holder_power_cycle.py::test_every_reset_under_a_foreign_holder_is_refused_and_no_cycle_follows`, `tests/test_late_chips_after_driver_wait.py::test_the_late_chip_second_reset_never_signals_a_foreign_holder` |
 | B-Privsep launch (gid modes) | `tests/test_privsep.py::test_systemd_run_prefix_cooperative_keeps_user_gid`, `tests/test_privsep.py::test_systemd_run_prefix_lockdown_uses_device_gid_and_keeps_groups`, `tests/test_privsep.py::test_lockdown_prefix_for_keeps_the_submitters_groups_and_login_env`, `tests/test_privsep.py::test_groups_for_includes_primary_and_supplementary`, `tests/test_privsep.py::test_cooperative_mode_keeps_user_gid`, `tests/test_privsep.py::test_lockdown_uses_device_gid_via_env` |
 | B-Kill (scope-aware terminate) | `tests/test_reset.py::test_a_live_privsep_kill_signals_the_scope_not_the_pgroup`, `tests/test_reset.py::test_terminate_job_falls_back_to_killpg_without_a_scope` |

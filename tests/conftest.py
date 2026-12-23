@@ -942,6 +942,8 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(srv.health_monitor, "_fabric_outcome", (0.0, ""))
     # A link drop an eth test measured on the singleton would turn the next test's 77 hold into a fault.
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "", raising=False)
+    # A firmware mismatch a test latched would block every reset of the next (spec 03 I133).
+    monkeypatch.setattr(srv.health_monitor, "fabric_version_mismatch", "", raising=False)
     monkeypatch.setattr(srv, "_fabric_ok_retire_monotonic", 0.0)
     monkeypatch.setattr(srv, "_fabric_ok_retire_streak", 0)
     monkeypatch.setattr(recovery_pkg, "POST_RESET_FABRIC_RETRY_SLEEP_SEC", 0.0)  # no real eth-training wait in tests
@@ -1474,3 +1476,16 @@ async def settle_isolations(sampler) -> None:
     """Wait for every detached holder release wait to finish."""
     while sampler.isolations:
         await asyncio.gather(*list(sampler.isolations), return_exceptions=True)
+
+
+@pytest.fixture
+def broker_owned_holders(monkeypatch):
+    """Count every non-infrastructure holder as the broker's own (spec 05 I15), for tests of the signal mechanics."""
+    from tt_device_mcp import device_holders
+    from tt_device_mcp import server as srv
+
+    def owned(h, own_pid=None):
+        return not h.infra
+
+    monkeypatch.setattr(device_holders, "broker_owned", owned)
+    monkeypatch.setattr(srv, "broker_owned", owned)

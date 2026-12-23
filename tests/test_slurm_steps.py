@@ -728,7 +728,7 @@ def test_post_step_audits_a_reclaim_with_mixed_outcomes(monkeypatch, clear_job_s
         HolderScan(holders=[newcomer], complete=True),  # final rescan
     ]
 
-    def fake_reclaim(**_):
+    def fake_reclaim(**kw):
         # A fixed identity for every pid: without this, an unpatched read_starttime falls
         # through to the real /proc/<pid>/stat, and whether 100/200 exist as real processes on
         # the host running the suite (they do, as kernel threads, on a developer box; they do
@@ -743,6 +743,7 @@ def test_post_step_audits_a_reclaim_with_mixed_outcomes(monkeypatch, clear_job_s
             getpid=lambda: 1,
             getpgid=lambda pid: pid,
             read_starttime=lambda pid: "fixed",
+            owned=kw.get("owned"),
         )
 
     monkeypatch.setattr(srv, "reclaim_foreign_holders", fake_reclaim)

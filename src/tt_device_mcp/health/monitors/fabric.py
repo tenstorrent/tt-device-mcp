@@ -107,6 +107,30 @@ _HOST_SIDE_ERROR = re.compile(
 )
 HOST_SIDE_UNAVAILABLE = "fabric check unavailable on this host (a host-side file error, not a device fault)"
 
+# The validator's device library refuses to open chips that run different firmware bundles (spec 03 I133). It takes
+# the first chip it finds as the reference ("expected") and stops at the first chip that differs ("got"), before it
+# touches the fabric: nothing was measured, and no reset or power cycle changes a chip's firmware.
+_FW_VERSION_MISMATCH = re.compile(
+    r"[Ff]irmware bundle version mismatch(?: for device\s*([^\s:,]*))?[:,]?[^\n]*?expected:?\s*v?([0-9][\w.+-]*?),?\s+"
+    r"got:?\s*v?([0-9][\w.+-]*)"
+)
+VERSION_MISMATCH = "fabric check cannot run: the chips run different firmware bundles"
+
+
+def version_mismatch(output: str) -> Optional[tuple[str, str, str]]:
+    """``(device, first, other)`` when the validator refused a mesh of mixed firmware bundles, else ``None``: the bundle
+    of the first chip it found and that of ``device``, the first chip that differs."""
+    m = _FW_VERSION_MISMATCH.search(output or "")
+    return (m.group(1) or "?", m.group(2), m.group(3)) if m else None
+
+
+def version_mismatch_detail(device: str, first: str, other: str) -> str:
+    return (
+        f"{VERSION_MISMATCH} (the first chip found runs {first}, device {device} runs {other}); the validator stops "
+        "before it tests any link, so this is no measured fault, and no reset or power cycle changes firmware: "
+        "flash every chip to one bundle"
+    )
+
 
 def first_reason(output: str) -> Optional[str]:
     """The open tool's first error line, by :data:`_REASON_PATTERNS` priority, or ``None``.
@@ -136,6 +160,9 @@ def classify(rc: Optional[int], output: str) -> tuple[Optional[bool], str]:
         return True, "fabric healthy"
     if rc is None:
         return False, "fabric check timed out before reaching a verdict"
+    mismatch = version_mismatch(output)
+    if mismatch:
+        return None, f"{version_mismatch_detail(*mismatch)} (rc={rc})"
     if _WEDGED_ETH_INIT.search(output):
         return False, (
             "a wedged ethernet core stalled the fabric open's device init before it finished "

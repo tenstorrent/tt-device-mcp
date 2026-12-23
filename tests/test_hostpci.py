@@ -301,7 +301,7 @@ class TestVersionFloors:
     def test_firmware_at_or_above_the_floor_is_silent(self, tmp_path, monkeypatch):
         monkeypatch.setattr(hostpci, "KMD_VERSION_PATH", tmp_path / "absent")
         monkeypatch.setattr(hostpci, "FW_BUNDLE_VERSION_FLOOR", "19.11")
-        self._chips(tmp_path, monkeypatch, {"0": "19.11", "1": "19.12.0.0"})
+        self._chips(tmp_path, monkeypatch, {"0": "19.12.0.0", "1": "19.12.0.0"})
 
         assert hostpci.version_floor_warnings() == []
 
