@@ -150,6 +150,9 @@ KMD_LOG_LOOKBACK_SEC = 900.0
 # The window's start moves by a second at most between ticks (wall against monotonic): within this, the same window.
 KMD_WINDOW_SLACK_SEC = 2.0
 BEAT_FRESH_SEC = 3 * SAMPLE_INTERVAL_SEC
+# Spec 03 I131: how long a slow link or an all-ones read is laid to a chip reset the broker did not start (a job's own
+# tt-smi) while one runs, from when it was first seen. A tray reset takes about 45 s; a hung one stops counting here.
+RESET_EXCUSE_SEC = 120.0
 SLOW_LINK_REASON = "link below speed with its ARC heartbeat stopped on chip(s)"
 # Latency budget, counted from the trigger read (spec 03 I96, I99): every user of the chip SIGSTOPped within
 # WATCH_STOP_BUDGET_SEC, the PCI remove done within WATCH_REMOVE_BUDGET_SEC typically and never later than
@@ -400,6 +403,8 @@ class TelemetrySampler:
         self.fast_until: float = 0.0
         self._link_prev: Optional[dict] = None
         self.bad_since: dict = {}
+        # The latest all-ones reading was laid to a running chip reset the broker did not start (I131).
+        self.reset_excused: bool = False
         self._housekeeping_at: float = 0.0
         # The current storm: its first and its latest signal, for the FAST_MAX_SEC cap, and the
         # start of the last loop cycle, so no sample follows another sooner than FAST_SAMPLE_SEC.
@@ -906,6 +911,7 @@ class TelemetrySampler:
         log = self._deps.logger()
         dead = sorted((i for i, v in sample.items() if v and v[0] == ALL_ONES), key=int)
         self.last_sample_all_ones = dead
+        self.reset_excused = False
         if not self._mechanism.reset_in_flight:
             await self.stop_pollers_for_hung(sample, dead)
         if sample and not dead:
@@ -983,6 +989,13 @@ class TelemetrySampler:
             return
 
         self.bad_since.pop("gone", None)
+        # A job's own tt-smi reset takes the chips off the bus a few at a time (I131): no strike while it runs, for
+        # RESET_EXCUSE_SEC at most.
+        self._mark_bad("reset")
+        if self._clock() - self.bad_since["reset"] < RESET_EXCUSE_SEC and await asyncio.to_thread(_host_resets):
+            self.reset_excused = True
+            self.dead_chip_strikes = {}
+            return
         chip_state.note_evidence(dead, "all_ones", read_ts)
         if not (len(dead) == len(sample) and len(sample) > 1):
             # A chip read all-ones is fenced from this sample on (I97): no snapshot or heartbeat poll
@@ -1202,7 +1215,10 @@ class TelemetrySampler:
         """Spec 03 I94: which of an AER burst's ``chips`` the latest sample read all-ones, and every
         chip that sample read all-ones. From the ring only, so no device or config-space read; safe
         on the AER watch thread. A sample older than FAST_WINDOW_SEC proves nothing, and all-ones on
-        every chip is the blackout check_for_dead_chips never isolates: both give no chips."""
+        every chip is the blackout check_for_dead_chips never isolates: both give no chips. So does a sample laid to
+        a running reset (I131)."""
+        if self.reset_excused:
+            return [], []
         try:
             last = self.ring[-1]
         except IndexError:
@@ -1741,6 +1757,13 @@ def kernel_log_since(since: float) -> str:
     return (out.stdout or "") if out.returncode == 0 else ""
 
 
+def _host_resets() -> dict:
+    """``{pid: argv}`` of the chip resets running on the host, whoever started them (link_guard imports this module)."""
+    from tt_device_mcp.link_guard import resets_running
+
+    return resets_running()
+
+
 class KmdArcReads:
     """The kernel-log reads for tt-kmd ARC failure lines, each on its own thread so a slow journal never stalls the
     1 s link watch."""
@@ -1831,6 +1854,7 @@ class CheckAerWatch:
         # Spec 03 I131: each chip whose link is below speed, with the wall time it was first seen so (the episode), and
         # the ones of those already logged as not contained, and the kernel-log reads.
         self._slow_since: dict = {}
+        self._reset_seen = 0.0  # wall time of the last tick that saw a chip reset the broker did not start
         self._slow_logged: set = set()
         self._all_slow_logged = False
         self._kmd = KmdArcReads(lambda since: self.kernel_log_since(since))
@@ -2214,7 +2238,15 @@ class CheckAerWatch:
         ended = chip_state.step_ended_at()
         # Only samples inside the window speak: a ring the sampler stopped filling is no evidence either way.
         since = max(wall - BEAT_FRESH_SEC, wall - (time.monotonic() - ended) if ended is not None else 0.0)
-        beats = {c: self._beat_stopped(c, since) for c in gen1}
+        # A chip reset the broker did not start (a job's own tt-smi) takes the links down and brings them back a few at a
+        # time: while it runs a newly slow link is not judged, and after it only samples taken since count.
+        fresh = {c for c in gen1 if wall - self._slow_since[c] < RESET_EXCUSE_SEC}
+        excused: set = set()
+        if fresh and _host_resets():
+            self._reset_seen = wall
+            excused = fresh
+            gen1 -= fresh
+        beats = {c: self._beat_stopped(c, max(since, self._reset_seen) if c in fresh else since) for c in gen1}
         # The kernel log speaks only for a chip the sampler has no two fresh samples of: a heartbeat the sampler sees
         # advancing beats any driver line from while the ARC was still starting.
         unsampled = {c: self._paths[c][0] for c in gen1 if beats[c] is None}
@@ -2228,7 +2260,7 @@ class CheckAerWatch:
             elif c not in self._slow_logged:
                 alive[c] = why
         log = self._deps.logger()
-        if out and set(out) >= nodes:
+        if out and set(out) | excused >= nodes:
             # Every chip at once is no one chip's link: the sampler and the gate own it, and a whole-tray or all-chips
             # drop its direct power cycle.
             if not self._all_slow_logged and log:
@@ -2272,7 +2304,7 @@ class CheckAerWatch:
 
         mono = time.monotonic()
         anchor = wall - (mono - max(LAST_ENDED.reset_start, LAST_ENDED.broker_start))
-        since = float(int(max(anchor, min(self._slow_since[c] for c in bdfs) - KMD_LOG_LOOKBACK_SEC)))
+        since = float(int(max(anchor, self._reset_seen, min(self._slow_since[c] for c in bdfs) - KMD_LOG_LOOKBACK_SEC)))
         failed = self._kmd.failures(since, now)
         return {c: f"tt-kmd logged '{failed[b.lower()]}' for it" for c, b in bdfs.items() if b.lower() in failed}
 

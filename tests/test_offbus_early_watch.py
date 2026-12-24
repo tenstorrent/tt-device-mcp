@@ -300,6 +300,28 @@ async def test_an_armed_watch_confirms_a_dead_chip_at_the_second_fast_sample(wat
 
 
 @pytest.mark.asyncio
+async def test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends(watch, monkeypatch):
+    """Spec 03 I131: a job's tt-smi reset takes the chips off the bus a few at a time. No strike and no off-bus pick
+    while it runs; one that never ends is excused for RESET_EXCUSE_SEC only."""
+    s, clock, isolated, _ = watch
+    monkeypatch.setattr(telemetry, "_host_resets", lambda: {4242: ["tt-smi", "-glx_reset"]})
+    bad = {"0": LIVE, "13": DEAD, "31": LIVE}
+    monkeypatch.setattr(s, "ring", [{"ts": telemetry.time.time(), "chips": bad}])
+
+    end = clock.t + telemetry.RESET_EXCUSE_SEC
+    while clock.t < end:
+        await s.check_for_dead_chips(bad)
+        assert s.aer_stop_offbus(["13"]) == ([], [])
+        clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    assert isolated == [] and not chip_state.is_fenced("13")
+    await s.check_for_dead_chips(bad)
+    assert s.aer_stop_offbus(["13"]) == (["13"], ["13"])
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert isolated == ["13"]
+
+
+@pytest.mark.asyncio
 async def test_a_reading_that_began_right_after_a_reset_step_keeps_the_longer_bound(watch):
     """A step's own re-init may still be settling just after it ends (I86's POST_STEP_AER_QUIET_SEC): an all-ones
     reading that began then keeps FAST_CONFIRM_SEC, so two fast samples 2 s apart do not contain it."""

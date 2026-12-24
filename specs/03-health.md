@@ -2430,6 +2430,18 @@ cooldown (spec 04 I65) holds longer.
     address since the latest reset or broker start (the driver's own record, so the window right after a reset, before
     the sampler's samples, is covered too). A heartbeat the sampler sees advancing outweighs any such line. The log is
     read on its own thread, only then, at most every 5 s and bounded by 10 s, so a slow read never delays the tick.
+
+  A chip reset the broker did not start (a job's own `tt-smi -r` or `-glx_reset`) is not a dead chip. It takes the links
+  down and brings them back a few at a time, so the every-chip rule below does not cover it, and the sampler reads no
+  heartbeat for its whole length. While one runs (`link_guard.resets_running`, I132's process-table scan), a 2.5 GT/s link
+  is not judged; after it ends, only samples and kernel lines from after it count, so a second reset right behind the
+  first is never judged on the first one's unread samples. The sampler's all-ones reads get the same excuse: no strike,
+  no fence, no blackout verdict and no off-bus pick for I94 or I96 while such a reset runs. The excuse lasts
+  `RESET_EXCUSE_SEC` (120 s) from when that chip's link was first seen slow, or from the first of an unbroken run of
+  samples with an all-ones read. Past it the chip is judged as if no reset ran, so a hung reset or a process that merely
+  looks like one never turns the watch off. The scan runs only while there is such a link or read to judge. A chip whose
+  node vanishes from the driver is contained as before (I96).
+
   A 2.5 GT/s link whose heartbeat still advances or is unknown, and a link above 2.5 GT/s but below the speed host-pci
   expects (the speed banked on an earlier passing check on the same port, else the port's own cap, `max_link_speed`
   capped by its target speed when that is honoured), are logged once per episode (`chip_link_slow`, `contained: false`)
@@ -3263,7 +3275,7 @@ refuses.
 | I128 | `tests/test_fabric_open_tool.py::test_build_command_runs_the_tool_with_no_arguments`, `tests/test_fabric_open_tool.py::test_the_wrapper_runs_the_tool_with_no_arguments_and_passes_on_exit_0`, `tests/test_fabric_open_tool.py::test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip_host`, `tests/test_fabric_open_tool.py::test_the_wrapper_refuses_an_option`, `tests/test_fabric_open_tool.py::test_the_wrapper_fails_a_tool_that_reports_failure`, `tests/test_fabric_open_tool.py::test_the_wrapper_cannot_check_when_the_tool_is_missing`, `tests/test_fabric_open_probe_chip_count.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 | I129 | `tests/test_restart_guard.py` (all) |
 | I130 | `tests/test_prejob_clock_lift.py` (all), `tests/test_apply_host_config_render.py::test_prejob_clock_lift_set_reaches_the_unit`, `tests/test_apply_host_config_render.py::test_an_unset_knob_renders_no_line` |
-| I131 | `tests/test_slow_link_contain.py` (all) |
+| I131 | `tests/test_slow_link_contain.py` (all), `tests/test_offbus_early_watch.py::test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends` |
 | I132 | `tests/test_link_guard.py` (all), `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 | I133 | `tests/test_fabric_version_mismatch.py` (all) |
 
