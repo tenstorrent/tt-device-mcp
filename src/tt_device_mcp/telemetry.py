@@ -404,6 +404,8 @@ class TelemetrySampler:
         self.fast_until: float = 0.0
         self._link_prev: Optional[dict] = None
         self.bad_since: dict = {}
+        # check_for_dead_chips laid the latest all-ones sample to a chip reset the broker did not start (I131).
+        self.reset_excused: bool = False
         self._housekeeping_at: float = 0.0
         # The current storm: its first and its latest signal, for the FAST_MAX_SEC cap, and the
         # start of the last loop cycle, so no sample follows another sooner than FAST_SAMPLE_SEC.
@@ -917,6 +919,7 @@ class TelemetrySampler:
         if not self._mechanism.reset_in_flight:
             await self.stop_pollers_for_hung(sample, dead)
         if sample and not dead:
+            self.reset_excused = False
             self.dead_chip_strikes = {}
             self.all_chips_gone_strikes = 0
             self.bad_since = {k: v for k, v in self.bad_since.items() if k == "short"}
@@ -998,7 +1001,10 @@ class TelemetrySampler:
             if self._clock() - self.bad_since["reset"] < RESET_EXCUSE_SEC:
                 self.bad_since = {"reset": self.bad_since["reset"]}
                 self.dead_chip_strikes = {}
+                self._step_seen_at = self._clock()  # an AER rise just after it is the reset's own, as after a step (I86)
+                self.reset_excused = True
                 return
+        self.reset_excused = False
         chip_state.note_evidence(dead, "all_ones", read_ts)
         if not (len(dead) == len(sample) and len(sample) > 1):
             # A chip read all-ones is fenced from this sample on (I97): no snapshot or heartbeat poll
@@ -1230,9 +1236,9 @@ class TelemetrySampler:
         ones = sorted((i for i, v in sample.items() if v and v[0] == ALL_ONES), key=int)
         if not ones or len(ones) == len(sample):
             return [], []
-        # "reset" is set once check_for_dead_chips laid all-ones to a reset; until it has judged this sample, look here.
-        excused = self.bad_since.get("reset")
-        if _host_resets() if excused is None else self._clock() - excused < RESET_EXCUSE_SEC:
+        # The sampler may not have judged this sample yet: look for a reset here too.
+        now = self._clock()
+        if now - self.bad_since.get("reset", now) < RESET_EXCUSE_SEC and (self.reset_excused or _host_resets()):
             return [], []
         return sorted((str(c) for c in chips if str(c) in ones), key=int), ones
 
