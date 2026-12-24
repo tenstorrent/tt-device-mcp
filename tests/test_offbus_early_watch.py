@@ -308,6 +308,7 @@ async def test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_en
     bad = {"0": LIVE, "13": DEAD, "31": LIVE}
     monkeypatch.setattr(s, "ring", [{"ts": telemetry.time.time(), "chips": bad}])
 
+    assert s.aer_stop_offbus(["13"]) == ([], []), "the watch thread can read the sample before the sampler judges it"
     end = clock.t + telemetry.RESET_EXCUSE_SEC
     while clock.t < end:
         await s.check_for_dead_chips(bad)

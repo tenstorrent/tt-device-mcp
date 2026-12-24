@@ -28,7 +28,7 @@ if str(src_path) not in sys.path:
 import tt_device_mcp.device_holders as device_holders
 import tt_device_mcp.job_reap as job_reap
 import tt_device_mcp.server as srv
-from tt_device_mcp import pre_reset_scan, privileges, privsep
+from tt_device_mcp import pre_reset_scan, privileges, privsep, telemetry
 from tt_device_mcp.fsm import ServerFsm
 from tt_device_mcp.health import bmc_capture, post_reset
 from tt_device_mcp.health import evidence as health
@@ -74,6 +74,13 @@ def old_host_boot(monkeypatch):
     """Pin this host's boot time to a day ago around every test: the power-cycle cooldown counts from the host's boot
     (spec 04 I65), and a suite run soon after the runner's own reboot must not see every power cycle in cooldown."""
     monkeypatch.setattr(srv, "_boot_btime_id", lambda: str(int(time.time()) - 86400))
+
+
+@pytest.fixture(autouse=True)
+def no_host_reset(monkeypatch):
+    """The dead-chip watch looks for a chip reset in the host's process table (spec 03 I131): a test never sees the
+    host's own. A test of that scan puts the real one back."""
+    monkeypatch.setattr(telemetry, "_host_resets", dict)
 
 
 @pytest.fixture(autouse=True)

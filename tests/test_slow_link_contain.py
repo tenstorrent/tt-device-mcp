@@ -18,13 +18,13 @@ import pytest
 from tests.test_aer_check_stop import _sig
 from tests.test_deadchip_detach_before_kill import valve  # noqa: F401 - the fixture
 from tests.test_offbus_early_watch import _Clock
-from tt_device_mcp import job_reap
+from tt_device_mcp import job_reap, telemetry
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import chip_state, read_health_events
 from tt_device_mcp.health.monitors import hostpci, pci
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
-from tt_device_mcp.telemetry import RESET_EXCUSE_SEC, SLOW_LINK_REASON, CheckAerWatch
+from tt_device_mcp.telemetry import RESET_EXCUSE_SEC, SLOW_LINK_REASON, CheckAerWatch, _host_resets
 
 # Chip 13 sits below root port 00:01.1, chip 14 below 00:01.2 (tests.test_aer_check_stop.PATHS).
 EP = {"13": "0000:02:00.0", "14": "0000:03:00.0"}
@@ -359,6 +359,7 @@ def timeline(rig, monkeypatch, tmp_path):
     proc = tmp_path / "proc"
     proc.mkdir()
     monkeypatch.setattr(job_reap, "PROC_DIR", str(proc))
+    monkeypatch.setattr(telemetry, "_host_resets", _host_resets)
 
     def at(sec, up=("13", "14"), sample=None, reset=None):
         wall[0] = start + sec
@@ -415,6 +416,32 @@ def test_a_chip_the_jobs_reset_did_not_bring_back_is_contained_after_it(timeline
     assert at(31, up=("14",), sample={"13": None, "14": 10}) is None
     _not_contained(log)
     assert (at(41, up=("14",), sample={"13": None, "14": 20}) or "").startswith(SLOW_LINK_REASON)
+    _contained(log)
+
+
+def test_a_chip_slow_but_alive_long_before_the_jobs_reset_is_excused_too(timeline):
+    at, log = timeline
+    for n in range(30):
+        assert at(10 * n, up=("14",), sample={"13": 100 + n, "14": 500 + n}) is None
+    assert at(300, up=("14",), reset=True) is None
+    for sec in (301, 311, 321):
+        assert at(sec, up=("14",), sample={"13": None, "14": None}) is None
+    assert at(330, reset=False) is None
+    _not_contained(log)
+
+
+def test_resets_in_a_loop_do_not_hide_a_dead_chip(timeline):
+    at, log = timeline
+    contained = None
+    for n in range(12):  # 30 s of reset, 5 s without, over and over; chip 13 never comes back
+        t = 35 * n
+        for sec, reset in ((t, True), (t + 10, None), (t + 20, None), (t + 30, False)):
+            if at(sec, up=("14",), sample={"13": None, "14": 500 + sec}, reset=reset):
+                contained = sec
+                break
+        if contained is not None:
+            break
+    assert contained is not None and RESET_EXCUSE_SEC <= contained <= RESET_EXCUSE_SEC + 35, contained
     _contained(log)
 
 
