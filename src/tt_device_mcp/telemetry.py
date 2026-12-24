@@ -1001,7 +1001,9 @@ class TelemetrySampler:
             if self._clock() - self.bad_since["reset"] < RESET_EXCUSE_SEC:
                 self.bad_since = {"reset": self.bad_since["reset"]}
                 self.dead_chip_strikes = {}
-                self._step_seen_at = self._clock()  # an AER rise just after it is the reset's own, as after a step (I86)
+                self._step_seen_at = (
+                    self._clock()
+                )  # an AER rise just after it is the reset's own, as after a step (I86)
                 self.reset_excused = True
                 return
         self.reset_excused = False
