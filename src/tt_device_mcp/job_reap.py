@@ -439,7 +439,7 @@ def _read_leftover(pid: int, name: str) -> Optional[str]:
     try:
         with open(f"{LEFTOVER_PROC_DIR}/{pid}/{name}") as f:
             return f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 

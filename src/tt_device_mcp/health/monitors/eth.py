@@ -452,7 +452,7 @@ def parse_core_state(text: str) -> Optional[dict]:
 # by plain text in its ``tt_metal/hw/inc/hostdev/dev_msgs.h``: a ring of launch slots (``struct go_ring_t``), a flat
 # 144-byte launch message (it adds ``cross_node_dfb_offset``) or the older flat 112-byte one. The probe turns the class
 # into an address (deploy/tt-device-eth-heartbeat-probe.py).
-_DEV_MSGS_HEADER = Path("tt_metal/hw/inc/hostdev/dev_msgs.h")
+DEV_MSGS_HEADER = Path("tt_metal/hw/inc/hostdev/dev_msgs.h")
 _DEV_MSGS_MAX_BYTES = 1 << 20
 
 
@@ -466,7 +466,7 @@ def core_state_layout_and_why(tt_metal_home) -> tuple[Optional[str], str]:
     """:func:`classify_core_state_layout`'s class and, when it is ``None``, why (for the log only; empty otherwise)."""
     if not tt_metal_home:
         return None, "no TT_METAL_HOME"
-    header = Path(str(tt_metal_home)) / _DEV_MSGS_HEADER
+    header = Path(str(tt_metal_home)) / DEV_MSGS_HEADER
     try:
         # The path is the submitter's and the broker may be root: O_NOFOLLOW refuses a symlinked header (ELOOP) before
         # anything is opened, O_NONBLOCK keeps a named pipe from blocking, and only a regular file is read. A symlinked
@@ -475,12 +475,12 @@ def core_state_layout_and_why(tt_metal_home) -> tuple[Optional[str], str]:
         fd = os.open(header, flags)
         with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None, f"{_DEV_MSGS_HEADER.name} refused at {header} (not a regular file)"
+                return None, f"{DEV_MSGS_HEADER.name} refused at {header} (not a regular file)"
             text = fh.read(_DEV_MSGS_MAX_BYTES)
     except FileNotFoundError:
-        return None, f"{_DEV_MSGS_HEADER.name} missing at {header}"
+        return None, f"{DEV_MSGS_HEADER.name} missing at {header}"
     except OSError as e:
-        return None, f"{_DEV_MSGS_HEADER.name} refused at {header} ({e.strerror or e})"
+        return None, f"{DEV_MSGS_HEADER.name} refused at {header} ({e.strerror or e})"
     if "go_messages" not in text or "go_msg_t" not in text:
         return None, f"unknown layout version ({header} has no go_messages)"
     if "struct go_ring_t" in text:

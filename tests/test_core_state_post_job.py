@@ -12,6 +12,7 @@ layout class (``ring``, ``flat144``, ``flat112``), so every class is read here a
 import asyncio
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -468,6 +469,21 @@ async def test_a_direct_job_falls_back_to_the_brokers_tt_metal_home_and_a_scoped
     assert (await srv._core_state_job(job)).layout is None
 
 
+@pytest.mark.asyncio
+async def test_the_tree_the_jobs_processes_ran_from_comes_before_the_one_its_environment_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "privsep_prefix_for", lambda uid: ["sudo"])
+    job = srv.Job(id="j", owner="u", workspace="/tmp", command="x", queued_at="t", timeout_sec=10)
+    job.env_vars = {"TT_METAL_HOME": str(tmp_path / "gone")}
+    monkeypatch.setitem(srv._job_ran_layout, "j", "ring")
+    assert (await srv._core_state_job(job)).layout == "ring"
+    assert "j" not in srv._job_ran_layout
+    monkeypatch.setitem(srv._job_ran_layout, "j", None)
+    core_job = await srv._core_state_job(job)
+    assert core_job.layout is None and "missing" in core_job.layout_why, "not seen: the environment's tree, as before"
+    job.env_vars = {"TT_METAL_HOME": str(_tree(tmp_path, _HEADERS["flat112"]))}
+    assert (await srv._core_state_job(job)).layout == "flat112"
+
+
 def test_no_tree_or_no_header_is_unclassified(tmp_path):
     assert eth.classify_core_state_layout(None) is None
     assert eth.classify_core_state_layout("") is None
@@ -595,6 +611,16 @@ async def test_a_job_that_is_not_a_guest_is_admitted_with_no_tree(
     monkeypatch.setenv("TTDEV_GUEST_IDLE_CMD", idle_cmd)
     reply = await _submit(monkeypatch, tmp_path, {}, yield_at_once=yield_at_once)
     assert "error" not in reply and reply["job_id"] in srv.jobs
+
+
+@pytest.mark.asyncio
+async def test_a_missing_tt_metal_home_is_a_warning_at_submit_not_a_refusal(monkeypatch, tmp_path, clear_job_state):
+    gone = str(tmp_path / "gone")
+    reply = await _submit(monkeypatch, tmp_path, {"TT_METAL_HOME": gone}, yield_at_once=False)
+    assert reply["job_id"] in srv.jobs and gone in reply["warning"]
+    assert f"WARNING: {reply['warning']}" in Path(reply["log_file"]).read_text()
+    for env in ({}, {"TT_METAL_HOME": str(tmp_path)}):
+        assert "warning" not in await _submit(monkeypatch, tmp_path, env, yield_at_once=False)
 
 
 # ---------------------------------------------------------------- the parser and the monitor

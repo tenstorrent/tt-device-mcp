@@ -8,6 +8,8 @@ it has done none for more than the threshold. Unknown is never shown as idle."""
 
 import asyncio
 import json
+import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -204,6 +206,174 @@ def test_a_job_that_was_never_seen_holding_a_chip_has_no_opened_set(chips):
     src = JobActivitySource(4001)
     src()
     assert src.opened_chips() is None
+
+
+# --- the tt-metal tree a job ran from (spec 03 I123) --------------------------------------------
+
+RING = "struct go_ring_t { go_msg_t slot[8]; };\nstruct mailboxes_t { go_ring_t go_messages[9]; };\n"
+FLAT = "struct mailboxes_t { go_msg_t go_messages[1]; };\n"
+
+
+def _tree(path, text):
+    header = path / "tt_metal/hw/inc/hostdev/dev_msgs.h"
+    header.parent.mkdir(parents=True)
+    header.write_text(text)
+    return path
+
+
+@pytest.fixture
+def holders(chips, monkeypatch, tmp_path):
+    """Adds a job process that holds the device: ``holders(pid, mapped library, TT_METAL_HOME, root)``."""
+    monkeypatch.setattr(job_reap, "LEFTOVER_PROC_DIR", str(tmp_path / "proc"))
+    chips.driver = (set(), True)
+
+    def add(pid, lib=None, home=None, root="/"):
+        d = tmp_path / "proc" / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        line = "7f00-7f01 r-xp 00000000 08:01 12 "
+        (d / "maps").write_text("7f02-7f03 rw-p 00000000 00:00 0 \n" + (f"{line}  {lib}\n" if lib else ""))
+        (d / "environ").write_text(f"A=1\0TT_METAL_HOME={home}\0" if home else "A=1\0")
+        (d / "ns").mkdir(exist_ok=True)
+        if not (d / "ns/mnt").is_symlink():
+            (d / "ns/mnt").symlink_to(os.readlink("/proc/self/ns/mnt"))
+        if not (d / "root").is_symlink():
+            (d / "root").symlink_to(root)
+        chips.members.add(pid)
+        chips.driver[0].add(pid)
+        chips.cpu[pid] = (1, "s")
+
+    return add
+
+
+def _layout(src):
+    src()
+    for t in list(src._layout_reads.values()):
+        t.join(5)
+    return src.core_layout()
+
+
+@pytest.mark.parametrize("lib", ["build_Release/lib/libtt_metal.so", "build/tt_metal/libtt_metal.so"])
+def test_the_layout_is_the_one_of_the_tree_the_holder_mapped_its_library_from(holders, tmp_path, lib):
+    tree = _tree(tmp_path / "ran", RING)
+    holders(4001, tree / lib, home=tmp_path / "gone")
+    holders(4002)  # a holder that does not run tt-metal says nothing
+    src = JobActivitySource(4001)
+    assert _layout(src) == "ring"
+    device_holders._driver_holder_pids()[0].clear()
+    assert _layout(src) == "ring", "kept after the process is gone"
+
+
+def test_a_library_built_outside_its_tree_is_placed_by_the_processs_own_tt_metal_home(holders, tmp_path):
+    holders(4001, tmp_path / "out/build/lib/libtt_metal.so", home=_tree(tmp_path / "ran", FLAT))
+    assert _layout(JobActivitySource(4001)) == "flat112"
+
+
+def test_a_tree_in_a_container_is_read_through_the_processs_root(holders, tmp_path):
+    _tree(tmp_path / "rootfs/work", RING)
+    holders(4001, "/work/build/lib/libtt_metal.so", root=tmp_path / "rootfs")
+    assert _layout(JobActivitySource(4001)) == "ring"
+
+
+def test_a_symlink_in_a_container_is_never_followed_to_a_host_tree(holders, tmp_path):
+    host_tree = _tree(tmp_path / "host", RING)
+    (tmp_path / "rootfs").mkdir()
+    (tmp_path / "rootfs/work").symlink_to(host_tree)
+    holders(4001, "/out/build/lib/libtt_metal.so", home="/work", root=tmp_path / "rootfs")
+    assert _layout(JobActivitySource(4001)) is None
+
+
+def test_a_process_with_its_own_mounts_gets_no_symlink_followed_either(holders, tmp_path):
+    (tmp_path / "link").symlink_to(_tree(tmp_path / "ran", RING))
+    holders(4001, "/out/build/lib/libtt_metal.so", home=tmp_path / "link")
+    assert _layout(JobActivitySource(4001)) == "ring", "the broker's own view: a symlink means the same"
+    mnt = tmp_path / "proc/4001/ns/mnt"
+    mnt.unlink()
+    mnt.symlink_to("mnt:[1]")
+    assert _layout(JobActivitySource(4001)) is None
+
+
+def test_a_home_with_dot_dot_is_refused_and_the_runtime_root_comes_first(holders, tmp_path):
+    ran, other = _tree(tmp_path / "ran", RING), _tree(tmp_path / "other", FLAT)
+    holders(4001, "/out/build/lib/libtt_metal.so", home=f"{tmp_path}/x/../ran")
+    assert _layout(JobActivitySource(4001)) is None
+    (tmp_path / "proc/4001/environ").write_text(f"TT_METAL_HOME={other}\0TT_METAL_RUNTIME_ROOT={ran}\0")
+    assert _layout(JobActivitySource(4001)) == "ring"
+
+
+def test_without_the_drivers_record_an_exited_child_does_not_hide_the_layout(holders, chips, monkeypatch, tmp_path):
+    holders(4001, _tree(tmp_path / "ran", RING) / "build/lib/libtt_metal.so")
+    chips.driver = None
+    monkeypatch.setattr(job_reap, "job_processes", lambda pid, scope, tag: {4001: None, 4002: None})
+    monkeypatch.setattr(job_reap, "_holds_device", lambda p: True if p == 4001 else None)
+    monkeypatch.setattr(job_reap, "_read_stat", lambda p: None)
+    src = JobActivitySource(4001)
+    assert _layout(src) == "ring"
+    monkeypatch.setattr(job_reap, "_read_stat", lambda p: SimpleNamespace(state="S"))
+    assert _layout(src) is None, "a live process whose fds cannot be read may hold the device"
+
+
+def test_samples_that_stalled_give_no_layout(holders, monkeypatch, tmp_path):
+    holders(4001, _tree(tmp_path / "ran", RING) / "build/lib/libtt_metal.so")
+    src = JobActivitySource(4001)
+    assert _layout(src) == "ring"
+    src._sampled_at -= 6
+    assert src.core_layout() is None, "the last sample is too old"
+    assert _layout(src) is None, "a gap stays a gap once the samples go on"
+
+
+def test_trees_that_differ_or_cannot_be_told_give_no_layout(holders, tmp_path):
+    assert _layout(JobActivitySource(4001)) is None, "no holder"
+    holders(4001, _tree(tmp_path / "a", RING) / "build/lib/libtt_metal.so")
+    assert _layout(JobActivitySource(4001)) == "ring"
+    holders(4002, tmp_path / "nowhere/build/lib/libtt_metal.so")
+    assert _layout(JobActivitySource(4001)) is None, "one that cannot be told"
+    holders(4002, _tree(tmp_path / "b", FLAT) / "build/lib/libtt_metal.so")
+    assert _layout(JobActivitySource(4001)) is None, "two that differ"
+    (tmp_path / "proc/4002/maps").write_text("")
+    assert _layout(JobActivitySource(4001)) is None, "one that is exiting"
+    (tmp_path / "proc/4002/maps").unlink()
+    assert _layout(JobActivitySource(4001)) is None, "one whose maps cannot be read"
+
+
+def test_a_sample_that_could_not_see_every_holder_gives_no_layout(holders, chips, tmp_path):
+    holders(4001, _tree(tmp_path / "a", RING) / "build/lib/libtt_metal.so")
+    seen, partial = JobActivitySource(4001), JobActivitySource(4001)
+    assert _layout(seen) == _layout(partial) == "ring"
+    del chips.cpu[4001]
+    assert _layout(seen) == "ring", "a holder already read that is now gone"
+    chips.driver[0].add(4002)
+    assert _layout(seen) is None, "one gone before it was read"
+    chips.driver = ({4001}, False)
+    assert _layout(partial) is None, "an incomplete holder record"
+
+
+def test_a_holder_that_loads_the_library_later_is_looked_at_again(holders, tmp_path):
+    holders(4001)
+    src = JobActivitySource(4001)
+    assert _layout(src) is None
+    holders(4001, _tree(tmp_path / "ran", RING) / "build/lib/libtt_metal.so")
+    assert _layout(src) == "ring"
+
+
+def test_a_stuck_tree_read_delays_no_sample_and_is_not_started_twice(holders, monkeypatch):
+    holders(4001)
+    release, calls = threading.Event(), []
+    monkeypatch.setattr(
+        device_activity, "_process_layout", lambda pid: (calls.append(pid), release.wait(10)) and (0, 0)
+    )
+    src = JobActivitySource(4001)
+    try:
+        assert src()[0] is True and src()[0] is False
+        assert calls == [4001] and src.core_layout() is None
+    finally:
+        release.set()
+
+
+def test_the_runner_keeps_the_layout_until_the_post_job_read(monkeypatch, clear_job_state):
+    job = _running_idle_job(monkeypatch)
+    monkeypatch.setattr(srv._job_activity["970"].source, "core_layout", lambda: "ring", raising=False)
+    srv._stop_job_activity("970", job)
+    assert srv._job_ran_layout.pop("970") == "ring"
 
 
 def test_the_runner_keeps_the_opened_chips_as_pci_addresses_until_the_post_job_read(monkeypatch, clear_job_state):

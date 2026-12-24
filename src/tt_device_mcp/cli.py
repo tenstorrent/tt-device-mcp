@@ -370,6 +370,8 @@ def cmd_run(args) -> int:
     job_id = result["job_id"]
     log_file = result.get("log_file")
     print(f"Job {job_id} queued (position: {result.get('position', '?')})")
+    if result.get("warning"):
+        print(f"Warning: {result['warning']}")
 
     if log_file:
         print(f"Log: {log_file}")
@@ -458,6 +460,8 @@ def cmd_run_bg(args) -> int:
 
     job_id = result["job_id"]
     print(f"Job {job_id} queued (position: {result.get('position', '?')})")
+    if result.get("warning"):
+        print(f"Warning: {result['warning']}")
     if result.get("log_file"):
         print(f"Log: {result['log_file']}")
 
