@@ -170,6 +170,13 @@ that did not come through the broker at all.
   root peer declaring the allocation over can trigger, may also signal a holder outside any
   container (`device_holders.step_owned`: that allocation's straggler); a container or cluster pod
   is left alone there too.
+- **I16 — Under privsep the broker reads a submitted env file as its submitter.** The daemon is root
+  and the file's values come back in the job's log, so opening it as root would hand any submitter
+  any file on the host. `_queue_job` reads it through a child running as the peer uid with that
+  user's groups and an empty environment (`privsep.read_file_as`), so the kernel decides, on the same
+  open that reads it; at most 1 MiB in 5 s. A file the submitter cannot read, or a caller with no
+  identity to read as, refuses the submission before anything is read as root. A root caller and a
+  broker without privsep read it directly, as before.
 
 ## Interfaces
 
@@ -415,5 +422,6 @@ job-side record to the one case with no alternative.
 | I11 (tenant boundary) | `tests/test_reset_gate.py::TestForeignHolders::test_ignores_system_holders`, `tests/test_reset_gate.py::TestForeignHolders::test_foreign_holders_filters_caller` |
 | I14 | `tests/test_umd_locks.py::test_a_lock_file_is_made_world_rw_and_one_line_names_it`, `tests/test_umd_locks.py::test_the_log_line_names_at_most_five_files`, `tests/test_umd_locks.py::test_symlinks_directories_and_fifos_are_skipped`, `tests/test_umd_locks.py::test_a_symlink_swapped_in_after_the_lstat_is_not_followed`, `tests/test_umd_locks.py::test_a_file_that_vanishes_is_skipped_quietly`, `tests/test_umd_locks.py::test_permission_denied_warns_and_goes_on`, `tests/test_umd_locks.py::test_the_runner_opens_the_lock_files_before_it_spawns_the_job`, `tests/test_umd_locks.py::test_a_failure_in_the_lock_step_never_fails_the_job` |
 | I15 | `tests/test_foreign_holder_never_signalled.py` (all), `tests/test_job_container_owned.py` (all), `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_signals_no_foreign_holder_and_refuses_the_reset`, `tests/test_foreign_holder_power_cycle.py::test_every_reset_under_a_foreign_holder_is_refused_and_no_cycle_follows`, `tests/test_late_chips_after_driver_wait.py::test_the_late_chip_second_reset_never_signals_a_foreign_holder` |
+| I16 | `tests/test_env_file_as_submitter.py::test_the_submitters_env_file_is_read_as_the_submitter`, `tests/test_env_file_as_submitter.py::test_a_refused_slow_or_oversized_read_is_a_value_error`, `tests/test_env_file_as_submitter.py::test_an_env_file_the_submitter_cannot_read_refuses_the_submission`, `tests/test_env_file_as_submitter.py::test_a_caller_without_identity_has_no_env_file_read_for_it` |
 | B-Privsep launch (gid modes) | `tests/test_privsep.py::test_systemd_run_prefix_cooperative_keeps_user_gid`, `tests/test_privsep.py::test_systemd_run_prefix_lockdown_uses_device_gid_and_keeps_groups`, `tests/test_privsep.py::test_lockdown_prefix_for_keeps_the_submitters_groups_and_login_env`, `tests/test_privsep.py::test_groups_for_includes_primary_and_supplementary`, `tests/test_privsep.py::test_cooperative_mode_keeps_user_gid`, `tests/test_privsep.py::test_lockdown_uses_device_gid_via_env` |
 | B-Kill (scope-aware terminate) | `tests/test_reset.py::test_a_live_privsep_kill_signals_the_scope_not_the_pgroup`, `tests/test_reset.py::test_terminate_job_falls_back_to_killpg_without_a_scope` |

@@ -23,9 +23,14 @@ import os
 import pwd
 import shutil
 import stat
+import subprocess
 from typing import List, Optional, Sequence
 
 logger = logging.getLogger("tt-device-mcp")
+
+# Bounds on reading a submitter's env file as the submitter (spec 05 I16).
+ENV_FILE_MAX_BYTES = 1024 * 1024
+ENV_FILE_READ_SEC = 5
 
 # Unix group that owns /dev/tenstorrent (0660 root:<group>) after the udev rule.
 # In lockdown mode an admitted job runs with this as its primary gid so DAC lets
@@ -75,6 +80,31 @@ def _passwd(uid: int) -> Optional[pwd.struct_passwd]:
 def _groups_for(pw: pwd.struct_passwd) -> List[int]:
     """The submitter's group ids: its primary gid plus every supplementary group."""
     return sorted(set(os.getgrouplist(pw.pw_name, pw.pw_gid)))
+
+
+def read_file_as(uid: int, path: str) -> str:
+    """The text of ``path``, read by a child running as ``uid`` so the kernel applies that user's permissions, not
+    root's (spec 05 I16). At most ``ENV_FILE_MAX_BYTES`` in ``ENV_FILE_READ_SEC``. Raises ValueError when refused."""
+    pw = pwd.getpwuid(uid)
+    try:
+        done = subprocess.run(
+            ["/usr/bin/head", "-c", str(ENV_FILE_MAX_BYTES + 1), "--", path],
+            user=uid,
+            group=pw.pw_gid,
+            extra_groups=_groups_for(pw),
+            env={},  # the user can read their own process's environment: the broker's must not be in it
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=ENV_FILE_READ_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"env file {path} could not be read as {pw.pw_name} within {ENV_FILE_READ_SEC}s") from None
+    if done.returncode:
+        raise ValueError(f"env file {path} is missing or not readable by {pw.pw_name}")
+    if len(done.stdout) > ENV_FILE_MAX_BYTES:
+        raise ValueError(f"env file {path} is larger than {ENV_FILE_MAX_BYTES} bytes")
+    return done.stdout.decode()
 
 
 def systemd_run_prefix(

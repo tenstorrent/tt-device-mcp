@@ -298,6 +298,7 @@ from tt_device_mcp.privsep import (
     privsep_enabled,
     privsep_prefix_for,
     privsep_refusal,
+    read_file_as,
     should_privsep,
 )
 from tt_device_mcp.socket_transport import (
@@ -3244,12 +3245,13 @@ def _reset_for_testing():
 _ENV_LINE_RE = re.compile(r"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def load_env_file(env_path: str, workspace: str) -> dict[str, str]:
+def load_env_file(env_path: str, workspace: str, uid: int | None = None) -> dict[str, str]:
     """Load environment variables from a YAML mapping or shell-style KEY=VAL lines.
 
     Args:
         env_path: Path to env file (relative to workspace or absolute)
         workspace: Workspace directory for resolving relative paths
+        uid: Read the file as this user (spec 05 I16); None reads it as the broker
 
     Returns:
         Dictionary of environment variable name -> value
@@ -3257,14 +3259,17 @@ def load_env_file(env_path: str, workspace: str) -> dict[str, str]:
     Raises:
         FileNotFoundError: If env file doesn't exist
         yaml.YAMLError: If env file is not valid YAML
-        ValueError: If env file content is not a dict of key-value pairs
+        ValueError: If env file content is not a dict of key-value pairs, or ``uid`` cannot read it
     """
     # Resolve path relative to workspace if not absolute
     if not os.path.isabs(env_path):
         env_path = os.path.join(workspace, env_path)
 
-    with open(env_path, "r") as f:
-        text = f.read()
+    if uid is not None:
+        text = read_file_as(uid, env_path)
+    else:
+        with open(env_path, "r") as f:
+            text = f.read()
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if lines and all(_ENV_LINE_RE.match(ln) for ln in lines):
         # Shell-style KEY=VAL lines (what a `.env` file holds); no YAML quoting rules apply.
@@ -3290,6 +3295,7 @@ def get_activation_script(
     env_file: str | None = None,
     inherited_env: dict[str, str] | None = None,
     validate: bool = False,
+    env_uid: int | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Generate shell commands to activate a workspace environment.
 
@@ -3298,6 +3304,7 @@ def get_activation_script(
         env_file: Optional path to env file (relative to workspace or absolute)
         inherited_env: Optional dict of env vars inherited from caller (CLI captures these)
         validate: If True, raise FileNotFoundError when an explicitly set PYTHON_ENV_DIR is missing
+        env_uid: Read env_file as this user (spec 05 I16); None reads it as the broker
 
     Returns:
         Tuple of (shell script string, resolved env vars dict)
@@ -3310,7 +3317,7 @@ def get_activation_script(
     # Priority: env_file > inherited_env > workspace defaults
     explicit_python_env = False
     if env_file:
-        env_vars = load_env_file(env_file, workspace)
+        env_vars = load_env_file(env_file, workspace, env_uid)
     elif inherited_env:
         env_vars = inherited_env.copy()
     else:
@@ -18796,12 +18803,23 @@ def create_mcp_server() -> MCPServer:
 
         workspace = os.path.expanduser(workspace)
 
+        env_uid = None
+        if env and should_privsep():
+            # The broker is root here: the file is read as the submitter, or not at all (spec 05 I16).
+            peer_uid = current_peer_uid.get()
+            refusal = privsep_refusal(peer_uid)
+            if refusal:
+                return {"error": refusal}
+            env_uid = peer_uid or None  # root reads it directly
+
         # Resolve and validate env vars (priority: env_file > inherited_env > defaults).
         # Every documented load_env_file failure is client input (missing file, unparseable
         # YAML, non-dict content) and must come back as a structured refusal — any one
         # escaping gives the submitter a 500 traceback instead of the reason.
         try:
-            _, resolved_env_vars = get_activation_script(workspace, env, inherited_env, validate=True)
+            _, resolved_env_vars = await asyncio.to_thread(
+                get_activation_script, workspace, env, inherited_env, validate=True, env_uid=env_uid
+            )
         except (FileNotFoundError, ValueError, yaml.YAMLError) as e:
             if logger:
                 logger.warning(f"  -> ERROR: {e}")
