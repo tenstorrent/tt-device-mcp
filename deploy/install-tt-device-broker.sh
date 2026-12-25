@@ -142,6 +142,15 @@ AUTOUPDATE="${TTDEV_AUTOUPDATE:-1}"
 GUEST_IDLE="${TTDEV_GUEST_IDLE_CMD:-}"
 [ -z "$GUEST_IDLE" ] && [ -r /etc/default/tt-device-broker ] \
     && GUEST_IDLE="$(. /etc/default/tt-device-broker >/dev/null 2>&1; printf %s "${TTDEV_GUEST_IDLE_CMD:-}")"
+# The owner's update window settings (spec 08 I24) survive it too: without them the host would update at any time.
+UPDATE_WINDOW="$(
+    for k in TTDEV_UPDATE_WINDOW_FILE TTDEV_UPDATE_WINDOW_ONLY TTDEV_UPDATE_IDLE_CMD; do
+        v="${!k:-}"
+        [ -n "$v" ] || [ ! -r /etc/default/tt-device-broker ] \
+            || v="$(unset "$k"; . /etc/default/tt-device-broker >/dev/null 2>&1; printf %s "${!k:-}")"
+        [ -z "$v" ] || printf '%s=%q\n' "$k" "$v"
+    done
+)"
 AUTO_FABRIC="${TTDEV_AUTO_FABRIC:-}"
 [ -z "$AUTO_FABRIC" ] && [ -r /etc/default/tt-device-broker ] \
     && AUTO_FABRIC="$(sed -n 's/^TTDEV_AUTO_FABRIC=//p' /etc/default/tt-device-broker | head -1)"
@@ -155,6 +164,7 @@ TTDEV_BRANCH=$(printf %q "$TTDEV_BRANCH")
 CONF
 [ -n "$AUTO_FABRIC" ] && echo "TTDEV_AUTO_FABRIC=$(printf %q "$AUTO_FABRIC")" >> /etc/default/tt-device-broker
 [ -n "$GUEST_IDLE" ] && echo "TTDEV_GUEST_IDLE_CMD=$(printf %q "$GUEST_IDLE")" >> /etc/default/tt-device-broker
+[ -n "$UPDATE_WINDOW" ] && printf '%s\n' "$UPDATE_WINDOW" >> /etc/default/tt-device-broker
 # `cat >` keeps the mode of a file that exists and takes the caller's umask for a new one.
 chmod 0644 /etc/default/tt-device-broker
 install -m 0755 "$REPO/deploy/tt-device-client-setup.sh" "$R/client-setup.sh"

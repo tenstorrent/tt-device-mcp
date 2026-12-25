@@ -363,6 +363,26 @@ def test_the_guest_idle_command_survives_repeated_install_config_rewrites(tmp_pa
     assert command not in target.read_text(), "the saved value must not accumulate shell escapes"
 
 
+def test_the_update_window_settings_survive_an_install_config_rewrite(tmp_path):
+    """Spec 08 I24: a re-run of the installer must not turn a window-only host into one that updates at any time."""
+    block, target = _env_file_block(tmp_path)
+    kept = {
+        "TTDEV_UPDATE_WINDOW_FILE": "/run/update ok",
+        "TTDEV_UPDATE_WINDOW_ONLY": "1",
+        "TTDEV_UPDATE_IDLE_CMD": "'/opt/serving/idle check' --note '\"ready\"'",
+    }
+    target.write_text("".join(f"{k}={shlex.quote(v)}\n" for k, v in kept.items()))
+    setup = "R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n"
+    show = f". {shlex.quote(str(target))}\nprintf '%s\\n' " + " ".join(f'"${k}"' for k in kept)
+    for _ in range(2):
+        subprocess.run(["bash", "-euo", "pipefail", "-c", setup + block], check=True)
+        out = subprocess.run(["bash", "-c", show], check=True, capture_output=True, text=True).stdout
+        assert out.splitlines() == list(kept.values())
+    target.unlink()
+    subprocess.run(["bash", "-euo", "pipefail", "-c", setup + block], check=True)
+    assert "TTDEV_UPDATE" not in target.read_text(), "a host that set none gets none"
+
+
 def test_an_unset_guest_idle_command_adds_no_config_key(tmp_path):
     block, target = _env_file_block(tmp_path)
     subprocess.run(

@@ -23,6 +23,8 @@ set -euo pipefail
 #   --key       print the pin's prefix name (see PREFIX below); builds nothing
 #   --no-flip   build (or find the built slot) and leave `current` where it is
 #   --built     exit 0 if the pin is built in either slot, 1 if not; builds and moves nothing
+#   --timer     the unit's own run: as with no argument, but where updates install only inside the owner's
+#               window (spec 08 I24) it does nothing while that window is closed and a built tool is live
 #   --flip      point `current` at the pin's built slot and stop; exit 1 if none is built, builds nothing
 # The updater builds the next pin ahead of its restart with `--no-flip`, so the broker still running keeps the
 # tool it started on, and moves `current` once, right before that restart, with `--flip`.
@@ -76,6 +78,25 @@ case "${2:-}" in
         exit 1
         ;;
 esac
+
+# The same function is in tt-device-autoupdate.sh.
+window_file_fresh() {  # <file> [<max age, s>]
+    local kind uid mtime now
+    IFS='|' read -r kind uid mtime < <(LC_ALL=C stat -c '%F|%u|%Y' -- "$1" 2>/dev/null) || return 1
+    [[ $kind == regular* ]] && [ "$uid" = 0 ] && [[ $mtime =~ ^[0-9]+$ ]] || return 1
+    printf -v now '%(%s)T' -1
+    [ "$mtime" -le "$now" ] && [ $(( now - mtime )) -lt "${2:-3600}" ]
+}
+# A host with no live tool still builds: its broker cannot check the fabric, so it serves nothing.
+may_build() (  # a subshell: the host's other settings stay out of the build
+    set +eu
+    [ ! -r /etc/default/tt-device-broker ] || . /etc/default/tt-device-broker
+    [ "${TTDEV_UPDATE_WINDOW_ONLY:-0}" != 1 ] || window_file_fresh "${TTDEV_UPDATE_WINDOW_FILE:-}"
+)
+if [ "${2:-}" = --timer ] && built "$CURRENT" && ! may_build; then
+    log "outside the owner's update window; nothing built or moved"
+    exit 0
+fi
 
 mkdir -p "$ROOT"
 # One build at a time. Two concurrent tt-metal builds in the same tree corrupt it, and the

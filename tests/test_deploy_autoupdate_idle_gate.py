@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.deploy_helpers import LAP_STAND_INS, _clock
+from tests.deploy_helpers import LAP_STAND_INS, _clock, _own_window
 from tt_device_mcp.server import UPDATE_LAP_ARGV
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
@@ -83,11 +83,13 @@ def _gate(
     idle_timeout=None,
     applied=False,
     mark=None,
+    root_window=False,
 ):
     """`lap`: the broker's own update lap is also one of its children. `mark`: (pid, age_sec) writes the broker's job-end hold mark (spec 08 I33) beside the dispatch hold.
     `install`: also run the last look before the restart (spec 08 I24), with this shell text standing in for the
     install between the gate and it; the restart then follows the STATE write. `applied` (with `install`): run on
-    through the restart to the `applied` decision the lap logs."""
+    through the restart to the `applied` decision the lap logs. `root_window`: keep the script's own rule that the
+    window file is root's; else the test's user stands in for root."""
     text = _SCRIPT.read_text()
     start = text.index("# Dispatch hold (spec 08 I18")
     end = text.index('echo "autoupdate: applying', start)
@@ -96,6 +98,8 @@ def _gate(
     gate = text[window : text.index("# The clock: whole seconds", window)] + text[start:end]
     # The validator wait is decided before the cut's end (spec 08 I35) and tested in its own file: here it decides nothing.
     gate = "validator_start() { :; }\nVALIDATOR_STOP=0\n" + gate
+    if not root_window:
+        gate = _own_window(gate)
     if install is not None:
         look = text.index("# Last look before the restart (spec 08 I24)")
         state_write = text.index('echo "$remote_sha" > "$STATE"', look)
@@ -488,10 +492,90 @@ def test_window_only_an_idle_command_that_turns_busy_under_the_hold_releases_it_
     assert runs == 2
 
 
-def test_window_only_without_a_window_file_is_ignored_with_a_warning(tmp_path):
+def test_window_only_without_a_window_file_installs_nothing(tmp_path):
+    """A box set to install only inside a window, with no window file named, has no window: it never installs."""
     done, trace, hold = _gate(tmp_path, env={"TTDEV_UPDATE_WINDOW_ONLY": "1"})
-    assert done.returncode == 0 and "applying" in done.stdout + done.stderr, done.stderr
-    assert "TTDEV_UPDATE_WINDOW_ONLY=1 needs TTDEV_UPDATE_WINDOW_FILE; ignored" in done.stderr, done.stderr
+    _deferred(tmp_path, done, trace, hold)
+    assert "TTDEV_UPDATE_WINDOW_ONLY=1 needs TTDEV_UPDATE_WINDOW_FILE" in done.stderr, done.stderr
+
+
+def _aged(window, age):
+    then = time.time() - age
+    os.utime(window, (then, then))
+
+
+@pytest.mark.parametrize("bad", ["stale", "future", "not root's", "a directory", "a link"])
+def test_window_only_a_file_that_is_not_a_fresh_regular_file_of_root_is_a_closed_window(tmp_path, bad):
+    window = _window_file(tmp_path)
+    if bad == "stale":
+        _aged(window, 3601)
+    elif bad == "future":
+        _aged(window, -600)
+    elif bad == "a directory":
+        window.unlink()
+        window.mkdir()
+    elif bad == "a link":
+        window.rename(tmp_path / "real")
+        window.symlink_to(tmp_path / "real")
+    elif os.getuid() == 0:
+        os.chown(window, 65534, 65534)
+    env = {"TTDEV_UPDATE_WINDOW_FILE": str(window), "TTDEV_UPDATE_WINDOW_ONLY": "1"}
+    done, trace, hold = _gate(tmp_path, env=env, root_window=bad == "not root's")
+    _deferred(tmp_path, done, trace, hold)
+    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
+
+
+@pytest.mark.parametrize("age, installs", [(2900, True), (3100, False)])
+def test_window_only_an_install_starts_only_with_ten_minutes_of_the_window_left(tmp_path, age, installs):
+    window = _window_file(tmp_path)
+    _aged(window, age)
+    env = {"TTDEV_UPDATE_WINDOW_FILE": str(window), "TTDEV_UPDATE_WINDOW_ONLY": "1"}
+    done, trace, hold = _gate(tmp_path, env=env)
+    if installs:
+        assert done.returncode == 0 and trace[-1].startswith("restart held "), (done.stderr, trace)
+    else:
+        _deferred(tmp_path, done, trace, hold)
+
+
+@pytest.mark.parametrize("age, restarts", [(3500, True), (3601, False)])
+def test_window_only_the_restart_point_counts_the_full_sixty_minutes(tmp_path, age, restarts):
+    window = _window_file(tmp_path)
+    env = {"TTDEV_UPDATE_WINDOW_FILE": str(window), "TTDEV_UPDATE_WINDOW_ONLY": "1"}
+    done, trace, hold = _gate(tmp_path, env=env, install=f"touch -d '{age} seconds ago' {window}")
+    assert done.returncode == 0, done.stderr
+    assert any(t.startswith("restart held") for t in trace) == restarts, (done.stderr, trace)
+
+
+def test_window_only_a_window_that_closes_during_the_handover_stops_the_install(tmp_path):
+    """The look right before the install: the job was handed over inside the window, which closed while it ended."""
+    window = tmp_path / "update-window"
+    events = {
+        3: _health(tmp_path, "PREEMPTING 50s"),
+        4: _job_ends(tmp_path) + f"; rm -f {tmp_path / 'kid'} {window}",
+    }
+    done, trace, hold, _ = _preemptable_box(
+        tmp_path, "true", events=events, extra="TTDEV_UPDATE_WINDOW_ONLY=1\n", install="echo INSTALLED"
+    )
+    assert done.returncode == 0 and "INSTALLED" not in done.stdout, (done.stdout, done.stderr)
+    assert not any(t.startswith("restart") for t in trace) and not hold.exists(), trace
+    assert "right before the install: outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
+
+
+def test_without_window_only_any_existing_file_still_opens_the_window(tmp_path):
+    """Boxes without the setting keep the old rule: an old file of any owner lets the idle command decide."""
+    events = {3: _health(tmp_path, "PREEMPTING 50s"), 4: _job_ends(tmp_path) + f"; rm -f {tmp_path / 'kid'}"}
+    aged = f"touch -d '3 days ago' {tmp_path / 'update-window'}\n"
+    done, trace, hold, _ = _preemptable_box(tmp_path, "true", events=events, extra=aged, root_window=True)
+    assert done.returncode == 0 and any(t.startswith("restart held") for t in trace), (done.stderr, trace)
+
+
+def test_both_scripts_read_the_window_file_by_the_same_rule():
+    def rule(name):
+        text = (_SCRIPT.parent / name).read_text()
+        start = text.index("window_file_fresh() {")
+        return text[start : text.index("\n}\n", start)]
+
+    assert rule("tt-device-autoupdate.sh") == rule("install-fabric-validator.sh")
 
 
 @pytest.mark.parametrize("knob", [None, "0", "yes"], ids=["unset", "zero", "not one"])

@@ -18,6 +18,7 @@ from tests.test_deploy_autoupdate_no_restart import (  # noqa: F401 - fixtures
     _lap,
     _push,
     _restarts,
+    _window_only,
     box,
 )
 
@@ -134,3 +135,17 @@ def test_a_running_job_still_defers_a_rollback(box):  # noqa: F811
     assert _restarts(lines) == [], lines
     assert _installed(box) == bad, "a rollback over a running job would break it"
     assert not (_root(box) / "bad-head").exists()
+
+
+def test_window_only_a_rollback_waits_for_the_window(box):  # noqa: F811
+    """Spec 08 I24: a rollback restarts the broker too. The request stays, and the lap inside the window does it,
+    without asking the idle command: the device is held, so nothing works on it."""
+    bad = _bad_install(box)
+    root = _root(box)
+    (root / "rollback-request").write_text(bad + "\n")
+    done, lines, _ = _lap(box, bad, health=_HELD, stand_ins=_window_only(box["tmp"], window=False))
+    assert done.returncode == 0 and lines == [], (done.stderr, lines)
+    assert "outside the owner's update window" in done.stderr, done.stderr
+    assert _installed(box) == bad and (root / "rollback-request").exists() and not (root / "bad-head").exists()
+    done, lines, _ = _lap(box, bad, health=_HELD, stand_ins=_window_only(box["tmp"], window=True, idle_cmd="false"))
+    assert len(_restarts(lines)) == 1 and _installed(box) == box["installed"], (done.stderr, lines)

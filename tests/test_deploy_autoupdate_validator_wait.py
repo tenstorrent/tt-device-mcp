@@ -679,7 +679,12 @@ def test_no_validator_decision_comes_after_the_install_starts():
         'bash "$clone/deploy/apply-host-config.sh"',
     ):
         assert start < text.index(step), step
-    for gate in ('busy_gate "under the dispatch hold"', "await_handover\n", "if recovery_gate; then"):
+    for gate in (
+        'busy_gate "under the dispatch hold"',
+        "await_handover\n",
+        "if recovery_gate; then",
+        'defer_busy "right before the install"',
+    ):
         assert text.index(gate) < start, gate
     after = text[start + len("\nvalidator_start\n") :]
     for call in ("validator_wait", "validator_start", "validator_defer", "validator_build"):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared shell-script assertions for the test_deploy_* fail-closed suites."""
 
+import os
 from pathlib import Path
 
 
@@ -75,6 +76,13 @@ rm() {
     command rm "$@"
 }
 """
+
+
+def _own_window(text):
+    """The window-only setting takes only a window file of root's (spec 08 I24); here, one of the test's own user."""
+    root = '[ "$uid" = 0 ]'
+    assert text.count(root) == 1
+    return text.replace(root, f'[ "$uid" = {os.getuid()} ]')
 
 
 def _clock(text):

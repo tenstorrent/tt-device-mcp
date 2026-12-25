@@ -12,7 +12,7 @@
 #   TTDEV_MIN_APPLY_INTERVAL_SEC=1800  # optional: min seconds between applies (default 1800; 0 = off)
 #   TTDEV_UPDATE_IDLE_CMD='<command>'  # optional: exit 0 = the preemptable job's holder is idle (see Idle-only)
 #   TTDEV_UPDATE_WINDOW_FILE=/path     # optional: while this file exists, an update may end a warm worker (see Idle-only)
-#   TTDEV_UPDATE_WINDOW_ONLY=1         # optional, needs the window file: install only while it exists (see Idle-only)
+#   TTDEV_UPDATE_WINDOW_ONLY=1         # optional, needs the window file: install only while it is fresh and root's (see Idle-only)
 #
 # A new sha also waits for its branch to go quiet (600 s) or for the oldest unapplied sha to
 # have waited 3600 s, whichever comes first (spec 08 I21, burst coalescing). Code defaults.
@@ -44,8 +44,9 @@
 # said so, and does nothing else, so a live job never feels the updater; the next lap looks again,
 # and no time bound forces an apply on a busy box. A running job is handed over only inside a window
 # its owner gives (TTDEV_UPDATE_WINDOW_FILE), and the idle command still gates it (spec 08 I24).
-# With TTDEV_UPDATE_WINDOW_ONLY=1 (and the window file set) the window gates an idle box and a job-end
-# lap too: outside the window the lap defers (`outside the owner's update window`), takes no hold and
+# With TTDEV_UPDATE_WINDOW_ONLY=1 the window counts only while its file is a regular file owned by root and
+# under 60 minutes old, and it gates every install: an idle box, a job-end lap, a retry, a broken broker's
+# early apply and a rollback too. Outside the window the lap defers (`outside the owner's update window`), takes no hold and
 # removes $ROOT/update-ready, so the broker starts no job-end hold either; inside it the idle command,
 # when set, is asked on an idle box as well. Unset, the rules are as before. Only
 # on an idle box does the lap hold dispatch
@@ -88,16 +89,30 @@ ETH_EXALENS_VERSION="0.3.20"
 exec 9>"$ROOT/.autoupdate.lock"
 flock -n 9 || { echo "autoupdate: another run holds the lock; skipping" >&2; exit 0; }
 
-# The serving owner's window: open while TTDEV_UPDATE_WINDOW_FILE exists (spec 08 I24).
+# The serving owner's window (spec 08 I24): open while TTDEV_UPDATE_WINDOW_FILE exists. Opt-in with
+# TTDEV_UPDATE_WINDOW_ONLY=1: nothing installs outside the window, and the file must also be fresh (below).
+# With the setting on and no window file named, the window is always closed.
 WINDOW_FILE="${TTDEV_UPDATE_WINDOW_FILE:-}"
-window_open() { [ -n "$WINDOW_FILE" ] && [ -e "$WINDOW_FILE" ]; }
-# Opt-in (spec 08 I24): install only while the window is open, on an idle box and at a job end too. It
-# needs a window file; without one the setting is ignored (one warning), as if unset.
 WINDOW_ONLY="${TTDEV_UPDATE_WINDOW_ONLY:-0}"
 if [ "$WINDOW_ONLY" = "1" ] && [ -z "$WINDOW_FILE" ]; then
-    echo "autoupdate: TTDEV_UPDATE_WINDOW_ONLY=1 needs TTDEV_UPDATE_WINDOW_FILE; ignored" >&2
-    WINDOW_ONLY=0
+    echo "autoupdate: TTDEV_UPDATE_WINDOW_ONLY=1 needs TTDEV_UPDATE_WINDOW_FILE; no update installs until it is set" >&2
 fi
+# A regular file (no link) owned by root, last touched under 60 minutes ago and not in the future; anything
+# that cannot be read is no. The same function is in install-fabric-validator.sh.
+window_file_fresh() {  # <file> [<max age, s>]
+    local kind uid mtime now
+    IFS='|' read -r kind uid mtime < <(LC_ALL=C stat -c '%F|%u|%Y' -- "$1" 2>/dev/null) || return 1
+    [[ $kind == regular* ]] && [ "$uid" = 0 ] && [[ $mtime =~ ^[0-9]+$ ]] || return 1
+    printf -v now '%(%s)T' -1
+    [ "$mtime" -le "$now" ] && [ $(( now - mtime )) -lt "${2:-3600}" ]
+}
+# Until the install starts, the last 10 minutes do not count: a window that ran out between the install and the
+# restart would leave the old broker on the new code. From the install on, the full 60 minutes do.
+WINDOW_MAX_AGE=3000
+window_open() {
+    [ -n "$WINDOW_FILE" ] || return 1
+    if [ "$WINDOW_ONLY" = "1" ]; then window_file_fresh "$WINDOW_FILE" "$WINDOW_MAX_AGE"; else [ -e "$WINDOW_FILE" ]; fi
+}
 # True when the setting is on and the window is closed: the lap may not install now.
 outside_window() { [ "$WINDOW_ONLY" = "1" ] && ! window_open; }
 # Outside a window-only window nothing is ready to install: drop a marker an earlier lap left, so the
@@ -263,8 +278,8 @@ while [ "${installed_sha%$'\n'}" != "$installed_sha" ]; do installed_sha="${inst
 # before (previous.sha, written by every restarting apply) and restarts onto it: that build's own start check
 # decides the release (spec 03 I4/I11). The failing head is remembered in bad-head, so the branch's own tip
 # is not applied again until the branch moves past it. The coalescing, the rate limit, the recovery deferral,
-# the queued-job bar and the update window do not wait for this lap: the device is held and nothing runs on
-# it. The device-op bar, a running job and the last look before the restart still do.
+# and the queued-job bar do not wait for this lap: the device is held and nothing runs on it. The device-op
+# bar, a running job, a window-only box's window (spec 08 I24) and the last look before the restart still do.
 ROLLBACK_REQUEST="$ROOT/rollback-request"
 PREVIOUS_SHA="$ROOT/previous.sha"
 BAD_HEAD="$ROOT/bad-head"
@@ -288,7 +303,6 @@ if [ -e "$ROLLBACK_REQUEST" ]; then
         rollback=1
         bad_sha="$rb_bad"
         remote_sha="$prev_sha"
-        WINDOW_ONLY=0
         echo "autoupdate: rolling back ${rb_bad:0:9} -> ${prev_sha:0:9}: the broker's start check failed on a healthy device" >&2
     fi
 fi
@@ -954,8 +968,9 @@ busy_gate() {  # <where>
     if outside_window; then defer_busy "$1" "outside the owner's update window"; fi
     if [ "$queued" -gt 0 ] && [ "${rollback:-0}" = 0 ]; then defer_busy "$1" "a job is queued"; fi
     if [ "$running" -eq 0 ]; then
-        # Idle. With the window-only setting the idle command still has to pass.
-        if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ]; then
+        # Idle. With the window-only setting the idle command still has to pass, except for a rollback: the
+        # device is held, so no holder is at work on it.
+        if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && [ "${rollback:-0}" = 0 ]; then
             idle_cmd_says_idle || defer_busy "$1" "$idle_why"
         fi
         return 0
@@ -1057,8 +1072,11 @@ if recovery_gate; then
 fi
 [ -n "$recovery_why" ] && echo "autoupdate: broker recovery past the deferral bound ($recovery_why); applying" >&2
 
+# The window once more, right before the install: the handover above can take minutes.
+if outside_window; then defer_busy "right before the install" "outside the owner's update window"; fi
 # A pin change whose validator is not built starts its build and ends the lap here, before the install (spec 08 I35).
 validator_start
+WINDOW_MAX_AGE=3600
 # From here the lap installs: the install's own flipping build owns the slot, so this key's --no-flip build ends first
 # (a lap that deferred above kept it and its record).
 [ "$VALIDATOR_STOP" = 0 ] || validator_abandon
@@ -1170,7 +1188,7 @@ if outside_window; then
     au_log deferred "outside the owner's update window at the restart point; no drain, preempt or restart, the next lap retries"
     exit 0
 fi
-if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
+if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && [ "${rollback:-0}" = 0 ] && ! idle_cmd_says_idle; then
     rm -f "$HOLD" 2>/dev/null || true
     echo "autoupdate: not restarting, not marking current ($idle_why)" >&2
     au_log deferred "$idle_why at the restart point; no drain, preempt or restart, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"

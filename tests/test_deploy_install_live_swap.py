@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.deploy_helpers import _statements
+from tests.deploy_helpers import _own_window, _statements
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
 pytestmark = pytest.mark.xdist_group("forks")
@@ -387,6 +387,59 @@ def test_validator_same_pin_repair_builds_beside_the_live_prefix(tmp_path):
     assert not (root / "aaa").exists()
     assert os.readlink(root / "current") == str(root / "aaa.build") and _built(root / "current")
     assert _missing(tmp_path) == []
+
+
+def _run_timer(tmp: Path, sha: str, live: list[str], config: str) -> subprocess.CompletedProcess:
+    """The validator unit's own run (`--timer`), with `config` as the host's /etc/default file."""
+    (tmp / "default").write_text(config)
+    text = _own_window(_VALIDATOR.read_text())
+    assert text.count("/etc/default/tt-device-broker") == 2
+    script = tmp / "install-fabric-validator.sh"
+    script.write_text(text.replace("/etc/default/tt-device-broker", str(tmp / "default")))
+    env = _env(tmp, _validator_bindir(tmp), live)
+    env["TTDEV_VALIDATOR_ROOT"] = str(tmp / "validator")
+    argv = ["bash", str(script), str(_pin(tmp, sha)), "--timer"]
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+
+
+def _window_only_config(tmp: Path) -> str:
+    return f"TTDEV_UPDATE_WINDOW_ONLY=1\nTTDEV_UPDATE_WINDOW_FILE={tmp / 'update-window'}\n"
+
+
+def test_validator_timer_run_outside_the_update_window_builds_and_moves_nothing(tmp_path):
+    """Spec 08 I24: neither a build nor the flip to a slot already built happens while the window is closed."""
+    unit = (_VALIDATOR.parent / "tt-device-fabric-validator.service").read_text()
+    assert "\nExecStart=/opt/tt-device-broker/install-fabric-validator.sh" in unit and ".pin --timer\n" in unit
+    root = tmp_path / "validator"
+    _prefix(root, "old")
+    _prefix(root, "new")
+    os.symlink(root / "old", root / "current")
+    window = tmp_path / "update-window"
+    window.write_text("")
+    os.utime(window, (time.time() - 3601,) * 2)
+    res = _run_timer(tmp_path, "new", _live_bins(root), _window_only_config(tmp_path))
+    assert res.returncode == 0 and "outside the owner's update window" in res.stderr, res.stderr
+    assert os.readlink(root / "current") == str(root / "old")
+
+
+@pytest.mark.parametrize("config", ["window open", "setting off", "no config"])
+def test_validator_timer_run_builds_where_the_window_allows_it(tmp_path, config):
+    root = tmp_path / "validator"
+    _prefix(root, "old")
+    os.symlink(root / "old", root / "current")
+    if config == "window open":
+        (tmp_path / "update-window").write_text("")
+    text = {"window open": _window_only_config(tmp_path), "setting off": "UNSET=$NOT_SET\nfalse\n", "no config": ""}
+    res = _run_timer(tmp_path, "new", _live_bins(root), text[config])
+    assert res.returncode == 0, res.stderr
+    assert os.readlink(root / "current") == str(root / "new") and _built(root / "new")
+
+
+def test_validator_timer_run_with_no_live_tool_builds_outside_the_window(tmp_path):
+    """A host with no built tool cannot check its fabric and serves nothing: its build is a repair, never held back."""
+    res = _run_timer(tmp_path, "aaa", [], _window_only_config(tmp_path))
+    assert res.returncode == 0, res.stderr
+    assert _built(tmp_path / "validator" / "current")
 
 
 def _stale_slots(root: Path, names: list[str], age_s: float = 3 * 86400) -> None:

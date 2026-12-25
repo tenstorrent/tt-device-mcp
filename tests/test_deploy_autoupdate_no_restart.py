@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.deploy_helpers import LAP_STAND_INS, _clock
+from tests.deploy_helpers import LAP_STAND_INS, _clock, _own_window
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
 pytestmark = pytest.mark.xdist_group("forks")
@@ -550,7 +550,7 @@ def test_a_no_restart_apply_clears_the_recovery_deferral_clock(box):
 def _window_only(tmp, *, window, idle_cmd=""):
     """The script's window block as stand-ins, with the setting on and the window file present or not."""
     text = _SCRIPT.read_text()
-    block = text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")]
+    block = _own_window(text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")])
     block = block.replace("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={tmp / 'run' / 'dispatch-hold'}\n")
     (tmp / "run").mkdir(exist_ok=True)
     win = tmp / "update-window"
@@ -573,6 +573,18 @@ def test_window_only_a_no_restart_apply_waits_for_the_window(box):
     assert done.returncode == 0, done.stderr
     assert _installed(box) == new == _head(box) and _restarts(lines) == []
     assert [e["kind"] for e in events] == ["autoupdate_applied_no_restart"]
+
+
+def test_window_only_a_broken_broker_still_waits_for_the_window(box):
+    """A broker that holds the device skips the rate limit (I21), never the owner's window; the retry inside it applies."""
+    new = _push(box, {"src/tt_device_mcp/server.py": "x = 2\n"})
+    (box["tmp"] / "root" / "last-apply").write_text("9990\n")
+    done, lines, events = _lap(box, new, health=_HELD, stand_ins=_window_only(box["tmp"], window=False))
+    assert done.returncode == 0 and "rate limit skipped" in done.stderr, done.stderr
+    assert lines == [] and events == [] and _installed(box) == box["installed"] == _head(box), lines
+    assert "outside the owner's update window" in (box["tmp"] / "logs" / "autoupdate.log").read_text()
+    done, lines, _ = _lap(box, new, health=_HELD, stand_ins=_window_only(box["tmp"], window=True))
+    assert len(_restarts(lines)) == 1 and _installed(box) == new, (done.stderr, lines)
 
 
 @pytest.mark.parametrize("idle_exit, applies", [(1, False), (0, True)], ids=["worker back", "worker idle"])
