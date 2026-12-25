@@ -150,6 +150,10 @@ KMD_LOG_LOOKBACK_SEC = 900.0
 # The window's start moves by a second at most between ticks (wall against monotonic): within this, the same window.
 KMD_WINDOW_SLACK_SEC = 2.0
 BEAT_FRESH_SEC = 3 * SAMPLE_INTERVAL_SEC
+# Spec 03 I131: how long a slow link or an all-ones read is laid to a chip reset the broker did not start (a job's own
+# tt-smi) while one runs, from when it was first excused. A tray reset takes about 62 s, and tt-smi may wait 130 s for
+# the chips; a hung one stops counting here.
+RESET_EXCUSE_SEC = 180.0
 SLOW_LINK_REASON = "link below speed with its ARC heartbeat stopped on chip(s)"
 # Latency budget, counted from the trigger read (spec 03 I96, I99): every user of the chip SIGSTOPped within
 # WATCH_STOP_BUDGET_SEC, the PCI remove done within WATCH_REMOVE_BUDGET_SEC typically and never later than
@@ -400,6 +404,8 @@ class TelemetrySampler:
         self.fast_until: float = 0.0
         self._link_prev: Optional[dict] = None
         self.bad_since: dict = {}
+        # check_for_dead_chips laid the latest all-ones sample to a chip reset the broker did not start (I131).
+        self.reset_excused: bool = False
         self._housekeeping_at: float = 0.0
         # The current storm: its first and its latest signal, for the FAST_MAX_SEC cap, and the
         # start of the last loop cycle, so no sample follows another sooner than FAST_SAMPLE_SEC.
@@ -577,6 +583,10 @@ class TelemetrySampler:
             return False
         now = self._clock()
         self._aer_edge = False
+        if self._aer_rose_chips and await asyncio.to_thread(_host_resets):
+            # A job's own reset raises AER as a broker's step does: it corroborates nothing (I131).
+            self.aer_at.clear()
+            self._step_seen_at = now
         if self._step_seen_at is None or now - self._step_seen_at > POST_STEP_AER_QUIET_SEC:
             for idx in self._aer_rose_chips:
                 self.aer_at[idx] = now
@@ -909,6 +919,7 @@ class TelemetrySampler:
         if not self._mechanism.reset_in_flight:
             await self.stop_pollers_for_hung(sample, dead)
         if sample and not dead:
+            self.reset_excused = False
             self.dead_chip_strikes = {}
             self.all_chips_gone_strikes = 0
             self.bad_since = {k: v for k, v in self.bad_since.items() if k == "short"}
@@ -983,6 +994,19 @@ class TelemetrySampler:
             return
 
         self.bad_since.pop("gone", None)
+        # A job's own tt-smi reset takes the chips off the bus a few at a time (I131): no strike while it runs, for
+        # RESET_EXCUSE_SEC at most; only a sample with no all-ones read clears "reset", so resets in a loop run out too.
+        if await asyncio.to_thread(_host_resets):
+            self._mark_bad("reset")
+            if self._clock() - self.bad_since["reset"] < RESET_EXCUSE_SEC:
+                self.bad_since = {"reset": self.bad_since["reset"]}
+                self.dead_chip_strikes = {}
+                self._step_seen_at = (
+                    self._clock()
+                )  # an AER rise just after it is the reset's own, as after a step (I86)
+                self.reset_excused = True
+                return
+        self.reset_excused = False
         chip_state.note_evidence(dead, "all_ones", read_ts)
         if not (len(dead) == len(sample) and len(sample) > 1):
             # A chip read all-ones is fenced from this sample on (I97): no snapshot or heartbeat poll
@@ -1202,7 +1226,8 @@ class TelemetrySampler:
         """Spec 03 I94: which of an AER burst's ``chips`` the latest sample read all-ones, and every
         chip that sample read all-ones. From the ring only, so no device or config-space read; safe
         on the AER watch thread. A sample older than FAST_WINDOW_SEC proves nothing, and all-ones on
-        every chip is the blackout check_for_dead_chips never isolates: both give no chips."""
+        every chip is the blackout check_for_dead_chips never isolates: both give no chips. So does a sample laid to
+        a running reset (I131)."""
         try:
             last = self.ring[-1]
         except IndexError:
@@ -1212,6 +1237,10 @@ class TelemetrySampler:
             return [], []
         ones = sorted((i for i, v in sample.items() if v and v[0] == ALL_ONES), key=int)
         if not ones or len(ones) == len(sample):
+            return [], []
+        # The sampler may not have judged this sample yet: look for a reset here too.
+        now = self._clock()
+        if now - self.bad_since.get("reset", now) < RESET_EXCUSE_SEC and (self.reset_excused or _host_resets()):
             return [], []
         return sorted((str(c) for c in chips if str(c) in ones), key=int), ones
 
@@ -1741,6 +1770,13 @@ def kernel_log_since(since: float) -> str:
     return (out.stdout or "") if out.returncode == 0 else ""
 
 
+def _host_resets() -> dict:
+    """``{pid: argv}`` of the chip resets running on the host, whoever started them (link_guard imports this module)."""
+    from tt_device_mcp.link_guard import resets_running
+
+    return resets_running()
+
+
 class KmdArcReads:
     """The kernel-log reads for tt-kmd ARC failure lines, each on its own thread so a slow journal never stalls the
     1 s link watch."""
@@ -1831,6 +1867,10 @@ class CheckAerWatch:
         # Spec 03 I131: each chip whose link is below speed, with the wall time it was first seen so (the episode), and
         # the ones of those already logged as not contained, and the kernel-log reads.
         self._slow_since: dict = {}
+        # The wall time of the last tick that laid a slow link to a chip reset the broker did not start, and per chip of
+        # the first such tick since it was last seen at speed or beating.
+        self._reset_seen = 0.0
+        self._excused_since: dict = {}
         self._slow_logged: set = set()
         self._all_slow_logged = False
         self._kmd = KmdArcReads(lambda since: self.kernel_log_since(since))
@@ -2204,6 +2244,7 @@ class CheckAerWatch:
                     gen1.add(c)
         for c in [c for c in self._slow_since if c not in slow]:
             del self._slow_since[c]
+            self._excused_since.pop(c, None)
             self._slow_logged.discard(c)
         if not slow:
             self._all_slow_logged = False
@@ -2214,7 +2255,21 @@ class CheckAerWatch:
         ended = chip_state.step_ended_at()
         # Only samples inside the window speak: a ring the sampler stopped filling is no evidence either way.
         since = max(wall - BEAT_FRESH_SEC, wall - (time.monotonic() - ended) if ended is not None else 0.0)
+        # A chip reset the broker did not start (a job's own tt-smi) takes the links down and brings them back a few at a
+        # time: while it runs a slow link is not judged, for RESET_EXCUSE_SEC at most, and after it only samples taken
+        # since count.
+        excused: set = set()
+        if gen1 and _host_resets():
+            excused = {c for c in gen1 if wall - self._excused_since.setdefault(c, wall) < RESET_EXCUSE_SEC}
+            gen1 -= excused
+            if excused:
+                self._reset_seen = wall
+        else:
+            since = max(since, self._reset_seen)
         beats = {c: self._beat_stopped(c, since) for c in gen1}
+        for c in gen1:
+            if beats[c] == "":
+                self._excused_since.pop(c, None)
         # The kernel log speaks only for a chip the sampler has no two fresh samples of: a heartbeat the sampler sees
         # advancing beats any driver line from while the ARC was still starting.
         unsampled = {c: self._paths[c][0] for c in gen1 if beats[c] is None}
@@ -2228,7 +2283,7 @@ class CheckAerWatch:
             elif c not in self._slow_logged:
                 alive[c] = why
         log = self._deps.logger()
-        if out and set(out) >= nodes:
+        if out and set(out) | excused >= nodes:
             # Every chip at once is no one chip's link: the sampler and the gate own it, and a whole-tray or all-chips
             # drop its direct power cycle.
             if not self._all_slow_logged and log:
@@ -2272,7 +2327,7 @@ class CheckAerWatch:
 
         mono = time.monotonic()
         anchor = wall - (mono - max(LAST_ENDED.reset_start, LAST_ENDED.broker_start))
-        since = float(int(max(anchor, min(self._slow_since[c] for c in bdfs) - KMD_LOG_LOOKBACK_SEC)))
+        since = float(int(max(anchor, self._reset_seen, min(self._slow_since[c] for c in bdfs) - KMD_LOG_LOOKBACK_SEC)))
         failed = self._kmd.failures(since, now)
         return {c: f"tt-kmd logged '{failed[b.lower()]}' for it" for c, b in bdfs.items() if b.lower() in failed}
 

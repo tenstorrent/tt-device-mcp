@@ -42,6 +42,7 @@ def watch(monkeypatch):
     monkeypatch.setattr(s, "fast_until", 0.0)
     monkeypatch.setattr(s, "_link_prev", None)
     monkeypatch.setattr(s, "bad_since", {})
+    monkeypatch.setattr(s, "reset_excused", False)
     monkeypatch.setattr(s, "_housekeeping_at", 0.0)
     monkeypatch.setattr(s, "_storm_start", None)
     monkeypatch.setattr(s, "_last_signal", None)
@@ -297,6 +298,47 @@ async def test_an_armed_watch_confirms_a_dead_chip_at_the_second_fast_sample(wat
     await s.check_for_dead_chips(bad)  # t=2: two samples, lasted CONTAIN_CONFIRM_SEC
     assert isolated == ["13"]
     assert telemetry.CONTAIN_CONFIRM_SEC < telemetry.FAST_SAMPLE_SEC, "two reads, never one, FAST_SAMPLE_SEC apart"
+
+
+@pytest.mark.asyncio
+async def test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends(watch, monkeypatch):
+    """Spec 03 I131: a job's tt-smi reset takes the chips off the bus a few at a time. No strike and no off-bus pick
+    while it runs; one that never ends is excused for RESET_EXCUSE_SEC only."""
+    s, clock, isolated, _ = watch
+    monkeypatch.setattr(telemetry, "_host_resets", lambda: {4242: ["tt-smi", "-glx_reset"]})
+    bad = {"0": LIVE, "13": DEAD, "31": LIVE}
+    monkeypatch.setattr(s, "ring", [{"ts": telemetry.time.time(), "chips": bad}])
+
+    assert s.aer_stop_offbus(["13"]) == ([], []), "the watch thread can read the sample before the sampler judges it"
+    end = clock.t + telemetry.RESET_EXCUSE_SEC
+    while clock.t < end:
+        await s.check_for_dead_chips(bad)
+        assert s.aer_stop_offbus(["13"]) == ([], [])
+        clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    assert isolated == [] and not chip_state.is_fenced("13")
+    await s.check_for_dead_chips(bad)
+    assert s.aer_stop_offbus(["13"]) == (["13"], ["13"])
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert isolated == ["13"]
+
+
+@pytest.mark.asyncio
+async def test_a_chip_the_jobs_reset_left_all_ones_is_picked_and_isolated_after_it(watch, monkeypatch):
+    """Spec 03 I131: once the reset has ended, its excuse covers neither the watch's pick nor the two-sample proof."""
+    s, clock, isolated, _ = watch
+    monkeypatch.setattr(telemetry, "_host_resets", lambda: {4242: ["tt-smi", "-glx_reset"]})
+    bad = {"0": LIVE, "13": DEAD, "31": LIVE}
+    monkeypatch.setattr(s, "ring", [{"ts": telemetry.time.time(), "chips": bad}])
+    await s.check_for_dead_chips(bad)
+    monkeypatch.setattr(telemetry, "_host_resets", dict)
+    assert s.aer_stop_offbus(["13"]) == ([], []), "the latest sample is still the reset's own"
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert s.aer_stop_offbus(["13"]) == (["13"], ["13"]) and isolated == []
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert isolated == ["13"]
 
 
 @pytest.mark.asyncio

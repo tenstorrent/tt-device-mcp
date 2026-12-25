@@ -334,3 +334,21 @@ async def test_an_eth_selftest_the_valve_stopped_mid_run_arms_nothing(valve, mon
     assert internal == [ETH], "its own session: registered broker-internal, never a tenant (04 I59)"
     assert srv.eth_check_armed is False and "dead-chip isolation" in srv.eth_check_disarm_reason
     assert srv.eth_rearm_retryable and srv.eth_selftest_proc is None
+
+
+@pytest.mark.asyncio
+async def test_an_aer_rise_during_a_jobs_own_reset_corroborates_no_first_sample(watch, monkeypatch):
+    """Spec 03 I131: the reset's own errors, then a chip still coming back as the reset process exits."""
+    s, clock, isolated, _ = watch
+    reads = iter([_sig(0), _sig(14)])
+    monkeypatch.setattr(srv, "link_signals", lambda: next(reads))
+    monkeypatch.setattr(telemetry, "_host_resets", lambda: {4242: ["tt-smi", "-glx_reset"]})
+    await s.poll_link()
+    await s.poll_link()
+    monkeypatch.setattr(telemetry, "_host_resets", dict)
+    clock.t += 2
+    await s.check_for_dead_chips({"13": DEAD, "14": LIVE})
+    assert isolated == [] and s.aer_at == {}
+    clock.t += telemetry.FAST_CONFIRM_SEC
+    await s.check_for_dead_chips({"13": DEAD, "14": LIVE})
+    assert isolated == ["13"], "a chip that stays dead is contained on the second sample"
