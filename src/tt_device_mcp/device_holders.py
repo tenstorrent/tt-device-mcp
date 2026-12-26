@@ -18,6 +18,7 @@ import asyncio
 import logging
 import os
 import pwd
+import re
 import signal
 import time
 from dataclasses import dataclass, field
@@ -43,6 +44,14 @@ MIN_TENANT_UID = 1000
 # ttdev-exec-<pid>-<n>.scope. A process cannot leave its scope, so one still holding the device after its job was marked
 # killed or finished is that job's straggler, and a reset under it is a reset under the job, whatever its uid.
 BROKER_SCOPE_PREFIXES = ("ttdev-job-", "ttdev-exec-")
+# In every job's environment with a value unique to that run (``note_job_tag``); children inherit it, and a
+# container the job starts carries it when the job passes it in (``docker run -e TT_DEVICE_MCP_JOB_TAG``).
+JOB_TAG_ENV = "TT_DEVICE_MCP_JOB_TAG"
+# The tags of the job now running or being swept (``note_job_tag``); a finished job's are dropped.
+_job_tags: set[str] = set()
+# How long one read of a holder's /proc/<pid>/environ may take: the read waits on the process's mmap lock, which one
+# stuck in the kernel can hold, so it runs on its own thread and an unanswered read counts as no tag.
+JOB_TAG_READ_SEC = 0.5
 # A device container (docker, containerd, podman) runs in its own cgroup, outside any broker scope, often as root, and
 # outlives the job that started it. Its cgroup alone says it is tenant work, not infrastructure.
 CONTAINER_SCOPE_PREFIXES = ("docker-", "cri-containerd-", "libpod-")
@@ -53,6 +62,14 @@ SCOPE_PROC_DIR = "/proc"
 # Comma-separated uids or user names that count as tenants even below MIN_TENANT_UID: a service
 # account that runs device work outside the broker too.
 TENANT_UIDS_ENV = "TT_DEVICE_MCP_TENANT_UIDS"
+# Executables that are infrastructure even inside a container cgroup: a telemetry server run as a cluster DaemonSet holds
+# the device for as long as the node is up, in a container scope the broker did not start. Under a uid below
+# MIN_TENANT_UID it is no tenant, holds no gate, reset or job, and no stop, kill or reclaim path ever signals it, nor any
+# other process of its pod. Names in INFRA_HOLDERS_ENV add to these; none removes one.
+INFRA_HOLDER_EXES = frozenset({"tt_telemetry_server"})
+INFRA_HOLDERS_ENV = "TT_DEVICE_MCP_INFRA_HOLDERS"
+# /proc/<pid>/comm is cut to 15 characters, so the fallback compares names cut the same way.
+_COMM_LEN = 15
 
 
 @dataclass(frozen=True)
@@ -61,11 +78,14 @@ class DeviceHolder:
 
     pid: int
     uid: int
-    # Sits in a broker job or exec scope (BROKER_SCOPE_PREFIXES). Read once, at scan time; not part
-    # of the holder's identity, so holders from two scans still compare by (pid, uid).
+    # Sits in a broker job or exec scope (BROKER_SCOPE_PREFIXES), or carries a running job's tag
+    # (``carries_job_tag``: a container a job started). Read once, at scan time; not part of the holder's identity, so
+    # holders from two scans still compare by (pid, uid).
     scoped: bool = field(default=False, compare=False)
     # Sits in a container's cgroup (CONTAINER_SCOPE_PREFIXES); read like ``scoped``.
     contained: bool = field(default=False, compare=False)
+    # An infrastructure holder (``make_holder``): never signalled by any kill, stop or reclaim path.
+    infra: bool = field(default=False, compare=False)
 
     @property
     def username(self) -> str:
@@ -79,12 +99,156 @@ def in_broker_scope(pid: int, prefixes: tuple = BROKER_SCOPE_PREFIXES) -> bool:
     return any(part.endswith(".scope") and part.startswith(prefixes) for part in _cgroup_parts(pid))
 
 
+def note_job_tag(tag: str) -> None:
+    """Record the tag of a job the broker starts, so a holder that carries it is that job's own (``carries_job_tag``)."""
+    _job_tags.add(tag)
+
+
+def drop_job_tag(tag: str) -> None:
+    """Forget a job's tag once its sweep and gate are done."""
+    _job_tags.discard(tag)
+
+
+def carries_job_tag(pid: int) -> bool:
+    """Spec 05 I15: True when ``pid``'s environment holds JOB_TAG_ENV set to the tag of a job this broker is running or
+    sweeping. This is what ties a container a job started (whose parent is the container runtime, outside the job's
+    scope) to that job: the tag is random per run and reaches the job through its environment only, so only a process
+    given it by the job carries it. Unreadable (gone, not readable to the broker, or no answer within
+    JOB_TAG_READ_SEC) reads as False: the holder stays foreign."""
+    if not _job_tags:
+        return False
+    from tt_device_mcp import job_reap  # job_reap imports this module
+
+    raw = job_reap._bounded_read(pid, "environ", JOB_TAG_READ_SEC)
+    prefix = f"{JOB_TAG_ENV}="
+    return bool(raw) and any(v.startswith(prefix) and v[len(prefix) :] in _job_tags for v in raw.split("\0"))
+
+
 def in_container(pid: int) -> bool:
     """True when ``pid`` sits in a container's cgroup. Unreadable reads as False, as in ``in_broker_scope``."""
     return any(
         p in CONTAINER_CGROUP_PARENTS or (p.endswith(".scope") and p.startswith(CONTAINER_SCOPE_PREFIXES))
         for p in _cgroup_parts(pid)
     )
+
+
+def _infra_names() -> set:
+    names = set(INFRA_HOLDER_EXES)
+    names.update(n for n in (part.strip() for part in os.environ.get(INFRA_HOLDERS_ENV, "").split(",")) if n)
+    return names
+
+
+def _exe_basename(pid: int) -> str | None:
+    """The basename of ``pid``'s exe link without the kernel's `` (deleted)`` suffix; None when unreadable (another uid's
+    process without privilege)."""
+    try:
+        return os.path.basename(os.readlink(f"{SCOPE_PROC_DIR}/{pid}/exe")).removesuffix(" (deleted)")
+    except OSError:
+        return None
+
+
+def _comm(pid: int) -> str | None:
+    try:
+        with open(f"{SCOPE_PROC_DIR}/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def holder_exe(pid: int) -> str:
+    """The executable name of ``pid`` for a record: its exe basename, else its comm, else ``?``."""
+    return _exe_basename(pid) or _comm(pid) or "?"
+
+
+def _runs_infra_exe(pid: int, names: set) -> bool:
+    """The basename of ``pid``'s exe link is in ``names``; only when that is unreadable, its comm, which the kernel cuts
+    to 15 characters."""
+    base = _exe_basename(pid)
+    if base is not None:
+        return base in names
+    comm = _comm(pid)
+    return comm is not None and comm in {n[:_COMM_LEN] for n in names}
+
+
+# The kubelet's pod cgroup segment: kubepods[-<qos>]-pod<uid>.slice under systemd (the uid's dashes are underscores),
+# pod<uid> under cgroupfs; a custom kubelet cgroup root only prefixes the first. Any other "-pod" slice is no pod.
+_POD_UNIT_RE = re.compile(r"(?:[a-z0-9_]+-)*kubepods(-[a-z]+)?-pod[0-9a-f][0-9a-f_-]*\.slice|pod[0-9a-f][0-9a-f_-]+")
+
+
+def _pod_unit(pid: int) -> str | None:
+    """The kubelet pod cgroup segment ``pid`` sits in."""
+    for part in _cgroup_parts(pid):
+        if _POD_UNIT_RE.fullmatch(part):
+            return part
+    return None
+
+
+class InfraScan:
+    """What one holder scan needs to tell infrastructure: the configured names and, built by one /proc walk on first
+    use, which pods run an infrastructure executable (``{pod unit: bool}``). A pod holder's pod is infrastructure as a
+    whole, so a helper of the telemetry server that also opens the device is never signalled either. Dropped with the
+    scan: a pod's processes change from one scan to the next."""
+
+    def __init__(self) -> None:
+        self.names = _infra_names()
+        self._pods: dict[str, bool] | None = None
+
+    def _walk(self) -> dict[str, bool]:
+        pods: dict[str, bool] = {}
+        try:
+            pids = [int(n) for n in os.listdir(SCOPE_PROC_DIR) if n.isdigit()]
+        except OSError:
+            return pods
+        for pid in pids:
+            pod = _pod_unit(pid)
+            if pod is not None and not pods.get(pod):
+                pods[pod] = _runs_infra_exe(pid, self.names)
+        return pods
+
+    def shares_infra_pod(self, pid: int) -> bool:
+        pod = _pod_unit(pid)
+        if pod is None:
+            return False
+        if self._pods is None:
+            self._pods = self._walk()
+        return self._pods.get(pod, False)
+
+
+def is_infra_holder(pid: int, scan: InfraScan | None = None) -> bool:
+    """True when ``pid`` runs one of INFRA_HOLDER_EXES or a name in INFRA_HOLDERS_ENV, or shares a pod with a process that
+    does. The name alone decides nothing: ``make_holder`` also reads the uid and the scope."""
+    scan = scan or InfraScan()
+    return _runs_infra_exe(pid, scan.names) or scan.shares_infra_pod(pid)
+
+
+def broker_owned(h: DeviceHolder, own_pid: int | None = None) -> bool:
+    """Spec 05 I15: whether the broker may signal holder ``h`` at all. Only its own processes: one in a broker job or
+    exec scope or carrying a job's tag (``scoped``), its own device work (:func:`note_broker_internal`), or a descendant of the broker
+    (``own_pid``, default this process; a job without privsep runs as its child). Every other holder, a container or
+    cluster pod, another user's process or a root tool, is named and left alone by every kill, stop, reclaim and
+    pre-reset path, whatever its uid; infrastructure never is either."""
+    own_pid = os.getpid() if own_pid is None else own_pid
+    return not h.infra and (h.scoped or is_broker_internal(h.pid) or descends_from(h.pid, own_pid))
+
+
+def step_owned(h: DeviceHolder, own_pid: int | None = None) -> bool:
+    """Spec 05 I15: what the root-authenticated post-step reclaim may signal: the broker's own, or a non-container
+    holder, which on a step host is the ended allocation's straggler its root caller declared over. Never a container
+    or cluster pod, never infrastructure."""
+    return broker_owned(h, own_pid) or not (h.infra or h.contained)
+
+
+def make_holder(pid: int, uid: int, infra_scan: InfraScan | None = None) -> DeviceHolder:
+    """The one place a holder is classified: every scan and every direct holder row comes through here. It is
+    infrastructure (``infra``) when it is an infrastructure process (``is_infra_holder``) under a uid below
+    MIN_TENANT_UID that TENANT_UIDS_ENV does not name, outside a broker job or exec scope: it is then no tenant, container
+    or not, and no kill, stop or reclaim path signals it (they all read ``infra``, none re-derives it). A scan passes
+    one ``infra_scan`` for all its holders, so the pod match walks /proc once."""
+    scoped = in_broker_scope(pid) or carries_job_tag(pid)
+    infra = (
+        not scoped and uid < MIN_TENANT_UID and uid not in configured_tenant_uids() and is_infra_holder(pid, infra_scan)
+    )
+    return DeviceHolder(pid=pid, uid=uid, scoped=scoped, contained=not infra and in_container(pid), infra=infra)
 
 
 def _cgroup_parts(pid: int) -> list[str]:
@@ -228,8 +392,8 @@ def _iter_pids() -> list[int]:
     return [int(name) for name in os.listdir("/proc") if name.isdigit()]
 
 
-def _driver_holder_pids() -> "tuple[set[int], bool] | None":
-    """The pids tt-kmd itself reports holding a device, or None when it publishes no such record.
+def _driver_holder_map() -> "tuple[dict[int, set[int]], bool] | None":
+    """The driver's own per-chip record: ``({chip index: pids holding it}, complete)``, or None when it publishes none.
 
     ``/proc/driver/tenstorrent/<n>/pids`` is the driver's own answer to the question the fd walk
     below can only infer: one pid per line, no header, empty while the device is free. It is
@@ -237,10 +401,9 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
     uid's fd table, so an unprivileged scan is blind to exactly the tenants the reset gate exists
     to protect, and fails closed for lack of privilege rather than for anything about the device.
 
-    Returns ``(pids, complete)``. A process holding two devices is listed under both, so the pids
-    are unioned. ``complete`` is False when some device's file could not be read at all: the
-    driver knows of holders we could not enumerate, which is a real blind spot. None (rather than
-    an empty result) when the directory or its per-device files are absent, so a host whose driver
+    ``complete`` is False when some device's file could not be read at all: the driver knows of
+    holders we could not enumerate, which is a real blind spot. None (rather than an empty
+    result) when the directory or its per-device files are absent, so a host whose driver
     predates this interface falls back to the walk instead of reading "no holders".
     """
     try:
@@ -250,7 +413,7 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
     if not indices:
         return None
 
-    pids: set[int] = set()
+    by_chip: dict[int, set[int]] = {}
     complete = True
     published = False
     for index in indices:
@@ -261,9 +424,7 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
             complete = False
             continue
         published = True
-        for line in raw.split():
-            if line.isdigit():
-                pids.add(int(line))
+        by_chip[int(index)] = {int(line) for line in raw.split() if line.isdigit()}
 
     if not published:
         # Every per-device file was unreadable, so nothing distinguishes "the driver does not
@@ -271,7 +432,19 @@ def _driver_holder_pids() -> "tuple[set[int], bool] | None":
         # gate would then fail closed on: the walk can still answer, and its blind spots are the
         # ones the gate's rules were written against.
         return None
-    return pids, complete
+    return by_chip, complete
+
+
+def _driver_holder_pids() -> "tuple[set[int], bool] | None":
+    """The pids tt-kmd itself reports holding a device, or None when it publishes no such record.
+
+    Returns ``(pids, complete)`` from ``_driver_holder_map``. A process holding two devices is listed under both, so
+    the pids are unioned."""
+    held = _driver_holder_map()
+    if held is None:
+        return None
+    by_chip, complete = held
+    return set().union(*by_chip.values()), complete
 
 
 def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
@@ -287,6 +460,7 @@ def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
     the wrong tenant in an audit.
     """
     scan = HolderScan(source="driver")
+    infra = InfraScan()
     if not complete:
         scan.mark_incomplete("a per-device driver pids file was unreadable")
     for pid in sorted(pids):
@@ -313,7 +487,7 @@ def _scan_from_driver_pids(pids: "set[int]", complete: bool) -> HolderScan:
                 pid,
             )
             continue
-        scan.holders.append(DeviceHolder(pid=pid, uid=uid, scoped=in_broker_scope(pid), contained=in_container(pid)))
+        scan.holders.append(make_holder(pid, uid, infra))
     return scan
 
 
@@ -367,6 +541,7 @@ def _scan_by_walking_proc() -> HolderScan:
     incomplete rather than failing.
     """
     scan = HolderScan(source="proc")
+    infra = InfraScan()
 
     try:
         pids = _iter_pids()
@@ -394,9 +569,7 @@ def _scan_by_walking_proc() -> HolderScan:
             if uid is None:
                 scan.mark_incomplete(f"holder pid {pid} exited before its owner was read", pid)
                 continue
-            scan.holders.append(
-                DeviceHolder(pid=pid, uid=uid, scoped=in_broker_scope(pid), contained=in_container(pid))
-            )
+            scan.holders.append(make_holder(pid, uid, infra))
 
     if blocked:
         scan.mark_incomplete(f"{blocked} processes' fd tables unreadable")
@@ -795,8 +968,12 @@ def reclaim_foreign_holders(
     getpgid=os.getpgid,
     read_starttime=None,
     select=None,
+    owned=None,
 ) -> ReclaimResult:
     """Signal every tenant process still holding the device, then re-scan.
+
+    ``owned`` (default :func:`broker_owned`, spec 05 I15) decides which selected holders may be signalled at all; the
+    rest are logged and left alone. Only the root-authenticated post-step reclaim widens it (05 I15).
 
     ``select`` replaces the tenant rule for the targets (and the survivors reported): a caller that must also clear
     infrastructure, such as the in-flight cut of spec 03 I83, says so itself. This process and its group stay excluded
@@ -822,8 +999,15 @@ def reclaim_foreign_holders(
     # here, at call time, is what lets tests/conftest.py sandbox the default the same way it
     # already sandboxes `rescan`'s default (`enumerate_device_holders`) and `TT_DEV_DIR`.
     read_starttime = read_starttime or _read_proc_starttime
-    wanted = select or is_tenant
+    chosen = select or is_tenant
+    owned = owned or broker_owned
+
     own_pid = getpid()
+
+    def wanted(h: DeviceHolder) -> bool:
+        # Only the broker's own processes are ever signalled, whoever selects (spec 05 I15).
+        return chosen(h) and owned(h, own_pid)
+
     try:
         own_pgid = getpgid(own_pid)
     except OSError:
@@ -841,6 +1025,12 @@ def reclaim_foreign_holders(
 
     scan = rescan()
     targets = [h for h in scan.holders if wanted(h) and not _is_self(h)]
+    foreign = [h for h in scan.holders if chosen(h) and not h.infra and not owned(h, own_pid)]
+    if foreign:
+        logger.warning(
+            "device-holder reclaim: left alone, not the broker's: %s",
+            ", ".join(f"pid {h.pid} uid {h.uid} {holder_exe(h.pid)}" for h in foreign),
+        )
     if not targets:
         return ReclaimResult(signalled=[], survivors=[], scan_complete=scan.complete)
 

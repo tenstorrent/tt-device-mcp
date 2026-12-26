@@ -24,7 +24,7 @@ IOSchedulingClass=idle
 CPUWeight=1
 IOWeight=1
 TimeoutStartSec=7200
-ExecStart=/opt/tt-device-broker/install-fabric-validator.sh /opt/tt-device-broker/fabric-validator.pin
+ExecStart=/opt/tt-device-broker/install-fabric-validator.sh /opt/tt-device-broker/fabric-validator.pin --timer
 RemainAfterExit=no
 
 [Install]

@@ -143,6 +143,8 @@ class PreResetScan:
     # ``holder_identity`` of each found holder, read before any signal (logging only)
     identities: list = field(default_factory=list)
     tenants: list = field(default_factory=list)  # tenants (never signalled)
+    # holders that are not the broker's own (spec 05 I15): named, never signalled; they refuse an automatic reset
+    foreign: list = field(default_factory=list)
     killed: list = field(default_factory=list)  # readers signalled, with the last signal sent
     unkillable: list = field(default_factory=list)  # readers left holding, stuck in the kernel
     survivors: list = field(default_factory=list)  # readers left holding for any other reason
@@ -172,6 +174,8 @@ class PreResetScan:
             return "tenant_blocked"
         if self.gaps and self.tenants_block:
             return "scan_incomplete"
+        if self.foreign and self.tenants_block:
+            return "foreign_holder"
         if self.undetached:
             return "offbus_undetached"
         if self.unkillable:
@@ -196,6 +200,11 @@ class PreResetScan:
             return (
                 f"the holder scan could not see every holder ({'; '.join(self.gaps)}); "
                 "no automatic reset runs past a reader it cannot see"
+            )
+        if self.foreign and self.tenants_block:
+            return (
+                f"a process that is not the broker's holds the device: {names(self.foreign)}; the broker never "
+                "signals it and no reset runs while it maps the device"
             )
         if self.undetached:
             return (
@@ -329,10 +338,11 @@ async def clear_device_readers(
     reader whatever its uid.
 
     ``foreign_yield`` (the ladder and sweep before a power cycle, spec 04 I103): a tenant outside every broker job or
-    exec scope, and not in ``protected``, is a reader like any other and is cleared; only a broker job's process still
-    refuses the reset. A gap pid left after the rescan no longer refuses it either when /proc shows the pid here (its
-    stat and cgroup are world-readable even when its fds are not) outside every broker scope and ``protected``: the
-    reset runs past it, unsignalled, and it is recorded in ``gaps_passed``. One inside a broker scope or ``protected``
+    exec scope, and not in ``protected``, is no longer a tenant; it is foreign (spec 05 I15), so it is named, never
+    signalled, and still refuses the reset. A gap pid left after the rescan (one whose fds the scan could not read, so
+    it is not known to hold the device) does not refuse it when /proc shows the pid here (its stat and cgroup are
+    world-readable even when its fds are not) outside every broker scope and ``protected``: the reset runs past it,
+    unsignalled, and it is recorded in ``gaps_passed``. One inside a broker scope or ``protected``
     is a tenant; one stuck in the kernel (``unkillable``: D state or SIGKILL pending) is unkillable (I21/I70 fence); one
     with no /proc entry here (another pid namespace's process, which the broker can neither read nor signal, the unseen
     reader this scan exists for) still refuses.
@@ -454,7 +464,7 @@ async def clear_device_readers(
                 kept.append(why)
                 continue
             uid = device_holders._proc_uid(pid)
-            h = DeviceHolder(pid=pid, uid=-1 if uid is None else uid, scoped=device_holders.in_broker_scope(pid))
+            h = device_holders.make_holder(pid, -1 if uid is None else uid)
             if h.scoped or pid in protected or any(device_holders.descends_from(pid, p) for p in protected):
                 result.tenants.append(_describe(h))
             elif unkillable(pid):
@@ -463,7 +473,8 @@ async def clear_device_readers(
                 result.gaps_passed.append(why)
         result.gaps = kept
 
-    others = [h for h in scan.holders if not _is_self(h.pid)]
+    # An infrastructure holder (spec 04 I6) is neither a tenant nor a reader: it blocks nothing and is never signalled.
+    others = [h for h in scan.holders if not _is_self(h.pid) and not h.infra]
     # Logging only, before any signal: off the loop, all within one fixed bound (a /proc read of a
     # holder stuck in the kernel can block); one left unread at the bound changes nothing here.
     pids = list(dict.fromkeys(h.pid for h in others))
@@ -477,12 +488,15 @@ async def clear_device_readers(
             result.reset_in_flight = f"pid {h.pid} comm {device_holders.holder_comm(h.pid)}"
         elif _is_tenant(h):
             result.tenants.append(_describe(h))
+        elif not device_holders.broker_owned(h, own_pid):
+            result.foreign.append(_describe(h, device_holders.holder_state(h.pid)))
         else:
             readers.append(h)
     if (
         result.reset_in_flight
         or (result.tenants and tenants_block)
         or (result.gaps and tenants_block)
+        or (result.foreign and tenants_block)
         or result.unkillable
         or not readers
     ):

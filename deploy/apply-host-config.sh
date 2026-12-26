@@ -43,21 +43,13 @@ RESET_MODE="${TTDEV_RESET_MODE:-}"
 [ -z "$RESET_MODE" ] && [ -r "$UNIT" ] && RESET_MODE="$(sed -n 's/^Environment=TT_DEVICE_MCP_RESET_MODE=//p' "$UNIT" 2>/dev/null | head -1)"
 FABRIC="${TTDEV_FABRIC_CHECK_CMD:-}"
 [ -z "$FABRIC" ] && [ -r "$UNIT" ] && FABRIC="$(sed -n 's/^Environment=TT_DEVICE_MCP_FABRIC_CHECK_CMD=//p' "$UNIT" 2>/dev/null | head -1)"
-DESC_PRESET="${TTDEV_FABRIC_DESCRIPTOR:-}"
-[ -z "$DESC_PRESET" ] && [ -r "$UNIT" ] && DESC_PRESET="$(sed -n 's/^Environment=TTDEV_FABRIC_DESCRIPTOR=//p' "$UNIT" 2>/dev/null | head -1)"
 # The fabric check is not optional on ANY multi-chip machine: chip liveness (sysfs/tt-smi) cannot see
 # an ethernet core that never retrained, and that is what the next tenant meets as "waiting for active
 # ethernet core". Nor is its absence free — with no fabric evidence the health gate cannot clear a
 # device after an abnormal exit and falls back to a full reset (server.py, `fabric_ok is None`), so a
 # host without this check resets the whole board every time a job dies badly.
-# It was galaxy-only because it defaulted to the galaxy cabling descriptor and aborted on anything
-# else; the descriptor is opt-in now and the traffic pass needs none, so arm it everywhere. Hosts that
-# cannot run it (validator not built) report CANNOT CHECK and the gate leaves the device alone.
+# Hosts that cannot run it (validator not built) report CANNOT CHECK and the gate leaves the device alone.
 [ -z "$FABRIC" ] && FABRIC="$ROOT/fabric-check.sh"
-# Only a galaxy gets a golden descriptor: it is the one machine we ship a matching one for.
-DESCRIPTOR="$DESC_PRESET"
-[ -z "$DESCRIPTOR" ] && [ "$RESET_MODE" = "galaxy" ] && \
-    DESCRIPTOR="$ROOT/validator/current/tools/tests/scaleout/cabling_descriptors/bh_galaxy_xy_torus.textproto"
 # The passive eth-heartbeat pre-read is a built-in, in-process probe now (see
 # health.monitors.eth) — no separate staged wrapper, and it runs by default, mirroring the
 # fabric traffic check's own built-in path. It stays behaviour-neutral until validated: the
@@ -137,15 +129,33 @@ fi
 # key is dropped from /etc/default below.
 AUTO_POWER_CYCLE="${TTDEV_AUTO_POWER_CYCLE:-}"
 [ -z "$AUTO_POWER_CYCLE" ] && [ -r "$UNIT" ] && AUTO_POWER_CYCLE="$(sed -n 's/^Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=//p' "$UNIT" 2>/dev/null | head -1)"
-# The pre-job dispatch probe opt-in. server.py reads TT_DEVICE_MCP_PREJOB_DISPATCH ("1" arms it),
-# default OFF: the gate proves the mesh runs a kernel before admitting a tenant, but a probe slower
-# than its timeout on a given host reads as a false wedge — and that class of false verdict has cost
-# this fleet reboots — so a host arms it only after the probe is timed there. Without this wiring the
-# key is unreachable (nothing else sources /etc/default into the broker), and a hand-edited unit line
-# is wiped by the next auto-update re-render; the unit-read fallback mirrors the others so an update
-# never drops an opt-in an operator already made.
-PREJOB_DISPATCH="${TTDEV_PREJOB_DISPATCH:-}"
-[ -z "$PREJOB_DISPATCH" ] && [ -r "$UNIT" ] && PREJOB_DISPATCH="$(sed -n 's/^Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=//p' "$UNIT" 2>/dev/null | head -1)"
+# The pre-job clock step opt-in (spec 03 I130). server.py reads TT_DEVICE_MCP_PREJOB_CLOCK_LIFT ("1" arms it),
+# default OFF: before a job that is neither yield-at-once nor a verification job the broker reads each chip's AICLK max and lifts a cap
+# below stock back to stock. Enable-only: the step never sets a cap and touches no other setting. The
+# unit-read fallback keeps an opt-in an operator already made across an update re-render.
+PREJOB_CLOCK_LIFT="${TTDEV_PREJOB_CLOCK_LIFT:-}"
+[ -z "$PREJOB_CLOCK_LIFT" ] && [ -r "$UNIT" ] && PREJOB_CLOCK_LIFT="$(sed -n 's/^Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=//p' "$UNIT" 2>/dev/null | head -1)"
+# The opt-in that turns the broker's own automatic fabric pass off (spec 08 I32). server.py reads
+# TT_DEVICE_MCP_AUTO_FABRIC ("0" skips the pass in every check the broker starts itself; unset or
+# anything else leaves it on). Rendering it here puts it in the unit before the restart this run ends
+# in, so the first startup check of the new build already runs without the pass. The unit-read
+# fallback keeps it across updates the way the other opt-ins are kept.
+AUTO_FABRIC="${TTDEV_AUTO_FABRIC:-}"
+[ -z "$AUTO_FABRIC" ] && [ -r "$UNIT" ] && AUTO_FABRIC="$(sed -n 's/^Environment=TT_DEVICE_MCP_AUTO_FABRIC=//p' "$UNIT" 2>/dev/null | head -1)"
+# The serving-idle command (spec 01 I73); unset renders no line and guests read busy.
+GUEST_IDLE="${TTDEV_GUEST_IDLE_CMD:-}"
+[ -z "$GUEST_IDLE" ] && [ -r "$UNIT" ] && GUEST_IDLE="$(sed -n 's/^Environment=TTDEV_GUEST_IDLE_CMD=//p' "$UNIT" 2>/dev/null | head -1)"
+if [ -z "${TTDEV_GUEST_IDLE_CMD:-}" ]; then
+    # A command from the unit is wrapped in double quotes; an operator's caller value may not be.
+    case "$GUEST_IDLE" in
+    \"*\")
+        GUEST_IDLE="${GUEST_IDLE:1:-1}"
+        GUEST_IDLE="${GUEST_IDLE//\\\\/\\}"
+        GUEST_IDLE="${GUEST_IDLE//\\\"/\"}"
+        GUEST_IDLE="${GUEST_IDLE//%%/%}"
+        ;;
+    esac
+fi
 # Device pollers to quiesce around a reset. server.py reads TT_DEVICE_MCP_POLLER_SERVICES (a comma
 # list; its default covers tt-telemetry and tt-metrics-exporter, and a unit a host lacks
 # is skipped). A host running yet another unit that reads the device overrides it with the full list
@@ -160,14 +170,20 @@ ETH_PYTHON="${TTDEV_ETH_CHECK_PYTHON:-}"
 [ -z "$ETH_PYTHON" ] && [ -r "$UNIT" ] && ETH_PYTHON="$(sed -n 's/^Environment=TTDEV_ETH_CHECK_PYTHON=//p' "$UNIT" 2>/dev/null | head -1)"
 reset_env=""; [ -n "$RESET_MODE" ] && reset_env="Environment=TT_DEVICE_MCP_RESET_MODE=$RESET_MODE"
 fabric_env=""; [ -n "$FABRIC" ] && fabric_env="Environment=TT_DEVICE_MCP_FABRIC_CHECK_CMD=$FABRIC"
-# fabric-check.sh reads this from its own environment, so it has to reach the broker's unit.
-desc_env=""; [ -n "$DESCRIPTOR" ] && desc_env="Environment=TTDEV_FABRIC_DESCRIPTOR=$DESCRIPTOR"
 hb_env=""; [ -n "$HEARTBEAT" ] && hb_env="Environment=TT_DEVICE_MCP_ETH_HEARTBEAT_CMD=$HEARTBEAT"
 floor_env=""; [ -n "$RESET_FLOOR" ] && floor_env="Environment=TT_DEVICE_MCP_RESET_MIN_DEAD_FRAC=$RESET_FLOOR"
 relift_env=""; [ -n "$RELIFT" ] && relift_env="Environment=TT_DEVICE_MCP_SELFHEAL_RELIFT=$RELIFT"
 expected_env=""; [ -n "$EXPECTED_CHIPS" ] && expected_env="Environment=TT_DEVICE_MCP_EXPECTED_CHIPS=$EXPECTED_CHIPS"
 autopc_env=""; [ -n "$AUTO_POWER_CYCLE" ] && autopc_env="Environment=TT_DEVICE_MCP_AUTO_POWER_CYCLE=$AUTO_POWER_CYCLE"
-prejobdispatch_env=""; [ -n "$PREJOB_DISPATCH" ] && prejobdispatch_env="Environment=TT_DEVICE_MCP_PREJOB_DISPATCH=$PREJOB_DISPATCH"
+prejobclock_env=""; [ -n "$PREJOB_CLOCK_LIFT" ] && prejobclock_env="Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=$PREJOB_CLOCK_LIFT"
+autofabric_env=""; [ -n "$AUTO_FABRIC" ] && autofabric_env="Environment=TT_DEVICE_MCP_AUTO_FABRIC=$AUTO_FABRIC"
+guestidle_env=""
+if [ -n "$GUEST_IDLE" ]; then
+    guestidle_env="${GUEST_IDLE//\\/\\\\}"
+    guestidle_env="${guestidle_env//\"/\\\"}"
+    guestidle_env="${guestidle_env//%/%%}"
+    guestidle_env="Environment=TTDEV_GUEST_IDLE_CMD=\"$guestidle_env\""
+fi
 pollers_env=""; [ -n "$POLLER_SERVICES" ] && pollers_env="Environment=TT_DEVICE_MCP_POLLER_SERVICES=$POLLER_SERVICES"
 ethpython_env=""; [ -n "$ETH_PYTHON" ] && ethpython_env="Environment=TTDEV_ETH_CHECK_PYTHON=$ETH_PYTHON"
 
@@ -191,16 +207,18 @@ ensure_default() {
 if [ -z "$RENDER_ONLY" ]; then
     ensure_default TTDEV_RESET_MODE "$RESET_MODE"
     ensure_default TTDEV_FABRIC_CHECK_CMD "$FABRIC"
-    ensure_default TTDEV_FABRIC_DESCRIPTOR "$DESCRIPTOR"
+    sed -i '/^TTDEV_FABRIC_DESCRIPTOR=/d' /etc/default/tt-device-broker 2>/dev/null || true
     ensure_default TTDEV_ETH_HEARTBEAT_CMD "$HEARTBEAT"
     ensure_default TTDEV_RESET_MIN_DEAD_FRAC "$RESET_FLOOR"
     ensure_default TTDEV_SELFHEAL_RELIFT "$RELIFT"
     ensure_default TTDEV_EXPECTED_CHIPS "$EXPECTED_CHIPS"
-    sed -i '/^TTDEV_AUTO_REBOOT=/d' /etc/default/tt-device-broker 2>/dev/null || true
+    sed -i '/^TTDEV_AUTO_REBOOT=/d;/^TTDEV_PREJOB_DISPATCH=/d' /etc/default/tt-device-broker 2>/dev/null || true
     ensure_default TTDEV_AUTO_POWER_CYCLE "$AUTO_POWER_CYCLE"
-    ensure_default TTDEV_PREJOB_DISPATCH "$PREJOB_DISPATCH"
+    ensure_default TTDEV_PREJOB_CLOCK_LIFT "$PREJOB_CLOCK_LIFT"
     ensure_default TTDEV_ETH_CHECK_PYTHON "$ETH_PYTHON"
     ensure_default TTDEV_POLLER_SERVICES "$POLLER_SERVICES"
+    ensure_default TTDEV_AUTO_FABRIC "$AUTO_FABRIC"
+    [ -z "$GUEST_IDLE" ] || ensure_default TTDEV_GUEST_IDLE_CMD "$(printf %q "$GUEST_IDLE")"
 fi
 # Preserve the lock: `tt-device-mcp lock` adds DEVICE_GROUP and the broker's flip switch to the
 # unit; keep both across a re-render so an update doesn't silently unlock a shared host or turn
@@ -252,13 +270,14 @@ Environment=TT_DEVICE_MCP_PRIVSEP=1
 Environment=PATH=$VENV/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 $reset_env
 $fabric_env
-$desc_env
 $hb_env
 $floor_env
 $relift_env
 $expected_env
 $autopc_env
-$prejobdispatch_env
+$prejobclock_env
+$autofabric_env
+$guestidle_env
 $pollers_env
 $ethpython_env
 $group_env
@@ -294,7 +313,10 @@ visudo -cf /etc/sudoers.d/tt-device-mcp-smi >/dev/null 2>&1 \
 install -m 0755 "$DEPLOY/tt-device-fabric-check.sh"     "$ROOT/fabric-check.sh"
 install -m 0755 "$DEPLOY/install-fabric-validator.sh"   "$ROOT/install-fabric-validator.sh"
 install -m 0644 "$DEPLOY/fabric-validator.pin"          "$ROOT/fabric-validator.pin"
-install -m 0644 "$DEPLOY/fabric-validator-ramp.patch"   "$ROOT/fabric-validator-ramp.patch"
+install -m 0644 "$DEPLOY/fabric-validator-open-stagger.patch" "$ROOT/fabric-validator-open-stagger.patch"
+install -m 0644 "$DEPLOY/fabric-validator-tray-open.patch" "$ROOT/fabric-validator-tray-open.patch"
+install -m 0644 "$DEPLOY/fabric-validator-rtprof-terminate.patch" "$ROOT/fabric-validator-rtprof-terminate.patch"
+rm -f "$ROOT/fabric-validator-ramp.patch" "$ROOT/fabric-validator-dispatch-ramp.patch"
 install -m 0644 "$DEPLOY/tt-device-fabric-validator.service" /etc/systemd/system/tt-device-fabric-validator.service
 install -m 0644 "$DEPLOY/tt-device-fabric-validator.timer"   /etc/systemd/system/tt-device-fabric-validator.timer
 
@@ -431,7 +453,7 @@ fi
 # The pin's prefix name: its SHA plus a hash of its patches (spec 08 I27).
 pinned_key="$("$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --key 2>/dev/null)" || pinned_key=""
 # Either of the pin's two build slots (spec 08 I27).
-pinned_bin=build/tools/scaleout/run_cluster_validation
+pinned_bin=build/programming_examples/distributed/fabric_open_probe
 if [ -n "$pinned_key" ] && [ ! -x "/opt/tt-device-broker/validator/$pinned_key/$pinned_bin" ] \
         && [ ! -x "/opt/tt-device-broker/validator/$pinned_key.build/$pinned_bin" ]; then
     echo "apply-host-config: fabric validator for $pinned_key not built; starting build out of band" >&2

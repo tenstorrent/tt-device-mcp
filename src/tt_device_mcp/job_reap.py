@@ -26,6 +26,7 @@ without privsep, where there is no scope.
 import asyncio
 import logging
 import os
+import re
 import signal
 import threading
 import time
@@ -38,8 +39,7 @@ from tt_device_mcp.constants import HOLDER_RELEASE_WAIT_SEC, SURVIVOR_KILL_WAIT_
 logger = logging.getLogger("tt-device-mcp")
 
 PROC_DIR = "/proc"
-# Exported into every job's shell with a value unique to that run; children inherit it.
-JOB_TAG_ENV = "TT_DEVICE_MCP_JOB_TAG"
+JOB_TAG_ENV = device_holders.JOB_TAG_ENV
 # An empty /proc/<pid>/environ does not prove the tag absent: a process inside execve reads empty until the new image's
 # environment is mapped, and one past exit_mm reads empty for good. Such a process (not a kernel thread or zombie, which
 # never have one) is re-read, bounded for the whole scan, before it is ruled out.
@@ -221,6 +221,56 @@ def job_processes(pid: Optional[int], scope: Optional[str] = None, tag: Optional
     return {p: procs[p] for p in members if p not in exclude and procs[p].state != "Z"}
 
 
+# A chip reset a job runs itself (spec 01 I76): tt-smi with one of these flags (bare, ``=value`` or ``-r0,1``), or the
+# rescan script.
+_RESET_FLAG = re.compile(r"(-r|--reset|--?glx_reset|-glx_reset_auto|-glx_reset_tray)(=.*)?|-r[0-9,]+", re.DOTALL)
+_RESET_RESCAN_SCRIPT = "tt_smi_rescan.sh"
+# Launchers and the program: tt-smi sits among the first few words that are neither an option nor an env assignment.
+_LAUNCHER_WORDS = 6
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _proc_argv(pid: int) -> list[str]:
+    try:
+        with open(f"{PROC_DIR}/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def is_chip_reset_argv(argv: list[str]) -> bool:
+    """Whether ``argv`` is a chip reset: tt-smi given -r (``-r0,1`` too), --reset (``--reset=0`` too) or -glx_reset, or
+    tt_smi_rescan.sh. The program is one of the first few words that are neither an option nor an env assignment,
+    whatever launches it (``python3 -m tt_smi``, ``sudo -E env A=1 tt-smi``, ``sh -e script``); the words after it are
+    the flags to read, so a shell whose command string merely names tt-smi is not one."""
+    from tt_device_mcp.health.recovery.ipmi_guard import _names_tt_smi  # the guard's own test for a tt-smi word
+
+    words = 0
+    for i, word in enumerate(argv):
+        if word.startswith("-") or _ENV_ASSIGNMENT.match(word):
+            continue
+        if os.path.basename(word) == _RESET_RESCAN_SCRIPT:
+            return True
+        if _names_tt_smi(word):
+            return any(_RESET_FLAG.fullmatch(a) for a in argv[i + 1 :])
+        words += 1
+        if words >= _LAUNCHER_WORDS:
+            break
+    return False
+
+
+def chip_resets_in_flight(pid: Optional[int], scope: Optional[str] = None, tag: Optional[str] = None) -> dict[int, str]:
+    """pid -> command line of every chip reset running in the job's own tree (same membership as ``job_processes``).
+    The broker's own view only: nothing the job writes or says is read."""
+    out = {}
+    for p in job_processes(pid, scope, tag):
+        argv = _proc_argv(p)
+        if is_chip_reset_argv(argv):
+            out[p] = " ".join(argv)[:200]
+    return out
+
+
 def _read_io_bytes(pid: int) -> Optional[int]:
     """read_bytes + write_bytes from /proc/<pid>/io: what the process sent to or fetched from
     storage, page-cache hits excluded. None when the file cannot be read (gone, or not ours)."""
@@ -389,7 +439,7 @@ def _read_leftover(pid: int, name: str) -> Optional[str]:
     try:
         with open(f"{LEFTOVER_PROC_DIR}/{pid}/{name}") as f:
             return f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 

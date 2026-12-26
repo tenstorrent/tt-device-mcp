@@ -27,6 +27,12 @@ from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.health import recovery as recovery_pkg
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """These tests cover how the broker signals its own holders (spec 05 I15 keeps it off any other)."""
+
+
 READER = DeviceHolder(pid=4101, uid=1000)
 TENANT = DeviceHolder(pid=4202, uid=1001)
 

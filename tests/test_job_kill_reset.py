@@ -25,6 +25,7 @@ from tt_device_mcp import constants
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import monitor as monitor_mod
+from tt_device_mcp.health.monitors import eth
 from tt_device_mcp.health.recovery import STAGE_SMI_RESET
 from tt_device_mcp.health.recovery.galaxy import _route
 
@@ -54,7 +55,7 @@ async def test_a_timeout_resets_then_runs_the_full_check_before_release(killed):
     assert killed["events"].count("kill_mesh_reset") == 1
     assert killed["captured"][0][0] == "job_killed"
     assert srv.fsm.state is ServerState.HEALTHY, "the full check after the reset released it"
-    assert srv._dispatch_reset_spent is True, "the reset spends the shared I55/I69 latch"
+    assert srv._dispatch_reset_spent is True, "the reset spends the per-episode reset latch"
     assert srv._kill_reset_debt() == ""
 
 
@@ -204,6 +205,17 @@ async def test_a_failed_check_after_the_fw_init_reset_stays_held(fw_init_failed)
     assert srv._device_unavailable_for_tenant()
 
 
+@pytest.mark.asyncio
+async def test_an_exit_0_job_with_a_log_marker_gets_the_reset_then_the_full_check(fw_init_failed):
+    """The post-job gate for an exit-0 job whose log shows a fatal marker runs as for a failed job: one reset, then
+    the full check with fabric, released only on that pass (03 I69)."""
+    srv._owe_kill_reset("job 7 completed: job log: failed to initialize FW")
+    await srv._verify_device_after_job(None, job_failed=True, job_exit=0)
+    assert fw_init_failed["resets"] == [["tt-smi", "-glx_reset"]], "one present-mesh reset"
+    assert fw_init_failed["fabric"] == [1], "the full check after the reset ran the fabric pass"
+    assert srv.fsm.state is ServerState.HEALTHY and srv._kill_reset_debt() == ""
+
+
 # ---------------------------------------------------------------- spec 03 I116: a job that did not exit 0
 
 _PLAIN_DEBT = "job 7 failed (exit 8)"
@@ -308,17 +320,49 @@ async def test_a_failed_check_after_the_pre_pass_reset_stays_held(pre_pass):
 
 
 @pytest.mark.asyncio
-async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre_pass, caplog):
+@pytest.mark.parametrize("exit_code", [8, 126])
+async def test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset(pre_pass, caplog, exit_code):
     """No traffic pass runs, so there is none for a reset to precede: the shortcut settles the debt and the gate
-    says the pre-pass reset was skipped."""
+    says the pre-pass reset was skipped, and that the debt it logged as owed was settled with no reset."""
+    debt = f"job 7 failed (exit {exit_code})"
+    srv._owe_kill_reset(debt)
+    srv._note_plain_exit_debt(False)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=exit_code, job_exit=exit_code)
+    assert pre_pass["resets"] == [] and pre_pass["fabric"] == []
+    assert "kill_mesh_reset" not in pre_pass["events"]
+    assert "post_job_fabric_skipped" in pre_pass["events"]
+    assert srv._kill_reset_debt() == ""
+    assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit {exit_code}, 0s)"]
+    assert _pre_pass_row(pre_pass)["ran"] is False
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"CLEAN-GATE {debt}: the mesh owes one reset, then the full check, before release" in text
+    assert f"CLEAN-GATE {debt}: the quick reads after its clean software exit all passed; debt settled" in text
+
+
+_JOB_ROW = {"chip": 18, "bdf": "0000:41:00.0", "root_port": "0000:40:01.1", "tray": 3}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "resets"),
+    [
+        ({"aer": {"cor": 17}, "rp_aer": {"cor": 1}}, 0),
+        ({"aer": {"cor": 3, "nonfatal": 1}}, 1),
+        ({"link": {"before": {"speed": "32.0 GT/s", "width": 16}, "after": {"speed": "8.0 GT/s", "width": 16}}}, 1),
+    ],
+    ids=["correctable-only", "nonfatal", "link-change"],
+)
+async def test_a_plain_exit_resets_for_job_aer_unless_every_row_is_correctable(pre_pass, monkeypatch, row, resets):
+    """Correctable AER counts alone keep the eth path and its no-reset settle of the plain debt; any other row in the
+    job's PCIe record pays the debt with the present-mesh reset, then the full pass."""
+    monkeypatch.setattr(srv, "_pcie_cycle", {"job": "007", "job_rows": [{**_JOB_ROW, **row}]})
     srv._owe_kill_reset(_PLAIN_DEBT)
     srv._note_plain_exit_debt(False)
     await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
-    assert pre_pass["resets"] == [] and pre_pass["fabric"] == []
-    assert "post_job_fabric_skipped" in pre_pass["events"]
+    assert len(pre_pass["resets"]) == resets
+    assert pre_pass["fabric"] == ([1] if resets else [])
+    assert ("post_job_fabric_skipped" in pre_pass["events"]) is (not resets)
     assert srv._kill_reset_debt() == ""
-    assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit 8, 0s)"]
-    assert _pre_pass_row(pre_pass)["ran"] is False
 
 
 @pytest.mark.asyncio
@@ -343,9 +387,207 @@ async def test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full
     assert pre_pass["events"].count("kill_mesh_reset") == 1
     assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
     assert srv._kill_reset_debt() == ""
+    assert "debt settled with no reset" not in "\n".join(r.getMessage() for r in caplog.records)
     (line,) = _pre_pass_lines(caplog)
     assert line.startswith(f"{_PRE_PASS}ran (job exit 8, ")
     assert _pre_pass_row(pre_pass)["ran"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_plain_exit_whose_pass_ran_with_the_reset_unavailable_is_not_logged_as_settled_by_quick_reads(
+    pre_pass, caplog, monkeypatch
+):
+    """The reset's guard refuses (the per-episode reset latch is spent), so the no-verdict eth read runs the traffic
+    pass: the quick reads did not settle the debt, and the log never says they did."""
+    monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
+    pre_pass["eth"] = TIMED_OUT
+    srv._owe_kill_reset(_PLAIN_DEBT)
+    srv._note_plain_exit_debt(False)
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    assert pre_pass["resets"] == [] and pre_pass["fabric"], "the traffic pass ran with no reset ahead of it"
+    assert "debt settled with no reset" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
+@pytest.fixture
+def core_failed(fw_init_failed, monkeypatch):
+    """The fw_init mesh whose post-job eth read also answers the Tensix core-state read (``core`` in the dict)."""
+    mon = srv.health_monitor
+    monkeypatch.setattr(mon, "last_core_state", None)  # restored after the test; the fake assigns it
+    fw_init_failed["core"] = {"state": "ok", "chips": 32, "cores": 4480, "not_done": 0, "ms": 900}
+
+    async def eth_read(timeout_sec=None, *, core_job=None):
+        mon.last_core_state = fw_init_failed["core"] if core_job is not None else None
+        fw_init_failed["eth_reads"] += 1
+        return fw_init_failed["eth"]
+
+    monkeypatch.setattr(mon, "verify_eth_heartbeat", eth_read)
+    return fw_init_failed
+
+
+async def _failed_gate(**kw):
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False, force_fabric=True, clean_exit_code=8, **kw)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check(core_failed):
+    """The I36 shortcut gives a failed job the exit-0 job's reads (host-pci, ARC heartbeat, eth heartbeat, core state)
+    and nothing else: a clean read releases it, with no reset and no full check."""
+    await _failed_gate(core_job=eth.CoreStateJob(failed=True))
+    assert core_failed["resets"] == [] and core_failed["fabric"] == []
+    assert "post_job_fabric_skipped" in core_failed["events"] and "kill_mesh_reset" not in core_failed["events"]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "core",
+    [
+        {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900},
+        {"state": "error", "chips": 32, "cores": 4000, "not_done": 0, "ms": 4100},
+    ],
+    ids=["core-left-running", "core-read-incomplete"],
+)
+async def test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_check(core_failed, core):
+    core_failed["core"] = core
+    await _failed_gate(core_job=eth.CoreStateJob())
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
+    assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
+    assert core_failed["events"].count("kill_mesh_reset") == 1
+    assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check(core_failed):
+    """A read that could not tell is no all-clear after a failed job: the reset, then the full check, never the check
+    alone; the same read after an exit-0 job owes nothing."""
+    core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+    await _failed_gate(core_job=eth.CoreStateJob(failed=True))
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
+    assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
+    assert core_failed["events"].count("kill_mesh_reset") == 1
+    assert srv.fsm.state is ServerState.HEALTHY, "released only on the post-reset full check"
+    assert not eth.core_owes_reset(core_failed["core"], eth.CoreStateJob()), "an exit-0 job keeps owing none"
+
+
+_UNKNOWN_CORE = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+
+
+async def _ended_job(status, exit_code):
+    """The core-state job the runner builds for a job that ended with this status and code."""
+    job = srv.Job(id="j", owner="u", workspace="/tmp", command="x", queued_at="t", timeout_sec=10)
+    job.status, job.exit_code = status, exit_code
+    clean = srv._clean_software_exit_code(job)
+    return job, clean, await srv._core_state_job(job, clean)
+
+
+async def _self_yield_gate(debt=_PLAIN_DEBT):
+    """The post-job gate for a job that handed the device back with its own exit 75: the runner opens the plain-exit
+    debt every job that ends without exit 0 owes; a stronger debt (a kill, a fw init failure) replaces it."""
+    _, clean, core_job = await _ended_job(srv.JobStatus.HANDED_BACK, 75)
+    assert clean == 75
+    srv._owe_kill_reset(debt)
+    srv._note_plain_exit_debt(debt != _PLAIN_DEBT)
+    await srv._device_health_gate(
+        None, phase="post-job", run_fabric=False, force_fabric=True, clean_exit_code=clean, core_job=core_job
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset(core_failed):
+    core_failed["core"] = _UNKNOWN_CORE
+    await _self_yield_gate()
+    assert core_failed["resets"] == [] and core_failed["fabric"] == []
+    assert "post_job_fabric_skipped" in core_failed["events"] and "kill_mesh_reset" not in core_failed["events"]
+    assert srv._kill_reset_debt() == "", "the shortcut settled the plain-exit debt"
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_that_left_a_core_running_still_resets_then_runs_the_full_check(core_failed):
+    core_failed["core"] = {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900}
+    await _self_yield_gate()
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
+    assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_with_a_reset_debt_and_an_unknown_core_read_resets(core_failed):
+    core_failed["core"] = _UNKNOWN_CORE
+    await _self_yield_gate(_FW_INIT_DEBT)
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_clean_self_yield_whose_eth_read_timed_out_resets_then_runs_the_full_check(core_failed):
+    core_failed["core"] = _UNKNOWN_CORE
+    core_failed["eth"] = TIMED_OUT
+    await _self_yield_gate()
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_plain_nonzero_exit_with_an_unknown_core_read_still_resets_then_runs_the_full_check(core_failed):
+    """Only the exit-75 hand-back is excused: any other failed job keeps the reset."""
+    core_failed["core"] = _UNKNOWN_CORE
+    _, clean, core_job = await _ended_job(srv.JobStatus.FAILED, 8)
+    assert clean == 8 and core_job.failed is True
+    await _failed_gate(core_job=core_job)
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, exit_code",
+    [(srv.JobStatus.KILLED, 75), (srv.JobStatus.FAILED, -9), (srv.JobStatus.FAILED, 137)],
+    ids=["broker-killed", "signal-death", "shell-signal-death"],
+)
+async def test_an_exit_75_after_a_broker_kill_or_a_signal_death_is_no_clean_self_yield(core_failed, status, exit_code):
+    """A stop by the broker, or a death by signal, owes the reset however the job's exit reads: no clean exit reaches
+    the shortcut, and the one that does reach the core-state job is not excused."""
+    core_failed["core"] = _UNKNOWN_CORE
+    job, clean, core_job = await _ended_job(status, exit_code)
+    assert clean is None, "no clean software exit"
+    assert (await srv._core_state_job(job, 75)).failed is True
+    srv._owe_kill_reset("job j was killed")
+    await srv._device_health_gate(
+        None, phase="post-job", run_fabric=False, force_fabric=True, clean_exit_code=clean, core_job=core_job
+    )
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job():
+    for status in (srv.JobStatus.FAILED, srv.JobStatus.KILLED, srv.JobStatus.TIMEOUT, srv.JobStatus.PREEMPTED):
+        job, _, _ = await _ended_job(status, 75)
+        assert (await srv._core_state_job(job, 75)).failed is True, status
+    job, _, core_job = await _ended_job(srv.JobStatus.HANDED_BACK, 75)
+    assert core_job.failed is False
+    assert not eth.core_owes_reset(_UNKNOWN_CORE, core_job)
+    assert eth.core_owes_reset({"state": "hit", "chips": 32, "cores": 1, "not_done": 1, "ms": 1}, core_job)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_guest_job_with_no_known_layout_keeps_the_reset(core_failed):
+    core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
+    await _failed_gate(core_job=eth.CoreStateJob(guest=True))
+    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_never_gets_the_full_check_without_the_reset_first(core_failed):
+    """A core left running, and the reset cannot heal: every fabric pass that ran came after the reset."""
+    core_failed["core"] = {"state": "hit", "chips": 32, "cores": 4480, "not_done": 3, "ms": 900}
+    core_failed["reset_heals"] = False
+    await _failed_gate(core_job=eth.CoreStateJob())
+    assert core_failed["resets"][0] == ["tt-smi", "-glx_reset"]
+    assert core_failed["fabric"] and min(core_failed["fabric"]) >= 1
+    assert srv.fsm.state is ServerState.RECOVERING
 
 
 @pytest.mark.asyncio
@@ -358,7 +600,7 @@ async def test_a_broker_stop_debt_is_never_given_up_for_the_shortcut(pre_pass):
 
 @pytest.mark.asyncio
 async def test_an_exit_0_gate_runs_no_reset_and_logs_skipped(pre_pass, caplog):
-    await srv._verify_device_after_job(None, job_exit0=True, job_exit=0)
+    await srv._verify_device_after_job(None, job_exit=0)
     assert pre_pass["resets"] == []
     assert _pre_pass_lines(caplog) == [f"{_PRE_PASS}skipped (job exit 0, 0s)"]
     row = _pre_pass_row(pre_pass)
@@ -473,7 +715,7 @@ def runner_env(monkeypatch, tmp_path, clear_job_state):
     events = []
     monkeypatch.setattr(srv, "health_event", lambda name, *a, **k: events.append(name))
     groups = _record_job_groups(monkeypatch)
-    yield {"tmp": tmp_path, "events": events}
+    yield {"tmp": tmp_path, "events": events, "groups": groups}
     _kill_left_groups(groups)
 
 
@@ -541,13 +783,13 @@ def _runner_done(job) -> bool:
     return job.finished_at is not None and srv.current_job_id != job.id
 
 
-async def _start(job_id: str, command: str, timeout_sec: int = 600, log_file: str = ""):
+async def _start(job_id: str, command: str, timeout_sec: int = 600, log_file: str = "", queued_at: str = "t"):
     job = srv.Job(
         id=job_id,
         owner=srv.submitting_owner(),
         workspace="/tmp",
         command=command,
-        queued_at="t",
+        queued_at=queued_at,
         timeout_sec=timeout_sec,
     )
     if log_file:
@@ -687,16 +929,11 @@ async def test_a_recovery_killed_job_that_exited_0_is_no_clean_job(runner_env, m
     """Spec 01 I70 decision: a recovery kill is not a preemption (user rule for a preempted exit 0: I20 only)."""
     seen = {}
 
-    def lift(failed, tail):
-        seen["lift"] = failed
-        return None
-
     def route(failed, tail):
         seen["route"] = failed
         return None
 
     carry = []
-    monkeypatch.setattr(srv.health_monitor, "note_job_after_topology_lift", lift)
     monkeypatch.setattr(srv.health_monitor, "note_job_fabric_route_fault", route)
     monkeypatch.setattr(srv, "_note_hold_carry_job", lambda edge, ok=False: carry.append((edge, ok)))
     srv._mark_job_device_fault_failed("952", "device recovery kill: chip 3 left the PCIe bus")
@@ -707,7 +944,7 @@ async def test_a_recovery_killed_job_that_exited_0_is_no_clean_job(runner_env, m
     finally:
         await _stop(runner)
     assert job.status is srv.JobStatus.KILLED and job.exit_code == 0
-    assert seen == {"lift": True, "route": True}, "read as failed by both fabric notes"
+    assert seen == {"route": True}, "read as failed by the fabric note"
     assert ("end", True) not in carry and ("end", False) in carry, "the carry window stays open"
     assert srv._kill_reset_debt() == "", "recovery's own reset stands; no second one"
     assert "952" not in srv.reset_killed_job_ids and "952" not in srv.reset_killed_causes
@@ -1056,6 +1293,162 @@ async def test_a_job_that_could_not_initialize_the_device_owes_the_reset(runner_
     assert "kill_reset_owed" in runner_env["events"]
 
 
+def _record_post_job_gate(monkeypatch) -> list[dict]:
+    """Replace the post-job gate with a recorder of how the runner called it."""
+    calls: list[dict] = []
+
+    async def gate(job_log_file, **kw):
+        calls.append(kw)
+
+    monkeypatch.setattr(srv, "_verify_device_after_job", gate)
+    return calls
+
+
+async def _run_job(job_id: str, command: str, tmp, gate_calls: list):
+    job, runner = await _start(
+        job_id, command, log_file=str(tmp / f"{job_id}.log"), queued_at=srv.datetime.now().isoformat()
+    )
+    try:
+        assert await _until(lambda: _runner_done(job) and gate_calls)
+    finally:
+        await _stop(runner)
+    return job
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", srv._JOB_LOG_FATAL_MARKERS, ids=["fw-init", "unrecoverable"])
+async def test_an_exit_0_job_whose_log_shows_a_fatal_device_marker_owes_the_reset(runner_env, monkeypatch, marker):
+    """A job that exits 0 but whose log tail holds a fatal device marker takes the failed-job path: the non-plain
+    reset debt with the reason `job log: <marker>`, and the gate told it failed (never the exit-0 path)."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    carry = []
+    monkeypatch.setattr(srv, "_note_hold_carry_job", lambda edge, **kw: carry.append((edge, kw)))
+    job = await _run_job("941", f"echo 'warn: {marker.upper()}!'; exit 0", runner_env["tmp"], calls)
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == f"job 941 completed: job log: {marker}"
+    assert not srv._kill_reset_plain
+    assert "kill_reset_owed" in runner_env["events"]
+    assert len(calls) == 1 and calls[0]["job_failed"] is True
+    # The release before this job was not proven right by it (spec 04 I82).
+    assert ("end", {"ok": True}) not in carry
+
+
+def _log_header(command: str) -> str:
+    """The header the submit path writes before a job's output: the command line sits above its end marker."""
+    return f"JOB ID: 1\nCOMMAND:     {command}\n{'=' * 70}\n\n[Waiting to start...]\n\n"
+
+
+def test_a_marker_only_in_the_log_header_does_not_count(tmp_path):
+    """The command line sits in the header; only output after it is the job's own."""
+    marker = srv._JOB_LOG_FATAL_MARKERS[0]
+    log = tmp_path / "job.log"
+    log.write_text(_log_header(f"grep '{marker}' old.log") + "all done\n")
+    assert srv._scan_job_log_for_fatal_marker(log) is None
+    log.write_text(log.read_text() + f"{marker}\n")
+    assert srv._scan_job_log_for_fatal_marker(log) == f"job log: {marker}"
+
+
+@pytest.mark.asyncio
+async def test_an_exit_0_job_with_a_clean_log_keeps_the_quick_gate(runner_env, monkeypatch):
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    job = await _run_job(
+        "942", "echo 'warn: retrying the read'; echo 'all 12 tests passed'; exit 0", runner_env["tmp"], calls
+    )
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == ""
+    assert "kill_reset_owed" not in runner_env["events"]
+    assert len(calls) == 1 and calls[0]["job_failed"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command, preemptable, status, failed",
+    [
+        ("exit 3", False, "FAILED", True),
+        ("true", False, "COMPLETED", False),
+        ("kill -9 $$", False, "FAILED", False),
+        ("exit 75", True, "HANDED_BACK", False),
+    ],
+    ids=["clean-failure", "exit-0", "signal-death", "handed-back"],
+)
+async def test_the_runner_tells_the_core_read_a_job_failed_only_for_a_clean_failure(
+    runner_env, monkeypatch, command, preemptable, status, failed
+):
+    """The core read's `failed` comes from the runner's own clean-exit code: a clean nonzero exit is a failed job,
+    an exit 0 or a signal death is not, and a contended exit-75 hand-back is the job yielding, never a failure
+    (03 I123)."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    monkeypatch.setattr(srv, "_preempt_contended", lambda limit_end, job: True)  # a waiter is there
+    calls = _record_post_job_gate(monkeypatch)
+    job, runner = await _start(
+        "946", command, log_file=str(runner_env["tmp"] / "946.log"), queued_at=srv.datetime.now().isoformat()
+    )
+    job.preemptable = preemptable
+    try:
+        assert await _until(lambda: _runner_done(job) and calls)
+    finally:
+        await _stop(runner)
+    assert job.status is getattr(srv.JobStatus, status), job.status.value
+    assert len(calls) == 1 and calls[0]["core_job"].failed is failed
+
+
+@pytest.mark.asyncio
+async def test_a_fatal_marker_outside_the_log_tail_does_not_count(runner_env, monkeypatch):
+    """The marker sits in output older than the 64 KB tail window the scan reads."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    marker = srv._JOB_LOG_FATAL_MARKERS[0]
+    job = await _run_job(
+        "943",
+        f"echo '{marker}'; yes 'padding line of ordinary output' | head -n 4000; exit 0",
+        runner_env["tmp"],
+        calls,
+    )
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == ""
+    assert len(calls) == 1 and calls[0]["job_failed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_nonzero_job_with_the_exit_0_marker_keeps_its_own_path(runner_env, monkeypatch):
+    """A job that exits 1 keeps the runtime-init debt text it always had, not the `job log:` one."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    job = await _run_job("944", "echo 'failed to initialize FW'; exit 1", runner_env["tmp"], calls)
+    assert job.status is srv.JobStatus.FAILED and job.exit_code == 1
+    assert (
+        srv._kill_reset_debt() == "job 944 failed: runtime could not initialize the device ('failed to initialize fw')"
+    )
+    assert len(calls) == 1 and calls[0]["job_failed"] is True
+
+
+@pytest.mark.parametrize("signature", srv._RUNTIME_INIT_FAULT_SIGNATURES + srv._DEVICE_FAULT_SIGNATURES)
+def test_a_signature_only_in_the_log_header_matches_no_scan(tmp_path, signature):
+    """A command that greps for a fault text echoes it into the header; the output scans read only what follows."""
+    log = tmp_path / "job.log"
+    log.write_text(_log_header(f"grep '{signature}' old.log") + "no match\n")
+    assert srv._scan_output_for_runtime_init_fault(log) is None
+    assert srv._scan_output_for_device_fault(log) is None
+    log.write_text(log.read_text() + f"{signature}\n")
+    assert srv._scan_output_for_runtime_init_fault(log) or srv._scan_output_for_device_fault(log)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_job_whose_command_only_names_the_fw_init_text_keeps_the_plain_path(runner_env, monkeypatch):
+    """Exit 1 with clean output and a command that mentions the text: the plain failed-job debt, not the runtime-init one."""
+    monkeypatch.setattr(srv, "_aiclk_left_busy", lambda *a, **k: {})
+    calls = _record_post_job_gate(monkeypatch)
+    command = "grep -q 'failed to initialize FW' /dev/null"
+    log = runner_env["tmp"] / "945.log"
+    log.write_text(_log_header(command))
+    job = await _run_job("945", command, runner_env["tmp"], calls)
+    assert job.status is srv.JobStatus.FAILED and job.exit_code == 1
+    assert "could not initialize" not in srv._kill_reset_debt()
+    assert srv._kill_reset_plain
+
+
 @pytest.mark.asyncio
 async def test_no_fw_init_debt_for_a_job_our_own_reset_killed(runner_env, monkeypatch):
     """Our reset killed it mid-init: the death is ours, so it owes no second reset."""
@@ -1079,8 +1472,6 @@ async def test_the_runner_hands_the_job_end_clock_and_the_gates_fabric_pass_to_t
     """03 B-post-job clock check: the runner's own read at the job's end, before the gate, decides who the busy clock
     after the gate is blamed on. Idle then, and the gate's fabric pass killed by dead-chip isolation: the pass."""
     m = srv.health_monitor
-    monkeypatch.setattr(m, "_fabric_verdict", {})
-    monkeypatch.setattr(m, "_fabric_outcome", (0.0, ""))
     monkeypatch.setattr(m, "last_fabric_ok", None)
     clocks = {"now": dict(at_end) or {"0": 800}}
     monkeypatch.setattr(srv, "chip_snapshot", lambda: {i: {"tt_aiclk": v} for i, v in clocks["now"].items()})
@@ -1300,13 +1691,33 @@ async def test_a_rest_run_bg_timeout_owes_the_reset(runner_env):
     assert srv._kill_reset_debt().startswith(f"job {job.id}"), "REST run-bg is the same runner: same debt"
 
 
+def _record_waits(monkeypatch):
+    """Every positive wait asked for, on the loop or in a worker thread: a wall-clock bound fails on a loaded host."""
+    waits = []
+    sleep, thread_sleep = asyncio.sleep, time.sleep
+
+    async def recorded_sleep(delay, *a, **k):
+        if delay > 0:
+            waits.append(delay)
+        return await sleep(delay, *a, **k)
+
+    def recorded_thread_sleep(delay):
+        if delay > 0:
+            waits.append(delay)
+        thread_sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", recorded_sleep)
+    monkeypatch.setattr(time, "sleep", recorded_thread_sleep)
+    return waits
+
+
 @pytest.mark.asyncio
 async def test_a_reaped_leftover_defers_the_debt_with_no_reset_and_no_wait(killed, monkeypatch):
     leftover = "device held by 1 leftover process(es) of reaped job(s): pid 4242 (job 7)"
     monkeypatch.setattr(srv, "_reaped_leftover_reason", lambda scan=None: leftover)
-    started = srv.time.monotonic()
+    waits = _record_waits(monkeypatch)
     await _gate()
-    assert srv.time.monotonic() - started < 2.0, "the skip adds no wait"
+    assert waits == [], "the skip adds no wait"
     assert killed["resets"] == [] and killed["fabric"] == [] and killed["eth_reads"] == 0
     assert srv._kill_reset_debt() == "job 7 timeout", "the debt is kept for the gate after the leftover"
     assert srv.fsm.record.dirty, "still dirty: no tenant runs before the verify"
@@ -1324,9 +1735,9 @@ async def test_a_debt_inside_a_failed_resets_cooldown_is_skipped_with_no_wait(ki
     monkeypatch.setattr(srv.recovery_mechanism, "last_reset_failed", True)
     monkeypatch.setattr(srv.recovery_mechanism, "last_reset_monotonic", srv._kill_reset_owed_at - 1.0)
     assert srv.recovery_mechanism.cooling() and srv._kill_reset_debt()
-    started = srv.time.monotonic()
+    waits = _record_waits(monkeypatch)
     await _gate()
-    assert srv.time.monotonic() - started < 2.0, "the skip adds no wait"
+    assert waits == [], "the skip adds no wait"
     assert "kill_reset_skipped" in killed["events"] and "kill_mesh_reset" not in killed["events"]
     assert killed["resets"] == [], "no reset inside the cooldown"
     assert killed["fabric"] and killed["fabric"][0] == 0, "the dirty exit's full check ran instead"
@@ -1477,3 +1888,209 @@ async def test_a_preempted_readopted_job_owes_the_reset(monkeypatch, tmp_path, c
     assert srv.jobs["963"].status is srv.JobStatus.PREEMPTED
     assert srv._kill_reset_debt().startswith("re-adopted job 963")
     assert "963" not in srv.preempt_forced_job_ids, "the id leaked past the job's end"
+
+
+async def _kill(job) -> str:
+    """Ask the broker's kill tool to stop the job; the tool's reply, as text."""
+    mcp = srv.create_mcp_server()
+    result = await mcp.call_tool("tt_device_job_kill", {"params": {"job_id": job.id, "owner": job.owner}})
+    return str(result)
+
+
+def _record_spool_removals(monkeypatch):
+    """The ids whose spool the runner dropped: it does so only at the end of its own cancel or finish branch, so a runner
+    stopped (shut down) before that never appears."""
+    removed = []
+    real = srv.remove_job_spool
+    monkeypatch.setattr(srv, "remove_job_spool", lambda job_id: (removed.append(job_id), real(job_id))[1])
+    return removed
+
+
+def _hold_before_spawn(monkeypatch, fail=False):
+    """Hold a dequeued job at the last setup step before its spawn lock; returns (reached, release) threading events."""
+    reached, release = threading.Event(), threading.Event()
+    real = srv.open_job_spool
+
+    def _held_spool(job_id):
+        reached.set()
+        release.wait(10)
+        if fail:
+            raise OSError("no space left on device")
+        return real(job_id)
+
+    monkeypatch.setattr(srv, "open_job_spool", _held_spool)
+    return reached, release
+
+
+@pytest.mark.asyncio
+async def test_a_kill_between_dequeue_and_spawn_cancels_the_job_and_owes_nothing(runner_env, monkeypatch):
+    """01 I77: a kill that lands after the job was dequeued but before its process exists is not lost. The job never
+    spawns, never runs a byte of its command, ends as cancelled (the queued-cancel path), and owes no reset and no
+    device check."""
+    checks = []
+
+    async def _record_check(*a, **k):
+        checks.append(a)
+
+    monkeypatch.setattr(srv, "_verify_device_after_job", _record_check)
+    reached, release = _hold_before_spawn(monkeypatch)
+    removed = _record_spool_removals(monkeypatch)
+    marker = runner_env["tmp"] / "ran"
+    log = runner_env["tmp"] / "job-934.log"
+    job, runner = await _start("934", f"touch {marker}", log_file=str(log))
+    try:
+        assert await _until(reached.is_set)
+        assert job.status is srv.JobStatus.RUNNING and job.pid is None, "dequeued, not yet spawned"
+        await _kill(job)
+        assert job.status is srv.JobStatus.KILLED
+        release.set()
+        assert await _until(lambda: "934" in removed), "the runner reached the end of its cancel branch"
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED and job.pid is None and job.exit_code is None
+    assert job.started_at is None, "a job that never started has no start time"
+    assert not marker.exists(), "the command never ran"
+    assert runner_env["groups"] == [], "no process was spawned"
+    assert "934" not in srv.request_killed_job_ids
+    assert srv._kill_reset_debt() == "", "no reset is owed for a job that never ran"
+    assert "kill_reset_owed" not in runner_env["events"]
+    assert checks == [], "no post-job device check started"
+    assert srv.CANCELLED_QUEUED_MARKER in log.read_text(), "the log ends as a cancel, as for a queued job"
+
+
+@pytest.mark.asyncio
+async def test_a_kill_with_nothing_live_while_the_spawn_is_under_way_is_not_recorded(runner_env, monkeypatch):
+    """01 I77: a kill that finds no scope and no pid (the spawn is under way) sends no signal. It is refused, and the
+    job that then runs and exits 0 is COMPLETED with no reset owed; it is never marked killed."""
+    spawning, release = asyncio.Event(), asyncio.Event()
+    spawn_now = srv.asyncio.create_subprocess_shell
+
+    async def _held_spawn(*a, **k):
+        spawning.set()
+        await release.wait()
+        return await spawn_now(*a, **k)
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_shell", _held_spawn)
+    job, runner = await _start("935", "true")
+    try:
+        await asyncio.wait_for(spawning.wait(), timeout=5)
+        reply = await _kill(job)
+        assert "no signal was sent" in reply
+        assert job.status is srv.JobStatus.RUNNING, "the refused kill changed nothing"
+        assert "935" not in srv.request_killed_job_ids
+        release.set()
+        assert await _until(lambda: _runner_done(job))
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.COMPLETED and job.exit_code == 0
+    assert srv._kill_reset_debt() == "", "the exit-0 path owes no reset"
+    assert "kill_reset_owed" not in runner_env["events"]
+
+
+@pytest.mark.asyncio
+async def test_a_setup_step_failing_after_the_cancel_does_not_turn_it_into_a_failure(runner_env, monkeypatch):
+    """01 I77: the kill cancelled the job before its spawn; a setup step then raising leaves it cancelled, with no
+    post-job check, not FAILED."""
+    checks = []
+
+    async def _record_check(*a, **k):
+        checks.append(a)
+
+    monkeypatch.setattr(srv, "_verify_device_after_job", _record_check)
+    reached, release = _hold_before_spawn(monkeypatch, fail=True)
+    removed = _record_spool_removals(monkeypatch)
+    job, runner = await _start("937", "true")
+    try:
+        assert await _until(reached.is_set)
+        await _kill(job)
+        release.set()
+        assert await _until(lambda: "937" in removed), "the runner reached the end of its cancel branch"
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED
+    assert checks == [] and srv._kill_reset_debt() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_kill_of_a_job_whose_scope_is_up_but_whose_pid_is_not_yet_recorded_still_signals_it(
+    runner_env, monkeypatch
+):
+    """01 I77: the refusal is only for a job with no scope and no pid. A scope that is already live is signalled."""
+    spawning, release = asyncio.Event(), asyncio.Event()
+    spawn_now = srv.asyncio.create_subprocess_shell
+    signalled = []
+
+    async def _held_spawn(*a, **k):
+        spawning.set()
+        await release.wait()
+        return await spawn_now(*a, **k)
+
+    async def _record_terminate(job_id, pid, *a, **k):
+        signalled.append((job_id, pid))
+        return ""
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_shell", _held_spawn)
+    monkeypatch.setattr(srv, "_scope_active", lambda scope: True)
+    monkeypatch.setattr(srv, "_terminate_job", _record_terminate)
+    job, runner = await _start("938", "true")
+    try:
+        await asyncio.wait_for(spawning.wait(), timeout=5)
+        assert "no signal was sent" not in await _kill(job)
+    finally:
+        release.set()
+        await _stop(runner)
+    assert signalled == [("938", None)]
+    assert "938" in srv.request_killed_job_ids
+
+
+@pytest.mark.asyncio
+async def test_a_gone_client_whose_job_is_mid_spawn_has_its_kill_repeated_until_the_job_has_a_process(
+    runner_env, monkeypatch
+):
+    """01 I77: the kill refused while the spawn is under way is asked again for a gone client, so its job is still
+    stopped once it has a process, with the kill's reset owed."""
+    rec = _Recorded()
+    monkeypatch.setattr(srv, "_client_gone_kills", rec)
+    monkeypatch.setattr(srv, "CLIENT_GONE_KILL_RETRY_SEC", 0.01)
+    spawning, release = asyncio.Event(), asyncio.Event()
+    spawn_now = srv.asyncio.create_subprocess_shell
+
+    async def _held_spawn(*a, **k):
+        spawning.set()
+        await release.wait()
+        return await spawn_now(*a, **k)
+
+    monkeypatch.setattr(srv.asyncio, "create_subprocess_shell", _held_spawn)
+    runner = asyncio.create_task(srv.job_runner())
+    try:
+        job = await _job_run_then_cancel(_params(runner_env["tmp"], "sleep 600"), lambda j: spawning.is_set())
+        assert await _until(lambda: rec.seen, tries=2400)
+        await asyncio.sleep(0.2)
+        assert job.status is srv.JobStatus.RUNNING and not rec.seen[0].done(), "refused, and still asking"
+        release.set()
+        await asyncio.wait_for(rec.seen[0], 60)
+        assert await _until(lambda: _runner_done(job), tries=2400)
+    finally:
+        release.set()
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED
+    assert srv._kill_reset_debt().startswith(f"job {job.id}")
+
+
+@pytest.mark.asyncio
+async def test_a_kill_of_a_live_job_still_signals_it_and_owes_the_reset(runner_env):
+    """01 I77 leaves the live kill alone: a job with a pid gets its signal, ends KILLED and owes the one reset."""
+    job, runner = await _start("936", "sleep 600")
+    try:
+        assert await _until(lambda: job.status is srv.JobStatus.RUNNING and job.pid)
+        assert not job.spawn_pending, "the spawn flag is cleared once the process exists"
+        assert "no signal was sent" not in await _kill(job)
+        assert await _until(lambda: _runner_done(job))
+    finally:
+        await _stop(runner)
+    assert job.status is srv.JobStatus.KILLED
+    assert srv._kill_reset_debt().startswith("job 936")
+    assert "kill_reset_owed" in runner_env["events"]

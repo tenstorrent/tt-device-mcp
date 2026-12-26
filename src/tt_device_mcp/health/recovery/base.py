@@ -24,13 +24,13 @@ from typing import Awaitable, Callable, Optional
 
 from tt_device_mcp import aio, metrics, pre_reset_scan, privileges
 from tt_device_mcp.constants import DEVICE_RESET_OVERRUN_SEC, DEVICE_RESET_TIMEOUT_SEC
-from tt_device_mcp.health import chip_state, cpld_dump, pcie_quiet
+from tt_device_mcp.health import chip_state, cpld_dump, hardware_fault, pcie_quiet
 from tt_device_mcp.health import pci_writer as _pci_writer_mod
 from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.health.monitors.heartbeat import returned_chips
 from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
-from tt_device_mcp.health.post_reset import FABRIC_DEBT
+from tt_device_mcp.health.post_reset import FABRIC_DEBT, LAST_ENDED
 from tt_device_mcp.health.recovery import ipmi_guard, power_cycle_reason
 from tt_device_mcp.health.recovery.power_cycle_reason import PowerCycleReason
 
@@ -128,6 +128,8 @@ RESET_COOLDOWN_SEC = 600
 # still missing, at most this many rescans in all: 20 x 5 s spans tt-smi's 100 s driver wait.
 DRIVER_WAIT_RESCAN_EVERY_SEC = 5
 DRIVER_WAIT_RESCAN_TRIES = 20
+# Spec 04 I69: the settle after the rescan of removed chips' bridges that runs before a mesh reset.
+BRIDGE_RESCAN_SETTLE_SEC = 3
 # Spec 04 I97: once this many rescans in the driver wait have not brought an isolated chip back, its
 # bridge gets one Secondary Bus Reset (the rescans then go on): a re-powered chip whose link did not
 # retrain on its own trains after an SBR, and the wait still has most of its 100 s left.
@@ -575,6 +577,9 @@ class RecoveryMechanism:
         # Spec 04 I103: names the device holders outside every broker scope with each power-cycle request,
         # whatever road requests it. Bounded by its owner, never raises, never holds the cycle.
         self.power_cycle_journal: Optional[Callable[[str], Awaitable[None]]] = None
+        # Spec 04 I122: the fault signature each power-cycle record carries; the broker sets it. Bounded by its owner,
+        # never raises; None (no read) leaves the record unsigned, which never counts toward the hardware-fault rule.
+        self.fault_signature: Optional[Callable[[], Awaitable[Optional[str]]]] = None
         # Owes the pollers a step left stopped to the broker's next close to HEALTHY (spec 03 I66,
         # 04 I12); the broker sets it. Called with what the step was.
         self.owe_device_pollers: Optional[Callable[[str], None]] = None
@@ -677,8 +682,12 @@ class RecoveryMechanism:
         # The episode whose unforced escalation already climbed past its spent mesh reset (I87).
         self.spent_climb_since: Optional[str] = None
         # The last Galaxy mesh reset this process launched: {"episode", "started", "ended"} (monotonic
-        # seconds). The last-chance sweep spaces the episode's second from it (spec 04 I93); None until one ran.
+        # seconds), plus ``aer_killed``: its post-reset check was killed by an AER burst that lost no chip, so the
+        # sweep does not space from it (spec 04 I119). The last-chance sweep spaces the episode's second from it
+        # (spec 04 I93); None until one ran.
         self.last_mesh_reset_run: Optional[dict] = None
+        # Whether the last post-reset verify ended as a fabric check the AER stop killed with no chip lost (I119).
+        self.verify_aer_killed: bool = False
         # The ``last_reset_monotonic`` of the last reset whose own post-reset check read every expected
         # chip present (enum+ARC passed); None until one did. A chip off the bus after that check dropped
         # later (under the fabric check): a new drop, not a regression of that reset (spec 04 I31).
@@ -1488,7 +1497,7 @@ class RecoveryMechanism:
         # every other machine the queue told operators a command that was not the one executing.
         self._set_device_op_detail(f"device reset: {' '.join(argv)} (~60s)")
         # A reset leaves the fabric unproven: no release until a fabric pass passes (post_reset).
-        FABRIC_DEBT.note_reset(" ".join(argv))
+        FABRIC_DEBT.note_reset(" ".join(argv), stamp=False)
         quiesced = await self._set_device_pollers(False, log)
         # With our own pollers stopped, nothing else may map the device either (spec 04 I92).
         refused = await self.clear_readers_before_reset(argv, owner, log)
@@ -1503,6 +1512,18 @@ class RecoveryMechanism:
         self.reset_in_flight = True
         self.reset_since_release = True
         self.post_reset_failed = set()
+        if mesh:
+            try:
+                refused = await self._rescan_removed_chip_bridges(log)
+            except BaseException:  # a cancel in the rescan: no reset started, so the sampler must not stay blind
+                self.reset_in_flight = False
+                raise
+            if refused:
+                self.reset_in_flight = False
+                log(f"reset refused: {refused}")
+                await self.restore_pollers(quiesced, log, ok=False, after="reset refused: PCI-wedged")
+                return None, f"reset refused: {refused}"
+        LAST_ENDED.note_reset_started(" ".join(argv), time.monotonic())  # the reset starts here, not at the debt
         stream, driver_wait = self._driver_wait_rescan_hook(argv, on_output, log)
         cancelled_mid = False
         late_cancel = False
@@ -1546,6 +1567,7 @@ class RecoveryMechanism:
             # scope_active() while the detached scope keeps cycling, so clearing here cannot
             # amputate a chip mid-reset.
             self.reset_in_flight = False
+            LAST_ENDED.note_reset_ended()
             # Restore the pollers only when no reset scope is still cycling the chips off the bus.
             # Restarting the tt-telemetry / metrics pollers to read MMIO at off-bus endpoints drives the
             # root complex past its RAS threshold and reboots the whole host — the reboot this quiesce
@@ -1601,6 +1623,53 @@ class RecoveryMechanism:
 
             if late_cancel:
                 raise asyncio.CancelledError()
+
+    async def _rescan_removed_chip_bridges(self, log) -> str:
+        """Spec 04 I69: before a mesh reset, rescan the bus below the recorded bridge of every chip the broker removed.
+
+        A removed chip has no node, so tt-smi's wait for every chip cannot see it until a rescan lists it again, and the
+        rescans that follow the reset are withheld when the BMC re-power did not show. Listing it first lets the reset
+        count and re-init it with the others. The write is aimed at the recorded bridge only (one that no longer proves
+        out -- gone, renumbered, bus occupied -- is skipped), waits behind the I77 fence and runs through the in-flight
+        PCI writer, so a blocked remove or a wedged writer refuses it. Whatever happens the reset still runs and the
+        rescans after it stand; the full check, fabric included, still decides the release. Returns the refusal text only
+        when the rescan wedged the PCI writer (spec 04 I76: no reset runs then), else "". Raises only CancelledError."""
+        # Lazy imports: the recovery package and its stages import this module.
+        from tt_device_mcp.health.recovery import pcie_guard
+        from tt_device_mcp.health.recovery.stages.bridge_reset import recorded_bridge
+
+        removed = pci.removed_chip_ids()
+        if not removed:
+            return ""
+        bridges = sorted({b for b in (recorded_bridge(i) for i in removed) if b})
+        if not bridges:
+            log(f"no PCI rescan before the mesh reset: removed chip(s) {removed} have no usable recorded bridge")
+            health_event("pci_rescan_before_reset_skipped", chips=removed, reason="no_usable_bridge")
+            return ""
+        if reenumerate_withheld(self, "pre-reset rescan of removed chips", log):
+            health_event("pci_rescan_before_reset_skipped", chips=removed, reason="reenumerate_fence")
+            return ""
+        try:
+            await pci_rescan("pre-reset rescan of removed chips", lambda: pcie_guard.rescan_bridge_buses(bridges))
+            await asyncio.sleep(BRIDGE_RESCAN_SETTLE_SEC)
+        except (OSError, asyncio.TimeoutError) as e:
+            e = e if str(e) else f"no answer in {PCI_SYSFS_WRITE_TIMEOUT_SEC} s"
+            health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=False, error=str(e))
+            wedged = pci_wedged_refusal("reset after the pre-reset rescan", log)
+            log(
+                f"PCI rescan of bridge(s) {bridges} before the mesh reset could not run ({e}); the reset {'is refused' if wedged else 'goes on'}"
+            )
+            return wedged
+        still = pci.removed_chip_ids()
+        isolated = self._isolated_chips() if self._isolated_chips is not None else None
+        if isolated:
+            await asyncio.to_thread(drop_returned_isolated, isolated, "pre-reset rescan", log)
+        back = [i for i in removed if i not in still]
+        log(
+            f"PCI rescan of bridge(s) {bridges} before the mesh reset: chip(s) {back or 'none'} back, {still or 'none'} still off"
+        )
+        health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=True, back=back, still_off=still)
+        return ""
 
     def _withhold_failed_mesh_rescan(self, rc: Optional[int], text: str, log) -> bool:
         """Spec 04 I69 on the mesh path: True when the rescan after this mesh reset must not run.
@@ -2773,12 +2842,35 @@ class RecoveryMechanism:
             return 0.0
         return _past_epoch(at, now_epoch) or 0.0
 
+    def hardware_fault_cycles(self, now_epoch: Optional[float] = None) -> list[dict]:
+        """The broker power cycles that ran in the current streak, oldest first (spec 04 I122): after the last
+        verified release (the I65 streak) and after the last operator clear or repair, missed requests left out."""
+        now_epoch = time.time() if now_epoch is None else now_epoch
+        start = max(self._streak_start(now_epoch), hardware_fault.cleared_at(health_dir() / hardware_fault.RECORD_FILE))
+        return [
+            r
+            for r in self._cycles_that_ran(self.read_auto_recovery_ledger() or [], now_epoch)
+            if r.get("action") == "power-cycle" and _epoch_after(r.get("at_epoch"), start, now_epoch)
+        ]
+
+    def hardware_fault_candidate(self, now_epoch: Optional[float] = None) -> Optional[str]:
+        """The signature a hardware-fault record could open for, else None: the streak ends in at least
+        ``HARDWARE_FAULT_CYCLES`` cycles with one signature, and the host has booted since the last of them (a read
+        taken before that boot says nothing about whether the cycle healed). Reads the ledger only."""
+        cycles = self.hardware_fault_cycles(now_epoch)
+        sig, n = hardware_fault.trailing_run([c.get("fault_signature") for c in cycles])
+        boot = self._current_boot_id()
+        if sig is None or n < hardware_fault.HARDWARE_FAULT_CYCLES or not boot or cycles[-1].get("boot_id") == boot:
+            return None
+        return sig
+
     def note_mesh_verified(self, *, now_epoch: Optional[float] = None) -> None:
         """A verified release (a passing full health check, fabric included) ends any power-cycle
         backoff streak (spec 04 I65) and any cooldown retry waiting. Writes only when a broker power
         cycle is recorded after the last heal. Never raises."""
         self.power_cycle_retry = None
         self.power_cycle_cooldown_state = None
+        hardware_fault.remove(health_dir() / hardware_fault.RECORD_FILE)  # spec 04 I122: a passing full check closes it
         with contextlib.suppress(OSError):
             (health_dir() / POWER_CYCLE_DEADLINE_FILE).unlink(missing_ok=True)  # the hold episode is over
         self.whole_tray_off = None
@@ -2878,7 +2970,9 @@ class RecoveryMechanism:
     def clear_power_cycle_retry(self) -> None:
         self.power_cycle_retry = None
 
-    def record_auto_recovery(self, action: str, reason: str, *, now_epoch: Optional[float] = None) -> bool:
+    def record_auto_recovery(
+        self, action: str, reason: str, *, now_epoch: Optional[float] = None, signature: Optional[str] = None
+    ) -> bool:
         """Append one escalation to the durable ledger and fsync it BEFORE the action fires.
 
         Returns True ONLY if the record reached disk. The caller MUST NOT fire the action on False:
@@ -2894,6 +2988,8 @@ class RecoveryMechanism:
         }
         if action == "power-cycle" and self.whole_tray_off:
             rec["off_bus"] = list(self.whole_tray_off)  # spec 04 I73: which tray this cycle was for
+        if action == "power-cycle" and signature:
+            rec["fault_signature"] = signature  # spec 04 I122: the fault this cycle was requested for
         path = health_dir() / AUTO_RECOVERY_LEDGER
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -3075,7 +3171,13 @@ class RecoveryMechanism:
                 log(f"{label.upper()}: foreign holder journal failed ({exc!r}); going ahead")
         # The dump comes before the cycle is recorded or announced: while it runs nothing claims a cycle is pending.
         await self.cpld_dump_before_recovery(ev, log)
-        if not self.record_auto_recovery(action, reason):
+        signature = None
+        if action == "power-cycle" and self.fault_signature is not None:
+            try:
+                signature = await self.fault_signature()
+            except Exception as exc:  # noqa: BLE001 - an unsigned record only never counts toward the rule
+                log(f"{label.upper()}: fault signature unread ({exc!r}); the record goes unsigned")
+        if not self.record_auto_recovery(action, reason, signature=signature):
             log(
                 f"{label.upper()} ABORTED: could not persist the escalation record; refusing to act "
                 f"without the rate-limit entry that stops it looping"

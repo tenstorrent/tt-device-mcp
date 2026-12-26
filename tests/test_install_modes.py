@@ -14,6 +14,7 @@ platform and from what the process can execute (spec 04 I17). Nothing here persi
 
 import argparse
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -33,13 +34,14 @@ _BROKER_INSTALL = _ROOT / "deploy" / "install-tt-device-broker.sh"
 def _inferred_mode(uid, systemd, tmp_path, arg=""):
     """Report which installer install.sh chooses, without running one.
 
-    Both `exec` lines are replaced by echoes and the replacements are ASSERTED: unreplaced, this
+    Every `exec` line is replaced by echoes and the replacements are ASSERTED: unreplaced, this
     would run the real installer under the test's cwd — venv rebuild, crontab rewrite and all.
     """
     body = _INSTALL.read_text()
     for target, mode in (
         ('exec "$HERE/deploy/install-tt-device-broker.sh"', "broker"),
         ('exec "$HERE/deploy/install-user.sh" "$HERE"', "user"),
+        ('exec "$HERE/deploy/install-link-guard.sh"', "link-guard"),
     ):
         assert target in body, f"install.sh no longer contains {target!r}; this stub would exec it"
         body = body.replace(target, f"echo MODE={mode}; exit 0")
@@ -86,6 +88,14 @@ def test_explicit_broker_is_refused_without_systemd(tmp_path):
     out = _inferred_mode(0, systemd=False, tmp_path=tmp_path, arg="--broker")
     assert "MODE=broker" not in out
     assert "needs systemd" in out, out
+
+
+def test_the_link_guard_is_installed_only_when_asked_for(tmp_path):
+    """Spec 03 I132: no inference ever picks the link guard; only its own flag does."""
+    for uid in (0, 1000):
+        for systemd in (True, False):
+            assert "MODE=link-guard" not in _inferred_mode(uid, systemd=systemd, tmp_path=tmp_path)
+    assert "MODE=link-guard" in _inferred_mode(0, systemd=True, tmp_path=tmp_path, arg="--link-guard")
 
 
 def test_per_user_install_owns_its_venv_and_never_uses_user_site():
@@ -314,19 +324,76 @@ def test_broker_install_restarts_so_an_upgrade_takes_effect():
 def _env_file_block(tmp_path):
     """The installer's own lines that write /etc/default/tt-device-broker, pointed at a scratch path."""
     body = _BROKER_INSTALL.read_text()
-    start = body.index("cat > /etc/default/tt-device-broker")
+    start = body.index("# The automatic-fabric-pass opt-in")
     end = body.index("chmod 0644 /etc/default/tt-device-broker", start)
     end = body.index("\n", end)
     target = tmp_path / "default-file"
-    return body[start:end].replace("/etc/default/tt-device-broker", str(target)), target
+    return body[start:end].replace("/etc/default/tt-device-broker", shlex.quote(str(target))), target
 
 
 @pytest.mark.parametrize("umask", ["077", "0"])
 def test_the_broker_env_file_is_0644_whatever_the_callers_umask(tmp_path, umask):
     block, target = _env_file_block(tmp_path)
-    script = f"umask {umask}\nR=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= FABRIC_DESCRIPTOR= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}\n"
+    script = f"umask {umask}\nR=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}\n"
     subprocess.run(["bash", "-c", script], check=True)
     assert target.stat().st_mode & 0o7777 == 0o644
+
+
+def test_the_guest_idle_command_survives_repeated_install_config_rewrites(tmp_path):
+    block, target = _env_file_block(tmp_path)
+    command = "'/opt/serving/idle check' --owner 'box owner' --note '\"ready\"'"
+    setup = "R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n"
+    for caller_value in (command, ""):
+        # The old file's other settings must not leak into the new one (a caller's branch wins).
+        target.write_text(f"TTDEV_BRANCH=old-branch\nTTDEV_GUEST_IDLE_CMD={shlex.quote(command)}\n")
+        subprocess.run(
+            ["bash", "-ec", f"{setup}TTDEV_GUEST_IDLE_CMD={shlex.quote(caller_value)}\n{block}"],
+            check=True,
+        )
+        assert (
+            subprocess.run(
+                ["bash", "-ec", f'. {shlex.quote(str(target))}\nprintf %s "$TTDEV_GUEST_IDLE_CMD"'],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            == command
+        )
+        assert "TTDEV_BRANCH=main" in target.read_text().splitlines()
+    assert command not in target.read_text(), "the saved value must not accumulate shell escapes"
+
+
+def test_the_update_window_settings_survive_an_install_config_rewrite(tmp_path):
+    """Spec 08 I24: a re-run of the installer must not turn a window-only host into one that updates at any time."""
+    block, target = _env_file_block(tmp_path)
+    kept = {
+        "TTDEV_UPDATE_WINDOW_FILE": "/run/update ok",
+        "TTDEV_UPDATE_WINDOW_ONLY": "1",
+        "TTDEV_UPDATE_IDLE_CMD": "'/opt/serving/idle check' --note '\"ready\"'",
+    }
+    target.write_text("".join(f"{k}={shlex.quote(v)}\n" for k, v in kept.items()))
+    setup = "R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n"
+    show = f". {shlex.quote(str(target))}\nprintf '%s\\n' " + " ".join(f'"${k}"' for k in kept)
+    for _ in range(2):
+        subprocess.run(["bash", "-euo", "pipefail", "-c", setup + block], check=True)
+        out = subprocess.run(["bash", "-c", show], check=True, capture_output=True, text=True).stdout
+        assert out.splitlines() == list(kept.values())
+    target.unlink()
+    subprocess.run(["bash", "-euo", "pipefail", "-c", setup + block], check=True)
+    assert "TTDEV_UPDATE" not in target.read_text(), "a host that set none gets none"
+
+
+def test_an_unset_guest_idle_command_adds_no_config_key(tmp_path):
+    block, target = _env_file_block(tmp_path)
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"R=/opt/x RESET_MODE=m FABRIC_CHECK_CMD= AUTOUPDATE=1 TTDEV_BRANCH=main\n{block}",
+        ],
+        check=True,
+    )
+    assert "TTDEV_GUEST_IDLE_CMD" not in target.read_text()
 
 
 def _capture_daemon_env(monkeypatch, tmp_path):
@@ -479,6 +546,7 @@ def test_the_inference_matches_this_host_with_nothing_injected(tmp_path):
     for target, mode in (
         ('exec "$HERE/deploy/install-tt-device-broker.sh"', "broker"),
         ('exec "$HERE/deploy/install-user.sh" "$HERE"', "user"),
+        ('exec "$HERE/deploy/install-link-guard.sh"', "link-guard"),
     ):
         assert target in body
         body = body.replace(target, f"echo MODE={mode}; exit 0")

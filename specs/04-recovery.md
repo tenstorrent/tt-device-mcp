@@ -40,11 +40,8 @@ each rung fires only when the gentler one failed or cannot apply.
   cooldown is armed only by a real outcome — a non-zero exit, a clean exit whose verify failed, or
   an adopted foreign reset that verified unhealthy — never by a timeout whose scope is still
   cycling (that reset may yet succeed; the next caller adopts it). The cooldown never parks a hold:
-  a measured fault the reset did not heal (e.g. class D, lost fabric links or a latched topology
-  mismatch, spec 03 I42/I71) climbs to the host rung at the 600 s stuck-hold ceiling, so its time to
+  a measured fault the reset did not heal (e.g. class D, lost fabric links) climbs to the host rung at the 600 s stuck-hold ceiling, so its time to
   recover is the failed pass, the reset (~4 min) and the power cycle within the 15 min class budget.
-  The one stated exception is spec 03 I42's watchdog path: with no idle relift reset first, the reset
-  starts at 600 s and the host rung follows about 4-6 min later.
   An operator reset (`tt_device_reset`, tool and stream) settles the cooldown the same way, on the
   clock of its start: `reset_failed` (a non-zero exit) and `reset_unhealthy` (I13) arm it and set
   `last_reset_failed`, so a failed operator reset is the first of the gate's two strikes (I11);
@@ -85,6 +82,29 @@ each rung fires only when the gentler one failed or cannot apply.
   (`ttdev-job-*.scope`, `ttdev-exec-*.scope` — a killed or finished job's straggler still winding
   down is still that job), and a uid named in `TT_DEVICE_MCP_TENANT_UIDS`. A stale fd to a deleted
   device node is not a holder.
+
+  **Infrastructure is never signalled.** The cluster's telemetry server (`tt_telemetry_server`, or
+  a name in `TT_DEVICE_MCP_INFRA_HOLDERS`) holds the device for as long as the node is up, in a
+  container scope the broker did not start. A chip that leaves the bus can leave it a mapping the
+  broker cannot revoke; the broker does not signal it for that (see below). A holder that
+  runs one of these executables (the basename of `/proc/<pid>/exe`, without a ` (deleted)` suffix, or the 15-character `comm`
+  when the link is unreadable), or that shares a kubelet pod with one (a pod cgroup segment of the
+  kubelet's own forms only: `kubepods[-<qos>]-pod<uid>.slice`, or `pod<uid>` under cgroupfs), is infrastructure
+  (`DeviceHolder.infra`, set in one place, `device_holders.make_holder`, which every scan and every
+  directly built holder row uses) when its uid is below `MIN_TENANT_UID`, is not named in
+  `TT_DEVICE_MCP_TENANT_UIDS` and it sits in no broker job or exec scope. It is neither a tenant nor
+  a reader, even inside a container cgroup. No path stops, signals or kills it: the dead-chip stop
+  and kill, the in-flight reader cut, reclaim (whatever its `select`), the pre-reset holder scan
+  and the escalation all read `infra` and none re-derives it. A scan finds the pod's infrastructure
+  with one `/proc` walk, however many holders sit in pods (`{pod: runs an infrastructure
+  executable}`, built on first use and dropped with the scan).
+
+  What the dead-chip kill leaves alone is on the record: `_signal_device_holders` journals one
+  `infra_holder_not_signalled` row per kill (`infra_left`: `[{pid, exe}]`, `reason`, `host_at_risk`
+  true), because a mapping of the lost chip that stays alive is a host risk the broker has chosen
+  to run. The stop before the remove journals nothing (spec 03 I99: no blocking I/O there). The return of
+  the stop and of the kill is unchanged, and an infrastructure holder is never listed as a survivor
+  of the kill, so it is never named to the stuck-holder check.
 
   **The scan asks tt-kmd before it infers.** `/proc/driver/tenstorrent/<n>/pids` is the driver's
   own record of who holds each device — one pid per line, empty while free, and world-readable.
@@ -210,7 +230,7 @@ each rung fires only when the gentler one failed or cannot apply.
   with every chip back on the bus but some ARC not ready, on an idle box, gets exactly one more
   reset after `ARC_NOT_READY_RETRY_SETTLE_SEC`, through the same gated path and full verify; a chip
   still off the bus never does. Only the full check after that retry, fabric included, releases: a
-  fabric pass that finds fewer links than the cabling descriptor expects is no pass, and the hold
+  fabric open that fails is no pass, and the hold
   stays. A second failure is a failed reset like any other, so the ladder climbs and the I76 bound
   still runs the full ladder and then the host rung. Time to recover for an ARC-not-ready mesh after
   a failed `-glx_reset`: about one settle plus one reset and its full check (measured: the next
@@ -538,7 +558,7 @@ each rung fires only when the gentler one failed or cannot apply.
   21600 s (the gate checks that
   ceiling whenever it is asked with no chip off the bus). While a chip is off the bus or sysfs cannot
   be read it lifts only where `TT_DEVICE_MCP_POWER_CYCLE_CMD` is unset, at the same ceiling: there no
-  I27 power cycle would ever end the hold. That expiry pages once (`offbus_reset_hold_expired_off_bus`,
+  I27 power cycle would ever end the hold. That expiry pages once (`offbus_reset_hold_expired`,
   host at risk), and the gate, which then checks the ceiling on every ask, goes back to
   the AER guard alone. Where a power cycle is configured the hold is the I27 power
   cycle's to end, and the boot after it drops the latch. A held gate names both boots: the one the
@@ -615,7 +635,8 @@ each rung fires only when the gentler one failed or cannot apply.
   Unset, the behaviour is I24's plus the I33 hand-off. `deploy/tt-manual-recovery-check.sh` is a template for the
   manual-recovery command: exit 0 when the sudo journal or auth.log shows a sudo-run reboot,
   poweroff, shutdown, halt, kexec or ipmitool power/reset in the last 30 min, 1 when not, 2 when it
-  cannot read the journal.
+  cannot read the journal. A year-less syslog stamp in auth.log more than a day ahead of now is read as
+  the year before, so December lines are old in early January.
 - **I28 — Pollers the broker owns never block a mesh reset.** Pollers the broker owns
   (`tt_telemetry_server` as uid 0 in `system.slice`, `tt-metrics-exporter`) are infrastructure,
   not tenants (`is_tenant`): they never block an automatic mesh reset, which stops them for its
@@ -629,10 +650,8 @@ each rung fires only when the gentler one failed or cannot apply.
   that episode, strict on a 77 (a sweep whose verify still reads a 77 is no recovery and clears
   nothing). A sweep that measured a failure climbs to the host rungs with the sweep marked spent, and
   a later escalation of the episode climbs without sweeping again. A sweep whose verify still reads a
-  77 for a known no-reset cause (a known fabric fault or missing cable, spec 03 I46/I47, a topology
-  mismatch, a missing validator, or a hugepage pool not yet filled; never the spec 03 I42 latch,
-  whose first job measured the fabric bad: it is read before the mismatch checks, so a latched hold
-  whose 77 output, detail or reason names the mismatch still climbs) never climbs to the power cycle: it holds,
+  77 for a known no-reset cause (a known fabric fault or missing cable, spec 03 I46/I47,
+  a missing validator, or a hugepage pool not yet filled) never climbs to the power cycle: it holds,
   journals and pages `fabric_unverified_no_host_rung` once per episode, and the idle relift keeps
   re-checking on its backoff (spec 03 I48). With no such cause, a reset and a sweep that
   both still read 77 leave the host rung as the only path left (a power cycle refills hugepages, reloads
@@ -654,26 +673,16 @@ each rung fires only when the gentler one failed or cannot apply.
 
 - **I30 — The deadline escalation never resets a fabric-only present mesh.** Past the escalation
   ceiling, when the fresh heartbeat read shows every expected chip present with a live ARC
-  heartbeat, no chip is isolated, and the hold names only the fabric — a topology mismatch (the
-  hold's detail or reason starts `topology mismatch`, or a fabric-unverified hold's last pass
-  printed the validator's `Connection mismatch detected`), or a fabric pass that could not run (a 77) with no runtime fault
+  heartbeat, no chip is isolated, and the hold names only the fabric — a fabric pass that could not run (a 77) with no runtime fault
   reported and no pass that measured the fabric bad — the forced escalation runs no galaxy reset
   and no ladder rung. It holds, journals `hold_deadline_no_reset` once per
-  episode; later ceiling windows stay quiet. A reset cannot fix cabling or a missing verdict, and
-  on one Galaxy host a galaxy reset on a cabling mismatch took a chip off the bus and the ladder
-  then re-powered its tray. An off-bus or dead-ARC chip, a runtime-reported fault, or a measured-bad
+  episode; later ceiling windows stay quiet. A reset cannot fix a missing verdict. An off-bus or dead-ARC chip, a runtime-reported fault, or a measured-bad
   fabric keeps the ladder. A known fabric fault (spec 03 I46) on a fabric-unverified hold is held the
-  same way (`known fabric fault`), even when an older pass measured the fabric bad. A hold or pass
-  that names the wrapper's `dispatch FAILED on a green fabric` is a measured fault, never a topology
-  mismatch, even when the descriptor run before it printed `Connection mismatch detected`. Nor is
-  a pass that found descriptor ports missing (spec 03 I71), nor any hold while the spec 03 I42
-  first-job latch stands: that job measured the fault, so the mismatch line the lift left in the
-  last fabric output names no cabling-only hold, and the forced window runs the ladder. All of this
+  same way (`known fabric fault`), even when an older pass measured the fabric bad. All of this
   applies below the I76 bound; at the bound I76 runs the full ladder and then the host rung. A
-  topology-mismatch or known-fabric-fault hold that this invariant holds with every chip on the bus
+  known-fabric-fault hold that this invariant holds with every chip on the bus
   is the I83 fabric link-short class: its watchdog gets one ladder at hold start, then the host rung
-  (I83); this invariant still keeps any other forced run of that hold from resetting it. A latched
-  or missing-port hold with every chip on the bus is that class too: its one reset is I83's ladder.
+  (I83); this invariant still keeps any other forced run of that hold from resetting it.
 
 - **I31 — A galaxy reset that regressed an off-bus mesh is not repeated in that hold episode.**
   When a galaxy reset leaves more chips off the bus than before it (`reset_regressed_offbus`, on the
@@ -723,20 +732,7 @@ each rung fires only when the gentler one failed or cannot apply.
   present-mesh rung instead (spec 03 I40). The post-job gate runs the full pass while the debt is
   owed and settles it in place; a job boundary that followed no reset adds no time, and the pre-job
   gate never runs the pass (03 I12).
-  A job that ran its own reset may vouch for its fabric: the broker sets `TT_DEVICE_MCP_FABRIC_OK=<job exit
-  dir>/<job id>.fabric-ok` for every job, removes any stale file there before the job starts and removes it
-  after the post-job gate has read it. The file is one JSON object, epoch seconds: `reset_at` (the job's last
-  reset), `checked_at` (when its passing fabric open/close and DRAM/NOC checks ended) and `chips` (how many it
-  checked). The broker trusts it only when the job exited 0, every reset behind the debt is that job's own (a
-  broker reset, or another job's, keeps the full pass whatever the file says), the file is the job's own plain
-  file (no symlink, one link, owned by the broker or the submitter), it parses, `checked_at` is after `reset_at`
-  and after the last tenant reset the broker saw for that job, `checked_at` lies inside the job's run (5 s of
-  slack) and `chips` equals the box's expected chip count. A trusted marker changes only the gate's choice of
-  check: it runs the light fabric open (03 I115), which still counts every link against the cabling, and the
-  debt settles only when that check passes. Any other case keeps the full pass with traffic. A failed light
-  check escalates like a failed full one (hold, ladder, full check, power cycle), and no hold lifts on a light
-  pass (03 I78). The broker journals `tenant_fabric_ok_trusted` or `tenant_fabric_ok_rejected` (with the reason)
-  for each job whose debt a marker could have settled. The debt keeps the time of its newest reset (a tenant reset: when
+  The debt keeps the time of its newest reset (a tenant reset: when
   it was detected). On a multi-tray Galaxy (two or more trays) the full
   check the debt owes starts no sooner than `POST_RESET_SETTLE_SEC` (90 s) after that reset,
   except a broker start's debt, whose reset time is unknown: it owes the full check but no wait.
@@ -744,7 +740,10 @@ each rung fires only when the gentler one failed or cannot apply.
   waits only the remainder, with the device held, journals `post_reset_settle`, then runs the check
   unchanged. A full check started 20-40 s after a mesh reset has lost chips that only a power cycle
   brought back; none started 60 s or more after one has. Each reset is waited for once, the wait counts
-  in the hold clock and ends by the I76 10-min bound, and the ladder's own post-reset verify adds none.
+  in the hold clock and ends by the I76 10-min bound. The reset a post-job or post-step gate fires itself (the
+  one a job that ended without exit 0 owes, 03 I116, included) is fired after the gate's wait was decided, so its own post-reset verify waits the
+  settle too, counted from that reset's end (a mesh reset runs 30-60 s), before its full check; the verify of a reset
+  from any other path adds none.
   A chip off the bus skips the settle, and one that leaves the bus during it ends it within a 5 s slice,
   so the gate's observe routes the drop at once (the I37 whole-tray power cycle and the off-bus paths keep their time).
   Single-tray and non-Galaxy hosts wait nothing. The startup pass runs only once the hugepage pool is ready
@@ -845,7 +844,8 @@ each rung fires only when the gentler one failed or cannot apply.
   fault: the boot it brought up, or one requested this boot since the hold episode began. A
   whole-bus drop with no failed reset gets its one mesh reset first, at the startup gate as at run
   time: the startup gate also runs after a broker restart, and one mesh reset has healed an all-off
-  bus there and at run time. When the power cycle is opted in, `escalate()` requests it for these
+  bus there and at run time. The one exception is a blackout the sampler confirms under a running
+  broker job (I121), which is class C at once. When the power cycle is opted in, `escalate()` requests it for these
   classes before any rung fires (after the I19 rescan and capture, which still run once per
   episode): no mesh reset, no SBR and no last-chance sweep, and the host rung's
   own sweep skips itself for these classes (`last_chance_sweep_skipped`). The request keeps every
@@ -1000,7 +1000,8 @@ each rung fires only when the gentler one failed or cannot apply.
   cooldown is the power cycle's own interval (`POWER_CYCLE_MIN_INTERVAL_SEC`, 1800 s),
   the governor's one check for this rung, not a second gate. After two consecutive broker power
   cycles with no verified release between them it doubles for each further one, capped at 4 h:
-  30 min, 30 min, 1 h, 2 h, then 4 h. A verified release (the full health check, fabric included,
+  30 min, 30 min, 1 h, 2 h, then 4 h, unless the third cycle in a row did not heal the same fault,
+  which stops the cycles for that fault (I122). A verified release (the full health check, fabric included,
   with no I32 debt) ends the streak (`power_cycle_healed.json` in the health dir). The streak starts
   at the later of that heal file and the last verified release (I9, `auto_recovery_verified.json`),
   heal file or not: a cycle a verified release on a later boot followed healed the box and never
@@ -1113,6 +1114,20 @@ each rung fires only when the gentler one failed or cannot apply.
   driver wait before it exits 1 instead of exiting early; a 0x0 retimer reset never reached the
   removed chip, and re-adding it un-reset is what I69 forbids. Recovered chips pass the full check,
   fabric included, before release (03 I4).
+  Before every mesh reset that starts while the broker has a removed chip, the ladder rescans the bus
+  below the recorded bridge of each such chip (`pcie_guard.rescan_bridge_buses`: that bridge's own
+  `pci_bus/<bus>/rescan`, no other port), then settles 3 s (`BRIDGE_RESCAN_SETTLE_SEC`, not the pre-reset scan's 1 s `PRE_RESET_RESCAN_SETTLE_SEC`), so the reset counts and re-initialises the
+  chip with the others: a mesh reset alone cannot list a chip that has no node, and a rescan of the
+  chip's root port is what brings it back (journaled `pci_rescan_before_reset`). A bridge that no
+  longer proves out (gone, renumbered, bus occupied) is skipped (`pci_rescan_before_reset_skipped`),
+  as is a bridge behind the I77 fence; the write runs through the one in-flight PCI writer. A skipped
+  or failed rescan never blocks the reset (one that latches PCI-wedged is the exception, I76: it
+  refuses the reset, and its log line says "the reset goes on" only when the reset does), the rescans after it stand, and nothing is released: the
+  full check, fabric included, still decides the lift and a failure goes on to the power cycle. This is
+  the one deliberate exception to "reset before any re-enumeration": it lists a chip that may still be
+  un-reset, aimed at its own bridge, with the reset launched at once; a chip it brings back drops its
+  record and isolation like any returned chip, and the check after the reset decides whether it is
+  healthy. A rescan that times out wedges the PCI writer (I76), and no reset then runs.
   Time to recover, removed all-ones chip: 0.1 s SBR + 1 s settle + rescan + up to 10 s for the
   driver to re-bind when the first try lands; at most 3 tries
   with a 4 s settle between and the 3 s closing rescan, 44.3 s of waits, when it never returns. A
@@ -1122,7 +1137,7 @@ each rung fires only when the gentler one failed or cannot apply.
   poll, the retries then run serially per chip (30.2 s each), then the closing 3 s rescan:
   14 + 30.3 N s of waits (44.3 s for one chip, 74.6 s for two). A removed chip whose recorded-bridge
   resets all fired and left it off the bus reports `removed_not_reenumerated`, which
-  `_classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
+  `hold_report.classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
   its off-bus class (tray down, no window) and its budget instead of the generic one. A removed
   chip after a broker restart (class B1, partial off-bus) gets this recorded-bridge rung, at most
   14 + 30.3 N s of waits, instead of the full ladder. Other classes are unchanged; the I76 10-min bound (full ladder, then a power cycle) holds as
@@ -1313,6 +1328,14 @@ each rung fires only when the gentler one failed or cannot apply.
     the climb still runs the last-chance sweep first (I22), then fires the host rung without the
     ceiling wait (`reason=present_mesh_reset_failed`). Below the bound the sweep's mesh reset first
     waits out I93's gap after the failed first reset (at most 200 s, never past the 600 s bound).
+    The between-jobs gate takes the same climb in the pass that ran the reset: when the gate's one
+    mesh reset of the episode exited 0, left every expected chip on the bus with ARC ready, and failed its
+    own full check on the fabric (a failed fabric verdict measured after the reset began, not a 77), the pass counts as the second strike and runs the
+    sweep and the host rung at once, instead of waiting out the reset backoff for the 10-min bound
+    (`reason=present_mesh_reset_failed`). A reset that exited non-zero, chips still off the bus or
+    not ARC-ready, a reset cycling in its own scope, a regressed episode and a 77 keep the two-strike
+    rule and the backoff; so do the tenant scan and `auto_recovery_allowed`, and the whole-tray and
+    all-chips-off drops keep their direct power cycle (I37).
   - **An off-bus hold whose reset regressed the mesh** (class B1, I31): a reset on the gate or the
     idle ladder left more chips off the bus than before it. I31 bars the bridge and mesh reset
     rungs for the rest of the episode, so the ceiling wait has no rung left to try. The climb runs
@@ -1360,16 +1383,15 @@ each rung fires only when the gentler one failed or cannot apply.
   cycle at 600 s or the doubling cooldown's end, whichever is later. A present mesh's failed reset climbs
   whatever the hold's age.
 
-- **I76 — No hold goes past 10 min without the full ladder, then the power cycle.** When an open
+- **I76 — No hold goes past 10 min without the full ladder, then the power cycle.** (Two cases run no ladder and
+  no power cycle: a start that follows a healthy or in-use device with every chip on the bus and whose own check fails
+  is held and re-checked at this mark instead, spec 03 I129; a chip off the bus or a stopped heartbeat ends that case.
+  The other is a hold whose fault is an open hardware-fault record, I122: it gets neither the ladder nor the host rung
+  at this mark or later, and no recheck.) When an open
   hold episode reaches the stuck-hold ceiling (`TT_DEVICE_MCP_STUCK_HOLD_SEC`, 600 s; a larger value
   reads as 600, so the env may shorten the bound, never lengthen it), the hold-deadline watchdog
   forces the broker's own full reset ladder, whatever the hold's class or latch: a 77-only hold
-  (I29, spec 03 I40), a fabric-only present mesh (I30), a topology-mismatch hardware fault (spec 03
-  I42, including the latch the first job after a topology-mismatch lift sets when it fails on the
-  fabric; that disproven lift's bound is one sampler tick, not 600 s, and the kill switch does not
-  stop it; the forced-run routing and the I75 next rung key on that same bound, so the host rung
-  its early ladder owes runs no second ladder first and `/health` names the ladder one tick in, then
-  that host rung) or a known fabric fault (spec 03 I46). The ladder runs every rung, one this hold
+  (I29, spec 03 I40), a fabric-only present mesh (I30) or a known fabric fault (spec 03 I46). The ladder runs every rung, one this hold
   already spent included (I89: the rescan, SBR and mesh reset again), then the full check with fabric,
   and only a failed check requests the power cycle; a power cycle the I65 cooldown denies there gets
   the last-chance sweep first at the cooldown's end (I65). The I97 deadline, taken from the hold's
@@ -1377,7 +1399,7 @@ each rung fires only when the gentler one failed or cannot apply.
   past the bound: the watchdog's ceiling window or a held job's tenant-hold bound; neither returns
   at the 77-only early exit any more. The exits that end a hold with no rung below the bound, and
   that the bound overrides: the watchdog's 77-only early return; the I30 no-reset hold
-  (`_hold_without_reset`: a topology mismatch or missing cable, a known fabric fault, a 77 with no
+  (`_hold_without_reset`: a missing cable, a known fabric fault, a 77 with no
   fault measured), which still journals and then runs the ladder; the I29 77 hold with no host rung
   after the episode's reset and last-chance sweep, which the bound's ladder reaches and follows with
   the host rung in the same run (the reset and sweep it already ran are not repeated, I36); the I46
@@ -1397,10 +1419,7 @@ each rung fires only when the gentler one failed or cannot apply.
   every other class unchanged. At the bound the I46 latch is lifted
   (`hold_bound_latch_cleared`), so the full health check after the ladder, fabric included, gets a
   real verdict and only a pass releases (goal of I8/spec 03 I4, I78); a job that fails the same way
-  declares it again. The spec 03 I42 latch stays: it withholds no check (a latched hold already takes
-  the ladder), it makes a topology mismatch FAIL the check, so the post-ladder check cannot pass on
-  the links the lift's first job failed on. A post-ladder check that finds any descriptor port
-  missing (spec 03 I71) or, under the I42 latch, any mismatch is a failed check: no release, the host
+  declares it again. A post-ladder check that fails is no release: the host
   rung is asked for (subject to the I65 cooldown). Below the bound the faster class paths stay as they are; a forced run that
   started below the bound (the off-bus one-shot, a gated grace) is not the bound's
   ladder, so at the bound the full ladder runs again before any host rung. When the ladder
@@ -1460,22 +1479,18 @@ each rung fires only when the gentler one failed or cannot apply.
   have ended, spec 03 I75) and, while the host rung waits on it, `cooldown_until`; until the
   bound's ladder runs, `next_rung`, `next_rung_at` and `next_rung_source` name its mark too (I75's
   deadline feed). One helper, `hold_bound_deadline()`, gives the open
-  hold's escalation deadline for every hold kind: its start + the ceiling (under the spec 03 I42
-  latch, one sampler tick until the early ladder or its host rung has run, then the ceiling again,
-  whose full ladder still runs), or the end of a running power-cycle cooldown when that is later;
+  hold's escalation deadline for every hold kind: its start + the ceiling, or the end of a running power-cycle cooldown when that is later;
   for a `startup_unverified` hold whose startup gate is still pending, at least the re-adopted
   jobs' end + `STARTUP_VERIFY_DEFER_MAX_SEC` (spec 03 I75; no hold is open while such a job still
   serves inside its stated end);
   `bound_sec` is the same mark; `/health`'s `deadline` and the stuck-hold event's and
   alert's `escalation_deadline` all read it. A stuck-hold event past the bound reports `escalated`
   true once the bound ran a ladder or asked for the host rung. Time to the power-cycle request for a
-  hold no class path heals (e.g. a topology-mismatch or 77-only hold, class D): at most 600 s +
+  hold no class path heals (e.g. a 77-only hold, class D): at most 600 s +
   the ladder when the ladder or its full check fails (+ one 10 s sampler tick when a relift check
   gave the verdict), or 600 s + the ladder + 300 s while the check hangs or waits on hugepages; then the cycle, the boot and
-  the startup check. Per class: a fabric-only hold (77, topology mismatch, known fabric fault,
-  latched I46; class D), as above; a hold under the spec 03 I42 latch (class D, a lift whose
-  first job then failed on the fabric), one sampler tick + the ladder (host rung no later than
-  ~10.7 min into the hold, was 14-16 min on the watchdog path); a 77 the episode's reset and sweep already left unverified
+  the startup check. Per class: a fabric-only hold (77, known fabric fault,
+  latched I46; class D), as above; a 77 the episode's reset and sweep already left unverified
   (I29), at most 600 s + one sampler tick, with no second reset; a killed job's leftover stuck in the
   kernel (class J), was open-ended (the hold stood until an operator rebooted), now at most 600 s +
   one sampler tick; an off-bus hold (class B1/B2) whose one-shot below the bound left it unhealed
@@ -1483,7 +1498,7 @@ each rung fires only when the gentler one failed or cannot apply.
   it); a hold under `TT_DEVICE_MCP_FORCE_ESCALATE=0` was open-ended, now bounded as above; a host
   rung deferred by a reset scope or a retry-less denial fires one sampler tick after the deferral
   ends (before, a whole window later); class A (whole tray) and C keep the I37 direct cycle, well inside the bound. Each
-  waits only on a running boot / post-power-cycle cooldown (I65) and fires as it ends. Bounds the about 70 min one Galaxy host sat in a latched topology-mismatch hold
+  waits only on a running boot / post-power-cycle cooldown (I65) and fires as it ends. Bounds the about 70 min one Galaxy host sat in a hold
   with no rung run. Blocking PCI sysfs writes (a remove/isolate, a scoped PCI rescan (I95), a
   bridge reset, the valve's `isolate_chip`, the post-reset cut's remove) go through one in-flight
   writer per broker (`PCI_WRITER`): each write runs in a tracked worker thread with its bound
@@ -1622,21 +1637,9 @@ each rung fires only when the gentler one failed or cannot apply.
   cycle heals it or AC power is removed; the device is back within the next gate plus the full check
   once the tray returns. A fault that needs AC removal is over the 1 h budget by nature: it is paged,
   not hidden.
-- **I84 — A post-reset 77 from the dispatch-probe cap on a proven fabric re-checks at once, with no
-  eth-training wait.** `_verify_device_after_reset` waits `POST_RESET_FABRIC_RETRY_SLEEP_SEC` (60 s)
-  before re-checking a 77 because a reset returns before the eth links re-train. When the 77 is the
-  fabric wrapper's dispatch-probe cap (`dispatch probe hit its <N>s cap without a verdict`), the
-  wrapper ran that probe only after its validator had already moved traffic across every link, so the
-  links were trained and the wait cannot help: the re-check runs at once. It is the same full check,
-  fabric included, and the retry count is unchanged; a re-check that still reaches no verdict is
-  UNKNOWN and held exactly as before (03 I40), never a release (I32). Any other 77 keeps the wait. The
-  wrapper's reason names the cap line ahead of any validator error line above it, so the test reads
-  the cap and not an earlier line. Time to recover: classes H/J (dirty after a job) and every other
-  class whose reset is followed by this verify drop by the 60 s wait when the first pass hits the
-  dispatch cap (a galaxy job kill: 321 s, over the 5 min class J budget; 261 s with this). The
-  worst-case bound is unchanged: the 60 s wait is dropped only where its stated purpose (eth
-  training) is already proven, and a re-check that stalls again is the 77-only hold of 03 I40 with
-  or without the wait. A post-reset fabric pass that reached no verdict because a chip was lost
+- **I84 — A post-reset fabric pass that a lost chip ended fails at once, with no eth-training
+  wait.** `_verify_device_after_reset` waits `POST_RESET_FABRIC_RETRY_SLEEP_SEC` (60 s)
+  before re-checking a 77 because a reset returns before the eth links re-train. A post-reset fabric pass that reached no verdict because a chip was lost
   under it (dead-chip isolation killed the check, or isolated a chip while it ran) is not a 77 at
   all: the verify fails at once (`post_reset_verify_chip_lost`), with no wait and no re-check, and
   the device stays held for the next rung (I32, 03 I40). A wait cannot bring a lost chip back.
@@ -1652,7 +1655,7 @@ each rung fires only when the gentler one failed or cannot apply.
   counts as a failed check: the host rung is due at once (`hold_bound_carried`, `host_rung_due`
   true), not after another ladder; the I65 boot / post-power-cycle cooldown still applies and the
   rung fires as it ends. The first job extends the window only while the release is in doubt: the
-  release followed no just-passed full check on the full cabling (no fabric verdict, a failed or
+  release followed no just-passed full check (no fabric verdict, a failed or
   short count, or a pass older than 300 s; the carry records this as `verified`), or the episode's
   bound ladder had run. After a verified release with no bound ladder, a hold that opens more than
   300 s after the release is a new episode whatever its first job did (`hold_carry_ended`): its
@@ -1723,7 +1726,7 @@ each rung fires only when the gentler one failed or cannot apply.
 
   | Case | Before I82 | With I82 |
   |---|---|---|
-  | Bound ladder's check releases, first job fails on the same fault, re-hold (missing port, I42 latch, known fabric fault, 77-only, generic) | open-ended: ladder, release, failed job, new 10-min clock, repeated (one Galaxy host on 2026-10-17: about every 13 min for about 4 h) | carried: no ladder, power-cycle request at max(episode start + 600 s + ladder, I65 cooldown end) + one sampler tick |
+  | Bound ladder's check releases, first job fails on the same fault, re-hold (known fabric fault, 77-only, generic) | open-ended: ladder, release, failed job, new 10-min clock, repeated (one Galaxy host on 2026-10-17: about every 13 min for about 4 h) | carried: no ladder, power-cycle request at max(episode start + 600 s + ladder, I65 cooldown end) + one sampler tick |
   | Release, re-hold within 300 s with no job, below the bound | new 10-min clock | carried: the class path runs as before; the clock keeps the episode start, so the bound fires no later than episode start + 600 s |
   | First job after the release succeeds, or a full check passes with no hold open, then a new fault | new episode | new episode: unchanged; the class's own fast path runs (a whole-tray drop still goes straight to a power cycle) |
   | Verified release (no bound ladder), first job stopped by its owner inside the window, clean device evidence, kill-reset hold | carried: the hold could open past the bound and ran the full ladder | own clock: one reset, then the full check (about 3 min); a fault it then names takes the carry |
@@ -1731,25 +1734,21 @@ each rung fires only when the gentler one failed or cannot apply.
   | Tenant hold turns into a fault hold within 300 s of a bound ladder's release | one more ladder at 10 min (about 10-13 min) before the host rung | carried: no ladder, power-cycle request at once (I65 cooldown still applies) |
   | Hold open across a broker restart | 10-min clock restarted at the restart | escalates no later than episode start + 600 s |
   | Release, then a broker restart opens the startup hold (a re-adopted job, no hold open at the restart) | the startup hold took the released episode's start: deadline flag, forced escalation and tenant-blocked page at once, over a healthy job | fresh clock while it names no fault: the startup gate decides (spec 03 I75), the bound fires no earlier than the startup hold's start + 600 s; a real hold open across the restart is unchanged |
-  | Release after the bound ladder, then a restart during the first job, then that job or the startup check fails on the same fault (every class: missing port, I42 latch, known fabric fault, 77-only, generic) | host rung at once (the startup hold took the carry) | unchanged: the hold that names the fault takes the carry, host rung at once, no second ladder (I65 cooldown still applies) |
-  | As above, the re-adopted first job ends on a fault, a failing exit or no exit status, and the startup gate's reset and full check fail more than 300 s after that end: link-short classes (missing port, I42 latch, known fabric fault) | host rung right after the failed gate (a startup hold that only deferred the carry lost it once the window closed: fresh clock and one more I83 at-start ladder and its full check before the cycle) | unchanged from base: the pinned carry is taken at the failed gate, host rung at once, no further ladder (I65 cooldown still applies) |
+  | Release after the bound ladder, then a restart during the first job, then that job or the startup check fails on the same fault (every class: known fabric fault, 77-only, generic) | host rung at once (the startup hold took the carry) | unchanged: the hold that names the fault takes the carry, host rung at once, no second ladder (I65 cooldown still applies) |
+  | As above, the re-adopted first job ends on a fault, a failing exit or no exit status, and the startup gate's reset and full check fail more than 300 s after that end: link-short classes (known fabric fault) | host rung right after the failed gate (a startup hold that only deferred the carry lost it once the window closed: fresh clock and one more I83 at-start ladder and its full check before the cycle) | unchanged from base: the pinned carry is taken at the failed gate, host rung at once, no further ladder (I65 cooldown still applies) |
   | The same, 77-only and generic | host rung right after the failed gate (a startup hold that only deferred the carry lost it: fresh clock, a second ladder at the startup hold's start + 600 s, about 10-13 min more, before the cycle) | unchanged from base: host rung at once after the failed gate, no second ladder (I65 cooldown still applies) |
   | The same job ends that way and the startup gate passes, fabric included | release, the first job after it decides | unchanged: the pass releases the hold and saves its own carry |
-  | Verified release (full check passed, fabric on the full cabling), no bound ladder, first job runs past 300 s and fails or is killed, re-hold | n/a | new episode: fresh clock, the class path runs (an off-bus hold's one-shot at its own 120 s), the full ladder at its own 10-min mark, then the power cycle; before this rule the re-hold took the released start and escalated at once (one Galaxy host: a 29-min first job killed for its time limit, re-hold born 32 min old, power cycle 2 min later) |
+  | Verified release (full check passed), no bound ladder, first job runs past 300 s and fails or is killed, re-hold | n/a | new episode: fresh clock, the class path runs (an off-bus hold's one-shot at its own 120 s), the full ladder at its own 10-min mark, then the power cycle; before this rule the re-hold took the released start and escalated at once (one Galaxy host: a 29-min first job killed for its time limit, re-hold born 32 min old, power cycle 2 min later) |
   | Unverified release (no fabric verdict, failed or short count, stale pass), first job runs past 300 s and fails, re-hold | carried | unchanged: carried |
   | Every other class path below the bound | unchanged | unchanged |
 
 - **I83 — A fabric link-short hold gets one ladder at hold start, then the power cycle.** A hold
-  with every expected chip on the bus (none isolated) whose cause is a topology mismatch or a known
-  fabric fault (I30's causes other than a 77: the full fabric check counts fewer links or ports than
-  the cabling expects; such a count is a failed check, never a pass), is the fabric link-short class.
-  So are the measured holds of the same shape: one under spec 03 I42's latch, and one whose last full
-  fabric check failed on missing descriptor ports (spec 03 I71). On the
-  hold's first watchdog tick the broker runs its full reset ladder once (`escalation_kind`
-  `fabric_link_short`; under the I42 latch, past its one-tick bound, the same one ladder runs as that
-  bound's), lifting only spec 03 I46's known-fabric-fault latch first as at the bound, never the I42
-  latch, and then the full health check, fabric included. Under the I42 latch a short count fails, so
-  only a clean pass on the full topology clears it. Single flight: once that pass has run or is
+  with every expected chip on the bus (none isolated) whose cause is a known
+  fabric fault (I30's causes other than a 77: the eth link count dropped, `fabric_links_unseen`;
+  such a count is a failed check, never a pass), is the fabric link-short class. On the
+  hold's first watchdog tick the broker runs its full reset ladder once (`device_hold_escalation_kind`
+  `fabric_link_short`), lifting spec 03 I46's known-fabric-fault latch first as at the bound,
+  and then the full health check, fabric included. Single flight: once that pass has run or is
   running, the idle relift's measured-fault present-mesh retries (spec 03 I56) run no other glx_reset
   in the episode, and the sweep takes no I93 wait; that ladder's check, then the host rung, decide the hold. A check that passes releases the device as any check does (spec 03); the hold never lifts
   without it. A check that still counts short, or a ladder that does not bring the mesh back, asks for
@@ -1765,17 +1764,15 @@ each rung fires only when the gentler one failed or cannot apply.
   rung was granted (the power cycle opted out, or a denial other than the cooldown, including a
   retry armed by a missed request, the per-boot cap or the backstop), the pass is a
   forced run below the bound and the full ladder runs again at the 10-min mark, then the I76 cadence.
-  The same holds under the I42 latch: its one-tick bound counts the pass as the bound's ladder, but a
-  latch shortens the bound, never the 10-min mark. A power cycle denied there for any cause but the
-  cooldown (the rung stays pending, asked each tick) still gets the full ladder at 10 min, with the
-  latch kept, then its full check: only a pass releases; a failure asks for the power cycle again.
-  That ladder spends the pending rung on every link-short path (latched, topology mismatch, missing
-  ports): a denial that clears while its check still waits (e.g. on hugepages) does not cycle the
+  A power cycle denied there for any cause but the
+  cooldown (the rung stays pending, asked each tick) still gets the full ladder at 10 min,
+  then its full check: only a pass releases; a failure asks for the power cycle again.
+  That ladder spends the pending rung on every link-short path: a denial that clears while its check still waits (e.g. on hugepages) does not cycle the
   box before the verdict or the I76 check bound (ladder end + 300 s). A
   cooldown retry armed across the 10-min mark runs no ladder there; the cycle fires as the cooldown ends.
   A re-hold of another class in the same episode below the bound (I82 carry or a broker restart)
   asks for the host rung once and runs no further forced ladder. A check still waiting on the 1G
-  hugepage pool keeps the I76 check window (under the I42 latch too), but that window ends at the
+  hugepage pool keeps the I76 check window, but that window ends at the
   10-min bound at the latest.
   The governor still decides the host rung: the existing stand-back checks and a live tenant refuse
   it as in I76, and the I65 boot / post-power-cycle cooldown denies it and arms the retry, which
@@ -1784,11 +1781,7 @@ each rung fires only when the gentler one failed or cannot apply.
   until the bound. Time to the power-cycle request for this
   class: one ladder plus one full check from hold start, at most 600 s, or the cooldown's end
   when later. With no host rung grantable it adds one ladder plus check at the bound (about 220 s),
-  then I76's cadence; under the I42 latch too. Latched and missing-port holds: were a measured-fault present-mesh glx_reset at
-  once, failed-check relift retries about every 120 s, then the I76 ladder at the bound and the host
-  rung (about 11-16 min to the power-cycle request, with 3-4 futile resets); now the same one ladder
-  plus one full check from hold start (about 2-5 min to the request), at most 600 s, or the
-  cooldown's end when later.
+  then I76's cadence.
   A non-cooldown denial before the 10-min ladder (all link-short holds): the power cycle waits for
   the full check after that ladder, at most 300 s more; a failed check asks at once, a pass releases with no cycle. A retry
   armed by a missed request, the per-boot cap or the backstop: the 10-min ladder runs at 600 s.
@@ -2011,13 +2004,14 @@ each rung fires only when the gentler one failed or cannot apply.
   | Hook's command fails 3 times | the live cycle may also fail | warm reboot after at most 86 s of hook time; then refuted: an I72 miss, the next request at the refuted request + 900 s pending + 0 s, then + 300 s per later miss, paged from the 2nd miss, no I65 cooldown, counted toward the backstop (3 restarts in 2 h, then a page); or unconfirmable: counted (one I65 cooldown, at most 30 min, at most 4 h after repeated cycles) |
 
 - **I89 — A below-floor off-bus hold gets its kept rungs at once, and the full ladder at the
-  10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, `HOLD_CLASS_GENERIC`, not a
+  10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, not a
   whole tray) no longer waits for the I76 bound for its gentle rungs. The gate's first pass runs
   them (`_below_floor_gate_rungs`): a PCI rescan (withheld while a removed chip still owes its I69
   reset), SBR of the chips the defaults allow, and, once every chip is back on the bus, the full
   health check, fabric included. Only a pass lifts the hold (I32); a failed check, or a fabric check
-  that finds fewer links than the cabling expects, keeps it (`below_floor_kept_rungs_unverified`) for
-  the bound. The pass runs once per hold episode and off-bus set; a new set or a new episode runs it
+  that finds fewer eth links than before, keeps it (`below_floor_kept_rungs_unverified`) for
+  the bound; with a stopped or failed job's reset still owed, a failed fabric pass with every chip
+  back pays that one mesh reset at once instead (03 I69). The pass runs once per hold episode and off-bus set; a new set or a new episode runs it
   again. A tenant or a live reset scope skips it, and the next gate pass retries.
 
   Before the bound the SBR defaults do not change. A chip reading all-ones (isolated) is SBR'd. A
@@ -2055,7 +2049,7 @@ each rung fires only when the gentler one failed or cannot apply.
   already failed on the same chips, the sweep's SBR still runs if the drop is below the galaxy floor,
   is not class A or C (I37) and this hold has not SBR'd those chips (an isolated or removed chip, a node-present chip whose link reads down or whose heartbeat reads
   all-ones, or a gone chip with the opt-in), with the rescan and the full check with fabric after it; only a pass lifts, else the power
-  cycle follows (`reset_rung_skipped_failed_unchanged` carries `sbr_owed`). The climb logs that every
+  cycle follows. The climb logs that every
   rung below the host pair has run only when no such SBR is owed. The same SBR is owed when the mesh reset
   itself dropped the chip (off before [], off after [n]: a regressed reset, I31) or no reset failed at
   all. Below the floor and for neither class A nor C, the last-chance sweep first removes each off-bus
@@ -2169,8 +2163,13 @@ each rung fires only when the gentler one failed or cannot apply.
   firmware-first error handling a reader in a loop can take the host down. So `reset_with_quiesce`
   (the mesh reset, the sweep, the operator reset), right after the device pollers stop and before
   the reset fires, runs the broker's holder scan (`pre_reset_scan.clear_device_readers`):
-  - Every holder other than the broker itself is either a tenant (`is_tenant`, or the running job
-    and its children) or a reader.
+  - Every holder other than the broker itself is a tenant (`is_tenant`, or the running job and its
+    children), a foreign holder, or a reader. Only the broker's own processes are readers (05 I15:
+    `device_holders.broker_owned`, a holder in a broker job or exec scope, the broker's own device
+    work, or a descendant of the broker). Any other holder is foreign: it is named in the journal
+    (`pre_reset_holder_scan` `foreign`) and never signalled. A foreign holder refuses an automatic
+    reset (`foreign_holder`, `reset refused: a process that is not the broker's holds the device:
+    ...`); an operator reset records it and goes on, as with a tenant.
   - A tenant refuses an automatic reset (owner `[broker]...`): nothing is signalled, the reset does
     not run (`reset refused: ...`), the tenant is named in
     the journal and in `/health` `pre_reset_blocked_by`, and the hold goes on to the existing
@@ -2291,13 +2290,16 @@ each rung fires only when the gentler one failed or cannot apply.
   env var, config key or CLI option sets it or turns it off. The sweep waits only when ALL of:
   - a Galaxy mesh reset on more than one chip, the hold clock known, and this hold phase's sweep not
     spent (I87);
-  - not a fabric link-short hold (I83: a topology mismatch, a known fabric fault, the 03 I42 latch or
-    missing descriptor ports): that class keeps its one ladder, then the power cycle at once;
+  - not a fabric link-short hold (I83: a known fabric fault): that class keeps its one ladder, then the power cycle at once;
   - every expected chip on the bus, by heartbeat and by `pcie_guard`, none isolated and no removed chip
     a reset would rescan (I69): classes A, B and C keep their own paths;
   - no BMC guard finding in the episode (I91);
   - the first mesh reset belongs to this episode: launched under its stamp, or ended inside it (a
-    reset from an earlier episode spaces nothing).
+    reset from an earlier episode spaces nothing);
+  - the first reset's full check did not end as a kill by an AER burst that lost no chip (I119): a
+    check cut short by a corrected-error burst on a chip that stayed on the bus measured no settling
+    mesh, so the sweep runs at once. A check that failed, a kill that isolated or lost a chip, and a
+    kill by anything but the AER stop keep the wait.
 
   At the bound (I76) the wait is zero: the bound's ladder runs the sweep at once, so the power-cycle
   request is never later than a ladder at 600 s. A first reset that ended late waits only to the
@@ -2309,7 +2311,7 @@ each rung fires only when the gentler one failed or cannot apply.
 
   | Fault class | Before | After |
   |---|---|---|
-  | Fabric/health-check failure or dispatch failure (03 I55), present mesh, first reset failed (D/J/H/F) | sweep at once, then the power cycle | the sweep waits out the gap (about 45-180 s); a heal lifts at about first reset end + 200 s + the sweep (~62 s) + settle + check, with no power cycle; a fail asks for the power cycle up to 200 s later than before, never later than a ladder at 600 s |
+  | Fabric/health-check failure or dispatch failure, present mesh, first reset failed (D/J/H/F) | sweep at once, then the power cycle | the sweep waits out the gap (about 45-180 s); a heal lifts at about first reset end + 200 s + the sweep (~62 s) + settle + check, with no power cycle; a fail asks for the power cycle up to 200 s later than before, never later than a ladder at 600 s |
   | Partial off-bus (B/C), whole tray (A) | unchanged | unchanged (no wait) |
   | ARC not ready (I11) | the I11 retry, then climb | unchanged (a chip off the bus: no wait) |
   | Fabric link-short (I83) | one ladder at hold start, then the power cycle | unchanged (no wait) |
@@ -2317,7 +2319,7 @@ each rung fires only when the gentler one failed or cannot apply.
   | Dirty boot / startup check (03 I75) | unchanged | unchanged |
 
   New wait: at most `MESH_RESET_MIN_GAP_SEC` (200 s) after the first reset ended, and always over by
-  the 600 s hold bound.
+  the 600 s hold bound; none after an AER-killed check that lost no chip (I119).
 
 - **I94 — A chip the bridge rung brings back counts recovered only with a live ARC heartbeat.** A bridge
   reset can re-create a chip's sysfs node with its ARC dead (no telemetry). Back on the bus is not
@@ -2538,8 +2540,8 @@ each rung fires only when the gentler one failed or cannot apply.
   alive after the grace, SIGKILL, each marked no verdict; the check task is reaped, or cancelled when
   it has not ended within the reap; a reader it started after the cut gets SIGKILL; its result is
   never read. The hold stays and the power cycle is requested at once, by 600 s. This covers every
-  term inside the check (each probe's own timeout and kill sequence, the eth reads, I45's
-  traffic-only rerun) without counting any of them. Accepted gaps: (1) a reset stuck past 300 s is
+  term inside the check (each probe's own timeout and kill sequence, the eth reads)
+  without counting any of them. Accepted gaps: (1) a reset stuck past 300 s is
   never killed (I4), up to the 600 s reset timeout, as for every mesh-reset rung; a reset started at
   285 s that runs to its timeout requests the power cycle at about 885 s, so class B1 then recovers
   in about 19-20 min, past its 15 min budget. Tightening it would mean killing a reset mid-run, which
@@ -2713,7 +2715,7 @@ each rung fires only when the gentler one failed or cannot apply.
   readers are stopped first (I87's host-hang note) and one more mesh reset runs under the AER mask
   (`late_chips_mesh_reset` fired, then `late_chips_mesh_reset_done`). Then the caller's own full check
   with fabric decides. Only its pass lifts the hold, through the funnel. A failed check, or one that
-  finds fewer fabric links than the cabling expects, keeps the hold and goes on to the power cycle in
+  finds fewer eth links than before, keeps the hold and goes on to the power cycle in
   the same pass. A chip still missing after the rescan, a failed or refused rescan, or a rescan that
   I69 withheld ends the step at once: no second reset and no added wait (`late_chips_mesh_reset` not
   fired, with the reason). It runs once per hold episode. The step is bounded from its own start
@@ -2773,8 +2775,11 @@ each rung fires only when the gentler one failed or cannot apply.
   outside every broker scope (another user's or project's detached process, whatever its uid) and a
   holder scan that cannot read every process never veto or delay the cycle, and no warning wait is
   added for them: the cycle ends them. Before a power cycle the ladder and the sweep still run in
-  full (I100) and their pre-reset scan clears such a holder like a reader;
-  a whole-tray or all-chips-off drop still goes straight to the cycle. In that pre-cycle run the
+  full (I100). Their pre-reset scan never signals such a holder (05 I15): it refuses those resets,
+  so where the ladder and the sweep did not run the host rung holds (`host_rung_held`) and no cycle
+  fires that pass; a road that reaches the cycle anyway (a whole-tray or all-chips-off drop goes
+  straight to it; a late-chip second reset refused after the first one ran) still cycles, and the
+  cycle ends the holder. The journal below names it either way. In that pre-cycle run the
   scan also runs past a holder it could not read (a gap) when /proc shows the pid here outside every
   broker scope, not protected and not the running job: the reset goes ahead without signalling it,
   and `pre_reset_holder_scan` records it in `gaps_passed`. A gap inside a broker scope or protected
@@ -2807,8 +2812,8 @@ each rung fires only when the gentler one failed or cannot apply.
   tt-smi runs after its own wait. A failed POST_RESET on any chip fails the step without the re-init.
   The reset path's one bounded rescan (the PCI writer's bound, then its 3 s settle) follows, so a chip
   that comes back late is enumerated before the check. The broker's readers are stopped first. The
-  step lifts nothing: the caller's full check with fabric over every cabled link decides (fewer links
-  than the cabling expects is a fail). A pass lifts the hold; a fail, a re-init that failed, or a check
+  step lifts nothing: the caller's full check with fabric over every cabled link decides (fewer eth links
+  than before is a fail). A pass lifts the hold; a fail, a re-init that failed, or a check
   that cannot end by the deadline leads to the power cycle with no added wait. A re-init whose wait
   ends with its scope still cycling gets no settle and no check (the verify counts as failed); one that
   raises is journalled with the chips then on the bus (none counted if the bus cannot be read), and the
@@ -2858,7 +2863,7 @@ each rung fires only when the gentler one failed or cannot apply.
   03 I13) still refuses the reset itself.
 
   What follows is unchanged. The reset's own full check with fabric over every cabled link (I32,
-  03 I78; fewer links than the cabling expects is a fail) decides the release. A failed check keeps the
+  03 I78; fewer eth links than before is a fail) decides the release. A failed check keeps the
   hold: the router does not hand the reset back after it failed, and the I76 ladder at 10 min, then
   the full ladder with the last-chance sweep before the power cycle (I100), still run. Class A/C drops
   keep their direct power cycle (I37, I73). The gate journals `arc_not_ready_mesh_reset` with the chip
@@ -2885,7 +2890,7 @@ each rung fires only when the gentler one failed or cannot apply.
   journals `late_chips_mesh_reset` not fired ("every chip is back, but a second mesh reset ... the
   re-init of the chips present runs instead") and the I104 re-init does POST_RESET on every chip
   present. Then the full check with fabric over every cabled link decides: only its pass lifts the
-  hold, through the funnel; a fail (fewer links than the cabling expects included) keeps the hold and
+  hold, through the funnel; a fail (fewer eth links than before included) keeps the hold and
   requests the power cycle in the same pass. A repeat whose reset does not give up keeps the 300 s
   allowance, and the plain I97 mesh reset keeps its deadline (I97, I102's known gap). Classes A and C
   keep their direct power cycle.
@@ -2954,8 +2959,7 @@ each rung fires only when the gentler one failed or cannot apply.
   failed reset with no off-bus sets on record (an operator reset) stays spent through the in-memory
   latch; the I102 late-chip second mesh reset is still not run while a chip is off the bus; classes A
   and C keep their direct power cycle (I37); the last-chance sweep, the I76 10-min bound's ladder and
-  removed rungs are unchanged. Nothing here lifts a hold: only a full health check with fabric over
-  every cabled link that has just passed does (I32). Cost: one more mesh reset and its check (about
+  removed rungs are unchanged. Nothing here lifts a hold (I32). Cost: one more mesh reset and its check (about
   70 s) on a drop that follows a failed reset in the same hold, in exchange for the full ladder
   before the power cycle.
 - **I109 — The vendor CPLD dump comes before recovery, once per fault episode.** A reset or
@@ -3071,8 +3075,7 @@ each rung fires only when the gentler one failed or cannot apply.
   set by a module parameter that changes only on a module reload; and a BMC's own board-side SMBUS
   polling, for which no documented control is used.
 
-  Unchanged: only a full health check with fabric over every cabled link that has just passed lifts
-  a hold (I32); the 10-min ladder and its power cycle (I76) keep their timing. Cost: on a host with no
+  Unchanged: the hold lifts as I32 says; the 10-min ladder and its power cycle (I76) keep their timing. Cost: on a host with no
   listed unit running, a few `systemctl` calls (milliseconds) per check or reset; with one running,
   its stop and start, bounded at 30 s each per unit as in I12, plus at most 5 s of verify per unit.
 
@@ -3158,8 +3161,7 @@ each rung fires only when the gentler one failed or cannot apply.
   keeps the `unshare` guard. The power-cycle argv written to the request file stays plain ipmitool:
   the shutdown hook and the fallback unit fire it as root. A per-user server that cannot write the
   request file or start the system fallback unit is never asked to fire it, since its host rung is
-  OFF. Nothing here lifts a hold: only a full health check with fabric over
-  every cabled link that has just passed does (I32).
+  OFF. Nothing here lifts a hold (I32).
 
 - **I111 — An idle hold whose fabric check the dead-chip isolation killed, with every chip on the
   bus, runs the forced ladder at the present-mesh grace.** Seen on a 32-chip Galaxy: a chip left the
@@ -3176,9 +3178,8 @@ each rung fires only when the gentler one failed or cannot apply.
   (I96). A run that stands down on a tenant gives the latch back, so the next idle tick retries it.
   The run claims no ceiling window and is not the bound's ladder (`_note_hold_bound_ladder` ignores
   a run below the bound): if the hold stands, the ceiling window, the I76 10-min ladder, its full
-  check and the host rung run on their own clocks, unchanged. Nothing here lifts a hold: only a
-  full check with fabric over every cabled link that has just passed does (I32); a 77, a check
-  with no fabric verdict, or fewer links than the cabling expects keeps the hold. Cost: one mesh
+  check and the host rung run on their own clocks, unchanged. Nothing here lifts a hold (I32); a 77, a check
+  with no fabric verdict, or fewer eth links than before keeps the hold. Cost: one mesh
   reset and its check (about 90 s) at 2 min instead of 10 min on this hold class.
 
 - **I116 — A hung chip below the floor takes the present-mesh reset at the grace, not at the ceiling.**
@@ -3201,6 +3202,90 @@ each rung fires only when the gentler one failed or cannot apply.
   still stated as "holding the cycle until <time>" with that end, shown on `/health` and asked again at
   it (I10). Cycles in a storm are spaced one interval apart; the full ladder still runs before each (I76)
   and nothing releases but a passing full check with fabric (I32).
+- **I119 — A fabric check killed by an AER burst that lost no chip is re-checked at once, a bounded
+  number of times, then the ladder climbs.** The AER stop (03 I118's watch) kills a broker fabric check
+  when a chip's corrected-error counter bursts, and the check then has no verdict (03 I48's 77 path):
+  fabric unknown, a full pass owed. When every chip is still on the bus, none isolated, none removed and
+  the chip count full, the kill measured no fault and no settling mesh, so waiting on the 77 backoff
+  (120, 300, 600, 1200 s) only idles the hold toward its 10-min bound. Instead:
+  - the next fabric check runs at the next relift tick, without the backoff step, and that tick is
+    due 30 s after the last one started (as for a hugepage 77), not the usual relift interval;
+  - at most `FABRIC_AER_KILL_RETRIES` (2) such immediate re-checks run per hold episode, counted per
+    episode and reset with it; when the second is killed too, the retries end and the hold takes the 77
+    path's climb at once (`_fabric_77_fallback`: the escalation to the present-mesh reset, then the
+    sweep and the power cycle as I76 and I87 state), never the idle;
+  - a kill with a chip isolated, off the bus or newly lost is not this case: it keeps the backoff and
+    the dead-chip containment path (I111);
+  - the first reset's spacing before the sweep is skipped on the same condition (I93).
+  Kept, unchanged: the AER kill itself and the containment of a chip that drops (a kill is never
+  suppressed to save time); the hold lifts only on a full check with every expected fabric link that has
+  just passed (I32), so a killed check, a 77 or fewer eth links than before keeps it; the full
+  ladder at the 10-min bound and the full ladder with the last-chance sweep before every power cycle
+  (I76, I89); whole-tray and all-chips-off drops keep their direct power cycle. No env var, config key
+  or CLI option sets the retry count or turns the exemption off. Cost: a hold whose checks are killed
+  by the AER burst climbs after about two extra checks (about 65-80 s each) instead of idling to 10 min.
+
+- **I121 — A confirmed all-chips blackout under a running job ends the job at once and requests the
+  power cycle.** The telemetry sampler confirms a blackout when every expected chip reads `0xFFFFFFFF`
+  on two consecutive samples, the second a real heartbeat read, and the reading has lasted (03 I79).
+  While a broker job is RUNNING and the power cycle is opted in (I71), the broker then, once per job:
+  - ends the job through the preempt kill, SIGTERM and then SIGKILL after `PREEMPT_KILL_GRACE_SEC`,
+    never the 60 s `GRACEFUL_KILL_GRACE_SEC` ladder, and waits a bounded time for the job to leave
+    RUNNING;
+  - requests the class C power cycle (I37) with no mesh reset first, under the device lock, without
+    waiting for the job's own exit or for the post-job gate. Nothing on a device with every chip off the
+    bus can be saved, and the cycle ends the job anyway; the job's teardown no longer reads the off-bus
+    chips.
+
+  Every guard of the I37 request still applies: a reset scope in flight, a manual-recovery stand-back
+  and the power-cycle rate limits hold the cycle, and the hold goes on as before. The preemption skips a
+  job a reset already killed, does nothing while a requested host action is still pending, and does
+  nothing if the job has left RUNNING by the time it holds the device lock. A drop that leaves
+  any expected chip on the bus is not this rule: it keeps the deferral to the job, the full ladder, the
+  ladder at the 10-min bound and the ladder before any power cycle (I76, I89). The hold lifts only on a
+  just-passed startup full check with fabric (03 I78): the boot after the cycle changes none of that.
+  No env var, config key or CLI option turns the preemption off; a host with no power cycle opted in is
+  unchanged.
+
+- **I122 — A fault three broker power cycles in a row did not heal is held as a hardware fault: no more
+  power cycles, resets or sweeps for it.** Power cycles repeated every few hours at a chip the cycle cannot
+  heal (one stuck in PCIe init) heal nothing and cut into whoever is debugging the box, so the doubling of I65
+  has a stop. The rule is one constant, `HARDWARE_FAULT_CYCLES` (3); no env var, config key or CLI option
+  switches it off or raises it.
+  - **Signature.** The fault class family (the hold class letters of 03 I72: `A` whole tray, `B1`
+    and `B2` partial, `C` every chip off, `D` every chip on the bus) plus the set of chips off the bus or whose
+    heartbeat is stopped or not ready. The broker reads it from the sysfs and heartbeat reads the gate already makes, no reset and no
+    fabric pass, and stamps it as `fault_signature` on the I9 ledger record of every power cycle it requests. A
+    record without one (an older broker's, or a read that failed) is unknown: it never counts toward the rule.
+  - **Opens.** When the streak of broker power cycles that ran (I65: the same count, since the last verified release
+    and any operator clear) has at least three records at its end carrying one signature, and a read now (after the
+    boot of the last of them) gives that same signature, the broker writes `hardware_fault.json` in the health dir
+    (the I9 ledger's directory): the signature, the count of cycles tried, the first and last cycle's time. It
+    journals one line `HARDWARE FAULT: ...` and a `hardware_fault_open` health event once, when it opens. Whole-tray
+    and all-chips-off drops still go straight to the power cycle (I37) until then, and every cycle still follows the
+    full ladder (I89), the bounded boot cooldown (I65) and the I9 backstop: the rule only ends the repeats.
+  - **While it is open**, for a read that still gives its signature: no power cycle is requested, and no reset
+    ladder, `glx_reset`, last-chance sweep, bound ladder (I76) or host rung runs, wherever the request comes from
+    (the gate, the idle escalations, the hold watchdog, the direct class A/C paths): each asks the restart
+    guard's gate (03 I129) and this record, so the fabric check runs in no new place. The device stays held, never released and
+    never served on fewer chips; the startup full check with fabric still runs on a boot, and only a just-passed one
+    lifts the hold (03 I78). The same chips under another class family are a different signature: the record never holds
+    it, it gets the normal recovery, ladder and power cycle included, and three of its own cycles open a record for it
+    in the old one's place. A
+    different chip set closes the record (below). `/health` carries
+    `hold_class` `hardware_fault` and `hardware_fault` (`signature`, `cycles`, `first_at`, `since`); it shows no
+    next rung; `tt-device-mcp status` prints it.
+  - **Closes** (the record is removed, normal recovery returns): a full health check with fabric passes (the verified
+    release of I65, which also ends the streak); a re-read that finds a chip set different from the
+    signature (a repair), made once the startup check's settle has passed, never at broker start, where a host
+    still booting shows chips not yet ready: the streak then counts from that moment, and the normal startup check
+    (full, fabric included) runs as on any boot, so a new fault gets the ladder and the power cycle;
+    `tt-device-mcp clear-fault` (root, local: it removes the record and writes the clear time the streak counts from). Clearing never lifts the
+    hold, the device stays held until a full check passes; it only re-arms recovery, so the broker requests cycles
+    again and the record can open again after three more of them.
+  - **Survives** a broker restart and a host boot: it is a file, read on each decision and at startup, never kept in
+    memory alone. A read that cannot decide (a reset step owns the chips) never opens, closes or lifts anything: the
+    record stays as it was. `/health` `hold_bound.next_step` reads `hardware_fault` while it is open.
 
 ## Interfaces
 
@@ -3299,10 +3384,9 @@ it stale ones.
 `_reset_and_verify_device`: adopt any foreign scope; warn loudly on an unknown mode (I15); arm the
 cooldown clock; `reset_with_quiesce` (I4, I12); exactly one attempt (I3, I11), plus the one
 ARC-not-ready retry I11 allows (`_arc_not_ready_retry_due`). On rc 0 the ladder
-verifies with `_verify_device_after_reset`: the full probe pass *including* the fabric traffic
-pass, where a post-reset "no trained link" (77) is retried after an eth-training sleep
-(`POST_RESET_FABRIC_RETRIES` / `_SLEEP_SEC`; a dispatch-cap 77 on a proven fabric re-checks with
-no sleep, I84) and a 77 that persists is UNKNOWN — never a
+verifies with `_verify_device_after_reset`: the full probe pass *including* the fabric
+open, where a post-reset "no trained link" (77) is retried after an eth-training sleep
+(`POST_RESET_FABRIC_RETRIES` / `_SLEEP_SEC`; a pass a lost chip ended fails with no sleep, I84) and a 77 that persists is UNKNOWN — never a
 recovery (no hold is cleared onto a fabric no pass ever proved) and never a failed reset (no
 cooldown, no two strikes, no host-rung climb): it settles as a 77-only fabric-unverified hold that
 spec 03 I40 bounds. The bridge-reset rung
@@ -3400,8 +3484,8 @@ never see it (I18).
 
 **Reset verification scope.** Per I13: on a mesh with a fabric check installed, the operator
 reset's verify is the ladder's own post-reset verify (eth read + fabric pass, 77-retried), so
-`reset_complete` there means the fabric moved traffic. This costs nothing per job; it lengthens the
-operator's reset by one fabric pass (about 45-75 s on a healthy mesh), plus the retry sleep and a second pass on a 77.
+`reset_complete` there means the fabric opened. This costs nothing per job; it lengthens the
+operator's reset by one fabric open, plus the retry sleep and a second pass on a 77.
 **Duration bound.** From the moment the reset holds the device-op lock, the call takes at most:
 the BMC check a mesh reset starts with (`BMC_PREFLIGHT_TIMEOUT_SEC`, 10 s); the pre-reset holder
 clear (in-flight detach `PRE_RESET_DETACH_TIMEOUT_SEC` 30 s + one rescan `PRE_RESET_RESCAN_SETTLE_SEC`
@@ -3444,8 +3528,6 @@ sees a silent fabric pass.
   not known at startup and a degraded Galaxy reads as unknown). If each platform carried its own
   mechanism, a selection flip mid-incident would launder away an armed cooldown — the exact repeat
   reset the cooldown exists to prevent. Hence ONE mechanism, two persistent wrappers (I2).
-- **The Slurm grant is not a rung.** `sudo tt_reidle_downed_node.sh` is scheduler-state repair
-  after recovery; it resets no silicon and reboots no host.
 - **Privilege is measured, not declared.** What the ladder needs to know is what the kernel will
   permit this process, which no operator declaration can state reliably. Measuring also makes the
   refusal readable at boot rather than at the top of the ladder during a wedge.
@@ -3498,7 +3580,7 @@ sees a silent fabric pass.
 | I25/I27 a below-floor drop with a whole tray off is never re-powered: the post-job gate and the idle escalation hand it to the power cycle at once and keep the device held; a partial drop still walks and is released only after the full check, fabric included | `tests/test_offbus_power_cycle.py::test_the_post_job_gate_hands_a_whole_tray_drop_to_the_power_cycle` |
 | I27 a whole tray that came back in part is not cycled at grace 0 and stays held, once per episode (a flapping tray fires on the next whole-tray read); one still wholly off, or a re-read the map cannot place, fires at once | `tests/test_offbus_power_cycle.py::test_a_whole_tray_that_comes_back_in_part_is_not_cycled_at_grace_0`, `::test_a_flapping_whole_tray_still_reaches_the_power_cycle`, `::test_the_whole_tray_deferral_is_per_episode`, `::test_a_tray_still_wholly_off_at_the_re_read_still_fires_at_once`, `::test_a_re_read_the_tray_map_cannot_place_keeps_the_whole_tray_verdict` |
 | I27 with a power cycle configured, a latched whole tray down goes straight to it with no mesh reset; without the latch a partial drop gets the mesh reset at once, and a heal never gets the power cycle; each reset releases only after the full check, fabric included, and the cycle releases nothing | `tests/test_gated_hold_handoff.py::test_a_whole_tray_down_goes_straight_to_the_power_cycle`, `::test_without_the_latch_a_partial_drop_gets_the_mesh_reset_at_once`, `::test_a_partial_drop_the_mesh_reset_heals_never_gets_the_power_cycle`, `::test_the_partial_drops_mesh_reset_releases_only_after_a_passing_fabric_check`, `::test_the_power_cycle_releases_nothing`, `tests/test_startup_fabric_hugepages.py::test_startup_fabric_pass_waits_for_hugepages_then_runs` |
-| I84 a dispatch-cap 77 after a reset re-checks at once (the full check, fabric included); any other 77 waits for eth training; a persisting one stays held | `tests/test_post_reset_gate.py::test_a_dispatch_cap_77_after_a_reset_rechecks_at_once_and_class_j_fits_its_budget`, `::test_a_no_trained_link_77_after_a_reset_still_waits_for_eth_training`, `::test_a_dispatch_cap_77_that_persists_never_releases`, `::test_the_wrapper_reason_names_the_dispatch_cap_over_a_validator_error_line` |
+| I84 a dispatch-cap 77 after a reset re-checks at once (the full check, fabric included); any other 77 waits for eth training; a persisting one stays held | `::test_a_no_trained_link_77_after_a_reset_still_waits_for_eth_training` |
 | I84 a post-reset fabric check that a lost chip ended fails the verify at once, with no eth-training wait | `tests/test_post_verify_drop.py::test_killed_check_no_sleep`, `::test_killed_check_no_sleep_when_a_chip_is_isolated_during_the_check`, `::test_a_plain_no_trained_link_77_still_waits` |
 | I24 the latched gate counts an all-ones chip still in sysfs as off the bus; the mesh reset and the sweep refuse over it | `tests/test_pcie_guard.py::test_chips_off_bus_counts_an_all_ones_chip_still_in_sysfs`, `::test_a_hold_gate_refuses_the_mesh_reset_and_the_sweep_over_an_all_ones_chip` |
 | I24 ENODATA on a bound endpoint is ARC-not-ready, not off the bus, only with a live link and a config vendor read of 0x1e52; 0xffff or a down link is off the bus and a whole tray of it is class A; an unreadable config is held, never ARC-not-ready, never lifts; healthy chips get no config read; an unbound endpoint, a missing node or another errno is off | `tests/test_arc_not_ready.py::test_enodata_on_31_bound_chips_is_not_off_the_bus`, `tests/test_arc_not_ready.py::test_an_unbound_or_missing_chip_still_counts_off_the_bus`, `::test_enodata_with_vendor_ffff_is_off_the_bus`, `::test_enodata_with_the_link_down_is_off_the_bus`, `::test_enodata_with_config_unreadable_is_held_and_named`, `::test_a_healthy_read_makes_no_config_read`, `tests/test_hostpci.py::test_config_vendor_state_reads_the_first_two_bytes`, `tests/test_classac_power_cycle_direct.py::test_an_enodata_tray_reading_ffff_is_class_a`, `::test_an_enodata_tray_with_unreadable_config_never_lifts` |
@@ -3549,9 +3631,11 @@ sees a silent fabric pass.
 | I6 driver record: holders attributed, deduped across devices, junk ignored | `tests/test_device_holders.py::TestDriverHolderRecord::test_a_driver_named_holder_is_attributed_to_its_uid`, `::test_a_process_holding_two_devices_is_listed_once`, `::test_junk_lines_are_ignored` |
 | I6 driver record fails closed: unattributable pid, foreign pid namespace, unreadable file | `tests/test_device_holders.py::TestDriverHolderRecord::test_a_pid_we_cannot_see_is_unattributed_not_absent`, `::test_a_pid_that_holds_no_device_here_is_not_attributed`, `::test_an_unreadable_device_file_marks_the_scan_incomplete` |
 | I6 driver record absent or wholly unreadable falls back to the walk | `tests/test_device_holders.py::TestDriverHolderRecord::test_an_absent_driver_dir_falls_back_to_the_walk`, `::test_a_driver_dir_with_no_devices_falls_back_to_the_walk`, `::test_wholly_unreadable_records_fall_back_rather_than_report_blind` |
+| I6 driver record also names the chips each pid holds (a map; an unreadable chip record makes it incomplete; no record, no map) | `tests/test_device_holders.py::TestDriverHolderRecord::test_the_record_names_the_chips_each_pid_holds`, `::test_a_chip_whose_record_cannot_be_read_makes_the_map_incomplete`, `::test_no_driver_record_is_no_map` |
 | I6 driver record against real hardware, unprivileged | `tests/test_device_hardware.py::test_the_driver_holder_record_answers_completely_without_root`, `::test_a_free_device_passes_the_reset_gate_without_root` |
 | I7 tenant blocks automatic action | `tests/test_device_safety.py::test_governor_never_reboots_over_a_tenant`, `tests/test_device_safety.py::test_stuck_hold_escalation_holds_under_a_foreign_tenant`, `tests/test_device_safety.py::test_stuck_hold_escalation_holds_when_the_holder_scan_is_incomplete` |
 | I7 a deferral names its blocker (job, tenant, or incomplete scan with its gaps); the forced pass emits none | `tests/test_device_safety.py::test_stuck_hold_deferral_names_an_incomplete_scan_and_its_gaps`, `::test_stuck_hold_deferral_names_the_tenant_holder`, `::test_stuck_hold_deferral_names_a_running_broker_job`, `::test_forced_stuck_hold_waives_an_incomplete_scan_and_emits_no_deferral`, `::test_stuck_offbus_hold_deferral_names_an_incomplete_scan`, `tests/test_device_holders.py::test_holder_comm_and_state_read_unknown_for_a_gone_pid` |
+| I6 infrastructure (the telemetry server and the other processes of its pod) is never stopped, signalled or killed: dead-chip stop and kill, in-flight reader cut, reclaim, pre-reset scan, escalation | `tests/test_telemetry_server_never_signalled.py::test_the_dead_chip_stop_and_kill_leave_the_server_and_its_pod_alone`, `::test_the_server_and_its_pod_are_infrastructure_and_nothing_else_is`, `::test_the_server_is_found_by_comm_when_its_exe_is_unreadable`, `::test_a_server_name_under_a_tenant_uid_or_in_a_job_scope_is_still_a_tenant`, `::test_the_in_flight_reader_cut_selects_neither_the_server_nor_its_pod`, `::test_reclaim_never_signals_the_server_or_its_pod`, `::test_the_pre_reset_scan_never_signals_the_server_or_its_pod`, `::test_a_holder_row_built_for_one_pid_is_classified_like_a_scanned_one`, `::test_the_dead_chip_kill_journals_the_infrastructure_it_leaves`, `::test_a_kill_with_no_infrastructure_journals_nothing`, `::test_the_infrastructure_record_names_the_deleted_exe_and_adds_no_survivor`, `::test_a_scan_walks_proc_once_for_every_pod_holder`, `::test_only_the_kubelet_pod_forms_make_a_pod`, `::test_an_exe_marked_deleted_is_still_the_server`, `::test_the_infra_holders_env_var_names_more_infrastructure` |
 | I6 a broker-scoped holder or a `TT_DEVICE_MCP_TENANT_UIDS` uid is a tenant below the uid floor, in the gate, reclaim, the ladder and dispatch | `tests/test_tenant_scope.py::test_the_driver_record_marks_a_scoped_holder`, `::test_the_reset_gate_refuses_over_a_scoped_service_account_holder`, `::test_the_reset_gate_refuses_over_a_configured_tenant_uid`, `::test_reclaim_signals_a_scoped_service_account_holder`, `::test_the_ladder_counts_a_scoped_straggler_of_a_killed_job_as_a_tenant`, `::test_dispatch_waits_for_a_scoped_service_account_holder`, `::test_tenant_uids_env_never_makes_root_a_tenant`, `::test_an_unresolved_tenant_name_is_retried_not_cached` |
 | Reclaim removes the tenant without relaxing I6/I7 | `tests/test_device_holders.py::test_reclaim_signals_only_tenant_holders`, `tests/test_device_holders.py::test_reclaim_escalates_term_to_kill`, `tests/test_device_holders.py::test_reclaim_reports_a_survivor_rather_than_claiming_success`, `tests/test_device_holders.py::test_reclaim_with_nothing_to_reclaim_does_not_rescan_again` |
 | Reclaim never retargets onto a holder that appears after it began | `tests/test_device_holders.py::test_reclaim_never_retargets_onto_a_new_holder_that_appears_after_it_began` |
@@ -3597,18 +3681,16 @@ sees a silent fabric pass.
 | I27 the gated off-bus hold: safe rungs first, grace, idle and nothing standing back, then one power cycle per cooldown with the attempt on disk first; otherwise hold or page once | `tests/test_offbus_power_cycle.py::test_a_latch_never_blocks_a_rung_after_its_boot_nor_the_power_cycle_on_it`, `tests/test_offbus_power_cycle.py::test_no_power_cycle_before_the_safe_rungs_ran`, `tests/test_offbus_power_cycle.py::test_an_unset_command_pages_once_and_the_hold_stands`, `tests/test_offbus_power_cycle.py::test_within_the_grace_it_holds`, `tests/test_offbus_power_cycle.py::test_past_the_grace_and_idle_it_fires_once_with_the_attempt_on_disk_first`, `tests/test_offbus_power_cycle.py::test_the_ladder_then_the_power_cycle_through_the_escalation`, `tests/test_offbus_power_cycle.py::test_a_tenant_or_an_unreadable_scan_holds`, `tests/test_offbus_power_cycle.py::test_a_blocked_power_cycle_pages_once_past_its_bound`, `tests/test_offbus_power_cycle.py::test_anything_objecting_stands_back`, `tests/test_offbus_power_cycle.py::test_checks_that_say_no_let_it_fire`, `tests/test_offbus_power_cycle.py::test_the_mechanism_limits_still_apply`, `tests/test_offbus_power_cycle.py::test_an_unwritable_attempt_record_never_fires`, `tests/test_offbus_power_cycle.py::test_a_failed_fire_keeps_its_error_on_disk`, `tests/test_offbus_power_cycle.py::test_fire_command_never_runs_the_command_under_a_live_os`, `tests/test_offbus_power_cycle.py::test_due_for_the_watchdog_once_per_episode`, `tests/test_offbus_power_cycle.py::test_the_hold_watchdog_forces_one_pass_at_the_grace`, `tests/test_offbus_power_cycle.py::test_a_blank_or_unparseable_power_cycle_command_is_none`, `tests/test_offbus_power_cycle.py::test_a_corrupt_state_file_reads_empty` |
 | I27 bounded: a blocked cycle pages once (high severity) past grace + the bound; a page the hook drops is retried | `tests/test_offbus_power_cycle.py::test_a_blocked_power_cycle_pages_once_past_its_bound` |
 | I27 the manual-recovery guard fails closed: no check configured never fires (pages once), the installed template is the default, a check that is unreadable, raises or times out stands back, a clean check lets it fire, and the tenant is re-read after the checks | `tests/test_offbus_power_cycle.py::test_no_manual_recovery_check_never_fires_and_pages_once`, `tests/test_offbus_power_cycle.py::test_the_installed_check_is_the_default`, `tests/test_offbus_power_cycle.py::test_a_manual_recovery_check_that_cannot_answer_holds_until_the_bound`, `tests/test_offbus_power_cycle.py::test_checks_that_say_no_let_it_fire`, `tests/test_offbus_power_cycle.py::test_a_tenant_arriving_during_the_checks_holds` |
-| I27 the manual-recovery check template: operator power actions count, read-only BMC queries do not, an unreadable journal or auth.log cannot answer | `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_template`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_cannot_answer_on_an_unreadable_journal`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_cannot_answer_when_auth_log_fails_to_read`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_never_globs_an_auth_log_line`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_cannot_answer_on_an_unreadable_auth_log`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_reads_auth_log_within_the_window` |
-| I29 one unverified reset per 77-only episode; next escalation sweeps once, strict on 77, climbs on a measured failure; a sweep still reading 77 holds and pages once for a known no-reset cause, else climbs to the host rung once per episode (ledger-latched across the boot) and then hands off to an operator with a deadline, never releasing | `tests/test_device_safety.py::test_a_reset_that_leaves_the_fabric_unverified_counts_toward_the_relift_bound`, `tests/test_device_safety.py::test_a_second_escalation_after_an_unverified_reset_sweeps_instead_of_resetting`, `tests/test_device_safety.py::test_an_incomplete_sweep_after_an_unverified_reset_does_not_climb`, `tests/test_device_safety.py::test_a_sweep_verify_that_reads_77_is_not_a_release`, `tests/test_device_safety.py::test_a_sweep_that_still_reads_77_holds_and_pages_once_instead_of_climbing`, `tests/test_device_safety.py::test_a_sweep_still_reading_77_with_no_known_cause_climbs_to_the_host_rung_once`, `tests/test_device_safety.py::test_a_77_host_rung_that_could_not_run_hands_off_and_retries`, `tests/test_device_safety.py::test_a_boot_the_77_host_rung_brought_up_hands_off_instead_of_climbing_again`, `tests/test_device_safety.py::test_an_owed_pass_77_reaches_the_host_rung_after_the_sweep_not_at_the_ceiling`, `tests/test_device_safety.py::test_a_77_host_rung_that_cannot_run_pages_once_and_a_later_rung_clears_the_hand_off`, `tests/test_device_safety.py::test_the_host_rung_climb_reports_fired_deferred_or_cannot_run`, `tests/test_startup_fabric_hugepages.py::test_the_first_job_hardware_fault_is_no_77_no_reset_cause`, `tests/test_startup_fabric_hugepages.py::test_a_latched_hold_whose_77_names_the_mismatch_is_no_77_no_reset_cause`, `tests/test_device_safety.py::test_a_latched_hold_whose_sweep_still_reads_a_mismatch_77_climbs_to_the_host_rung` |
+| I27 the manual-recovery check template: operator power actions count, read-only BMC queries do not, an unreadable journal or auth.log cannot answer, a huge auth.log is read from its end, never whole, a year-less stamp ahead of now is last year's | `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_template`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_cannot_answer_on_an_unreadable_journal`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_cannot_answer_when_auth_log_fails_to_read`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_never_globs_an_auth_log_line`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_cannot_answer_on_an_unreadable_auth_log`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_reads_auth_log_within_the_window`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_reads_only_the_end_of_a_huge_auth_log`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_reads_back_past_a_busy_window_in_auth_log`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_ignores_the_cut_first_line_of_a_partial_read`, `tests/test_offbus_power_cycle.py::test_the_manual_recovery_check_reads_december_stamps_as_last_year_in_early_january` |
+| I29 one unverified reset per 77-only episode; next escalation sweeps once, strict on 77, climbs on a measured failure; a sweep still reading 77 holds and pages once for a known no-reset cause, else climbs to the host rung once per episode (ledger-latched across the boot) and then hands off to an operator with a deadline, never releasing | `tests/test_device_safety.py::test_a_reset_that_leaves_the_fabric_unverified_counts_toward_the_relift_bound`, `tests/test_device_safety.py::test_a_second_escalation_after_an_unverified_reset_sweeps_instead_of_resetting`, `tests/test_device_safety.py::test_an_incomplete_sweep_after_an_unverified_reset_does_not_climb`, `tests/test_device_safety.py::test_a_sweep_verify_that_reads_77_is_not_a_release`, `tests/test_device_safety.py::test_a_sweep_that_still_reads_77_holds_and_pages_once_instead_of_climbing`, `tests/test_device_safety.py::test_a_sweep_still_reading_77_with_no_known_cause_climbs_to_the_host_rung_once`, `tests/test_device_safety.py::test_a_77_host_rung_that_could_not_run_hands_off_and_retries`, `tests/test_device_safety.py::test_a_boot_the_77_host_rung_brought_up_hands_off_instead_of_climbing_again`, `tests/test_device_safety.py::test_an_owed_pass_77_reaches_the_host_rung_after_the_sweep_not_at_the_ceiling`, `tests/test_device_safety.py::test_a_77_host_rung_that_cannot_run_pages_once_and_a_later_rung_clears_the_hand_off`, `tests/test_device_safety.py::test_the_host_rung_climb_reports_fired_deferred_or_cannot_run` |
 | I79 an owed-pass 77 climbs at the sweep's end, not at the ceiling; the I40 bound is reached and the I48 backoff uses its first step; a first-time 77 keeps both; a present mesh's failed reset sweeps then climbs; a regressed off-bus hold sweeps then climbs before the ceiling; never released without a passing full check | `tests/test_device_safety.py::test_an_owed_pass_77_reaches_the_host_rung_after_the_sweep_not_at_the_ceiling`, `tests/test_device_safety.py::test_an_owed_77_hold_skips_the_i40_retries_and_the_i48_backoff_and_a_first_time_77_keeps_them`, `tests/test_device_safety.py::test_present_mesh_failed_reset_sweeps_then_climbs_without_the_ceiling_wait`, `tests/test_device_safety.py::test_present_mesh_failed_reset_whose_sweep_recovers_does_not_climb`, `tests/test_device_safety.py::test_a_regressed_offbus_hold_sweeps_then_power_cycles_before_the_ceiling`, `tests/test_device_safety.py::test_a_regressed_offbus_hold_whose_sweep_recovers_does_not_power_cycle` |
 | I79 a cooldown-denied cold rung is retried on each re-check, pages no one, shows its deadline on /health, fires one power cycle once allowed and never again; a cold rung denied for any other reason pages once naming the broker as owner |, `tests/test_device_safety.py::test_a_cooldown_denied_cold_rung_is_retried_on_each_re_check_and_fires_one_power_cycle`, `tests/test_device_safety.py::test_a_cold_rung_denied_for_a_reason_other_than_the_cooldown_pages_once` |
 | I79 a 77 climb the I65 cooldown denied below the bound fires at the cooldown's end through the watchdog retry; a 77 hold whose reset has not run is still never forced below the bound; relift and watchdog together ask for one power cycle | `tests/test_hold_bound.py::test_a_77_climb_the_cooldown_denied_below_the_bound_fires_at_the_cooldowns_end`, `::test_a_77_hold_whose_reset_has_not_run_is_still_never_forced_below_the_bound`, `::test_t2_a_cooldown_denied_77_climb_fires_one_power_cycle_whichever_path_runs_first` |
 | I79 with I76: a 77 climb that fired before the bound is not driven again at the bound; a 77 on the boot a 77 power cycle brought up is handed to an operator and still gets the next power cycle at the bound | `tests/test_hold_bound.py::test_t1_a_77_climb_that_fired_before_the_bound_is_not_driven_again_at_the_bound`, `::test_t3_a_77_on_the_boot_a_77_power_cycle_brought_up_still_gets_the_next_cycle_at_the_bound` |
 | I79 with I31/I22 on a host with no bridge: a partial off-bus hold whose one mesh reset regressed it does not defer the power cycle to the ceiling; the SBR (inapplicable, no bridge), the sweep's one mesh reset and the full check with fabric run once, then one power cycle; a passing full check is the only release; a cycle held off below the ceiling runs no sweep and keeps the hold, and the 10-min pass sweeps then cycles | `tests/test_b1_regressed_no_bridge.py::test_no_bridge_regressed_hold_power_cycles_on_the_first_pass_after_the_kept_rungs`, `::test_no_bridge_regressed_hold_released_only_by_a_passing_full_check`, `::test_no_bridge_regressed_hold_with_the_cycle_held_off_is_asked_again_at_the_ten_minute_mark` |
+| I79 the between-jobs gate's one present-mesh reset that exited 0, left every chip on the bus with ARC ready and failed its full check runs the sweep and the power cycle in that pass; a non-zero exit, ARC not ready, a sweep that passes and no power cycle opted in keep the old behavior | `tests/test_present_mesh_failed_reset.py::test_present_mesh_failed_reset_goes_to_the_ladder_at_once`, `::test_present_mesh_sweep_recovery_releases_without_a_power_cycle`, `::test_failed_reset_with_arc_still_not_ready_keeps_the_backoff`, `::test_failed_reset_that_exited_nonzero_keeps_the_backoff`, `::test_failed_reset_that_did_not_fail_on_the_fabric_keeps_the_backoff`, `::test_failed_reset_with_no_verdict_keeps_the_backoff`, `::test_no_power_cycle_without_the_power_cycle_rung_opted_in`, `tests/test_hold_lift_full_check.py::test_a_kill_reset_whose_full_check_still_finds_the_port_missing_never_releases` |
 | I34 the idle relift runs no check while a host power cycle is pending | `tests/test_hold_bound.py::test_the_idle_relift_runs_no_check_while_a_host_power_cycle_is_pending` |
 | I30 deadline escalation holds a fabric-only present mesh without a reset; real faults keep the ladder | `tests/test_device_safety.py::test_the_deadline_escalation_holds_a_fabric_only_present_mesh_without_a_reset`, `tests/test_device_safety.py::test_the_deadline_escalation_keeps_the_ladder_for_real_faults`, `tests/test_device_safety.py::test_the_deadline_escalation_holds_a_known_fabric_fault_without_a_reset`, `tests/test_device_safety.py::test_the_deadline_escalation_climbs_a_present_mesh_eth_frozen_self_heal_hold` |
-| I30 a dispatch-failure hold is never classed a topology mismatch | `tests/test_dispatch_failure_reset.py::test_a_dispatch_failure_hold_is_not_a_topology_mismatch` |
-| I30 a lost-link hold or a hold under the spec 03 I42 latch is never a no-reset hold; the forced window runs the ladder | `tests/test_fabric_links_missing.py::test_a_links_missing_hold_is_not_a_no_reset_topology_hold`, `tests/test_fabric_links_missing.py::test_a_latched_hold_no_relift_reset_takes_the_ladder_at_the_ceiling` |
-| I28 a uid-0 broker poller never blocks the reset; pollers stop and restart around it | `tests/test_dispatch_failure_reset.py::test_a_uid0_telemetry_holder_does_not_block_the_reset` |
 | I31 a regressed galaxy reset is not repeated in its hold episode; climb or page instead | `tests/test_device_safety.py::test_forced_offbus_ladder_does_not_repeat_a_regressed_galaxy_reset`, `tests/test_device_safety.py::test_forced_offbus_ladder_after_a_regression_sweeps_then_power_cycles_when_opted_in`, `tests/test_device_safety.py::test_an_early_regression_is_latched_before_the_ceiling_deferral`, `tests/test_device_safety.py::test_a_new_hold_episode_resets_again_after_a_regression`, `tests/test_device_safety.py::test_gate_skips_a_repeat_galaxy_reset_after_a_regression`, `tests/test_device_safety.py::test_gate_latches_a_regression_seen_before_any_hold` |
 | I31 a chip dropped after the reset's own check read every chip present is a new drop, not a regression; a reset whose own check missed a chip is still one | `tests/test_post_verify_drop.py::test_post_verify_drop_not_regressed`, `::test_post_verify_drop_not_regressed_on_the_idle_path`, `::test_real_regression_still_flagged`, `::test_real_regression_still_flagged_after_an_older_verified_reset`, `tests/test_device_safety.py::test_stuck_offbus_hold_reset_regression_holds_loudly_never_reboots` |
 | I32 every reset path releases only after a passing fabric pass: the debt settles only on a healthy verdict, the funnel holds fabric-unverified, exemptions | `tests/test_post_reset_gate.py::test_the_debt_settles_only_on_a_healthy_fabric_verdict`, `::test_a_single_chip_or_a_host_with_no_fabric_check_is_exempt`, `::test_a_verified_release_after_a_reset_holds_fabric_unverified`, `::test_no_debt_releases_as_before` |
@@ -3617,8 +3699,7 @@ sees a silent fabric pass.
 | I32 no rung outcome lifts the funnel's hold: the last-chance sweep on a fabric 77, no verdict or an unavailable check holds fabric-unverified with no host rung; a 77-only hold never goes DOWN | `tests/test_post_reset_gate.py::test_the_gate_ladders_last_chance_sweep`, `::test_no_rung_outcome_lifts_a_fabric_unverified_hold`, `::test_only_the_fold_helper_feeds_a_rung_outcome_to_the_fsm`, `::test_a_terminal_rung_on_a_measured_fault_still_goes_down` |
 | I32a a reset drops the pre-reset fabric FAIL: a post-reset 77 holds RECOVERING (bounded), never DOWN | `tests/test_post_reset_gate.py::test_the_measured_fabric_failure_reset_on_the_first_relift` |
 | I32 the post-job gate runs the pass only while a reset owes one, never pre-job; the I40 fallback climbs instead of releasing an owed reset | `tests/test_post_reset_gate.py::test_a_clean_post_job_gate_with_no_debt_runs_no_fabric_pass`, `::test_a_post_job_gate_owed_a_fabric_pass_runs_it_and_settles`, `::test_a_tenant_jobs_own_reset_owes_the_fabric_pass_at_the_post_job_gate`, `::test_a_reset_that_ends_the_job_owes_the_fabric_pass_at_its_post_job_gate`, `::test_a_clean_job_end_reads_no_reset_and_runs_no_fabric_pass`, `::test_a_pre_job_gate_never_runs_the_owed_pass`, `::test_the_77_fallback_never_releases_a_reset_with_no_passing_fabric_pass` |
-| I32 a job's fabric-ok marker: trusted only for an exit-0 job whose own reset is the whole debt, with a parsing plain file, `checked_at` after `reset_at` and the broker's noted reset, inside the run, and the box's chip count; it picks only the light check, a broker reset's debt and every rejection keep the full pass, a failed light check keeps the debt and the hold | `tests/test_post_reset_gate.py::test_a_trusted_fabric_ok_marker_runs_the_light_check_and_settles_the_tenant_reset`, `tests/test_post_reset_gate.py::test_a_fabric_ok_marker_that_fails_any_check_leaves_the_full_traffic_pass`, `tests/test_post_reset_gate.py::test_a_broker_or_another_jobs_reset_in_the_debt_forces_the_full_traffic_pass_whatever_the_marker_says`, `tests/test_post_reset_gate.py::test_the_gate_runs_light_only_for_the_job_whose_marker_was_trusted`, `tests/test_post_reset_gate.py::test_a_light_check_that_finds_fewer_links_keeps_the_debt_and_the_hold`, `tests/test_post_reset_gate.py::test_a_job_that_reset_nothing_judges_no_marker`, `tests/test_job_exit_file.py::test_the_runner_gives_every_job_a_fabric_ok_path_and_clears_a_stale_marker` |
-| I32 a multi-tray Galaxy settles `POST_RESET_SETTLE_SEC` after the newest owed reset before the full check: only the remainder, held, once per reset, inside the I76 bound; an off-bus chip skips or ends it; no wait otherwise | `tests/test_post_reset_settle.py::test_the_debt_stores_the_reset_time_and_keeps_the_latest`, `::test_a_young_tenant_reset_waits_only_the_remainder_then_runs_the_full_check`, `::test_no_wait`, `::test_one_reset_is_waited_for_once`, `::test_a_ladder_reset_inside_the_gate_adds_no_second_wait`, `::test_the_settle_ends_by_the_hold_bound`, `::test_the_bound_and_the_hold_clock_are_untouched_while_settling`, `::test_a_tray_off_the_bus_skips_the_settle_and_observe_runs_at_once`, `::test_a_chip_leaving_mid_settle_ends_the_wait`, `::test_a_broker_start_owes_the_pass_and_never_the_settle` |
+| I32 a multi-tray Galaxy settles `POST_RESET_SETTLE_SEC` after the newest owed reset before the full check: only the remainder, held, once per reset, inside the I76 bound; an off-bus chip skips or ends it; no wait otherwise | `tests/test_post_reset_settle.py::test_the_debt_stores_the_reset_time_and_keeps_the_latest`, `::test_a_young_tenant_reset_waits_only_the_remainder_then_runs_the_full_check`, `::test_no_wait`, `::test_one_reset_is_waited_for_once`, `::test_a_ladder_reset_inside_the_gate_adds_no_second_wait`, `::test_the_settle_ends_by_the_hold_bound`, `::test_the_bound_and_the_hold_clock_are_untouched_while_settling`, `::test_a_tray_off_the_bus_skips_the_settle_and_observe_runs_at_once`, `::test_a_chip_leaving_mid_settle_ends_the_wait`, `::test_a_broker_start_owes_the_pass_and_never_the_settle`, `::test_the_gate_reset_settles_after_it_ends_then_runs_the_full_check`, `::test_a_chip_off_the_bus_after_the_gate_reset_skips_the_settle`, `::test_a_startup_gate_reset_adds_no_settle`, `::test_a_reset_end_restarts_the_settle_of_a_known_reset_only` |
 | I33 no power cycle configured: the gated off-bus hold is handed to an operator once per episode (one page, `/health` `operator_handoff` with the operator as owner), which end with the hold; the manual-recovery check's view is named; a reset the gate refuses releases nothing | `tests/test_gated_hold_handoff.py::test_a_latched_hold_is_handed_to_an_operator_once`, `::test_an_operator_at_work_is_named_on_the_handoff`, `::test_a_reset_the_gate_refuses_releases_nothing` |
 | I34 a requested power cycle suppresses every hold-deadline tick and a forced escalation waiting on the lock; the device stays held with the check owed; one line per request | `tests/test_host_action_suppress.py::test_power_cycle_request_suppresses_every_deadline_tick`, `::test_escalation_waiting_on_the_lock_runs_no_rung` |
 | I34 bounded: a refused or failed request never suppresses; an expired one resumes the ladder; the window is always finite | `tests/test_host_action_suppress.py::test_power_cycle_that_fails_to_launch_does_not_suppress`, `::test_power_cycle_refused_by_the_ledger_does_not_suppress`, `::test_a_request_the_host_never_acted_on_expires_and_the_ladder_resumes`, `::test_pending_window_is_always_finite` |
@@ -3686,53 +3767,45 @@ sees a silent fabric pass.
 | I37/I65 class C at startup: one mesh reset with no failed reset or broker cycle; none after the broker's own cycle, which then waits only for the cooldown | `tests/test_power_cycle_cooldown.py::test_all_off_at_startup_with_no_failed_reset_or_broker_cycle_gets_one_reset`, `::test_all_off_after_the_broker_cycle_brought_this_boot_up_skips_the_reset`, `::test_a_cycle_requested_this_episode_counts_and_one_before_it_does_not` |
 | I37/I65 the gate counts a class A/C direct cycle once: one pass with two cycles already in the backstop window requests one cycle, journals no backstop denial, pages nobody and arms no retry; a pass while it is pending asks nothing; a real fourth cycle in the window is still denied, paged and retried | `tests/test_power_cycle_backstop_once.py::test_one_gate_pass_on_all_off_counts_its_cycle_once`, `::test_a_second_pass_while_the_cycle_is_pending_asks_nothing`, `::test_the_backstop_still_denies_a_real_fourth_cycle` |
 | I78 the driver-wait rescan repeats until every isolated chip is back and then stops; it gives up after its tries, journaled; it ends with the reset and never delays its cleanup; a cancelled reset stops it; no rescan while the settle counts; on both backends (line reader and file reader) the rescan runs after the settle and inside the driver wait | `tests/test_mesh_reset_readd.py::test_the_rescan_repeats_until_the_chip_is_back_and_then_stops`, `::test_the_repeat_gives_up_after_its_tries`, `::test_the_repeat_ends_with_the_reset_and_never_delays_its_cleanup`, `::test_a_cancelled_reset_stops_the_repeats`, `::test_no_rescan_while_the_settle_counts`, `::test_both_backends_rescan_only_once_the_settle_is_over` |
-| I76 every hold kind (77-only, topology mismatch, known fabric fault, latched, generic) runs the full ladder at the 10-min bound, then the host rung; below the bound a no-reset hold keeps its fast path; a latched I42 hold escalates with its latch standing | `tests/test_hold_bound.py::test_every_hold_kind_runs_the_ladder_at_the_bound_then_the_host_rung`, `::test_below_the_bound_a_no_reset_hold_keeps_its_fast_path`, `::test_a_latched_i42_hold_still_escalates_and_its_latch_stands`, `::test_replay_a_latched_topology_mismatch_hold_gets_the_ladder_then_the_power_cycle` |
+| I76 every hold kind (77-only, known fabric fault, generic) runs the full ladder at the 10-min bound, then the host rung; below the bound a no-reset hold keeps its fast path | `tests/test_hold_bound.py::test_every_hold_kind_runs_the_ladder_at_the_bound_then_the_host_rung`, `::test_below_the_bound_a_no_reset_hold_keeps_its_fast_path` |
 | I89/I76/I87: the 10-min bound runs the full ladder, the mesh reset this hold already spent included, and a cooldown-denied cycle gets the last-chance sweep (the mesh reset, then the full check with fabric) at the cooldown's end; a pass lifts with no cycle, a failure or a check cut at the I97/I100 deadline cycles, a present mesh (no chip off the bus) included (I65); the I97 deadline is unchanged | `tests/test_full_ladder_before_cycle.py::test_a_cooldown_deferred_cycle_gets_the_full_ladder_at_600s_and_the_sweep_at_the_cooldown_end`, `::test_a_sweep_that_passes_at_the_cooldown_end_lifts_the_hold_and_cycles_nothing`, `::test_a_sweep_check_cut_at_its_deadline_at_the_cooldown_end_still_power_cycles`, `::test_a_present_mesh_sweep_check_cut_at_its_deadline_at_the_cooldown_end_still_power_cycles`, `tests/test_below_floor_offbus_ladder.py::test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the_retry` |
 | I76 the I29 77 hold with no host rung (reset and sweep already ran this episode) gets the power cycle at the bound in the same run; a killed job's leftover holder (01 I16) does not stand the bound down: no reset runs over it and the host rung is asked for, which a live tenant still refuses | `tests/test_hold_bound.py::test_replay_a_77_held_with_no_host_rung_gets_the_power_cycle_at_the_bound`, `::test_a_killed_jobs_leftover_holder_does_not_stop_the_bound` |
 | I76 a holder the spec 03 I84 valve refused to kill (a running broker job or a tenant fd) does not stand the bound down: the ladder is skipped and the host rung asked for, nobody is killed; a process the valve did not refuse, or a recycled pid, still blocks | `tests/test_deadchip_refused_bound.py::test_a_refused_holder_gets_the_power_cycle_at_the_bound`, `::test_a_tenant_the_valve_never_refused_still_blocks_the_bound` |
 | I76 a cooldown denial of the host rung arms the retry, which fires at the cooldown's end | `tests/test_hold_bound.py::test_a_cooldown_denial_arms_the_retry_and_the_host_rung_fires_at_its_end` |
-| I76 a bound ladder that brings the mesh back but whose full check ends with no pass (77-only, topology mismatch / I42 latch, known fabric fault, generic) does not release and asks for the host rung in the same run; a relift check that fails after the ladder asks for it on the next tick; a check that passes asks for none | `tests/test_hold_bound.py::test_a_failed_check_after_the_bound_ladder_asks_for_the_host_rung_at_once`, `::test_a_relift_that_fails_after_the_bound_ladder_cycles_on_the_next_tick`, `::test_a_passing_check_after_the_bound_ladder_asks_for_no_host_rung` |
+| I76 a bound ladder that brings the mesh back but whose full check ends with no pass (77-only, known fabric fault, generic) does not release and asks for the host rung in the same run; a relift check that fails after the ladder asks for it on the next tick; a check that passes asks for none | `tests/test_hold_bound.py::test_a_failed_check_after_the_bound_ladder_asks_for_the_host_rung_at_once`, `::test_a_relift_that_fails_after_the_bound_ladder_cycles_on_the_next_tick`, `::test_a_passing_check_after_the_bound_ladder_asks_for_no_host_rung` |
 | I76 a check still waiting on hugepages (or hanging) after the bound ladder gets the 300 s check bound, then the host rung; another run inside that bound does not cut the check short | `tests/test_hold_bound.py::test_a_check_still_waiting_on_hugepages_is_bounded_by_the_check_window`, `::test_a_check_still_waiting_on_hugepages_is_bounded_by_the_check_window` |
 | I76 a failed full check in any idle lift after the bound ladder (eth_frozen, off-bus floor, foreign holder) asks for the host rung on the next tick; one still waiting on hugepages asks for none | `tests/test_hold_bound.py::test_a_failed_lift_check_after_the_bound_ladder_asks_for_the_host_rung`, `::test_a_lift_check_still_waiting_on_hugepages_asks_for_no_host_rung`, `::test_a_failed_foreign_holder_check_after_the_bound_ladder_asks_for_the_host_rung` |
 | I76 a server without power-cycle rights that did not opt out names it at startup and in the `hold_bound_no_host_rung` event's `why` and log line; an opt-out or a fireable rung reads as no such cause | `tests/test_fabric_nonroot_scratch.py::test_no_rights_is_reported_at_startup_health_and_hold_bound` |
 | I76 /health shows the bound; the env shortens it, never lengthens it; a stuck-hold event past the bound never reads `escalated` false | `tests/test_hold_bound.py::test_health_shows_the_bound`, `::test_env_shortens_the_bound_never_lengthens_it`, `::test_a_stuck_hold_event_past_the_bound_never_reads_escalated_false` |
-| I76 the latch set by a fabric failure of the first job after a topology-mismatch lift: at the bound (watchdog window or tenant-hold bound) the full ladder runs, the full check with fabric still fails, the broker asks for the power cycle once, the latch stands; a tenant job parked at the gate behind that hold (holding no device fd) never dispatches, and its own tenant-hold bound refuses it with no second power cycle | `tests/test_hold_bound.py::test_replay_the_lift_then_job_fabric_failure_latch_gets_the_ladder_check_and_power_cycle`, `::test_replay_post_reset_lift_latch_with_gated_queued_job_runs_the_ladder_at_the_bound`; walked tick by tick with no idle relift reset, no rung runs below the bound, and the deadline event reads escalated: `tests/test_hold_bound.py::test_replay_a_disproven_lift_hold_gets_the_ladder_and_power_cycle_within_the_class_d_budget` |
-| I76 a disproven I42 lift's bound is one sampler tick and the FORCE_ESCALATE=0 kill switch does not stop it; a hold with no disproven lift keeps the 600 s bound and (77-only) its no-reset fast path, while an unlatched mismatch gets I83's at-start ladder; the early ladder does not count as the 10-min one, so a hold still standing at 600 s with no host action pending gets the full ladder again | `tests/test_hold_bound.py::test_a_disproven_lift_runs_the_bound_ladder_after_one_tick_whatever_the_kill_switch`, `::test_a_hold_with_no_disproven_lift_keeps_the_600s_bound_and_its_fast_path`, `::test_the_10_min_mark_reruns_the_full_ladder_after_an_early_disproven_lift_run` |
-| I76 with I75: under the I42 latch the host rung the early ladder owes (its check bound ran out, or a denied rung still pending) runs below 600 s with no second ladder; `/health` names the ladder one sampler tick in, then that host rung, with or without the kill switch | `tests/test_hold_bound.py::test_the_host_rung_after_an_early_disproven_lift_ladder_runs_no_second_ladder`, `::test_health_names_a_disproven_lifts_early_ladder_then_its_host_rung`; `/health`'s `bound_sec` and `deadline` name the one-tick mark until that early ladder ran, then the 600 s one: `::test_a_disproven_lifts_deadline_moves_to_the_10_min_mark_once_its_early_ladder_ran` |
-| I76 with spec 03 I71: a held 77 whose bound ladder's reset exits 0 but whose full check still finds one descriptor port missing (the traffic-only rerun passing) never releases and asks for exactly one power cycle, with or without the I42 latch | `tests/test_fabric_links_missing.py::test_replay_a_held_77_whose_bound_ladder_leaves_a_port_missing_power_cycles_once` |
 | I76 every hold kind's escalation deadline is start + bound, or a running power-cycle cooldown's end when later; /health, the stuck-hold event and the alert read the one helper | `tests/test_hold_bound.py::test_every_hold_kind_reports_one_escalation_deadline` |
 | I76 a forced run below the bound (off-bus one-shot) is not the bound's ladder: at the bound the full ladder runs again, then the host rung | `tests/test_hold_bound.py::test_a_ladder_below_the_bound_does_not_stand_in_for_the_bounds_ladder` |
 | I76 a host rung or bound ladder a reset scope defers fires on the first sampler tick after the scope ends; a retry-less denial is asked again each tick and journaled once | `tests/test_hold_bound.py::test_a_host_rung_deferred_by_a_reset_scope_fires_on_the_first_tick_after_it`, `tests/test_hold_bound.py::test_a_bound_ladder_deferred_by_a_reset_scope_runs_on_the_first_tick_after_it`, `tests/test_hold_bound.py::test_an_offbus_one_shot_past_the_bound_deferred_by_a_reset_scope_runs_on_the_first_tick_after_it`, `tests/test_hold_bound.py::test_a_host_rung_denied_with_no_retry_is_asked_again_each_tick_and_journaled_once` |
 | I76 a live tenant at the bound is paged once (`hold_bound_tenant_blocked`, naming it), /health shows `tenant_blocked`, and the ladder then the host rung run on the first tick after it leaves | `tests/test_hold_bound.py::test_a_live_tenant_at_the_bound_is_paged_once_and_the_ladder_runs_when_it_leaves`, `tests/test_hold_bound.py::test_a_killed_jobs_leftover_holder_does_not_stop_the_bound` |
 | I76 with spec 01 I20: a running broker job blocks the bound only up to its limit; a preemptable job past it meets the blocked bound as the `hold_bound` waiter, gets its minute (counted from its original start for a re-adopted job) and is killed (SIGTERM, then SIGKILL `PREEMPT_KILL_GRACE_SEC` later); on a startup hold the owed reset and the startup full check, fabric included, run first, a pass alone lifts the hold, and a fail leads to the ladder on the next tick, then the power cycle after the full check before it fails | `tests/test_preemptable.py::test_one_hold_bound_tick_ends_a_readopted_preemptable_job_end_to_end`, `tests/test_preemptable.py::test_a_job_blocked_hold_bound_past_the_limit_starts_the_minute` |
-| I82 a bound ladder's release then a failed first job (missing port, I42 latch, known fabric fault, 77-only, generic) goes to the power cycle at the next hold, not another ladder; a class change keeps the clock; a re-hold past the window with no job, or around a job started after it, is a new episode; the carry never crosses a reboot | `tests/test_hold_episode_carry.py::test_replay_a_release_after_the_bound_ladder_then_a_failed_first_job_goes_to_the_power_cycle`, `::test_a_class_change_on_the_rehold_keeps_the_clock`, `::test_a_rehold_after_the_carry_window_with_no_job_is_a_new_episode`, `::test_a_failed_first_job_keeps_the_carry_however_long_it_ran`, `::test_a_job_started_after_the_window_does_not_extend_it`, `::test_the_carry_does_not_cross_a_reboot` |
+| I82 a bound ladder's release then a failed first job (known fabric fault, 77-only, generic) goes to the power cycle at the next hold, not another ladder; a class change keeps the clock; a re-hold past the window with no job, or around a job started after it, is a new episode; the carry never crosses a reboot | `tests/test_hold_episode_carry.py::test_replay_a_release_after_the_bound_ladder_then_a_failed_first_job_goes_to_the_power_cycle`, `::test_a_class_change_on_the_rehold_keeps_the_clock`, `::test_a_rehold_after_the_carry_window_with_no_job_is_a_new_episode`, `::test_a_failed_first_job_keeps_the_carry_however_long_it_ran`, `::test_a_job_started_after_the_window_does_not_extend_it`, `::test_the_carry_does_not_cross_a_reboot` |
 | I82 a broker restart keeps the clock: a released episode's re-hold goes to the power cycle, a hold open past its bound escalates at once, one past its bound ladder goes to the host rung | `tests/test_hold_episode_carry.py::test_replay_a_restart_whose_startup_check_releases_then_a_failed_first_job_goes_to_the_power_cycle`, `::test_a_hold_open_across_a_restart_keeps_its_clock_even_under_a_startup_why`, `::test_a_hold_open_across_a_restart_after_its_bound_ladder_goes_to_the_host_rung`, `::test_replay_a_restart_whose_real_startup_gate_releases_keeps_the_carry` |
 | I82 the startup hold a restart opens neither takes nor spends a released episode's carry (fresh clock, no false deadline flag, forced escalation or tenant-blocked page; a second restart defers again); a hold open across the restart keeps its start under a startup why; the fresh clock still runs the ladder at its own 10-min mark and lifts only on a full check pass, fabric included | `tests/test_hold_episode_carry.py::test_a_startup_hold_after_a_released_episode_starts_its_own_clock`, `::test_a_startup_hold_restored_across_a_second_restart_still_defers_the_carry`, `::test_a_hold_open_across_a_restart_keeps_its_clock_even_under_a_startup_why`, `::test_a_startup_hold_below_its_own_bound_runs_the_ladder_at_its_own_10_min_mark`, `::test_a_startup_hold_that_deferred_a_carry_lifts_only_on_a_full_check_pass` |
 | I82 a startup hold that turns into a fault hold (the real startup gate's full check fails on a short link count, or the re-adopted job fails) takes a carry in its window: a release after the bound ladder then a restart during the first job then a failure goes to the host rung at once, every class; a re-adopted first job's end closes the window, a clean exit 0 drops the carry | `tests/test_hold_episode_carry.py::test_replay_a_restart_during_the_first_job_after_the_bound_ladder_then_a_failed_check_goes_to_the_host_rung`, `::test_a_startup_hold_whose_real_startup_check_fails_takes_the_carry`, `::test_a_readopted_first_job_closes_the_carry_window` |
 | I82 a re-adopted first job that ends on a fault, a failing exit or no exit status pins the carry to the startup hold: a startup gate that fails more than 300 s after that end still goes to the host rung at once, every class; the pin asks no rung while the gate owns the hold; only a full pass, fabric included, lifts it | `tests/test_hold_episode_carry.py::test_a_readopted_first_job_that_fails_keeps_the_carry_through_a_slow_startup_gate`, `::test_the_pinned_carry_leaves_the_startup_hold_to_its_gate`, `::test_a_slow_real_startup_gate_after_a_failed_readopted_job_goes_to_the_host_rung_and_lifts_only_on_a_pass` |
 | I82 with spec 03 I75: a startup hold deferred behind a re-adopted job (no episode open) is pinned by the job's failing end like an open one; the hold opened after it starts a fresh clock (`carry_deferred`) and escalates nothing | `tests/test_readopt_hold_clock.py::test_the_deferred_startup_hold_does_not_take_a_closed_episodes_carry` |
 | I82 the carry ends when the device proves the release right: a successful first job, or a full check that passes with no hold open, gives the next fault a fresh episode and no cycle; the releasing pass keeps the carry it saves | `tests/test_hold_episode_carry.py::test_a_successful_first_job_ends_the_episode`, `::test_a_passing_full_check_with_no_hold_open_drops_the_carry`, `::test_a_passing_full_check_that_releases_a_hold_keeps_the_new_carry`, `::test_a_pass_whose_release_is_refused_keeps_the_carry` |
-| I82 a verified release (fresh full pass on the full cabling) whose first job outruns the window starts the next hold's clock at zero, with nothing escalated early and its own 10-min ladder then power cycle on time; an unverified release (no verdict, failed, short or stale pass) still carries; a re-hold within the window of a verified release still carries; a verified release by the bound ladder still goes to the power cycle | `tests/test_hold_episode_carry.py::test_replay_a_hold_after_a_verified_release_and_a_long_first_job_is_a_new_episode`, `::test_a_new_episode_after_a_verified_release_runs_its_ladder_at_its_own_10_min_mark_then_the_power_cycle`, `::test_a_long_first_job_after_an_unverified_release_keeps_the_episode`, `::test_a_quick_rehold_after_a_verified_release_keeps_the_episode`, `::test_a_verified_release_by_the_bound_ladder_then_a_long_failed_first_job_still_goes_to_the_power_cycle` |
+| I82 a verified release (fresh full pass) whose first job outruns the window starts the next hold's clock at zero, with nothing escalated early and its own 10-min ladder then power cycle on time; an unverified release (no verdict, failed, short or stale pass) still carries; a re-hold within the window of a verified release still carries; a verified release by the bound ladder still goes to the power cycle | `tests/test_hold_episode_carry.py::test_replay_a_hold_after_a_verified_release_and_a_long_first_job_is_a_new_episode`, `::test_a_new_episode_after_a_verified_release_runs_its_ladder_at_its_own_10_min_mark_then_the_power_cycle`, `::test_a_long_first_job_after_an_unverified_release_keeps_the_episode`, `::test_a_quick_rehold_after_a_verified_release_keeps_the_episode`, `::test_a_verified_release_by_the_bound_ladder_then_a_long_failed_first_job_still_goes_to_the_power_cycle` |
 | I82 after a verified release a first job its owner killed or preempted, the device clean, leaves the kill-reset hold on its own clock; its own timeout, a fault in its log or a fault while it ran keeps the carry; the hold takes the carry once it names a device fault (ladder at the carried bound, then the power cycle), keeps its clock while it names only the kill, and lifts only on a full check pass, fabric included (a short link count fails) | `tests/test_hold_episode_carry.py::test_replay_an_owner_stop_of_the_first_job_after_a_verified_release_starts_a_fresh_episode`, `::test_a_first_job_that_ran_out_its_own_time_keeps_the_episode`, `::test_a_killed_first_job_with_device_evidence_against_it_keeps_the_episode`, `::test_a_kill_reset_hold_that_turns_into_a_device_fault_takes_the_carry_then_the_power_cycle`, `::test_a_kill_reset_hold_naming_only_the_kill_keeps_its_own_clock_at_a_tick`, `::test_a_kill_reset_hold_lifts_only_on_a_full_check_pass_and_starts_the_next_carry_at_its_own_start` |
 | I82 a tenant hold saves no carry and does not take or spend a fault hold's carry | `tests/test_hold_episode_carry.py::test_a_tenant_hold_leaves_no_carry`, `::test_a_tenant_hold_between_does_not_spend_a_fault_holds_carry` |
 | I82 a tenant hold that turns into a fault hold takes a fault carry in its window, not one past it | `tests/test_hold_episode_carry.py::test_a_tenant_hold_that_turns_into_a_fault_hold_takes_the_carry_in_its_window`, `::test_a_tenant_hold_that_turns_into_a_fault_hold_past_the_window_is_a_new_episode` |
 | I82 the first job's end closes the carry window even when a job-end check raises; a clean end drops the carry, a failed one keeps it | `tests/test_hold_episode_carry.py::test_the_first_jobs_end_closes_the_carry_window_even_when_a_job_end_check_raises`, `::test_the_first_jobs_verdict_still_decides_the_carry` |
 | I82 on the carried path the I65 cooldown defers the host rung with no ladder and no cycle, the request fires at its end, once per episode | `tests/test_hold_episode_carry.py::test_the_carried_host_rung_waits_out_the_cooldown_and_asks_once` |
-| I83 a fabric link-short hold (topology mismatch, known fabric fault, I42-latched, missing descriptor ports) runs one ladder on its first tick and asks for the power cycle at once when the full check after it still fails or the mesh did not come back; nothing is released | `tests/test_fabric_link_short.py::test_one_ladder_at_hold_start_then_the_power_cycle_at_once` |
-| I83 no later tick in the episode (the bound, a later window, the hold deadline) runs a second glx_reset or ladder or a second power-cycle request | `tests/test_fabric_link_short.py::test_no_second_glx_reset_or_ladder_in_the_episode`, `tests/test_latched_hold_replay.py::test_an_unlatched_mismatch_hold_gets_its_ladder_at_start_and_none_again_across_a_restart` |
+| I83 a fabric link-short hold (known fabric fault) runs one ladder on its first tick and asks for the power cycle at once when the full check after it still fails or the mesh did not come back; nothing is released | `tests/test_fabric_link_short.py::test_one_ladder_at_hold_start_then_the_power_cycle_at_once` |
+| I83 no later tick in the episode (the bound, a later window, the hold deadline) runs a second glx_reset or ladder or a second power-cycle request | `tests/test_fabric_link_short.py::test_no_second_glx_reset_or_ladder_in_the_episode` |
 | I83 a full check that passes after the ladder asks for no power cycle; one still waiting on hugepages has until min(ladder end + 300 s, the 10-min bound), then the power cycle, under the I42 latch too (its one-tick bound does not shorten that window) | `tests/test_fabric_link_short.py::test_a_full_check_that_passes_after_the_ladder_asks_for_no_power_cycle`, `::test_a_check_still_waiting_gets_the_power_cycle_by_the_bound` |
 | I83 the cooldown delays the power cycle only until its end | `tests/test_fabric_link_short.py::test_the_cooldown_delays_the_cycle_only_until_its_end` |
 | I83 other classes (77-only, off-bus, generic) get no ladder at hold start; an isolated chip is not this class | `tests/test_fabric_link_short.py::test_other_classes_get_no_ladder_at_hold_start`, `::test_an_offbus_chip_is_not_the_link_short_class` |
-| I83 a latched mismatch is this class: one ladder at hold start with the I42 latch kept, the short count asks for the power cycle in the same run, no second ladder, nothing released | `tests/test_fabric_link_short.py::test_a_latched_mismatch_gets_one_ladder_at_hold_start_and_keeps_the_latch` |
-| I83 single flight: once the at-start pass ran, or while it runs, the idle relift's measured-fault present-mesh retries run no other glx_reset (missing-port and latched holds, driven end to end through the watchdog tick and the relift) | `tests/test_fabric_links_missing.py::test_the_idle_relift_runs_no_glx_reset_after_the_at_start_pass`, `::test_the_idle_relift_runs_no_glx_reset_while_the_at_start_pass_runs`, `tests/test_fabric_link_short.py::test_the_idle_relift_runs_no_glx_reset_once_the_at_start_pass_ran` |
-| I83 the latch makes no off-bus hold this class (no ladder at hold start, the off-bus one-shot keeps its time; an isolated chip or whole tray never is); a missing-port hold needs a failed full check (accept-listed ports never fail it) | `tests/test_fabric_link_short.py::test_an_offbus_hold_under_the_latch_is_not_this_class`, `::test_a_missing_port_hold_needs_a_failed_full_check` |
+| I83 single flight: once the at-start pass ran, or while it runs, the idle relift's measured-fault present-mesh retries run no other glx_reset (driven end to end through the watchdog tick and the relift) | `tests/test_fabric_link_short.py::test_the_idle_relift_runs_no_glx_reset_once_the_at_start_pass_ran` |
 | I83 a run that found another class declines once and is not spawned again | `tests/test_fabric_link_short.py::test_an_at_start_run_that_found_another_class_is_not_spawned_again` |
 | I83 the at-start pass stands in for the bound's ladder only after a granted host rung; otherwise the ladder runs at 10 min, then I76 | `tests/test_fabric_link_short.py::test_an_at_start_ladder_whose_host_rung_never_fired_does_not_stand_in_for_the_bounds_ladder`, `::test_a_granted_host_rung_after_the_at_start_ladder_runs_no_second_ladder_at_the_bound` |
-| I83 under the I42 latch a power cycle denied for a cause other than the cooldown still gets the full ladder at 10 min, latch kept; only a passing full check releases, a failing one asks for the cycle again; a cooldown retry armed across the 10-min mark runs no ladder there and the cycle fires at the cooldown's end | `tests/test_fabric_link_short.py::test_a_latched_hold_whose_power_cycle_is_denied_reruns_the_full_ladder_at_ten_minutes`, `::test_a_latched_hold_cooling_past_the_ten_minute_mark_waits_only_for_the_cooldown` |
-| I83/I76 a power cycle denied below the bound and still pending (latched, topology mismatch, missing ports) waits for the full check after the 10-min ladder: a failed check asks for it inside the check window, no verdict asks at ladder end + 300 s, a pass releases with no cycle | `tests/test_fabric_link_short.py::test_a_power_cycle_denied_before_the_ten_minute_ladder_waits_for_that_ladders_check` |
+| I83/I76 a power cycle denied below the bound and still pending (known fabric fault) waits for the full check after the 10-min ladder: a failed check asks for it inside the check window, no verdict asks at ladder end + 300 s, a pass releases with no cycle | `tests/test_fabric_link_short.py::test_a_power_cycle_denied_before_the_ten_minute_ladder_waits_for_that_ladders_check` |
 | I83/I76 a retry after no cycle that ran (missed request, backstop, per-boot cap) does not stand in for the 10-min ladder; only the boot / post-power-cycle cooldown's retry does | `tests/test_fabric_link_short.py::test_a_retry_after_no_cycle_that_ran_does_not_defer_the_ten_minute_ladder`, `tests/test_power_cycle_verified_interval.py::test_the_backstop_is_a_stated_bounded_wait_retried_at_its_end`, `tests/test_power_cycle_cooldown.py::test_the_per_boot_cap_denial_shows_on_health`, `::test_a_boot_3_min_before_startup_holds_to_a_deadline_then_cycles_once`, `tests/test_power_cycle_missed_request.py::test_a_request_the_host_never_acted_on_is_asked_again_as_its_window_ends` |
 | I83 a re-hold of another class after a carried at-start ladder (carry or broker restart) asks for the host rung once, no ladder per tick | `tests/test_fabric_link_short.py::test_a_rehold_of_another_class_after_a_carried_at_start_ladder_asks_for_the_host_rung_once` |
-| I83 with spec 03 I75: on a startup hold the at-start ladder meets a running re-adopted job on `job_running`, stands down to the pending startup gate after the job ends, the gate's full check alone lifts; a failed gate gets the ladder then one power cycle; a below-bound host rung never fires over the running job | `tests/test_fabric_link_short.py::test_a_startup_hold_link_short_leaves_the_at_start_ladder_to_the_startup_gate`, `tests/test_fabric_link_short.py::test_a_below_bound_host_rung_never_fires_over_a_running_readopted_job` |
 | I76 `TT_DEVICE_MCP_FORCE_ESCALATE=0` does not stop the bound, and the boot warning says so; a held job past the bound still starts its escalation and below it names the bound; no message claims the hold has no automatic exit | `tests/test_hold_bound.py::test_the_operator_kill_switch_does_not_stop_the_bound`, `tests/test_rung_privilege.py::test_the_force_escalate_kill_switch_warns_that_the_hold_bound_ignores_it`, `tests/test_hold_bound.py::test_a_held_job_past_its_bound_under_the_kill_switch_says_the_bound_still_runs`, `tests/test_device_safety.py::test_hold_bound_counts_from_the_episode_and_reuses_a_spent_escalation`, `tests/test_dispatch_failure_reset.py::test_floor_message_promises_escalation_only_when_armed` |
 | I58 all off after a failed reset and a broker restart: the startup or a later gate cycles with no second reset; the sweep skips a failed-unchanged set | `tests/test_classac_power_cycle_direct.py::test_replay_all_off_after_a_restart_cycles_with_no_second_reset`, `::test_a_partial_drop_keeps_the_ladder` |
 | I58/I100 the gate's mesh reset skipped on a set whose reset failed in an earlier hold: the host rung's sweep stops the readers, isolates and SBRs the chip and repeats the mesh reset with its full check with fabric; only a pass lifts, once, a fail requests the power cycle within the repeat's allowance, and a repeat that did not run holds with no cycle | `tests/test_below_floor_offbus_ladder.py::test_the_gates_i58_skip_reaches_the_power_cycle_only_through_the_sweep` |
@@ -3778,6 +3851,7 @@ sees a silent fabric pass.
 | I69 one 1 s retrain settle follows the last SBR before the rescan; the never-returns worst case is 44.3 s of waits, 14 + 30.3 N s for N chips | `tests/test_removed_chip_rescan.py::test_the_link_retrains_after_the_last_sbr_before_the_rescan`, `::test_a_removed_chip_rung_stays_inside_its_stated_worst_case`, `::test_the_removed_chip_rung_worst_case_for_two_chips` |
 | I69 the tray-down prelude withholds its rescan while a removed chip is un-reset and goes straight to the ladder; with no record it rescans as before | `tests/test_tray_down_prelude.py::test_the_prelude_rescan_never_re_enumerates_a_removed_un_reset_chip` |
 | I69 a failed mesh reset (rc!=0 and no seen op_mode 0x3 re-power) withholds both rescans while a removed chip exists, journals `mesh_reset_failed` and climbs to the next rung; a seen re-power or rc 0 rescans as before; no removed chip keeps the bare rescan; the driver-wait rescan starts only past the re-power; a failed or unproven full check after the reset keeps the hold, only a passing one, fabric included, releases; the 10-min ladder still fires | `tests/test_mesh_reset_rescan_withhold.py::test_bmc_step_ok_reads_the_re_power_from_the_output`, `::test_a_failed_mesh_reset_withholds_the_rescan_of_an_unreset_removed_chip`, `::test_a_failed_mesh_reset_climbs_to_the_next_rung_and_keeps_the_hold`, `::test_a_mesh_reset_that_re_powered_the_trays_rescans_as_before`, `::test_a_chip_the_broker_never_removed_keeps_the_bare_rescan`, `::test_the_driver_wait_rescan_starts_only_after_the_bmc_re_power_went_out`, `::test_a_clean_mesh_reset_still_owes_the_full_check_before_release`, `::test_a_withheld_rescan_does_not_stop_the_ten_minute_ladder` |
+| I69 a mesh reset with a removed chip rescans the bus below that chip's recorded bridge, only that bridge, before the reset launches; an unproven bridge, a failed rescan or no removed chip never blocks the reset; a non-mesh reset rescans nothing | `tests/test_pre_reset_bridge_rescan.py::test_the_removed_chips_bridge_is_rescanned_before_the_mesh_reset_launches`, `::test_a_bridge_that_no_longer_proves_out_is_not_rescanned_and_the_reset_still_runs`, `::test_a_failed_bridge_rescan_never_blocks_the_reset`, `::test_a_rescan_that_wedges_the_pci_writer_refuses_the_reset`, `::test_a_reset_with_no_removed_chip_rescans_no_bridge`, `::test_a_non_mesh_reset_does_not_rescan_a_bridge`, `::test_rescan_bridge_buses_writes_only_the_named_bridges_and_raises_when_none_could_be`, `::test_the_two_settle_constants_have_two_names`, `::test_one_rescan_helper_serves_the_root_port_and_the_bridge_rescan`, `::test_the_log_says_the_reset_goes_on_only_when_nothing_refuses_it` |
 | I69/03 I4 the bridge rung's gate path runs the full check, fabric included, before clearing dirty; a failed check holds | `tests/test_removed_chip_rescan.py::test_gate_bridge_stage_verifies_with_fabric_before_clearing_dirty`, `::test_gate_bridge_stage_failed_verify_holds` |
 | Stage metrics: structural inapplicability is not "blocked" | `tests/test_metrics.py::test_bridge_reset_missing_pci_address_is_not_applicable_not_blocked` |
 | I75 (the earliest armed deadline: cooldown end, missed retry, AC-power recheck, off-bus one-shot, ceiling window) | `tests/test_health_hold_report.py::test_class_a_inside_the_cooldown_reports_the_cycle_at_the_cooldown_end`, `tests/test_health_hold_report.py::test_missed_power_cycle_retry_is_named`, `tests/test_health_hold_report.py::test_ac_needed_reports_the_recheck`, `tests/test_health_hold_report.py::test_class_b1_isolated_chips_report_the_off_bus_one_shot`, `tests/test_health_hold_report.py::test_class_b1_after_its_one_shot_reports_the_ceiling`, `tests/test_health_hold_report.py::test_a_later_ceiling_window_is_reported_after_the_first`, `tests/test_health_hold_report.py::test_cooldown_candidate_and_next_rung` |
@@ -3794,7 +3868,7 @@ sees a silent fabric pass.
 | I86 the settle before the one check polls the chips: it ends at once when every expected chip answers, at the 60 s bound when one stays off (a failed check then goes to the power cycle) | `tests/test_settle_poll.py::test_settle_early_heal_ends_when_every_chip_answers`, `::test_settle_bound_chip_off_waits_the_bound_then_fails_the_check` |
 | I88 a broker power cycle brings the OS down first and never cuts power under a live OS: BMC pre-flight, request (with the per-try timeout), fallback unit outside the shutdown that survives its killall under an `@` argv[0], then the reboot; the fallback fires the same argv at the clamped bound; a missing hook or command, a failed pre-flight, an unwritable request, a fallback that cannot start or a failed reboot undo their steps and raise PowerCycleNotLaunched; a fallback that will not stop keeps the action pending; the escalation retracts, holds and pages once per episode and never reboots; a refuted cycle is an I72 miss, anchors no I65 cooldown and counts toward the backstop; the next boot confirms, refutes (missed, never late) or leaves the cycle unconfirmed from the BMC restart cause, and a BMC with no cause confirms it from a SEL power-off between the request and the boot (on the BMC clock's offset), never refutes from the SEL; the hook fires only on reboot with a fresh request, stops the fallback and its process tree before any wait, 3 tries at the 5-15 s clamped timeout within systemd-shutdown's 90 s, then a warm reboot; the installer installs it | `tests/test_power_cycle_os_first.py::test_clean_path_checks_the_bmc_writes_the_request_then_the_fallback_then_reboots`, `::test_the_fallback_unit_stays_out_of_the_shutdown_and_survives_its_killall`, `::test_a_hung_shutdown_reaches_the_cycle_once_the_bound_passes`, `::test_the_fallback_fires_under_an_at_sign_argv0_and_its_timeout`, `::test_the_shutdown_bound_clears_a_unit_timeout_and_stays_finite`, `::test_no_hook_installed_raises_not_launched_and_runs_no_step`, `::test_an_unwritable_request_raises_not_launched`, `::test_a_fallback_unit_that_cannot_start_never_reboots`, `::test_a_failed_reboot_stops_the_fallback_and_raises_not_launched`, `::test_a_fallback_that_will_not_stop_keeps_the_action_pending`, `::test_a_stopped_fallback_after_a_failed_stop_raises_not_launched`, `::test_an_argv_the_hook_cannot_carry_raises_not_launched`, `::test_a_missing_cycle_command_raises_not_launched`, `::test_a_bmc_that_fails_the_preflight_never_reboots`, `::test_the_preflight_keeps_the_configured_commands_bmc_options`, `::test_an_opaque_configured_command_gets_only_the_executable_check`, `::test_the_configured_command_never_runs_under_a_live_os`, `::test_unavailable_without_systemd_or_the_hook`, `::test_installed_shutdown_hook_needs_an_executable_file`, `::test_the_escalation_is_unchanged_around_the_clean_path`, `::test_a_cycle_that_cannot_launch_retracts_holds_and_pages_once_per_episode`, `::test_a_preflight_failure_retracts_and_never_reboots`, `::test_a_fallback_left_alive_keeps_the_action_pending_and_the_ledger`, `::test_a_confirmed_cycle_counts_as_before`, `::test_a_refuted_cycle_is_counted_missed_never_late`, `::test_a_bmc_that_never_reports_a_cause_leaves_the_cycle_unconfirmed_and_counted`, `::test_a_cause_the_bmc_cannot_give_says_why_in_the_row_and_the_event`, `::test_a_cause_the_bmc_gives_carries_no_unavailable_reason`, `::test_unknown_from_a_bmc_never_seen_to_report_a_cause_is_unconfirmed`, `::test_a_boot_long_after_the_request_is_not_checked`, `::test_the_hooks_worst_case_fits_systemd_shutdowns_hook_timeout`, `::test_the_per_try_timeout_honours_the_configured_one_within_the_hook_budget`, `::test_hook_fires_the_requested_cycle_after_flushing_on_reboot`, `::test_hook_never_cycles_on_any_other_verb`, `::test_hook_does_nothing_without_a_request`, `::test_hook_ignores_a_stale_request`, `::test_hook_ignores_a_request_with_no_command`, `::test_hook_retries_a_failing_cycle_then_lets_the_reboot_continue`, `::test_the_installer_installs_the_hook_where_the_broker_looks`, `::test_hook_stops_the_fallback_and_its_children_before_any_wait`, `::test_hook_stops_the_fallback_first_and_kills_its_process_group`, `::test_a_refuted_cycle_is_retried_under_i72_and_pages_from_the_second`, `::test_refuted_cycles_count_toward_the_backstop`, `::test_restart_cause_names_the_raw_code`, `::test_rtc_wakeup_confirms_the_cycle`, `::test_an_unmapped_code_is_unconfirmed_and_stamps_nothing`, `::test_a_warm_reboot_that_healed_asks_no_further_cycle`, `::test_a_warm_reboot_still_held_asks_the_cycle_again_in_the_new_episode`, `::test_a_warm_reboot_still_held_under_a_cooldown_or_the_backstop_waits_for_the_governor`, `::test_the_missed_retry_leaves_a_cooldown_retry_of_the_same_episode`, `::test_a_bmc_with_no_restart_cause_confirms_the_cycle_from_its_sel`, `::test_no_power_off_in_the_window_leaves_the_cycle_unconfirmed_never_refuted`, `::test_a_failed_sel_read_leaves_the_cycle_unconfirmed`, `::test_the_power_off_is_found_under_later_records_in_the_whole_query_output`, `::test_the_sel_queries_keep_the_cycle_commands_bmc_options`, `::test_a_cause_the_bmc_answers_never_reads_the_sel`, `tests/test_fsm.py::test_boot_merge_names_a_refuted_cycle_a_warm_reboot`, `tests/test_power_cycle_host_rung.py::test_a_cycle_that_cannot_launch_os_first_never_reboots_and_holds` |
 | I88 the cycle says why and warns the box: one journal line (and the fallback unit's description) names the unit, the fault class, the chips with their PCI addresses, the reason and the hold start, noted from memory before the unit starts, and a failing journal never holds the cycle; a cycle sent on the hold's first pass (I27's whole-tray note through the gate, I37's class A and class C direct cycle) names its class and off-bus chips with their addresses before the gate keeps the hold's off-bus set, with no chip isolated; the pending marker reads `possible` with every field where a step that can end in a cycle starts (the ladder at the I76 bound, the last-chance ladder, a whole tray off the bus and the hold lift that sends it straight to the cycle) and `requested` when the unit starts, is not written when no cycle can follow or outside a broker, and is removed when the hold lifts; a write that fails returns false, is logged, leaves no temp file, and the cycle still runs | `tests/test_power_cycle_os_first.py::test_the_trigger_is_journaled_before_the_unit_starts_and_names_it`, `::test_a_failing_trigger_journal_still_issues_the_cycle`, `::test_the_escalation_journals_class_chips_and_hold_before_the_unit`, `::test_a_possible_cycle_is_marked_for_other_users_with_every_field`, `::test_clearing_removes_the_marker_and_a_second_clear_is_quiet`, `::test_no_possible_marker_when_no_cycle_can_follow`, `::test_the_marker_reads_requested_when_the_unit_starts`, `::test_a_marker_that_cannot_be_written_never_holds_the_cycle`, `::test_a_write_that_fails_midway_leaves_no_temp_file`, `::test_a_whole_tray_drop_marks_a_cycle_possible`, `::test_the_last_chance_ladder_marks_a_cycle_possible_before_it_runs`, `::test_the_hold_lifting_removes_the_marker`, `::test_the_escalation_marks_the_cycle_possible_then_requested`, `::test_a_whole_tray_the_gate_sends_to_the_cycle_is_marked_and_journaled_as_whole_tray`, `::test_a_drop_its_class_sends_straight_to_the_cycle_is_marked_and_journaled_with_it`, `tests/test_hold_bound.py::test_the_ladder_at_the_bound_marks_a_cycle_possible_before_it_runs` |
-| I89 a below-floor off-bus hold: the gate rescans at once and lifts only on a passing full check with fabric (a check short of the cabled links keeps the hold); SBR keeps its defaults before the bound (a gone chip only when opted in, never an enumerated chip), runs once per episode and off-bus set and waits out a tenant; at the bound every kept rung runs in order (rescan, SBR of the bridged off-bus chips, the one mesh reset, full check) then the power cycle; without the opt-in a gone chip gets no SBR try and is not queued, and a chip the rung could not fire on is un-queued, a spent mesh reset is not repeated (I87, I22), a cooldown arms the retry; below the bound I58 still climbs at once | `tests/test_below_floor_offbus_ladder.py::test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle`, `::test_the_bound_rescans_and_sbrs_before_the_cycle_after_a_failed_mesh_reset`, `::test_a_forced_run_below_the_bound_repeats_a_failed_mesh_reset_before_the_power_cycle`, `::test_sbr_that_heals_at_the_bound_lifts_on_the_full_check_with_no_mesh_reset`, `::test_an_enumerated_chip_is_never_sbrd_even_at_the_bound`, `::test_below_the_bound_a_gone_chip_waits_for_the_opt_in_and_the_host_rung_for_the_bound`, `::test_below_the_bound_a_mesh_reset_that_failed_on_the_same_chips_climbs_at_once`, `::test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the_retry`, `::test_the_gate_rescans_at_once_and_lifts_only_on_the_full_check`, `::test_the_gate_sbrs_a_gone_chip_when_opted_in_once_per_episode_and_set`, `::test_the_gate_keeps_the_sbr_defaults`, `::test_the_gate_waits_and_retries_when_a_tenant_holds_the_device`, `::test_a_fabric_check_short_of_the_cabled_links_keeps_the_hold`, `::test_without_the_opt_in_the_bound_tries_no_sbr_on_a_gone_chip_and_queues_nothing`, `::test_a_bridged_gone_chip_reaches_the_bridge_write_at_the_bound`, `::test_an_opted_in_gone_chip_with_no_bridge_is_unqueued`; a node-present chip whose link reads down or whose heartbeat reads all-ones is removed with the readers stopped (killed once every remove worked, left stopped after a failed one), then SBR'd, and a failed check after it keeps the hold for the power cycle; a chip whose remove fails is not reset; the climb's sweep before the power cycle SBRs every bridged off-bus chip, one whose SBR this hold already spent included (below the bound as well as at it), then repeats the failed mesh reset and its full check, lifting only on a passing full check, but none at or above the floor (all chips off included): `::test_a_dead_link_chip_with_its_node_present_is_isolated_then_sbrd_at_the_bound`, `::test_a_dead_link_chip_whose_remove_fails_is_not_reset`, `::test_the_sweep_runs_its_sbr_when_none_ran_this_hold`, `::test_the_sweep_sbr_is_below_the_floor_only`, `::test_the_sweep_sbrs_a_chip_whose_round_this_hold_already_spent`, `::test_at_the_bound_the_sweep_reruns_a_spent_sbr_and_the_failed_mesh_reset_before_the_power_cycle`; SBR defaults before the bound: `tests/test_device_safety.py::test_a_stalled_but_enumerated_chip_is_not_treated_as_gone`, `tests/test_device_safety.py::test_a_gone_chip_is_left_to_the_hold_by_default` |
+| I89 a below-floor off-bus hold: the gate rescans at once and lifts only on a passing full check with fabric (a check short of the cabled links keeps the hold); SBR keeps its defaults before the bound (a gone chip only when opted in, never an enumerated chip), runs once per episode and off-bus set and waits out a tenant; at the bound every kept rung runs in order (rescan, SBR of the bridged off-bus chips, the one mesh reset, full check) then the power cycle; without the opt-in a gone chip gets no SBR try and is not queued, and a chip the rung could not fire on is un-queued, a spent mesh reset is not repeated (I87, I22), a cooldown arms the retry; below the bound I58 still climbs at once | `tests/test_below_floor_offbus_ladder.py::test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle`, `::test_the_bound_rescans_and_sbrs_before_the_cycle_after_a_failed_mesh_reset`, `::test_a_forced_run_below_the_bound_repeats_a_failed_mesh_reset_before_the_power_cycle`, `::test_sbr_that_heals_at_the_bound_lifts_on_the_full_check_with_no_mesh_reset`, `::test_an_enumerated_chip_is_never_sbrd_even_at_the_bound`, `::test_below_the_bound_a_gone_chip_waits_for_the_opt_in_and_the_host_rung_for_the_bound`, `::test_below_the_bound_a_mesh_reset_that_failed_on_the_same_chips_climbs_at_once`, `::test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the_retry`, `::test_the_gate_rescans_at_once_and_lifts_only_on_the_full_check`, `::test_the_gate_sbrs_a_gone_chip_when_opted_in_once_per_episode_and_set`, `::test_the_gate_keeps_the_sbr_defaults`, `::test_the_gate_waits_and_retries_when_a_tenant_holds_the_device`, `::test_without_the_opt_in_the_bound_tries_no_sbr_on_a_gone_chip_and_queues_nothing`, `::test_a_bridged_gone_chip_reaches_the_bridge_write_at_the_bound`, `::test_an_opted_in_gone_chip_with_no_bridge_is_unqueued`; a node-present chip whose link reads down or whose heartbeat reads all-ones is removed with the readers stopped (killed once every remove worked, left stopped after a failed one), then SBR'd, and a failed check after it keeps the hold for the power cycle; a chip whose remove fails is not reset; the climb's sweep before the power cycle SBRs every bridged off-bus chip, one whose SBR this hold already spent included (below the bound as well as at it), then repeats the failed mesh reset and its full check, lifting only on a passing full check, but none at or above the floor (all chips off included): `::test_a_dead_link_chip_with_its_node_present_is_isolated_then_sbrd_at_the_bound`, `::test_a_dead_link_chip_whose_remove_fails_is_not_reset`, `::test_the_sweep_runs_its_sbr_when_none_ran_this_hold`, `::test_the_sweep_sbr_is_below_the_floor_only`, `::test_the_sweep_sbrs_a_chip_whose_round_this_hold_already_spent`, `::test_at_the_bound_the_sweep_reruns_a_spent_sbr_and_the_failed_mesh_reset_before_the_power_cycle`; SBR defaults before the bound: `tests/test_device_safety.py::test_a_stalled_but_enumerated_chip_is_not_treated_as_gone`, `tests/test_device_safety.py::test_a_gone_chip_is_left_to_the_hold_by_default` |
 | I90 the bridge rung's detail starts `device reset:`; /status during it has `device_resetting` and the op row's `resetting` true, false for a non-reset op and after it | `tests/test_removed_chip_rescan.py::test_status_shows_the_bridge_rung_as_a_device_reset` |
 | I91 the guard refuses op_mode `0x0`/`0x00`/`0`/`00` (any case, decimal, octal, over lanplus), a missing or unreadable op byte, `exec` and `shell`; it passes `0x3` and read-only calls; a refused call never execs the real binary; the mounted copy refuses as ipmitool; no env/flag/config is read | `tests/test_ipmi_guard.py::test_the_guard_refuses_the_legacy_retimer_reset`, `tests/test_ipmi_guard.py::test_the_guard_passes_op_mode_3_and_read_only_calls`, `tests/test_ipmi_guard.py::test_a_refused_call_never_execs_the_real_binary`, `tests/test_ipmi_guard.py::test_the_mounted_copy_refuses_as_ipmitool`, `tests/test_ipmi_guard.py::test_nothing_switches_the_guard_off` |
 | I91 arming mounts the guard read-only over every target and fails closed (a mount that fails or does not read back, the host namespace); a wrapper that cannot arm runs no reset | `tests/test_ipmi_guard.py::test_arm_mounts_the_guard_over_every_target_read_only`, `tests/test_ipmi_guard.py::test_arm_fails_closed_when_a_target_is_not_the_guard_after_mounting`, `tests/test_ipmi_guard.py::test_arm_fails_closed_when_a_mount_fails`, `tests/test_ipmi_guard.py::test_the_wrapper_runs_no_reset_when_it_cannot_arm`, `tests/test_ipmi_guard.py::test_the_wrapper_refuses_to_mount_in_the_host_namespace` |
@@ -3804,11 +3878,19 @@ sees a silent fabric pass.
 | I91 tt-smi's fallback text or the guard's refusal: rc 0 becomes 1, `bmc_legacy_reset_attempted` host_at_risk, paged once; an unarmed guard (or `unshare` failing) is a reset that did not fire; a guarded reset still owes the full check, fabric included, before release | `tests/test_ipmi_guard.py::test_the_fallback_never_reads_as_a_passing_reset_and_pages_once`, `tests/test_ipmi_guard.py::test_a_guard_that_cannot_arm_is_a_reset_that_did_not_fire`, `tests/test_ipmi_guard.py::test_a_guarded_reset_still_owes_the_full_check_before_release` |
 
 | I92 before every reset (mesh reset, sweep, operator reset) the holder scan runs after the pollers stop: a reader gets SIGTERM, 10 s, SIGKILL; a tenant refuses an automatic reset and is named in the event and /health; an operator reset is not refused by a tenant; an off-bus bound chip is detached before any kill and an undetachable one keeps every reader alive; a D-state reader is fenced for the host rung; a refused reset keeps the fabric owed; a zombie the driver names whose thread group exited is no holder unless its file is open elsewhere or the walk is incomplete; one whose live thread holds the device refuses; one with live threads that cannot be told is polled every 1 s, once per pid and start time, until the reserve (the scan's last phases, the mesh reset and a full check with fabric sized to the chips) before the 10-min mark, measured from the mark and not the cooldown-extended deadline (30 s for an operator reset), so a zombie that clears on the last poll has its reset and full check done before the mark, then refuses and the hold still gets the ladder at 10 min; the scan event names its parent and thread count; real processes show the kernel facts; a scan bug lets the reset run; the bridge rung journals `targets_detached` and kills nothing | `tests/test_pre_reset_holder_scan.py::test_every_reset_kills_the_reader_after_the_pollers_stop_and_before_the_reset`, `::test_a_reader_gets_sigterm_then_sigkill_after_the_10s_grace`, `::test_a_tenant_refuses_an_automatic_reset_named_in_health_and_the_fabric_stays_owed`, `::test_an_operator_reset_is_not_refused_by_a_tenant`, `::test_an_off_bus_chip_is_detached_before_any_reader_is_killed`, `::test_an_off_bus_chip_that_cannot_be_detached_keeps_its_readers_alive`, `::test_on_bus_chips_readers_are_killed_with_no_detach`, `::test_an_unkillable_reader_is_fenced_for_the_host_rung`, `::test_a_scan_bug_does_not_stop_the_reset`, `::test_the_bridge_rung_journals_its_detached_targets_and_kills_nothing`; `::test_a_detach_that_blocks_in_the_kernel_is_bounded_and_refuses_the_reset`, `::test_a_holder_inside_a_reset_is_never_signalled_and_the_reset_is_refused`, `::test_a_reset_already_running_refuses_before_the_scan`, `::test_a_registered_local_reset_and_its_child_read_as_in_reset`, `::test_a_refused_mesh_reset_is_journalled_as_refused_and_settles_no_debt`, `::test_a_refused_sweep_reset_is_journalled_and_releases_the_aer_mask`, `::test_a_pid_gap_is_rescanned_once_then_refuses_an_automatic_reset`, `::test_a_pid_gap_that_clears_on_the_rescan_lets_the_reset_proceed`, `::test_an_operator_reset_records_a_pid_gap_and_still_clears_the_readers`, `::test_a_gap_no_pid_explains_is_recorded_and_the_reset_proceeds`, `::test_a_zombie_whose_whole_thread_group_exited_is_no_holder_and_the_reset_runs_at_once`, `::test_an_exited_zombie_whose_file_may_be_open_elsewhere_still_refuses`, `::test_a_zombie_leader_with_a_live_thread_holding_a_device_fd_is_refused`, `::test_a_zombie_leader_whose_live_threads_cannot_be_read_is_rescanned_until_it_settles_45s_later`, `::test_a_zombie_leader_that_settles_as_exited_lets_the_reset_run`, `::test_a_zombie_that_never_settles_hits_the_bound_refuses_and_is_waited_for_once`, `::test_the_wait_is_once_per_pid_and_start_time_not_per_pid`, `::test_a_live_pid_gap_gets_no_zombie_wait_and_still_refuses`, `::test_an_unknown_zombie_beside_a_live_gap_gets_no_wait`, `::test_a_live_holder_still_blocks_beside_an_exited_zombie_and_the_job_is_never_signalled`, `::test_an_automatic_resets_zombie_wait_ends_before_the_hold_ladder_mark`, `::test_a_zombie_cleared_on_the_last_poll_has_its_reset_and_full_check_done_before_the_ladder_mark`, `::test_a_hold_begun_in_a_power_cycle_cooldown_ends_the_wait_one_reserve_before_the_ladder_mark`, `::test_the_scan_event_names_the_zombie_its_parent_and_its_threads`, `tests/test_zombie_info_proc.py::test_a_killed_unreaped_child_is_a_zombie_with_no_thread_left_and_no_holder`, `::test_a_zombie_leader_with_a_live_thread_holding_the_node_is_a_holder`, `::test_a_process_that_is_no_zombie_has_no_zombie_info`, `tests/test_pre_reset_holder_scan.py::test_an_automatic_reset_past_an_unseen_holder_is_refused_and_the_fabric_stays_owed`, `::test_a_scan_that_raises_lets_the_reset_proceed`; the operator reset refuses while another is in flight: `tests/test_reset.py::test_an_operator_reset_refuses_while_another_reset_is_in_flight`, `::test_a_streaming_operator_reset_refuses_while_another_reset_is_in_flight`; a refused reset keeps the hold and the I76 bound still runs the ladder at 10 min, then the power cycle: `tests/test_hold_bound.py::test_every_hold_kind_runs_the_ladder_at_the_bound_then_the_host_rung`, `::test_a_reset_the_holder_scan_refuses_keeps_the_hold_and_the_bound_cycles`, `::test_a_tenant_the_holder_scan_finds_bounds_the_hold_and_the_ladder_runs_when_it_leaves` |
+| I92 with 05 I15: an operator reset records a foreign holder and signals it not; an automatic one is refused by it | `tests/test_foreign_holder_never_signalled.py::test_an_operator_reset_records_a_foreign_holder_and_signals_it_not`, `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_signals_no_foreign_holder_and_refuses_the_reset` |
 
 | I93 the gap: 200 s after the first reset ended, cut so the wait ends by the 600 s bound; no wait without the first reset or the hold clock; no env/config knob | `tests/test_mesh_reset_repeat.py::test_the_gap_wait_ends_by_the_hold_bound`, `tests/test_mesh_reset_repeat.py::test_the_gap_wait_needs_the_first_reset_and_the_hold_clock`, `tests/test_mesh_reset_repeat.py::test_no_env_or_config_knob_changes_the_gap` |
-| I93 a failed first reset: the sweep's mesh reset waits out the gap (the hold stands), its full check runs; a fail asks for the power cycle, a pass lifts the hold; a first reset ending late waits only to the bound | `tests/test_mesh_reset_repeat.py::test_a_failed_first_reset_spaces_the_sweeps_mesh_reset_then_asks_for_the_power_cycle`, `tests/test_mesh_reset_repeat.py::test_a_spaced_sweep_whose_full_check_passes_lifts_the_hold`, `tests/test_mesh_reset_repeat.py::test_a_first_reset_ending_late_waits_only_to_the_bound`, `tests/test_dispatch_failure_reset.py::test_a_failed_post_reset_check_stays_held_and_climbs`, `tests/test_job_kill_reset.py::test_a_failed_post_kill_check_stays_held_and_climbs` |
-| I93 no wait on a fabric link-short hold (I83), a chip off the bus, a BMC guard finding, a first reset from another episode or a spent sweep | `tests/test_mesh_reset_repeat.py::test_the_sweep_waits_only_on_a_present_mesh_after_this_episodes_reset`, `tests/test_fabric_links_missing.py::test_a_lost_link_that_a_reset_does_not_heal_stays_held`, `tests/test_fabric_links_missing.py::test_a_latched_hold_resets_and_a_post_reset_mismatch_fails_and_climbs` |
+| I93 a failed first reset: the sweep's mesh reset waits out the gap (the hold stands), its full check runs; a fail asks for the power cycle, a pass lifts the hold; a first reset ending late waits only to the bound | `tests/test_mesh_reset_repeat.py::test_a_failed_first_reset_spaces_the_sweeps_mesh_reset_then_asks_for_the_power_cycle`, `tests/test_mesh_reset_repeat.py::test_a_spaced_sweep_whose_full_check_passes_lifts_the_hold`, `tests/test_mesh_reset_repeat.py::test_a_first_reset_ending_late_waits_only_to_the_bound``tests/test_job_kill_reset.py::test_a_failed_post_kill_check_stays_held_and_climbs` |
+| I93 no wait on a fabric link-short hold (I83), a chip off the bus, a BMC guard finding, a first reset from another episode or a spent sweep | `tests/test_mesh_reset_repeat.py::test_the_sweep_waits_only_on_a_present_mesh_after_this_episodes_reset` |
 | I93 at the 600 s bound the ladder runs at once, never waits for the gap, and a failing check asks for the power cycle | `tests/test_mesh_reset_repeat.py::test_the_bound_runs_the_ladder_and_asks_for_the_power_cycle_at_600s` |
+| I93 a first reset whose check was killed by an AER burst that lost no chip skips the gap; a failed check, a chip lost or isolated under the check, a non-AER kill and a check that ended without a kill keep it | `tests/test_aer_kill_recovery.py::test_the_sweep_skips_the_gap_after_an_aer_killed_check_that_lost_no_chip`, `tests/test_aer_kill_recovery.py::test_the_gap_stays_for_every_other_first_reset_outcome`, `tests/test_aer_kill_recovery.py::test_the_verify_notes_an_aer_kill_only_when_no_chip_was_lost` |
+| I119 an AER-killed check with no chip lost is re-checked at the next relift tick with no backoff, at most twice per episode, then the hold climbs instead of idling toward the bound | `tests/test_aer_kill_recovery.py::test_an_aer_killed_check_is_rechecked_at_once`, `tests/test_aer_kill_recovery.py::test_the_relift_tick_for_an_aer_kill_is_the_short_one`, `tests/test_aer_kill_recovery.py::test_the_immediate_retries_are_bounded_then_the_hold_climbs`, `tests/test_aer_kill_recovery.py::test_a_killed_check_with_a_lost_chip_keeps_the_backoff` |
+| I119 the AER reason texts the stop writes are the ones the monitor reads, and the retry count resets with the episode | `tests/test_aer_kill_recovery.py::test_the_telemetry_reasons_match_the_monitors_aer_markers`, `tests/test_aer_kill_recovery.py::test_only_an_aer_kill_reads_as_one`, `tests/test_aer_kill_recovery.py::test_the_retry_count_resets_with_the_episode` |
+| I119 a hold released after AER-killed checks still needs a later full fabric pass | `tests/test_aer_kill_recovery.py::test_a_release_after_aer_kills_still_needs_a_full_fabric_pass` |
+| I121 a confirmed all-chips blackout under a running job preempts it (SIGTERM, SIGKILL after `PREEMPT_KILL_GRACE_SEC`) and requests the class C power cycle without waiting for the job's exit or the post-job gate | `tests/test_class_c_preempt.py::test_a_confirmed_blackout_under_a_job_preempts_it_and_requests_the_power_cycle` |
+| I121 a partial drop under a running job keeps the deferral and the ladder; the preemption fires once per job and only with the power cycle opted in | `tests/test_class_c_preempt.py::test_a_partial_drop_under_a_job_keeps_the_deferral`, `tests/test_class_c_preempt.py::test_the_preemption_fires_once_per_job`, `tests/test_class_c_preempt.py::test_no_power_cycle_opted_in_leaves_the_job_alone`, `tests/test_class_c_preempt.py::test_a_power_cycle_already_requested_is_not_asked_again`, `tests/test_class_c_preempt.py::test_a_job_a_reset_is_already_killing_is_not_preempted_again`, `tests/test_class_c_preempt.py::test_a_job_that_ends_while_the_device_op_is_busy_is_left_alone` |
+| I121 after the power cycle the hold lifts only on a just-passed full check with fabric | `tests/test_class_c_preempt.py::test_after_the_cycle_the_hold_needs_a_passing_full_check_with_fabric` |
 | I94 a chip the bridge rung re-creates with no live ARC heartbeat (missing, ENODATA, all-ones) stays isolated, its rung counts failed; a live heartbeat within the bounded wait recovers it; the hold reaches the off-bus one-shot in one sampler tick and lifts only through the full post-reset check, fabric included | `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_on_the_bus_with_a_dead_arc_stays_isolated`, `tests/test_bridge_reset_arc_dead.py::test_an_all_ones_heartbeat_is_not_a_live_arc`, `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_with_a_live_heartbeat_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_that_comes_up_within_the_wait_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_dead_reenumeration_reaches_the_one_shot_on_its_short_clock`, `tests/test_bridge_reset_arc_dead.py::test_the_arc_wait_is_bounded`, `tests/test_bridge_reset_arc_dead.py::test_a_pci_wedged_pass_reads_no_heartbeat` |
 | I95 no source string names the global rescan file; the scoped rescan writes only the Tenstorrent root port's bus, also for an off-bus chip's remembered port and at startup with the tray already off | `tests/test_scoped_pci_rescan.py::test_no_source_string_names_the_global_rescan_file`, `::test_the_scoped_rescan_writes_only_the_tenstorrent_root_ports_bus`, `::test_an_off_bus_chips_remembered_root_port_is_still_rescanned`, `::test_at_startup_with_the_tray_already_off_the_bus_the_recorded_port_is_rescanned` |
 | I95 every rescan rung (reset path, bridge batch, bare rescan of dead chips, tray-down and below-floor), the bridge reset and the health probe write only the Tenstorrent root port; with none, each fails, writes nothing and does not latch | `tests/test_scoped_pci_rescan.py::test_every_rescan_rung_reaches_only_the_tenstorrent_root_port`, `::test_with_no_tenstorrent_root_port_every_rescan_rung_fails_without_a_global_write`, `::test_the_bridge_reset_rescans_only_the_tenstorrent_root_port`, `::test_a_bridge_reset_with_no_tenstorrent_root_port_fails_without_a_global_write`, `::test_the_health_probe_rescans_only_the_tenstorrent_root_port`, `::test_the_health_probe_with_no_tenstorrent_root_port_writes_nothing` |
@@ -3822,7 +3904,6 @@ sees a silent fabric pass.
 | I97 the reset starts only when a give-up (300 s), or the reset, settle and the check's 180 s allowance, still ends before the 585 s hold-age deadline; an older hold gets the power cycle at once | `tests/test_below_floor_offbus_ladder.py::test_the_i97_reset_keeps_its_deadline_and_a_refusal_power_cycles_but_the_repeat_holds`, `::test_the_repeated_mesh_reset_runs_at_once_under_the_deadline_or_one_from_its_start` |
 | I97 started at the latest age the deadline allows, the power cycle is requested by 600 s and the hold stays: after a failed check, and with no check after a reset that runs long, runs past the deadline or gives up at its driver wait again | `tests/test_below_floor_offbus_ladder.py::test_the_power_cycle_after_the_mesh_reset_before_the_host_rung_is_requested_by_its_bound` |
 | I97 a full check still running at the deadline is failed: its reader gets SIGTERM, then SIGKILL after the grace, nothing lifts on its late pass, and the power cycle is requested by deadline + grace + reap | `tests/test_below_floor_offbus_ladder.py::test_a_full_check_still_running_at_the_deadline_fails_and_power_cycles` |
-| I97 a fabric pass after the mesh reset short of the cabled links fails the check: the hold stays and the power cycle follows | `tests/test_below_floor_offbus_ladder.py::test_a_fabric_check_short_of_the_cabled_links_after_the_mesh_reset_before_the_host_rung_power_cycles` |
 | I97 a passed check whose lift the funnel refuses keeps the hold with no power cycle; the next pass, or the bound's own, runs no second I97 reset and, on a failed check, requests the power cycle by the bound | `tests/test_below_floor_offbus_ladder.py::test_a_refused_lift_after_the_mesh_reset_before_the_host_rung_still_power_cycles_by_the_bound` |
 | I97 once per hold episode; a new episode gets its own | `tests/test_below_floor_offbus_ladder.py::test_the_mesh_reset_before_the_host_rung_runs_once_per_hold_episode` |
 | I97 a whole tray off still goes straight to the power cycle with no reset, also with chips ARC-not-ready on the other trays | `tests/test_below_floor_offbus_ladder.py::test_a_whole_tray_off_with_arc_not_ready_chips_still_power_cycles_with_no_reset` |
@@ -3881,12 +3962,12 @@ sees a silent fabric pass.
 | I102 reset_with_quiesce at the bound with the scope still cycling: no cut, no rescan, pollers not restored | `tests/test_reset_wait_until.py::test_quiesce_keeps_the_pollers_down_while_the_bounded_reset_still_cycles` |
 | I102 no `wait_until`: the wait stays `DEVICE_RESET_TIMEOUT_SEC`; a bound only shortens it | `tests/test_reset_wait_until.py::test_no_wait_until_keeps_the_reset_timeout_and_a_bound_only_shortens_it`, `tests/test_reset_wait_until.py::test_without_a_bound_the_wait_runs_to_the_reset_timeout` |
 | I103 a holder outside every broker scope never holds a class A/C cycle, before or at the deadline; a broker job's holder or a running job does | `tests/test_classac_power_cycle_direct.py::test_the_deadline_climb_cycles_past_an_unreadable_scan_but_never_a_tenant`, `tests/test_foreign_holder_power_cycle.py::test_a_foreign_holder_never_delays_the_all_chips_off_cycle` |
-| I103 at the 10-min bound a foreign holder on a partial drop gets the full ladder and the sweep, then the cycle; the identity is journaled | `tests/test_foreign_holder_power_cycle.py::test_the_bound_ladder_and_sweep_resets_clear_a_foreign_holder_then_the_cycle`, `::test_a_foreign_holder_at_the_bound_gets_the_ladder_and_sweep_then_the_cycle` |
+| I103 at the 10-min bound a foreign holder on a partial drop gets the full ladder and the sweep, then the cycle; the identity is journaled | `tests/test_foreign_holder_power_cycle.py::test_at_the_bound_a_foreign_holder_is_never_signalled_and_no_cycle_runs_without_the_ladder`, `::test_a_foreign_holder_at_the_bound_gets_the_ladder_and_sweep_then_the_cycle` |
 | I103 a running broker job defers the cycle until it ends, then the cycle fires; a job waiting on a holder or queued does not defer it | `tests/test_foreign_holder_power_cycle.py::test_a_running_broker_job_defers_the_cycle_until_it_ends`, `::test_a_running_broker_job_defers_the_cycle_until_it_ends` |
 | I103 the host-rung climb and the off-bus gated cycle fire past a foreign holder or an unreadable scan; a broker job's holder holds them | `tests/test_device_safety.py::test_stuck_hold_climb_does_not_reboot_when_a_tenant_arrives`, `::test_stuck_hold_climb_cycles_past_an_incomplete_holder_scan`, `tests/test_offbus_power_cycle.py::test_a_foreign_holder_or_an_unreadable_scan_never_holds` |
-| I103 the pre-power-cycle reset scan clears an unscoped holder like a reader and still refuses a scoped one | `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_clears_a_foreign_holder_and_refuses_a_job_holder` |
-| I103 a reset outside a pre-cycle run still refuses a foreign holder; the sweep then clears it | `tests/test_foreign_holder_power_cycle.py::test_a_reset_outside_a_pre_cycle_run_is_refused_and_the_sweep_clears_the_holder` |
-| I103 through the broker's own scan hook, the pre-cycle scan still refuses a broker job's holder | `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_still_refuses_a_job_holder_through_the_broker` |
+| I103 with 05 I15: the pre-power-cycle reset scan never signals an unscoped holder (the container case included) and refuses the reset; it still refuses a scoped one as a tenant | `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_signals_no_foreign_holder_and_refuses_the_reset` |
+| I103 with 05 I15: the gate's mesh reset and the sweep both refuse under a foreign holder, signal it not, and the host rung holds | `tests/test_foreign_holder_power_cycle.py::test_every_reset_under_a_foreign_holder_is_refused_and_no_cycle_follows` |
+| I103 through the broker's own scan hook, the pre-cycle scan still refuses a broker job's holder, and an unscoped one too, unsignalled | `tests/test_foreign_holder_power_cycle.py::test_the_pre_cycle_scan_still_refuses_a_job_holder_through_the_broker` |
 | I103 a pre-cycle reset runs past a gap /proc shows outside every broker scope (`gaps_passed`); a scoped or protected, stuck or unseen gap still refuses; outside a pre-cycle run a visible gap still refuses | `tests/test_foreign_holder_power_cycle.py::test_a_pre_cycle_reset_runs_past_a_visible_gap_but_not_an_unseen_scoped_or_stuck_one`, `::test_a_visible_gap_still_refuses_outside_a_pre_cycle_run` |
 | I103 an unreadable scan at the bound still lets the ladder and sweep resets run, then the cycle; outside a pre-cycle run it refuses and the sweep runs | `tests/test_foreign_holder_power_cycle.py::test_an_unreadable_scan_at_the_bound_runs_the_ladder_and_sweep_resets_then_the_cycle`, `::test_an_unreadable_scan_outside_a_pre_cycle_run_still_refuses_and_the_sweep_runs` |
 | I103 every power-cycle road (automatic, off-bus gated) journals `power_cycle_foreign_holders` for a foreign holder and not a scoped one; a holder read that hangs or raises never holds the cycle | `tests/test_foreign_holder_power_cycle.py::test_every_power_cycle_road_journals_the_foreign_holder_and_not_a_scoped_one`, `::test_a_holder_read_that_hangs_or_raises_never_holds_the_cycle` |
@@ -3948,4 +4029,10 @@ sees a silent fabric pass.
 | I116 a hung chip below the floor with every chip on the bus takes the present-mesh reset at the grace and not before; a mass wedge takes it as before | `tests/test_device_safety.py::test_idle_relift_resets_a_hung_chip_below_the_floor_at_the_present_mesh_grace`, `tests/test_device_safety.py::test_idle_relift_escalates_an_all_arc_frozen_present_mesh` |
 | I116 a relift tick before the grace makes the next relift due at the grace | `tests/test_device_safety.py::test_a_relift_tick_before_the_grace_re_arms_the_next_one_at_the_grace` |
 | I116 the reset runs once per hold, and a failed full check keeps the hold and releases nothing | `tests/test_device_safety.py::test_idle_relift_resets_a_hung_chip_once_per_hold_and_a_failed_check_keeps_the_hold` |
-| I102 with I103: the late-chip second mesh reset runs in the pre-cycle sweep, so its pre-reset scan clears a holder outside every broker scope and runs (at the 10-min bound, on the I97 path, and in the sweep outside the bound); its wait still ends at the step's start plus `LATE_CHIP_STEP_SEC`; a failed full check keeps the hold and the cycle journals the holder; a holder in a broker job's scope or the running job's own process still refuses it, nothing lifts and the hold goes on to the cycle | `tests/test_late_chips_after_driver_wait.py::test_the_late_chip_second_reset_clears_a_foreign_holder_and_keeps_its_bound`, `::test_a_job_holder_still_refuses_the_late_chip_second_reset_and_the_hold_goes_on_to_the_cycle` |
+| I102 with I103 and 05 I15: a holder outside every broker scope refuses the late-chip second mesh reset and is never signalled (at the 10-min bound, on the I97 path, and in the sweep outside the bound); a failed full check keeps the hold, the hold goes on to the cycle and the cycle journals the holder; a holder in a broker job's scope or the running job's own process still refuses it, nothing lifts and the hold goes on to the cycle | `tests/test_late_chips_after_driver_wait.py::test_the_late_chip_second_reset_never_signals_a_foreign_holder`, `::test_a_job_holder_still_refuses_the_late_chip_second_reset_and_the_hold_goes_on_to_the_cycle` |
+| I122 three broker power cycles in a row that did not heal one fault (same signature) stop the fourth request and the hold shows hardware_fault; two still get the third | `tests/test_hardware_fault.py::test_three_failed_cycles_with_one_signature_stop_the_fourth_and_show_a_hardware_fault`, `tests/test_hardware_fault.py::test_two_failed_cycles_still_get_the_third_request`, `tests/test_hardware_fault.py::test_it_opens_only_on_three_in_a_row_with_the_live_signature_unchanged`, `tests/test_hardware_fault.py::test_the_count_is_three` |
+| I122 a power-cycle record carries its fault signature; an unsigned record, a cycle a passing check followed, and a cycle with no boot after it never count | `tests/test_hardware_fault.py::test_a_power_cycle_record_carries_the_fault_it_was_requested_for`, `tests/test_hardware_fault.py::test_an_unsigned_record_never_counts`, `tests/test_hardware_fault.py::test_a_cycle_a_passing_check_followed_does_not_count`, `tests/test_hardware_fault.py::test_no_count_before_the_host_has_booted_after_the_last_cycle` |
+| I122 an open record blocks every power-cycle decision for its signature and resets nothing while the device stays held; a different signature gets normal recovery | `tests/test_hardware_fault.py::test_the_open_record_blocks_every_decision_for_its_signature`, `tests/test_hardware_fault.py::test_the_gate_resets_nothing_and_the_device_stays_held_under_an_open_fault`, `tests/test_hardware_fault.py::test_a_different_signature_after_the_third_cycle_gets_normal_recovery` |
+| I122 the 10-min ladder is skipped only for the open signature | `tests/test_hardware_fault.py::test_the_ten_minute_ladder_is_skipped_only_for_the_open_signature` |
+| I122 a passing full check, a different chip set read once settled (the startup check then runs; a broker start keeps the record open) or the operator clear closes the record; the clear never lifts the hold | `tests/test_hardware_fault.py::test_a_passing_full_check_closes_the_record`, `tests/test_hardware_fault.py::test_a_different_chip_set_closes_the_record_and_the_next_cycle_is_normal`, `tests/test_hardware_fault.py::test_a_broker_start_on_a_booting_host_keeps_the_record_open_and_a_settled_different_chip_set_closes_it`, `tests/test_hardware_fault.py::test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold`, `tests/test_hardware_fault.py::test_the_clear_command_fails_where_the_record_cannot_be_written` |
+| I122 the record survives a broker restart and a host boot | `tests/test_hardware_fault.py::test_the_record_survives_a_broker_restart_and_a_host_boot` |

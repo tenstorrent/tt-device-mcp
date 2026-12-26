@@ -38,7 +38,9 @@ job log, so every "installed" claim below is verified, not assumed.
   system broker only when euid is 0 *and* the systemd directory (`/run/systemd/system`,
   overridable as `SYSTEMD_DIR` for tests) exists; a normal user — or root in a container — gets
   the per-user daemon. `--broker`/`--user` force those modes, and an explicit `--broker`
-  without systemd is refused, not degraded. The choice is about process shape and paths only —
+  without systemd is refused, not degraded. `--link-guard` installs only the link guard (spec 03 I132,
+  `deploy/install-link-guard.sh`: its own venv under `/opt/tt-device-link-guard` and
+  `tt-device-link-guard.service`), never picked by inference and refused where the broker is active or enabled. The choice is about process shape and paths only —
   what this daemon may do to the device follows from spec 04 I17, not from which arm ran here.
 - **I2 — The system installer builds from THIS tree, not a clone.** It pip-installs the checkout
   the script runs from into `/opt/tt-device-broker/venv` and stages a `--no-deps` wheel of the
@@ -106,7 +108,7 @@ job log, so every "installed" claim below is verified, not assumed.
   them to read: health gating is on by default and the rungs are measured at boot (spec 04 I17).
 - **I14 — The fabric validator is pinned and flips atomically.** Every host builds
   `fabric-validator.pin`'s exact tt-metal SHA into a SHA-keyed prefix; `current` is flipped via
-  `ln -sfn` + `mv -Tf` only once all three pinned binaries exist, so a health check can never
+  `ln -sfn` + `mv -Tf` only once the pinned binary exists, so a health check can never
   observe a half-built prefix. The build runs only out of band (systemd oneshot,
   retried hourly by its timer) — never inside the health gate or the updater — and it never
   competes with a box that serves: idle scheduling class on CPU and disk (`CPUSchedulingPolicy=idle`,
@@ -191,15 +193,16 @@ job log, so every "installed" claim below is verified, not assumed.
   is no child of the new broker), or a persisted queued spec (`<log-dir>/queued/*.json`; a job
   queued behind one that has just ended would be dispatched seconds before the restart, which cuts
   its output pipe and fails it). A running broker job that the broker may preempt (a serving
-  worker, which stays RUNNING while it has no work) is busy unless the box's own idle command says
-  its holder has nothing in flight (I24); a stream that holds a box is such a job. Only an idle
-  count, or that idle command's yes, writes the dispatch hold (spec 01 I18: `<pid>
+  worker, which stays RUNNING while it has no work) is busy unless the serving owner's update
+  window is open and the box's own idle command says its holder has nothing in flight (I24); a
+  stream that holds a box is such a job. Only an idle count, or the window and that idle command's
+  yes, writes the dispatch hold (spec 01 I18: `<pid>
   <epoch>` in `/run/tt-device-broker/dispatch-hold`, written under a temporary name and renamed into
   place, so the broker never reads it half-written), waits `TTDEV_HOLD_SETTLE_SEC` (default 2, under
   the broker's `PREEMPT_GRACE_SEC`) for a dispatch already past the broker's check to show up, and
   counts again under the hold. A job that appeared meanwhile removes the hold at once and defers
   (I20). The hold is never written over a running job that is not preemptable, or whose holder is
-  not idle by the idle command, because the broker counts a live hold as one more waiting job and
+  not idle by the idle command or has no open window, because the broker counts a live hold as one more waiting job and
   preempts a no-time-limit job for it (spec 01 I20). Over an idle preemptable job the hold is the
   handover (I24): the broker's own preempt ends the job. An applying lap keeps the
   hold until `systemctl restart` returns (systemd also removes it with the RuntimeDirectory), so
@@ -217,7 +220,7 @@ job log, so every "installed" claim below is verified, not assumed.
   no dispatch hold, and does no drain, preempt or restart, and the next lap, a minute later, looks
   again. No time bound, job cap or lap count forces an apply on a busy box: a stream or a
   long job holds the update back for as long as it runs. The one running job that does not hold it
-  back is a preemptable job whose holder is idle (I24). The update applies at the first lap that
+  back is a preemptable job whose holder is idle inside an open update window (I24). The update applies at the first lap that
   finds the box idle: it takes the hold (I18), counts again under it, and a job that appeared in
   between releases the hold and defers the same way. After the install, just before
   `installed.sha` is written, the lap looks once more (I24) and restarts nothing if a job or a
@@ -226,12 +229,14 @@ job log, so every "installed" claim below is verified, not assumed.
   starts it, over a listed reset scope too (the new broker's startup waits it out before its queue
   opens); only a live-pid device-op lock still bars it (I7). A device holder outside every broker
   job counts as busy like any other, since a restart would not free it. The restart after an apply
-  is an ordinary broker start, so the queue opens only once the startup check (spec 03 I4: the
-  forced fabric pass, after the 1G hugepage pool is ready) has passed.
+  is a broker start, so the queue opens only once the startup check (spec 03 I4: the
+  forced fabric pass, after the 1G hugepage pool is ready) has passed, or the start qualifies for the
+  skip of spec 03 I127 (the `last-apply` stamp this restart leaves is its mark).
 - **I21 — Applies are rate-limited per box, and the limit only moves when an apply happens.**
   Every apply restarts the broker (except a docs/tests/CI/pre-commit/updater-only one, I29), and every start runs the
-  full startup check, fabric traffic pass included (spec 03 I4), so a burst of pushes is a burst of restarts and fabric passes, each
-  holding the queue. The limit is on by default: `TTDEV_MIN_APPLY_INTERVAL_SEC` defaults to 1800 s
+  full startup check, fabric traffic pass included (spec 03 I4), unless it is an apply restart on a running host whose
+  record on disk shows nothing touched the chips since the last full pass (spec 03 I127), so a burst of pushes is a
+  burst of restarts and mostly fabric passes, each holding the queue. The limit is on by default: `TTDEV_MIN_APPLY_INTERVAL_SEC` defaults to 1800 s
   in the script itself, so no box needs config to get it (0 turns it off). A lap that finds
   a new sha less than that long after the last apply exits 0 and says when the sha will apply; the
   first lap past the interval applies the newest sha, so a burst becomes one restart. The check
@@ -239,7 +244,8 @@ job log, so every "installed" claim below is verified, not assumed.
   apply is the epoch in `$ROOT/last-apply`, written just before `systemctl restart`, so an apply
   that fails before the restart is retried on the next lap; a missing, non-numeric or future stamp
   bars nothing; the stamp is read base 10. The dispatch hold and busy gate (I18, I20, I24)
-  are unchanged, and the startup check after the restart is never skipped, deferred or shortened. **The limit applies to a
+  are unchanged, and the startup check after the restart is never deferred or shortened; it is skipped only under the spec 03 I127 rule, and the
+  stamp this section writes is that rule's mark. **The limit applies to a
   healthy broker only**: the next sha may be the fix for a broker the last apply broke, so a lap
   inside the interval applies at once (past the rate limit; later gates may still defer it), and logs `rate limit skipped` with the reason, when the
   broker is not `active` (failed, activating, inactive), when its systemd `NRestarts` grew past the
@@ -318,21 +324,28 @@ job log, so every "installed" claim below is verified, not assumed.
   timer are new, and an old broker left on them (it imports some modules lazily, at a fault's
   onset) is worse than a restart, so a hold that begins during the install is logged and the
   restart goes ahead; the only stop after the install is the I7 device-op bar of the I24 last look.
-  The restart is still an ordinary start (I20: the startup check with the fabric pass, after the
-  hugepage pool, gates the queue).
+  The restart is still a start (I20: the startup check with the fabric pass, after the
+  hugepage pool, gates the queue; spec 03 I127 names the one case that skips the pass).
 - **I24 — An update never restarts the broker under a running tenant job, and ends a serving
-  worker only when the box says it is idle.** A running job is
+  worker only inside a window its owner gives, when the box says it is idle.** A running job is
   re-adopted across a restart (spec 01), but the restart still costs it: its client's socket
   drops for seconds, a client that reads the drop as a failure kills the job (and the kill owes a
   reset), and the new broker holds the queue for its startup checks until the re-adopted job ends.
   So the busy gate is always on, with no setting: a busy lap defers (I20) and holds nothing. One
   case is not busy: a serving worker is a broker job the broker may preempt (`/health` shows
   `preempt: PREEMPTABLE ...` for it) and it stays RUNNING while it has no work. The lap treats it
-  as idle only when it is the sole running job, nothing is queued, and the optional
-  `TTDEV_UPDATE_IDLE_CMD` (an operator command, run as root through `bash` with a 15 s limit) exits
-  0, meaning its holder has no work in flight and nothing holds the box (a live stream, a job in
-  progress). Unset, a non-zero exit or a timeout is busy, and a job without the preempt field is
-  busy without asking the command. The command runs before the hold, under it and at every poll
+  as idle only when it is the sole running job, nothing is queued, the update window is open, and
+  the optional `TTDEV_UPDATE_IDLE_CMD` (an operator command, run as root through `bash` with a 15 s
+  limit) exits 0, meaning its holder has no work in flight and nothing holds the box (a live
+  stream, a job in progress). The first line of its stdout, printable characters only and at most 200, is logged as `idle_verdict=...` on the lap's deferred line and on its applied line, so the log says why the holder said busy or idle. The window is open while the file named by the optional
+  `TTDEV_UPDATE_WINDOW_FILE` exists: the serving owner creates it to give a window and removes it
+  to take it back. With no setting or no file the window is closed, so a running job, a warm worker
+  with no work included, is never ended by an update: the lap defers without asking the idle
+  command and applies once the worker exits by itself (a deploy restart, a model switch). The
+  window only lets the idle command decide; it never makes a stream, a job in flight, a
+  non-preemptable job or a queued job interruptible. Unset idle command, a non-zero exit or a
+  timeout is busy, and a job without the preempt field is busy without asking the window or the
+  command. The window and the command are read before the hold, under it and at every poll
   below; the first no releases the hold and defers. For such a job the hold is the handover: the
   broker counts it as a waiter and its own preempt (a grace, then SIGTERM, then SIGKILL) ends the
   job. The lap polls every 2 s, up to 30 s for the preempt to start (`PREEMPTING` in `/health`) and
@@ -358,10 +371,36 @@ job log, so every "installed" claim below is verified, not assumed.
   lap after the running work ends, however long that takes, and while the box is never idle it is
   not updated. The deferral delays only the restart: no reset, ladder rung, power cycle or hold
   escalation waits on it.
+  The optional `TTDEV_UPDATE_WINDOW_ONLY=1` makes the window gate every install, not only the handover of
+  a running job, so nothing restarts the broker or touches a chip for an update unless the owner opened a
+  window. Under it the window file counts only while it is a regular file (no link) owned by root and last
+  touched under 60 minutes ago; absent, older, dated in the future, not root's or unreadable is closed, and so is
+  the setting without `TTDEV_UPDATE_WINDOW_FILE` (each lap warns). An install starts only while the file is under
+  50 minutes old, so a window that runs out does not catch it between the install and the restart; the restart point
+  counts the full 60. A re-run of the installer keeps the window settings and the idle command. The rule covers every path
+  to an install: a new sha, a retry of a failed one, a sha a broken broker lets past the coalescing and the
+  rate limit (I21), the host config and the staged scripts (both run only inside an install), the start of a pin's
+  build (I35) and a rollback (I34). The validator unit, run by its timer or by host config, builds nothing and leaves
+  `current` alone while the window is closed and a built tool is live. Not covered, since none of it is an
+  update: the broker's own recovery, systemd or the reconcile starting a broker that is down, and the
+  validator build on a host with no live tool, whose broker can serve nothing until it lands.
+  With the window closed the lap defers at once, on an idle box and at a job-end
+  lap (spec 01 I74) too, and the no-restart apply (I29) waits for the window with the reason `outside the owner's update window`,
+  takes no dispatch hold and removes `update-ready`, so the broker starts and keeps no job-end hold for
+  it. Inside the window the no-restart apply also waits for the idle command, with its own reason,
+  and keeps `update-ready`. Inside the window
+  an idle box applies only while `TTDEV_UPDATE_IDLE_CMD`, when set, exits 0; both are read before the
+  hold, again under it and once more at the restart point (the install can take minutes), and the window also right
+  before the install (a handover can take minutes): a window
+  that closed or an idle command that now fails releases the hold and defers with `installed.sha`
+  left old, so the restart never follows the worker's return. A rollback on an idle box does not ask the idle
+  command: the device is held, so no worker is at work on it. The idle command is bounded by its 15 s
+  limit, so nothing slow runs between that look and the restart. Unset, every rule above
+  is as written. It changes no recovery step and adds no fabric check.
 
 - **I25 — A fresh install builds the pinned validator before the broker's first start.**
-  `install-tt-device-broker.sh` checks that `validator/current` holds all three pinned binaries
-  (and the cabling descriptor, when one is configured) after apply-host-config. If not, it runs
+  `install-tt-device-broker.sh` checks that `validator/current` holds the pinned binary
+  after apply-host-config. If not, it runs
   `systemctl start tt-device-fabric-validator.service` in the foreground (it joins the run
   apply-host-config kicked with `--no-block`) and only then enables and restarts the broker. A failed
   build, or one that leaves `current` incomplete, exits 1 naming the unit's journal, and the broker
@@ -390,7 +429,10 @@ job log, so every "installed" claim below is verified, not assumed.
   that finds a complete slot `current` does not point at flips to it; one that finds the live slot
   complete changes nothing, so the link's own mtime stays the time of its last real flip. The other
   same-pin slot is removed only once `current` has pointed at the live one for an hour, far longer
-  than any fabric check. apply-host-config counts either slot as built. Reason: a same-pin repair
+  than any fabric check; at that point every other validator slot (a directory named by a hex key, with or without `.build`) under the root (slots of
+  superseded pins included) that `current` does not resolve to or into is removed too, except one touched within the
+  last day (the next pin may be built ahead with `--no-flip` and waiting for its flip). The run holds the build
+  lock, so no slot it removes belongs to a build in progress. apply-host-config counts either slot as built. Reason: a same-pin repair
   used to wipe and rebuild the live prefix, so every fabric check in the tens of minutes of the
   build ran a missing validator and returned 77. The live slot is found by resolved path (the
   link's target and both slots canonicalized), never by the link's text, so a root spelled
@@ -453,7 +495,8 @@ job log, so every "installed" claim below is verified, not assumed.
   I4, fabric pass included) are unchanged.
 - **I30 — Every validator build applies the pin's patches, and one that does not apply fails the
   build.** `TTDEV_VALIDATOR_PATCHES` in the pin names patch files beside it; after checking out the
-  pinned SHA (forced, so a retry starts from a clean tree) the build `git apply`s each in order and
+  pinned SHA (forced) and cleaning the tree and every submodule of modified and untracked files, so a
+  retry after an interrupted build starts from a clean tree, the build `git apply`s each in order and
   stops with an error, building and flipping nothing, at the first that does not apply. The prefix is
   keyed on the SHA plus the first 12 hex digits of the patches' sha256 (`<sha>-<hash>`; the bare SHA
   when there are none), so a changed patch builds a new prefix beside the live one and flips to it
@@ -462,6 +505,105 @@ job log, so every "installed" claim below is verified, not assumed.
   patch is part of what the validator is; keyed on the SHA alone, a patched build would never reach
   a host that already had the stock one, and a patch that silently failed to apply would ship the
   stock validator under the patched name.
+  The pin's third patch (`deploy/fabric-validator-rtprof-terminate.patch`, adapted from upstream tt-metal commit
+  7521c0d87053, Apache-2.0) makes dispatch_s re-read the profiler mailbox before its terminate write, so the open
+  tool's close leaves no Tensix core running; it reaches a host through this same keyed rebuild and flip.
+- **I32 — The automatic-fabric key reaches the broker before its first start.** `TTDEV_AUTO_FABRIC`
+  in `/etc/default/tt-device-broker` renders `Environment=TT_DEVICE_MCP_AUTO_FABRIC=<value>` into the
+  unit (like `TTDEV_EXPECTED_CHIPS`, I28), and an unset key renders no line. `apply-host-config.sh`
+  runs before the restart on both the install and the self-update path, so the new build's first
+  startup check already sees the setting (spec 03 I119) and runs without the fabric pass. A value
+  already in the unit survives a re-render, and `install-tt-device-broker.sh`, which rewrites
+  `/etc/default`, reads the key (from `TTDEV_AUTO_FABRIC`, else the file) before the rewrite and
+  writes it back. A build that predates the key ignores it, so writing it first is harmless.
+  Reason: the install or restart is itself a startup check, and the setting must be in place for it.
+
+`TTDEV_GUEST_IDLE_CMD` (spec 01 I73) follows the same install/update preservation path, rendering as its own `Environment=TTDEV_GUEST_IDLE_CMD` with systemd double-quote escaping; unset renders no line.
+
+- **I33 — A job queued under the broker's job-end hold is no reason to defer.** The broker holds
+  dispatch for a bounded time after a natural job end while an update is pending, and starts this
+  lap itself (spec 01 I74). Under the mark it writes (`update-job-end-hold`, beside the dispatch hold,
+  `<broker pid> <epoch>`), the idle gate (I24) does not count persisted queued specs as busy: the
+  hold keeps them queued, and they survive the restart (spec 01 I6). The mark counts only while its
+  pid is alive and it is not older than `DISPATCH_HOLD_MAX_SEC` (900 s); it is read again at the
+  count under the lap's own dispatch hold, so a job the broker dispatched at the end of its hold shows
+  as a child and defers the lap. Under a live mark the broker's own update lap
+  (a child whose whole command line is `systemctl start tt-device-reconcile.service`) is the very lap
+  counting and is not a running job; every other child still counts.
+  With no live mark, a queued spec still defers (I24), and so does the lap child. Everything else
+  in the gate is unchanged: a running job, a holder, a job scope and the device-op bar still defer,
+  and a deferral's log line names the specs it let pass (`queued_held=<n>`).
+  The lap's busy deferral writes `$ROOT/update-ready` (the sha it deferred): the one signal by which the
+  broker knows a lap could install, since it is written only after the quiet period and the rate limit
+  passed. The file goes when a gate defers the sha again, when it installs (restart or no-restart) and
+  when the box is current. With `TTDEV_UPDATE_WINDOW_ONLY=1` (I24) a lap outside the owner's window
+  writes none and removes one left over, so the broker holds no job end then.
+  Reason: a worker that resubmits within seconds of each job end would otherwise leave every lap a
+  queued job to defer on.
+- **I34 — The updater rolls a build back when the broker asks, and does not apply the failing head again.** After an
+  update restart onto a device that was healthy, with every chip on the bus, whose start check fails, the broker holds
+  the device without a reset and writes `rollback-request` in the broker root, holding the build's sha (spec 03 I129),
+  then starts a lap at once. A full apply (one that restarts the broker) records the build it replaces in
+  `previous.sha`; a no-restart apply (I29) leaves it alone. A lap that finds a request naming the installed build and a
+  previous build that is a commit in the clone reinstalls that build through the normal full-apply path, writes the failing sha to
+  `bad-head`, keeps the previous sha, stamps `last-apply` and restarts the broker on the old build, whose own start
+  check then runs as I4 says and lifts the hold only on a pass. A request that names another build, or that has no
+  usable previous build, is dropped with a log line and restarts nothing. The rollback lap waits for none of the
+  coalescing quiet period, the host stagger, the apply rate limit (I21), the recovery deferral or queued jobs, since the
+  device is held and its tenants wait on the fix; a running job and the device-op bar still defer it, and so does a closed window
+  on a box that installs only inside one (I24): the request stays and the device stays held until the owner opens it. While the branch
+  head is the marked bad head the updater applies nothing and logs that it waits for the branch to move past it; once the
+  head differs the mark is removed and the new head applies as any update does. The files are the broker's and the updater's
+  only; no setting turns the rollback on or off.
+
+- **I35 — A pin change does not restart the broker before its validator is built, and does not move `current` early.**
+  The startup check runs the tool under `validator/current` (I27). When the pulled tree's validator pin key
+  (`install-fabric-validator.sh <pin> --key`, answered by the pulled tree's own installer where it has `--key`, else the
+  staged one) differs from the installed build's and the new key is not built in either of its slots, a restart would
+  leave that check on the previous pin's tool, or on none (exit 77, the device held for the whole build). The wait is
+  decided before the install (I23), never after it: a broker left running on a new venv and scripts until the build lands
+  would be a split version. The same goes for `current`: the broker still running, the staged fabric check, the health
+  monitor's validator paths all read it, so the pre-install build (`--no-flip`) never moves it. A lap that passed every deferral (the idle gates,
+  I18 and I20, and the recovery check) with the new key not built therefore does only this: it starts the new key's build
+  from the pulled tree (its `deploy/` copied to `validator-pin` in the broker root) with that tree's own installer, never the
+  staged one (the installed commit's, which may not read the new pin), as `<pin> --no-flip` in a transient unit with
+  `--no-block`, the idle CPU and IO scheduling of the validator unit and `RuntimeMaxSec=7200`. The installer builds in
+  the key's slot and leaves `current` on the old key. The lap stops the validator timer (no second run of
+  the installer while the build lasts; the install's host config enables it again), records the wait (`validator.defer`), drops
+  the dispatch hold and ends, with no pip, staging or host-config step run. The key is ready once it is built in
+  either slot (`--built`) or `current` already points into one. A build that is already running for the key is waited
+  for, not started again (the lap records the wait if none is recorded), and no build starts while another validator
+  unit is running (the installer takes one build at a time): that lap defers, writing no record and leaving a recorded
+  start time as it is. The build starts only on an idle lap or on a lap whose only job is a preemptable one that the idle gate would hand over
+  (I24; the holder's idle command and the owner's window have already said yes, and the job keeps running), never under any other job or a stream hold. On a handover lap the decision comes
+  before `await_handover`, after the idle gates and the first recovery check but before the second one, so it starts the build or waits for it exactly as an idle lap does and
+  preempts nothing until the key is built or the bound has passed. Later laps, once the wait is
+  recorded, look before the idle gates and defer while that key's build unit runs, so they take no dispatch hold and
+  preempt nothing; the lap that finds the key built installs and restarts in one pass, and inside that pass, right before
+  the restart and after the last look, `install-fabric-validator.sh <pin> --flip` (run only if the installer knows it) moves `current` to the built slot (it builds nothing; a key that is not built
+  leaves `current` alone and the lap says so). The install's host config re-arms the validator timer, whose run may find the key built and flip
+  it a few seconds earlier in the same pass. A build that ended
+  without landing is started again by the first idle or handover lap that passes the gates, with the same start time. The
+  deferral drains, preempts and ends nothing and opens no update window. The wait is bounded by `TTDEV_VALIDATOR_WAIT_SEC` (default and ceiling 7200, the build unit's
+  timeout), counted from the first lap that decided it (`validator.defer`), a handover lap included; past it the lap logs that and installs and
+  restarts, handing a job over under I24, as it would without this invariant. Every path that installs after a build was started
+  (the bound reached, a build that cannot be started again, on an idle or a handover lap) first stops this key's `--no-flip` build unit, as the abandoned wait does, and
+  starts the validator timer again, at the install's start (after the handover and the last recovery check; a lap that ends there keeps the build and the record):
+  the install's own flipping build is then the only build, and `current` moves only through it. A wait that no lap will finish (the box is current again, the branch moved to another pin or back to the installed
+  one, a rollback, or a key that can no longer be read) ends
+  with its build unit stopped and the validator timer started again. A rollback lap (I34), a pin that did not change and a key (either one)
+  that cannot be read do not wait. A `validator.defer` that is not this key's, has no plain start time or a start in the
+  future starts the count over; a start or a record that cannot be written does not wait (the lap installs), nor does a
+  pulled installer that has no `--no-flip`. The restart, and a lap that finds the box current, remove `validator.defer`.
+  Time to recover, fabric and health-check failure class: unchanged from a restart without a pin change when the key was built within the wait.
+  The new broker's startup check then finds its tool built and `current` on it, so the update adds no hold, and the old broker keeps
+  the built old tool for its own checks during the wait. A wait that ran out unbuilt restarts as before this invariant (a hold for the build, over the
+  15-minute budget). Accepted gap: a build that outlasts the bound loses its progress and restarts under the install, so the new broker may hold on
+  exit 77 until that build lands; the broker's hold escalation and recovery ladder apply. Time to recover, fabric and health-check class (budget 15 minutes):
+  the length of that build, over the budget. No fabric-check call site is added.
+  Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
+  the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
+
 ## Interfaces
 
 **`/etc/default/tt-device-broker`** — written by the installer, sourced by `apply-host-config.sh`,
@@ -473,10 +615,10 @@ root. It is the only key that needs it, and it keeps it: the risk belongs to the
 sourcing a config file as root, not to any one key. The `TTDEV_*` key reference is spec 06's
 table. Two key groups: pipeline config (`TTDEV_ROOT`, `TTDEV_VENV`, `TTDEV_AUTOUPDATE`,
 `TTDEV_BRANCH`) consumed by the scripts themselves, and per-host
-broker knobs (`TTDEV_RESET_MODE`, `TTDEV_FABRIC_CHECK_CMD`, `TTDEV_FABRIC_DESCRIPTOR`,
+broker knobs (`TTDEV_RESET_MODE`, `TTDEV_FABRIC_CHECK_CMD`,
 `TTDEV_ETH_HEARTBEAT_CMD`, `TTDEV_RESET_MIN_DEAD_FRAC`, `TTDEV_SELFHEAL_RELIFT`,
-`TTDEV_EXPECTED_CHIPS`, `TTDEV_AUTO_POWER_CYCLE`,
-`TTDEV_PREJOB_DISPATCH`, `TTDEV_ETH_CHECK_PYTHON`, `TTDEV_POLLER_SERVICES`) that `apply-host-config.sh` renders into
+`TTDEV_EXPECTED_CHIPS`, `TTDEV_AUTO_POWER_CYCLE`, `TTDEV_AUTO_FABRIC`,
+`TTDEV_PREJOB_CLOCK_LIFT`, `TTDEV_ETH_CHECK_PYTHON`, `TTDEV_POLLER_SERVICES`) that `apply-host-config.sh` renders into
 same-named `Environment=TT_DEVICE_MCP_*` (or `TTDEV_*`) unit lines. An unset knob renders **no
 line** (the code default rules); a set knob reaches the unit verbatim. This rendering is the ONLY
 route from `/etc/default` into the broker process — nothing else sources the file into the unit,
@@ -505,10 +647,8 @@ after a clean OS shutdown, spec 04 I88; also under `/lib/systemd/system-shutdown
 **The validator pin file** (`deploy/fabric-validator.pin`, staged to
 `$TTDEV_ROOT/fabric-validator.pin`): sourced shell defining `TTDEV_VALIDATOR_REPO`, a full
 40-char `TTDEV_VALIDATOR_SHA` (`git fetch --depth 1` cannot resolve an abbreviation),
-`TTDEV_VALIDATOR_TOOLCHAIN`, and three target/artifact pairs — the cluster validator
-(`run_cluster_validation`), the dispatch probe (`distributed_program_dispatch`, run tray by tray, 03 I117), and
-the pre-job dispatch probe (`metal_example_add_2_integers_in_compute`) — plus the Galaxy cabling
-descriptor path. Bumping the SHA and pushing is the whole upgrade interface: hosts rebuild into a
+`TTDEV_VALIDATOR_TOOLCHAIN`, the patch list (`TTDEV_VALIDATOR_PATCHES`: the open-stagger, tray-open and RT-profiler-terminate patches), and one
+target/artifact pair — the fabric check's open tool (`fabric_open_probe`, 03 I128). Bumping the SHA and pushing is the whole upgrade interface: hosts rebuild into a
 new prefix on reconcile and flip atomically; a bad pin is a one-line revert.
 
 **Cron (per-user shape):** none is installed, and any `daemon start`/`self-update` entry present
@@ -647,16 +787,15 @@ self-update, no lock — the operator owns the box.
 `<user> ALL=(root) NOPASSWD: /usr/bin/ipmitool`; behavior in spec 04 I115.
 
 **Validator build/pin flow (`install-fabric-validator.sh`).** flock-serialized (concurrent
-tt-metal builds corrupt a tree; the timer refires long before a build ends). If all three pinned
-binaries exist in a slot for the SHA (I27): flip `current` to it if it is not already live, prune the
-other slot once the live one is an hour old, and exit (idempotent — the timer polls freely; checking
-all three is what keeps a pre-dispatch-probe host from reporting "already built" forever).
+tt-metal builds corrupt a tree; the timer refires long before a build ends). If the pinned
+binary exists in a slot for the SHA (I27): flip `current` to it if it is not already live, prune the
+other slots once the live one is an hour old, and exit (idempotent — the timer polls freely).
 Otherwise, in the slot `current` does not point at: shallow-fetch the exact SHA, verify the pinned toolchain and its compilers
 exist by name, configure from scratch (build dir *and* CPM cache — an interrupted download
-poisons the cache reproducibly), require ninja, build only the three named targets, verify each
+poisons the cache reproducibly), require ninja, build only the named target, verify its
 binary, flip `current` atomically (I14). The pin's patches are applied right after the checkout
 (I30). Consumption (`fabric-check.sh`, the 0/77/UNHEALTHY
-verdict split, the dispatch stage) is spec 03/04 behavior; deployment's contract is that the
+verdict split) is spec 03/04 behavior; deployment's contract is that the
 check runs only the pinned build and never builds anything itself.
 
 **Crash recorder contract.** `install-crash-recorder.sh` (root) installs the passive instruments
@@ -784,13 +923,13 @@ script exists, the claim stands on the script (listed below).
 
 | Claim | Anchors (pytest node ids) |
 |---|---|
-| I1 (mode dispatch: root+systemd → broker; else per-user; no authority flag; `--broker` refused without systemd) | `tests/test_install_modes.py::test_root_on_a_systemd_host_gets_the_full_suite`, `tests/test_install_modes.py::test_root_without_systemd_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_non_root_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_there_is_no_authority_flag_to_pass`, `tests/test_install_modes.py::test_explicit_broker_is_refused_without_systemd`, `tests/test_install_modes.py::test_the_shipped_systemd_path_is_the_real_one`, `tests/test_install_modes.py::test_the_inference_matches_this_host_with_nothing_injected` |
+| I1 (mode dispatch: root+systemd → broker; else per-user; no authority flag; `--broker` refused without systemd) | `tests/test_install_modes.py::test_root_on_a_systemd_host_gets_the_full_suite`, `tests/test_install_modes.py::test_root_without_systemd_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_non_root_gets_the_per_user_daemon`, `tests/test_install_modes.py::test_there_is_no_authority_flag_to_pass`, `tests/test_install_modes.py::test_explicit_broker_is_refused_without_systemd`, `tests/test_install_modes.py::test_the_shipped_systemd_path_is_the_real_one`, `tests/test_install_modes.py::test_the_inference_matches_this_host_with_nothing_injected`, `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 | I3 (/health fail-closed, polled) | `tests/test_deploy_broker_health_failclosed.py::test_broker_health_failure_aborts_with_journal_hint`, `tests/test_deploy_broker_health_failclosed.py::test_broker_health_is_polled_in_a_loop` |
 | I4 (sudoers visudo fail-closed, removed first) | `tests/test_deploy_sudoers_failclosed.py::test_invalid_shipped_sudoers_aborts`, `tests/test_deploy_sudoers_failclosed.py::test_invalid_shipped_sudoers_is_removed_before_aborting` |
 | I5/I6 (timers enabled AND verified active) | `tests/test_deploy_timer_enable_failclosed.py::test_reconcile_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_fabric_validator_timer_enable_is_verified`, `tests/test_deploy_timer_enable_failclosed.py::test_is_active_check_follows_the_enable` |
-| I25 (validator built before the broker's first start) | `tests/test_deploy_validator_before_broker.py::test_validator_build_runs_before_the_broker_starts`, `tests/test_deploy_validator_before_broker.py::test_validator_build_is_blocking_and_failclosed`, `tests/test_deploy_validator_before_broker.py::test_incomplete_build_fails_the_install`, `tests/test_deploy_validator_before_broker.py::test_built_check_covers_all_three_pinned_binaries` |
+| I25 (validator built before the broker's first start) | `tests/test_deploy_validator_before_broker.py::test_validator_build_runs_before_the_broker_starts`, `tests/test_deploy_validator_before_broker.py::test_validator_build_is_blocking_and_failclosed`, `tests/test_deploy_validator_before_broker.py::test_incomplete_build_fails_the_install`, `tests/test_deploy_validator_before_broker.py::test_built_check_covers_the_pinned_binaries` |
 | I26 (live venv never removed: versioned venv built and verified beside it, one-rename flip before apply-host-config, prune after /health) | `tests/test_deploy_install_live_swap.py::test_installer_venv_step_never_removes_the_live_venv`, `tests/test_deploy_install_live_swap.py::test_fresh_install_builds_verifies_and_links_a_versioned_venv`, `tests/test_deploy_install_live_swap.py::test_upgrade_keeps_the_live_venv_until_prune`, `tests/test_deploy_install_live_swap.py::test_reinstall_of_the_same_commit_never_builds_over_the_live_venv`, `tests/test_deploy_install_live_swap.py::test_a_venv_that_fails_verification_is_discarded_and_the_live_one_kept`, `tests/test_deploy_install_live_swap.py::test_migration_from_a_real_dir_venv_has_only_the_two_rename_gap`, `tests/test_deploy_install_live_swap.py::test_installer_flips_before_host_config_and_prunes_after_health` |
-| I27 (validator repair builds in the slot `current` does not point at; stale slot pruned after an hour) | `tests/test_deploy_install_live_swap.py::test_validator_fresh_build_publishes_current`, `tests/test_deploy_install_live_swap.py::test_validator_upgrade_keeps_the_old_pin_live_until_the_flip`, `tests/test_deploy_install_live_swap.py::test_validator_same_pin_repair_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_second_repair_returns_to_the_first_slot`, `tests/test_deploy_install_live_swap.py::test_validator_already_built_pin_does_not_refresh_the_link`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_trailing_slash_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_refuses_when_current_resolves_inside_the_build_slot`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
+| I27 (validator repair builds in the slot `current` does not point at; stale slots pruned after an hour) | `tests/test_deploy_install_live_swap.py::test_validator_fresh_build_publishes_current`, `tests/test_deploy_install_live_swap.py::test_validator_upgrade_keeps_the_old_pin_live_until_the_flip`, `tests/test_deploy_install_live_swap.py::test_validator_same_pin_repair_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_second_repair_returns_to_the_first_slot`, `tests/test_deploy_install_live_swap.py::test_validator_already_built_pin_does_not_refresh_the_link`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_trailing_slash_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_repair_with_symlinked_parent_root_builds_beside_the_live_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_refuses_when_current_resolves_inside_the_build_slot`, `tests/test_deploy_install_live_swap.py::test_validator_prunes_slots_of_superseded_pins_once_current_is_an_hour_old`, `tests/test_deploy_install_live_swap.py::test_validator_keeps_superseded_slots_while_current_is_under_an_hour_old`, `tests/test_deploy_install_live_swap.py::test_validator_flip_to_a_built_pin_prunes_nothing`, `tests/test_deploy_install_live_swap.py::test_validator_prune_waits_for_a_build_that_holds_the_lock`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | I28 (expected chip count from board type / DMI product / galaxy reset mode, never from the chips that answer; operator and unit win; cannot tell = unset + warning) | `tests/test_deploy_expected_chips.py::test_a_galaxy_board_type_maps_to_32`, `tests/test_deploy_expected_chips.py::test_the_count_never_follows_how_many_chips_answered`, `tests/test_deploy_expected_chips.py::test_a_card_board_cannot_tell`, `tests/test_deploy_expected_chips.py::test_no_source_that_can_tell_never_guesses`, `tests/test_deploy_expected_chips.py::test_the_operator_value_wins_over_every_derived_source`, `tests/test_deploy_expected_chips.py::test_the_existing_unit_value_wins_over_derivation`, `tests/test_deploy_expected_chips.py::test_cannot_tell_leaves_it_unset_and_says_so_loudly`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_writes_32_with_no_operator_input`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_with_a_tray_already_missing_still_gets_32`, `tests/test_deploy_expected_chips.py::test_a_fresh_galaxy_install_with_no_chip_answering_gets_32_from_dmi`, `tests/test_deploy_expected_chips.py::test_fewer_chips_than_the_declared_count_fails_the_check`, `tests/test_apply_host_config_render.py::test_expected_chips_unset_renders_no_line` |
 | I7 (device-op bar unconditional, separate from the I24 busy gate; a lap with an op in flight holds nothing, waits for nothing and restarts nothing, and the next lap retries) | `tests/test_deploy_autoupdate_idle_gate.py::test_an_in_flight_device_op_still_bars_the_update`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_device_op_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_reset_scope_at_the_restart_point_gets_no_restart` |
 | I8 (autoupdate required stages fail-closed; apply precedes installed.sha; staged sources exist, an older updater's too; a missing source changes nothing; apply removes the retired aiclk-ceiling orphan) | `tests/test_deploy_required_install_failclosed.py::test_autoupdate_required_stages_fail_closed`, `tests/test_deploy_required_install_failclosed.py::test_autoupdate_host_config_apply_fails_closed`, `tests/test_deploy_required_install_failclosed.py::test_autoupdate_host_config_apply_precedes_installed_sha`, `tests/test_deploy_required_install_failclosed.py::test_autoupdate_staged_sources_exist_in_deploy`, `tests/test_deploy_required_install_failclosed.py::test_apply_removes_the_retired_aiclk_ceiling_orphan`, `tests/test_deploy_required_install_failclosed.py::test_older_updater_stages_this_tree`, `tests/test_deploy_required_install_failclosed.py::test_a_tree_missing_a_required_source_changes_nothing` |
@@ -802,7 +941,7 @@ script exists, the claim stands on the script (listed below).
 | I13 (one daemon environment from every start path; nothing persisted) | `tests/test_install_modes.py::test_the_install_persists_no_authority_profile`, `tests/test_install_modes.py::test_the_daemon_env_declares_no_rung_policy`, `tests/test_install_modes.py::test_start_fg_gets_the_same_environment_as_start`, `tests/test_install_modes.py::test_the_per_user_daemon_health_gates_like_any_other` |
 | Cron contract (none installed; no self-update; stale entries removed) | `tests/test_install_modes.py::test_no_cron_entry_is_installed`, `tests/test_install_modes.py::test_the_self_update_command_is_gone_not_merely_unscheduled`, `tests/test_install_modes.py::test_a_stale_self_update_cron_is_removed` |
 | Branch defaults to `main` everywhere; no retired-branch default | `tests/test_deploy_default_branch.py::test_broker_installer_defaults_branch_to_main`, `tests/test_deploy_default_branch.py::test_user_installer_defaults_branch_to_main`, `tests/test_deploy_default_branch.py::test_no_in_repo_default_tracks_anything_but_main` |
-| Unit render: unset knob → no line; set knob reaches the unit; existing render preserved | `tests/test_apply_host_config_render.py::test_seam_preserves_the_existing_render`, `::test_eth_heartbeat_unset_renders_no_line`, `::test_eth_heartbeat_set_reaches_the_unit`, `::test_reset_floor_knobs_unset_render_no_line`, `::test_reset_floor_knobs_set_reach_the_unit`, `::test_expected_chips_unset_renders_no_line`, `::test_expected_chips_set_reaches_the_unit`, `::test_cold_rung_knobs_unset_render_no_line`, `::test_cold_rung_knobs_set_reach_the_unit`, `::test_an_unset_knob_renders_no_line`, `::test_prejob_dispatch_set_reaches_the_unit`, `::test_eth_check_python_reaches_the_unit` |
+| Unit render: unset knob → no line; set knob reaches the unit; existing render preserved | `tests/test_apply_host_config_render.py::test_seam_preserves_the_existing_render`, `::test_eth_heartbeat_unset_renders_no_line`, `::test_eth_heartbeat_set_reaches_the_unit`, `::test_reset_floor_knobs_unset_render_no_line`, `::test_reset_floor_knobs_set_reach_the_unit`, `::test_expected_chips_unset_renders_no_line`, `::test_expected_chips_set_reaches_the_unit`, `::test_cold_rung_knobs_unset_render_no_line`, `::test_cold_rung_knobs_set_reach_the_unit`, `::test_an_unset_knob_renders_no_line`, `::test_eth_check_python_reaches_the_unit` |
 | Unit never ordered after `tenstorrent-hugepages.service` (boot ordering cycle) | `tests/test_apply_host_config_render.py::test_the_unit_never_orders_after_the_vendor_hugepages_service` |
 | Installer 1G hugepage preflight (warns, never fails or waits; same rule as the broker's wait and the fabric-check wrapper) | `tests/test_install_hugepage_preflight.py::test_a_translating_iommu_needs_no_page_and_gets_no_warning`, `::test_an_identity_iommu_with_no_pool_warns_with_the_page_count`, `::test_a_function_with_no_iommu_group_needs_a_page`, `::test_an_installed_hugepages_service_gets_no_warning`, `::test_the_preflight_the_broker_and_the_wrapper_count_the_same_pages`, `::test_the_installer_warns_and_carries_on`, `::test_the_preflight_runs_before_the_broker_starts` |
 | Unit lifts `LimitMEMLOCK` so scoped jobs can pin host memory | `tests/test_apply_host_config_render.py::test_the_unit_lifts_the_memlock_limit_jobs_inherit` |
@@ -827,10 +966,15 @@ script exists, the claim stands on the script (listed below).
 | I21 (apply rate limit: on by default at 1800 s, 0 turns it off; a burst of pushes is one restart onto the newest sha after the interval; checked before the device-op bar and the hold; the stamp is written only by an apply that restarts; a missing, bad or future stamp bars nothing; a broker that is not active, crash-loops, is silent, held or recovering/down applies at once; a healthy broker, or one in its startup check (recovering/startup_unverified, held only for that check) within STARTUP_BOUND of the last apply, stays limited; past the bound or held for a fault it applies at once; bursts coalesce: a new sha waits for 600 s of quiet or a 3600 s bound from the oldest unapplied sha, whichever is first, unless the broker is broken; the start after it still runs the forced fabric pass and stays held until it passes) | `tests/test_deploy_autoupdate_coalesce.py::test_the_defaults_are_code_defaults`, `tests/test_deploy_autoupdate_coalesce.py::test_a_push_every_5_min_for_150_min_is_at_most_3_restarts`, `tests/test_deploy_autoupdate_coalesce.py::test_a_lone_push_after_an_hour_of_quiet_waits_only_the_quiet_period`, `tests/test_deploy_autoupdate_coalesce.py::test_no_sha_waits_longer_than_the_bound_plus_a_lap`, `tests/test_deploy_autoupdate_coalesce.py::test_a_coalescing_lap_says_when_it_applies_and_logs_its_deferral`, `tests/test_deploy_autoupdate_coalesce.py::test_an_apply_or_a_branch_back_at_the_installed_sha_clears_the_record`, `tests/test_deploy_autoupdate_coalesce.py::test_a_bad_or_future_record_counts_from_now`, `tests/test_deploy_autoupdate_coalesce.py::test_a_broken_broker_is_not_coalesced`, `tests/test_deploy_autoupdate_coalesce.py::test_quiet_0_turns_coalescing_off`, `tests/test_deploy_autoupdate_coalesce.py::test_coalescing_comes_before_the_rate_limit_and_every_gate_that_holds`, `tests/test_deploy_autoupdate_coalesce.py::test_a_docs_only_push_coalesces_then_applies_with_no_restart`, `tests/test_deploy_autoupdate_coalesce.py::test_a_code_push_coalesces_then_waits_for_an_idle_box_and_restarts`, `tests/test_deploy_autoupdate_coalesce.py::test_the_start_after_a_coalesced_apply_runs_the_forced_fabric_pass_before_the_queue_opens`, `tests/test_deploy_autoupdate_coalesce.py::test_the_start_after_a_coalesced_apply_stays_held_on_fewer_links_than_the_cabling`, `tests/test_deploy_autoupdate_rate_limit.py::test_the_rate_limit_is_on_by_default_at_1800s`, `tests/test_deploy_autoupdate_rate_limit.py::test_an_interval_of_0_turns_the_rate_limit_off`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_push_burst_under_the_default_is_paced_to_one_restart_per_interval`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_burst_of_pushes_becomes_one_restart_onto_the_newest_sha`, `tests/test_deploy_autoupdate_rate_limit.py::test_the_wait_names_the_time_left`, `tests/test_deploy_autoupdate_rate_limit.py::test_no_stamp_a_bad_stamp_or_a_future_stamp_bars_nothing`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_rate_limited_lap_holds_nothing_and_skips_no_check`, `tests/test_deploy_autoupdate_rate_limit.py::test_the_stamp_is_written_only_by_an_apply_that_restarts`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_broken_broker_applies_a_new_sha_inside_the_interval`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_broken_broker_applies_at_once_under_the_default_interval`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_healthy_broker_stays_rate_limited`, `tests/test_deploy_autoupdate_rate_limit.py::test_the_startup_bound_covers_the_hugepage_wait_and_the_fabric_check`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_booting_broker_stays_rate_limited`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_startup_check_past_its_bound_or_held_applies_at_once`, `tests/test_deploy_autoupdate_rate_limit.py::test_the_crash_loop_baseline_is_the_count_after_the_last_apply`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_missing_stamp_is_silent_and_a_leading_zero_stamp_is_decimal` |
 | I22 (each decision: time with offset, branch, old and new sha, reason, in the log dir and the journal tag; failed applies logged; kept to 1 MiB) | `tests/test_deploy_autoupdate_recovery_defer.py::test_each_decision_line_has_time_both_shas_and_a_reason`, `tests/test_deploy_autoupdate_recovery_defer.py::test_an_apply_that_stops_is_logged_as_failed`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_log_is_kept_to_about_a_mebibyte`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_script_defaults`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_clean_apply_restarts_and_logs_it`, `tests/test_deploy_autoupdate_recovery_defer.py::test_each_deferral_names_its_deadline`, `tests/test_deploy_autoupdate_rate_limit.py::test_a_rate_limited_lap_logs_its_deferral` |
 | I23 (a hold, or a recovering or down FSM, defers the update; bounded by the hold age and by the update's own wait, 20 min default, 30 min cap, 0 off; no answer is no deferral; the I7 bar still comes first; no recovery switch touched; after the dispatch hold and before the install a new hold defers, dropping the dispatch hold; once the install has run nothing defers for a recovery, only the I7 device-op bar stops the restart; any apply, a no-restart one included, clears the deferral clock) | `tests/test_deploy_autoupdate_recovery_defer.py::test_a_fresh_hold_defers_the_update`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_recovering_or_down_fsm_defers_without_a_held_flag`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_healthy_broker_is_not_deferred_for`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_broker_that_does_not_answer_is_not_deferred_for`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_hold_older_than_the_bound_lets_the_update_apply`, `tests/test_deploy_autoupdate_recovery_defer.py::test_an_update_waits_at_most_the_bound_across_holds`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_bound_is_capped_at_30_minutes_and_0_turns_it_off`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_script_defaults`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_device_op_bar_still_comes_first_and_is_logged`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_deferral_touches_no_recovery_switch`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_clean_apply_restarts_and_logs_it`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_hold_that_began_before_the_install_defers_before_it`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_hold_that_began_during_the_install_does_not_stop_the_restart`, `tests/test_deploy_autoupdate_recovery_defer.py::test_no_recovery_deferral_comes_after_the_install_starts`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_device_op_at_restart_time_is_never_restarted_over_nor_waited_for`, `tests/test_deploy_autoupdate_recovery_defer.py::test_the_restart_still_comes_after_the_last_look`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_running_reset_scope_always_defers_even_past_the_bound`, `tests/test_deploy_autoupdate_recovery_defer.py::test_a_running_job_on_a_healthy_broker_is_left_to_the_idle_rule`, `tests/test_deploy_autoupdate_no_restart.py::test_a_no_restart_apply_clears_the_recovery_deferral_clock` |
-| I24 (no restart under a running tenant job, and a serving worker ended only when the box's idle command says idle, by the broker's own preempt with every wait bounded, its post-job gate waited out under the hold: busy gate always on with no setting; a job, device op or reset scope at the restart point gets no restart and no wait, and installed.sha stays old; an idle box there is restarted under a fresh hold; nothing slow runs between the last look and the restart; MainPID 0 counts no children) | `tests/test_deploy_autoupdate_idle_gate.py::test_the_idle_gate_is_always_on_with_no_setting`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_job_running_at_the_restart_point_gets_no_restart_and_no_wait`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_device_op_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_reset_scope_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_box_at_the_restart_point_is_restarted_under_a_fresh_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_nothing_slow_runs_between_the_last_busy_look_and_the_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_stopped_broker_has_no_children_to_count`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_preemptable_job_is_handed_over_by_the_brokers_preempt_and_the_update_applies`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_command_that_says_busy_defers_and_leaves_no_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_command_that_times_out_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_preemptable_job_with_no_idle_command_set_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_non_preemptable_job_defers_without_asking_the_idle_command`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_queued_job_beside_an_idle_preemptable_job_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_command_turning_busy_before_the_preempt_releases_the_hold_with_no_preempt`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_preempt_that_never_starts_releases_the_hold_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_preempted_job_that_never_ends_releases_the_hold_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_post_job_gate_outlasting_the_job_wait_is_waited_out_and_the_update_applies`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_device_op_after_the_job_ended_is_waited_out_before_the_install`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_post_job_gate_outliving_the_cap_releases_the_hold_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_handover_waits_cover_the_brokers_grace_and_the_idle_command_is_bounded` |
+| I24 (no restart under a running tenant job, and a serving worker ended only inside the owner's update window and when the box's idle command says idle, by the broker's own preempt with every wait bounded, its post-job gate waited out under the hold: busy gate always on with no setting; a job, device op or reset scope at the restart point gets no restart and no wait, and installed.sha stays old; an idle box there is restarted under a fresh hold; nothing slow runs between the last look and the restart; MainPID 0 counts no children; with `TTDEV_UPDATE_WINDOW_ONLY=1` an idle box, a job-end lap and a no-restart apply install only inside the window while the idle command says idle, and the restart point asks both again; a lap outside it holds nothing and clears update-ready) | `tests/test_deploy_autoupdate_idle_gate.py::test_the_idle_gate_is_always_on_with_no_setting`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_job_running_at_the_restart_point_gets_no_restart_and_no_wait`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_device_op_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_reset_scope_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_box_at_the_restart_point_is_restarted_under_a_fresh_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_nothing_slow_runs_between_the_last_busy_look_and_the_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_stopped_broker_has_no_children_to_count`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_preemptable_job_is_handed_over_by_the_brokers_preempt_and_the_update_applies`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_command_that_says_busy_defers_and_leaves_no_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_command_that_times_out_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_preemptable_job_with_no_idle_command_set_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_warm_worker_with_no_window_defers_without_asking_the_idle_command`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_idle_commands_first_output_line_is_logged_with_a_busy_decision`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_window_that_closes_before_the_preempt_releases_the_hold_with_no_preempt`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_non_preemptable_job_defers_without_asking_the_idle_command`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_queued_job_beside_an_idle_preemptable_job_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_an_idle_command_turning_busy_before_the_preempt_releases_the_hold_with_no_preempt`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_preempt_that_never_starts_releases_the_hold_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_preempted_job_that_never_ends_releases_the_hold_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_post_job_gate_outlasting_the_job_wait_is_waited_out_and_the_update_applies`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_device_op_after_the_job_ended_is_waited_out_before_the_install`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_post_job_gate_outliving_the_cap_releases_the_hold_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_handover_waits_cover_the_brokers_grace_and_the_idle_command_is_bounded`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_an_idle_box_outside_the_window_defers_with_no_hold_and_no_marker`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_a_job_end_lap_outside_the_window_installs_nothing_and_holds_nothing`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_a_running_job_outside_the_window_defers_and_leaves_no_marker`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_an_idle_box_inside_the_window_applies_under_the_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_the_idle_command_is_asked_on_an_idle_box_before_the_hold_and_under_it`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_an_idle_command_that_says_busy_defers_an_idle_box_but_keeps_the_marker`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_a_window_that_closes_under_the_hold_releases_it_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_an_idle_command_that_turns_busy_under_the_hold_releases_it_and_defers`, `tests/test_deploy_autoupdate_idle_gate.py::test_without_window_only_an_idle_box_installs_with_the_window_closed_as_before`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_stale_marker_is_dropped_at_the_top_before_any_gate_that_could_exit_without_touching_it`, `tests/test_deploy_autoupdate_no_restart.py::test_window_only_a_no_restart_apply_waits_for_the_window`, `tests/test_deploy_autoupdate_no_restart.py::test_window_only_a_no_restart_apply_also_asks_the_idle_command`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_an_idle_command_that_fails_at_the_restart_point_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_a_window_taken_back_during_the_install_gets_no_restart`, `tests/test_deploy_autoupdate_idle_gate.py::test_without_window_only_the_restart_point_ignores_the_window_and_the_idle_command`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_a_file_that_is_not_a_fresh_regular_file_of_root_is_a_closed_window`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_an_install_starts_only_with_ten_minutes_of_the_window_left`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_the_restart_point_counts_the_full_sixty_minutes`, `tests/test_install_modes.py::test_the_update_window_settings_survive_an_install_config_rewrite`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_without_a_window_file_installs_nothing`, `tests/test_deploy_autoupdate_idle_gate.py::test_window_only_a_window_that_closes_during_the_handover_stops_the_install`, `tests/test_deploy_autoupdate_idle_gate.py::test_without_window_only_any_existing_file_still_opens_the_window`, `tests/test_deploy_autoupdate_idle_gate.py::test_both_scripts_read_the_window_file_by_the_same_rule`, `tests/test_deploy_autoupdate_rollback.py::test_window_only_a_rollback_waits_for_the_window`, `tests/test_deploy_autoupdate_no_restart.py::test_window_only_a_broken_broker_still_waits_for_the_window`, `tests/test_deploy_install_live_swap.py::test_validator_timer_run_outside_the_update_window_builds_and_moves_nothing`, `tests/test_deploy_install_live_swap.py::test_validator_timer_run_builds_where_the_window_allows_it`, `tests/test_deploy_install_live_swap.py::test_validator_timer_run_with_no_live_tool_builds_outside_the_window` |
 | I29 (no restart and no dispatch hold for a docs/tests/CI/pre-commit/updater-only update, the updater staged fail-closed; any other path, an uncomputable diff, a clone off the installed sha or an unhealthy broker restarts and logs every runtime path; coalescing and the rate limit still apply) | `tests/test_deploy_autoupdate_no_restart.py::test_a_docs_tests_and_ci_only_update_moves_the_tree_and_installed_sha_with_no_restart`, `tests/test_deploy_autoupdate_no_restart.py::test_a_mixed_update_restarts`, `tests/test_deploy_autoupdate_no_restart.py::test_an_update_touching_anything_the_broker_uses_restarts`, `tests/test_deploy_autoupdate_no_restart.py::test_a_diff_that_cannot_be_computed_restarts`, `tests/test_deploy_autoupdate_no_restart.py::test_an_unreadable_installed_sha_restarts`, `tests/test_deploy_autoupdate_no_restart.py::test_a_clone_left_ahead_by_an_unfinished_apply_restarts`, `tests/test_deploy_autoupdate_no_restart.py::test_a_broker_that_is_not_healthy_still_gets_its_restart`, `tests/test_deploy_autoupdate_no_restart.py::test_the_rate_limit_still_gates_a_no_restart_apply`, `tests/test_deploy_autoupdate_no_restart.py::test_a_no_restart_apply_does_not_drain_a_running_job`, `tests/test_deploy_autoupdate_no_restart.py::test_a_pre_commit_config_only_update_does_not_restart`, `tests/test_deploy_autoupdate_no_restart.py::test_a_restart_names_every_runtime_path_it_saw`, `tests/test_deploy_autoupdate_no_restart.py::test_a_restart_caps_the_runtime_path_list`, `tests/test_deploy_autoupdate_no_restart.py::test_the_allowlist_is_the_one_the_spec_names` |
 | I31 (per-host apply stagger: FNV-1a of the hostname plus an optional offset, mod the window, 2700 s default, 0 off; added to both coalescing deadlines; deterministic and bounded; a broken broker is not staggered) | `tests/test_deploy_autoupdate_stagger.py::test_the_default_window_is_2700s`, `tests/test_deploy_autoupdate_stagger.py::test_the_stagger_is_deterministic_and_inside_the_window`, `tests/test_deploy_autoupdate_stagger.py::test_a_host_applies_exactly_its_stagger_after_the_branch_settles`, `tests/test_deploy_autoupdate_stagger.py::test_the_stagger_adds_to_the_quiet_period`, `tests/test_deploy_autoupdate_stagger.py::test_a_window_of_0_turns_the_stagger_off`, `tests/test_deploy_autoupdate_stagger.py::test_the_offset_moves_the_slot_by_that_much_mod_the_window`, `tests/test_deploy_autoupdate_stagger.py::test_a_non_number_offset_counts_as_0`, `tests/test_deploy_autoupdate_stagger.py::test_the_offset_does_nothing_when_the_stagger_is_off`, `tests/test_deploy_autoupdate_stagger.py::test_a_broken_broker_is_not_staggered` |
-| I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built`, `tests/test_fabric_ramp_patch.py::test_ramp_patch_is_the_one_the_pin_names`, `tests/test_fabric_ramp_patch.py::test_ramp_patch_applies_to_the_source_lines_it_needs`, `tests/test_fabric_ramp_patch.py::test_ramp_knobs_default_to_one_chip_and_100_ms`, `tests/test_fabric_ramp_patch.py::test_ramp_changes_only_when_each_chip_starts_not_what_is_checked`, `tests/test_fabric_ramp_patch.py::test_ramp_interleaves_the_trays`, `tests/test_fabric_ramp_patch.py::test_broker_passes_the_ramp_knobs_through_and_keeps_the_pass_rule` |
+| I32 | `tests/test_apply_host_config_render.py::test_auto_fabric_key_already_in_etc_default_reaches_the_unit_before_the_first_start`, `tests/test_apply_host_config_render.py::test_auto_fabric_in_the_existing_unit_survives_a_re_render`, `tests/test_auto_fabric_setting.py::test_the_installer_reads_the_key_before_it_rewrites_etc_default_and_writes_it_back` |
+| I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built`, `tests/test_fabric_open_stagger_patch.py` (all), `tests/test_fabric_rtprof_terminate_patch.py` (all) |
+| I34 | `tests/test_deploy_autoupdate_rollback.py` (all) |
+| I35 | `tests/test_deploy_autoupdate_validator_wait.py` (all) |
+| I33 | `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_under_a_live_job_end_mark_do_not_defer_the_lap`, `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_with_a_dead_or_stale_job_end_mark_still_defer`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_running_job_still_defers_under_a_live_job_end_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_mark_is_read_again_under_the_lap_s_own_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_busy_deferral_says_the_update_is_ready_and_the_install_clears_it`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_only_the_lap_is_excused_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_lap_child_is_counted_without_a_live_mark`, `tests/test_deploy_autoupdate_coalesce.py::test_a_coalescing_lap_says_when_it_applies_and_logs_its_deferral` |
+| I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_retry_after_an_interrupted_build_applies_the_patches_again`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | Autoupdate flow: one `autoupdate_apply` event per apply (`ts`, `iso`, `kind`, `from_sha`, `to_sha`, `restart_rc`), in the broker's journal dir and schema; `restart_rc` records a failed restart; a failed write only warns | `tests/test_deploy_autoupdate_idle_gate.py::test_apply_appends_one_autoupdate_apply_event_in_the_broker_schema`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_restart_is_recorded_as_failed`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_event_goes_to_the_brokers_journal_dir`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_event_write_only_warns`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_obsolete_pending_defer_marker_is_removed_once` |
 | I14 (the validator build runs at idle priority with bounded parallelism: idle CPU and IO class, the lowest weights, `-j` a quarter of the cores) | `tests/test_deploy_autoupdate_idle_gate.py::test_the_validator_build_runs_at_idle_priority_with_bounded_parallelism` |
 
