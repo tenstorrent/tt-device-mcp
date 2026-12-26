@@ -2010,7 +2010,8 @@ each rung fires only when the gentler one failed or cannot apply.
   reset), SBR of the chips the defaults allow, and, once every chip is back on the bus, the full
   health check, fabric included. Only a pass lifts the hold (I32); a failed check, or a fabric check
   that finds fewer eth links than before, keeps it (`below_floor_kept_rungs_unverified`) for
-  the bound. The pass runs once per hold episode and off-bus set; a new set or a new episode runs it
+  the bound; with a stopped or failed job's reset still owed, a failed fabric pass with every chip
+  back pays that one mesh reset at once instead (03 I69). The pass runs once per hold episode and off-bus set; a new set or a new episode runs it
   again. A tenant or a live reset scope skips it, and the next gate pass retries.
 
   Before the bound the SBR defaults do not change. A chip reading all-ones (isolated) is SBR'd. A

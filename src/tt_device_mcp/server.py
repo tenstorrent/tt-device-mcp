@@ -8575,7 +8575,8 @@ async def device_health_gate(
         owed_reset = plain_reset_first and healthy and _eth_no_verdict_reset_shape(evidence)
         # Spec 03 I69: the gate has taken the debt. With every chip present and ARC healthy it is paid
         # by the present-mesh reset below; anything else is another fault, whose own rung (and the
-        # full check that rung's verify runs) decides. Either way it is not owed twice.
+        # full check that rung's verify runs) decides: a bridge reset whose full check then fails on a
+        # present mesh pays it below, from kill_debt. Either way it is not owed twice.
         # A deferred debt is paid by its full check passing, fabric included with a verdict; a failed one with every
         # chip present and ARC healthy gets the reset, then the full check again; any other fault takes its own rung.
         kill_check_passed = deferral is not None and healthy and fabric_ok is True
@@ -9175,6 +9176,43 @@ async def device_health_gate(
             _fold_rung_outcome(outcome, _log)
             return outcome == OUTCOME_RECOVERED
 
+        async def _after_chip_rung(began: datetime) -> tuple:
+            """The evidence and heartbeats after a per-chip rung (bridge reset, below-floor rescan) that started at
+            ``began`` and did not recover the mesh. Spec 03 I69: that rung covered only its own chips, the others still
+            owe the job's reset, so a fabric pass that ran after it and failed, with every chip on the bus, makes that
+            reset due now."""
+            now_beats = await asyncio.to_thread(_decision_heartbeats)
+            not_ready = await asyncio.to_thread(arc_not_ready_chips, now_beats)
+            after = replace(
+                ev,
+                off_bus=_offbus_count(now_beats, expected, not_ready),
+                arc_not_ready=len(not_ready),
+                last_action=STAGE_BRIDGE_RESET,
+                last_action_recovered=False,
+                kill_reset_due=False,
+            )
+            debt = kill_debt or plain_shortcut
+            if (
+                debt
+                and not _dispatch_reset_spent
+                and after.off_bus == 0
+                and not after.frozen_chips
+                and health_monitor.last_fabric_ok is False
+                and not health_monitor.last_fabric_skipped  # a 77 leaves an older failed verdict standing
+                and (health_monitor.last_fabric_output_at or datetime.min) >= began
+            ):
+                after = replace(after, kill_reset_due=True)
+                why = f"full check failed after a per-chip recovery: {debt}"
+                reasons.append(f"{why}: reset before release")
+                health_event(
+                    "kill_mesh_reset",
+                    phase=phase,
+                    expected=expected,
+                    why=why[:200],
+                    cause="plain_exit" if plain_exit_debt or plain_shortcut else "kill",
+                )
+            return after, now_beats
+
         if stage == DEFER and gone_queued:
             # A foreign reset scope opened between queueing these gone chips and here (the
             # two-sample settle is the window), so the surgical rung is skipped and the reset below
@@ -9197,21 +9235,14 @@ async def device_health_gate(
                 f"chip(s) {sorted(isolated_chips, key=int)} left the PCIe bus and were "
                 f"isolated; attempting a per-chip bridge reset before anything heavier"
             )
+            rung_began = datetime.now()
             if await _fire(STAGE_BRIDGE_RESET):
                 return
             # That rung ended in a system-wide PCI rescan, so re-read the bus before the floor
             # decides on it: a chip that came back changes the count the floor keys on. No scope
             # re-read — our own rescan cannot open a foreign reset scope, and the reset left below
             # carries its own scope guard (it adopts the scope).
-            beats = await asyncio.to_thread(_decision_heartbeats)
-            not_ready = await asyncio.to_thread(arc_not_ready_chips, beats)
-            ev = replace(
-                ev,
-                off_bus=_offbus_count(beats, expected, not_ready),
-                arc_not_ready=len(not_ready),
-                last_action=STAGE_BRIDGE_RESET,
-                last_action_recovered=False,
-            )
+            ev, beats = await _after_chip_rung(rung_began)
             stage = galaxy_recovery.next_stage(ev)
 
         if stage == BELOW_FLOOR:
@@ -9220,16 +9251,22 @@ async def device_health_gate(
             # 31 at 0xFFFFFFFF — so it stays suppressed here. A whole tray off the bus goes straight
             # to the bounded power cycle (spec 04 I37); anything else holds for the 10-min bound's
             # full ladder (spec 04 I76). There is no BMC tray re-power rung.
+            rung_began = datetime.now()
             if await _fire(BELOW_FLOOR):
                 return
             if ev.off_bus > 0:
+                after, fresh = await _after_chip_rung(rung_began)
                 # Spec 04 I96: these chips arm the off-bus one-shot even when none is isolated (an
                 # enumerated chip with an unreadable heartbeat, or any chip after a broker restart).
                 # Read after the rungs: their rescan can bring a chip back, and a chip counted from the
                 # read before them would arm a reset for a chip that is on the bus again.
-                fresh = await asyncio.to_thread(_decision_heartbeats)
                 _offbus_hold_chips.clear()
                 _offbus_hold_chips.update(await asyncio.to_thread(offbus_chip_ids, fresh, expected))
+                if after.kill_reset_due:
+                    ev, beats = after, fresh
+                    stage = galaxy_recovery.next_stage(ev)
+
+        if stage == BELOW_FLOOR:
             reset_floor = _galaxy_reset_min_dead_chips(expected)
             next_step = _hold_escalation_note(ev.off_bus)
             _log(

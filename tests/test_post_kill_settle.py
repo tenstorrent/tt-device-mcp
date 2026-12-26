@@ -14,10 +14,11 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 import pytest
 
-from tests.conftest import patch_health_event
+from tests.conftest import fsm_healthy, patch_health_event
 from tests.test_eth_timeout_retry import ADVANCING, mesh  # noqa: F401 (fixture)
 from tests.test_job_kill_reset import killed  # noqa: F401 (fixture)
 from tt_device_mcp import constants, device_holders, job_reap
@@ -25,6 +26,7 @@ from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health.monitors.heartbeat import ALL_ONES
+from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.job_reap import JOB_TAG_ENV
 
 CHIPS = 32
@@ -423,6 +425,144 @@ async def test_an_unreadable_chip_takes_its_own_rung_not_the_mesh_reset(killed, 
     assert ev["route"] == "sbr" and ev["sbr_chips"] == ["5"]
     assert "kill_mesh_reset" not in killed["events"], "a chip off the bus is not paid by the present-mesh reset"
     assert srv.fsm.state is not ServerState.HEALTHY
+
+
+@pytest.fixture
+def one_off(killed, monkeypatch):  # noqa: F811
+    """The killed job's mesh with chip 5 isolated off the bus. The bridge reset brings it back unless ``stays_off``; the
+    fabric pass after it does what ``killed`` says (``fabric_bad``, ``fabric_77``). ``order`` lists what ran."""
+    beats = {str(i): 100 + i for i in range(CHIPS)}
+    monkeypatch.setattr(srv, "read_heartbeats", lambda: {**beats, **({"5": ALL_ONES} if killed["off"] else {})})
+    monkeypatch.setattr(srv, "isolated_chips", {"5"})
+    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "true")  # never run: the pass is stubbed below
+    mon = srv.health_monitor
+    monkeypatch.setattr(mon, "last_fabric_output_at", None)
+    monkeypatch.setattr(mon, "last_fabric_skipped", False)
+    killed.update(off=True, stays_off=False, order=[])
+    killed["snapshot"] = (False, "31/32 chips")
+    fabric_pass, reset = mon.verify_fabric_health, srv.galaxy_recovery.mechanism.reset_with_quiesce
+
+    async def bridge(log, **_):
+        killed["order"].append("bridge")
+        FABRIC_DEBT.note_reset("bridge reset of chip 5")
+        if killed["stays_off"]:
+            return False
+        killed["off"] = False
+        killed["snapshot"] = (True, "32/32 chips, ARC ok")
+        srv.isolated_chips.clear()
+        return True
+
+    async def rescan(*a, **k):
+        killed["order"].append("rescan")
+        FABRIC_DEBT.note_reset("bridge reset of chip 5")
+        if killed["stays_off"]:
+            return {"5"}
+        killed["off"] = False
+        killed["snapshot"] = (True, "32/32 chips, ARC ok")
+        return set()
+
+    async def timed_pass(*a, **k):
+        killed["order"].append("fabric")
+        mon.last_fabric_output_at = datetime.now()
+        verdict = await fabric_pass(*a, **k)
+        mon.last_fabric_skipped = verdict[0] is None
+        return verdict
+
+    async def mesh_reset(*a, **k):
+        killed["order"].append("mesh_reset")
+        return await reset(*a, **k)
+
+    monkeypatch.setattr(srv.galaxy_recovery, "_recover_isolated_chips", bridge)
+    monkeypatch.setattr(srv.galaxy_recovery, "_below_floor_kept_rungs", rescan)
+    monkeypatch.setattr(mon, "verify_fabric_health", timed_pass)
+    monkeypatch.setattr(srv.galaxy_recovery.mechanism, "reset_with_quiesce", mesh_reset)
+    return killed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heals", [True, False])
+async def test_a_failed_check_after_the_bridge_reset_pays_the_owed_mesh_reset(one_off, events, heals):
+    """The bridge reset covers one chip; the other 31 the job left open still owe the mesh reset."""
+    one_off.update(fabric_bad=True, reset_heals=heals)
+    await _gate()
+    assert one_off["order"][:4] == ["bridge", "fabric", "mesh_reset", "fabric"]
+    assert one_off["order"].count("mesh_reset") == 1, "one reset per hold"
+    assert _settle(events)["route"] == "sbr"
+    paid = [k for name, k in events if name == "kill_mesh_reset"]
+    assert len(paid) == 1 and paid[0]["why"].startswith("full check failed after a per-chip recovery: job 7 timeout")
+    assert srv._dispatch_reset_spent is True
+    assert (srv.fsm.state is ServerState.HEALTHY) is heals, "only the passing full check releases"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_back", [True, False])
+async def test_a_failed_check_after_the_below_floor_rescan_pays_the_owed_mesh_reset(one_off, monkeypatch, all_back):
+    """A chip off the bus but not isolated takes the below-floor rungs, with their own full check: the same rule."""
+    monkeypatch.setattr(srv, "isolated_chips", set())
+    one_off.update(fabric_bad=True, stays_off=not all_back)
+    await _gate()
+    want = ["rescan", "fabric", "mesh_reset", "fabric"] if all_back else ["rescan"]
+    assert one_off["order"] == want
+    assert (srv.fsm.state is ServerState.HEALTHY) is all_back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spent", [False, True])
+async def test_a_plain_exit_debt_is_paid_after_the_chips_own_rung_unless_the_latch_is_spent(
+    one_off, monkeypatch, spent
+):
+    """The clean-exit shortcut leaves a plain debt to its eth read; a chip that drops there takes its own rung first."""
+    fsm_healthy(srv)
+    srv._clear_kill_reset_debt()
+    srv._owe_kill_reset("job 7 failed (exit 8)")
+    srv._note_plain_exit_debt(False)
+    monkeypatch.setattr(srv, "_dispatch_reset_spent", spent)
+    monkeypatch.setattr(srv, "isolated_chips", set())
+    monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", True)
+    one_off["fabric_bad"] = True
+    await srv._verify_device_after_job(None, job_failed=True, clean_exit_code=8, job_exit=8)
+    assert one_off["order"][:2] == ["rescan", "fabric"]
+    assert one_off["order"].count("mesh_reset") == (0 if spent else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["passes", "stays_off", "fabric_77", "stale_fail_then_77", "stale_fail", "spent", "no_debt"]
+)
+async def test_the_bridge_reset_alone_pays_no_mesh_reset(one_off, events, monkeypatch, case):
+    """A passing check settles the debt; a chip still off, a pass with no verdict or none run since the bridge reset, a
+    spent latch and a job that owed nothing add no mesh reset."""
+    one_off["fabric_bad"] = case in ("spent", "no_debt")
+    one_off["fabric_77"] = case == "fabric_77"
+    one_off["stays_off"] = case == "stays_off"
+    if case.startswith("stale_fail"):
+        monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", False)
+    if case == "stale_fail_then_77":
+
+        async def failed_check_with_a_77(*a, **k):
+            one_off["order"].append("fabric")
+            srv.health_monitor.last_fabric_output_at = datetime.now()
+            srv.health_monitor.last_fabric_skipped = True
+            return False, {}
+
+        monkeypatch.setattr(srv.galaxy_recovery, "_verify_device", failed_check_with_a_77)
+    if case == "stale_fail":
+        monkeypatch.setattr(srv.health_monitor, "last_fabric_output_at", datetime.now())
+
+        async def back_but_not_recovered(log, **_):
+            one_off["order"].append("bridge")
+            one_off["off"] = False
+            return False
+
+        monkeypatch.setattr(srv.galaxy_recovery, "_recover_isolated_chips", back_but_not_recovered)
+    monkeypatch.setattr(srv, "_dispatch_reset_spent", case == "spent")
+    if case == "no_debt":
+        srv._clear_kill_reset_debt()
+    await _gate()
+    assert "bridge" in one_off["order"] and "mesh_reset" not in one_off["order"]
+    assert "kill_mesh_reset" not in one_off["events"]
+    assert srv._kill_reset_debt() == ""
+    assert (srv.fsm.state is ServerState.HEALTHY) is (case == "passes")
 
 
 @pytest.mark.asyncio

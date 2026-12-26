@@ -1021,7 +1021,17 @@ cooldown (spec 04 I65) holds longer.
   logs one line and journals `kill_mesh_reset` (its `cause` field is `kill`, or `plain_exit` for the I116 debt), and fires `STAGE_SMI_RESET` through a per-episode
   latch (`tt-smi -glx_reset` on a Galaxy, `tt-smi -r` per target
   elsewhere). Only when every chip reads present and ARC healthy: anything else is a different
-  fault and takes its own rung on the same evidence. Only the full post-reset check (fabric
+  fault and takes its own rung on the same evidence. A bridge reset covers only the chips it reset, so
+  it does not settle the debt. When a chip is off the bus the bridge reset still goes first, with its
+  own full check, fabric included, right after it, and no mesh reset before that check. A pass settles
+  the debt with no mesh reset. A fabric pass that ran and failed with every chip on the bus and the
+  debt open pays the one present-mesh reset at once, in the same gate, on the path above (the latch,
+  the cooldown and the pre-reset holder scan apply, and no chip may be off the bus or frozen),
+  journaled as `kill_mesh_reset` with why `full check failed after a per-chip recovery: ...`; the full
+  check then runs again. It does not wait for the 10-min bound. The below-floor rescan and bridge
+  reset (spec 04 I89) count as a bridge reset here. A chip still off the bus gets no mesh reset from the
+  debt, and a pass that could not run (a 77) holds fabric-unverified as before: only a later passing
+  full check releases it. Only the full post-reset check (fabric
   traffic included, spec 04 I32) releases the device; a failed one keeps it held
   and climbs the bounded ladder, never a release. One case checks before it resets (I89,
   multi-tray mesh only): a job that ended PREEMPTED, or KILLED by a requested kill, whose broker
@@ -1110,7 +1120,9 @@ cooldown (spec 04 I65) holds longer.
   bounded ladder decides. Once quiet, the mesh settles `POST_KILL_SETTLE_SEC` (10 s) and every
   chip is read. The probe pass then routes the episode as before: a mesh read whole pays the debt
   with the present-mesh reset (`mesh_reset`); a chip still unreadable is an off-bus fault and
-  takes its own rung, bridge reset and rescan first (`sbr`), never the whole-mesh reset; a whole
+  takes its own rung, bridge reset and rescan first (`sbr`), and the whole-mesh reset follows only if
+  every chip came back and the full check after the bridge reset failed on the fabric (I69), never
+  while a chip is still off; a whole
   tray or every chip off goes to the broker's own power-cycle path (`power_cycle`). The full
   check, fabric over every cabled link included, must pass before release, and a failed one keeps
   the hold (I69). The wait and the settle count inside the hold's 10-min ladder bound (spec 04
@@ -3217,6 +3229,7 @@ refuses.
 | I89 (a live holder past the bound is never signalled and keeps the hold; a job process alive at the bound is SIGKILLed and logged with pid and cmdline) | `tests/test_post_kill_settle.py::test_a_live_holder_past_the_bound_is_never_signalled`, `tests/test_post_kill_settle.py::test_a_live_holder_past_the_bound_keeps_the_hold`, `tests/test_post_kill_settle.py::test_a_setsid_child_that_ignores_term_is_killed_at_the_bound_and_logged` |
 | I89 (the settle runs before the reset; the waits fit the 10-min ladder bound) | `tests/test_post_kill_settle.py::test_the_settle_delay_is_applied_before_the_reset`, `tests/test_post_kill_settle.py::test_the_defaults_wait_and_settle_inside_the_ladder_bound` |
 | I89 (an unreadable chip takes its own bridge-reset rung, not the mesh reset; a whole tray or every chip off goes to the power cycle) | `tests/test_post_kill_settle.py::test_an_unreadable_chip_routes_to_its_bridge_reset`, `tests/test_post_kill_settle.py::test_an_unreadable_chip_takes_its_own_rung_not_the_mesh_reset`, `tests/test_post_kill_settle.py::test_a_whole_tray_off_routes_to_the_power_cycle`, `tests/test_post_kill_settle.py::test_all_chips_off_routes_to_the_power_cycle` |
+| I69, I89 (a bridge reset does not settle the debt: a failed fabric pass after it on a present mesh pays the one mesh reset in the same gate, then the full check, also after the below-floor rescan and for a plain-exit debt; a pass releases with no mesh reset; a chip still off, a 77 (an older failed verdict standing or not), a pass that did not run, a spent latch or no debt gets none) | `tests/test_post_kill_settle.py::test_a_failed_check_after_the_bridge_reset_pays_the_owed_mesh_reset`, `tests/test_post_kill_settle.py::test_a_failed_check_after_the_below_floor_rescan_pays_the_owed_mesh_reset`, `tests/test_post_kill_settle.py::test_a_plain_exit_debt_is_paid_after_the_chips_own_rung_unless_the_latch_is_spent`, `tests/test_post_kill_settle.py::test_the_bridge_reset_alone_pays_no_mesh_reset` |
 | I89 (release still needs a just-passed full check with fabric; a failed or unrun fabric pass keeps the hold; the power cycle still fires) | `tests/test_post_kill_settle.py::test_release_still_needs_the_full_check_with_fabric`, `tests/test_post_kill_settle.py::test_a_post_kill_fabric_that_fails_or_cannot_check_keeps_the_hold`, `tests/test_post_kill_settle.py::test_a_failed_post_kill_check_still_climbs_to_the_power_cycle` |
 | I89 (one `post_kill_settle` event and log line per post-kill reset, none without a debt) | `tests/test_post_kill_settle.py::test_one_post_kill_settle_event_and_line_per_reset`, `tests/test_post_kill_settle.py::test_no_post_kill_settle_without_a_debt` |
 | I90 (a hold carried into an escalation's boot reads as the pending startup check, old detail inside, hold unchanged; no wrapper without an escalation) | `tests/test_fsm.py::test_a_hold_carried_into_a_power_cycled_boot_reads_as_its_pending_startup_check`, `tests/test_fsm.py::test_a_boot_without_an_escalation_keeps_the_carried_detail_as_it_was` |
