@@ -3299,7 +3299,7 @@ each rung fires only when the gentler one failed or cannot apply.
   - **Exit 4, `Only N/M chips back.`**, after its wait of up to 120 s, is the failed driver wait of I97: the
     mesh reset failed. It ran POST_RESET on the chips that are back and no board re-init, and the log line says that. A chip
     that failed that POST_RESET is cut (03 I83) as well; the steps after a failed driver wait (I102, I104) stay due.
-  - **Exit 1 with only links down** (`Error: chip ... has Ethernet port(s) [...] down after reset.`, printed only once every chip
+  - **Exit 1 with only links down** (`Error: chip ... has Ethernet port(s) [...] down after reset.`, also with a note after `down`, printed only once every chip
     is back and its ARC runs) is a completed reset: the broker journals `reset_links_down` and runs the full
     check with fabric, as after exit 0. That check decides; a failed one is a failed reset, with the cooldown and the
     ladder as before. Every other non-zero exit (a silent ARC, a chip that stopped answering, a slow PCIe

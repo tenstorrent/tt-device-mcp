@@ -56,7 +56,9 @@ GLX_DRIVER_WAIT_GAVE_UP = re.compile(rf"Didn't find all \d+ chips\b[^\n]*giving 
 
 # Spec 04 I123: the pinned tt-smi exits 1 with this when every chip is back, took POST_RESET and has its ARC running,
 # and only Ethernet links inside the box are down (it looks at the links in no other case).
-GLX_ONLY_LINKS_DOWN = re.compile(r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down after reset\.")
+GLX_ONLY_LINKS_DOWN = re.compile(
+    r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down\b.* after reset\."
+)
 
 # Spec 04 I97 (c): tt-smi's tray re-power, the IPMI UBB reset it runs before the 30 s settle (tt-smi's only
 # raw IPMI call in a mesh reset; the bytes are not spelled out here, spec 04 I23), or the settle or driver

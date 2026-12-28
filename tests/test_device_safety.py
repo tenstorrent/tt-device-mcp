@@ -2777,6 +2777,7 @@ _LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] do
     [
         (1, _LINKS_DOWN, True, True),
         (1, _LINKS_DOWN, False, True),
+        (1, _LINKS_DOWN.replace("down", "down (or their firmware stands still)"), True, True),
         (1, "Error: chip 0000:07:00.0 (tray 1) ARC does not answer after reset.\n", True, False),
         (1, "Error: chip 0000:07:00.0 (tray 1) stopped answering after reset.\n", True, False),
         (1, "Error: chip 0000:07:00.0 (tray 1) has a slow PCIe link (2.5 GT/s x8) after reset.\n", True, False),
@@ -2786,6 +2787,7 @@ _LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] do
     ids=[
         "links-down-check-passes",
         "links-down-check-fails",
+        "links-down-with-a-note",
         "silent-arc",
         "chip-stopped-answering",
         "slow-pcie-link",
