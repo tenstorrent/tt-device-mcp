@@ -111,7 +111,75 @@ def test_the_wrapper_cannot_check_when_the_tool_is_missing(tmp_path):
     assert not argv_log.exists()
 
 
-# --- (c) one AER stop count ------------------------------------------------------------------------
+# --- (c) a crash of the tool on exit ----------------------------------------------------------------
+
+_CLOSED = "echo 'fabric-open: OK closed'\n"
+_HEAP = "echo 'double free or corruption (fasttop)' >&2\n"
+_ABORT = "ulimit -c 0; kill -ABRT $$"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "double free or corruption (fasttop)",
+        "malloc(): unaligned fastbin chunk detected",
+        "corrupted size vs. prev_size in fastbins",
+        "free(): invalid pointer",
+    ],
+)
+def test_a_heap_abort_on_exit_after_a_clean_close_passes_and_says_so(tmp_path, message):
+    mismatch = "IOMMU state mismatch for chip 28: expected enabled, got disabled"
+    r, _ = run_wrapper(tmp_path, f"echo '{mismatch}'\n{_CLOSED}echo '{message}' >&2\n{_ABORT}")
+    assert r.returncode == 0, r.stderr
+    lines = [line for line in r.stderr.splitlines() if "crashed on exit" in line]
+    assert len(lines) == 1 and f"(rc=134: {message})" in lines[0] and mismatch in lines[0]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _HEAP + _ABORT,  # never closed
+        _HEAP + _CLOSED + _ABORT,  # the heap message came before the close
+        _CLOSED + _ABORT,  # an abort for another reason
+        _CLOSED + _HEAP + "exit 1",  # no abort
+        _CLOSED + _HEAP + "ulimit -c 0; kill -BUS $$",  # a chip that stopped answering
+        _CLOSED + "echo 'fabric-open: FAILED: x'\n" + _HEAP + _ABORT,
+        _CLOSED + "echo \"terminate called after throwing an instance of 'x'\"\n" + _HEAP + _ABORT,
+        _CLOSED + "echo '2026-01-02 03:04:05.678 | error    |  UMD | read failed'\n" + _HEAP + _ABORT,
+    ],
+)
+def test_any_other_crash_still_fails(tmp_path, body):
+    r, _ = run_wrapper(tmp_path, body)
+    assert r.returncode == 1, r.stderr
+    assert "UNHEALTHY" in r.stderr and "crashed on exit" not in r.stderr
+
+
+@pytest.mark.parametrize(
+    "fault, said",
+    [
+        ("rm -r '{chip}'", "no longer on the bus"),
+        ("echo 'TOTAL_ERR_NONFATAL 1' > '{chip}/aer_dev_nonfatal'", "new PCIe AER errors"),
+    ],
+)
+def test_an_exit_crash_never_hides_a_chip_gone_or_new_aer_errors(tmp_path, fault, said):
+    chip = tmp_path / "pci" / "0000:01:00.0"
+    chip.mkdir(parents=True)
+    (chip / "vendor").write_text("0x1e52\n")
+    (chip / "aer_dev_nonfatal").write_text("TOTAL_ERR_NONFATAL 0\n")
+    env = {"TTDEV_PCI_DEVICES_DIR": str(chip.parent)}
+    r, _ = run_wrapper(tmp_path, _CLOSED + _HEAP + _ABORT, extra_env=env)
+    assert r.returncode == 0, r.stderr
+    r, _ = run_wrapper(tmp_path, _CLOSED + fault.format(chip=chip) + "\n" + _HEAP + _ABORT, extra_env=env)
+    assert r.returncode == 1, r.stderr
+    assert said in r.stderr
+
+
+def test_an_exit_crash_at_the_cap_is_still_no_verdict(tmp_path):
+    r, _ = run_wrapper(tmp_path, _CLOSED + _HEAP + "exec sleep 30", extra_env={"TTDEV_FABRIC_OPEN_TIMEOUT": "1"})
+    assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC
+
+
+# --- (d) one AER stop count ------------------------------------------------------------------------
 
 
 def test_the_wrappers_aer_stop_count_is_the_brokers():

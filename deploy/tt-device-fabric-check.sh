@@ -25,6 +25,9 @@
 #               fault and pages once. This script never returns it.
 #   exit *   => fabric UNHEALTHY -> the broker holds the device and recovers it.
 #
+# One non-zero end of the tool is a pass: it printed "fabric-open: OK closed", so the open, the synchronize and the
+# close all worked, and then glibc aborted it on a damaged heap while the process exited (see exit_crash).
+#
 # The distinction between 0 and 77 is the whole contract: "I did not run" and "I ran and the fabric is fine" must
 # never share an exit code. 77 is also kept for what no board reset could fix.
 #
@@ -335,6 +338,24 @@ fi
 if [ "$rc" -ne 0 ] && fw="$(grep -m1 -oE '[Ff]irmware bundle version mismatch.*' "$RUNLOG")"; then
     save_to_last "$RUNLOG"
     cannot_check "$fw (the chips run different firmware bundles; no link was tested, no reset fixes it)"
+fi
+
+# Prints glibc's message when the tool died on a damaged heap while it exited, after it had closed the mesh: a fault of
+# the tool's own memory, which no reset fixes. Any other end is no exit crash: another signal (a bus error is a chip
+# that stopped answering), an abort for another reason, an error printed after the close, or no "OK closed" line.
+exit_crash() {
+    local after
+    [ "$rc" -eq 134 ] || return 1
+    after="$(sed -n '/^fabric-open: OK closed$/,$p' "$RUNLOG")"
+    grep -qE 'fabric-open: FAILED|terminate called|what\(\)|TT_THROW|TT_FATAL|\| *(error|critical) ' <<<"$after" && return 1
+    grep -m1 -E '^(double free or corruption|corrupted (size|double-linked)|(malloc|free|realloc|munmap_chunk|malloc_consolidate)\(\): )' <<<"$after"
+}
+if crash="$(exit_crash)"; then
+    save_to_last "$RUNLOG"
+    # The state every such crash was seen in: a chip the host cannot pin memory for. Named, because it outlives resets.
+    iommu="$(grep -m1 -oE 'IOMMU state mismatch for chip.*' "$RUNLOG")"
+    log "fabric open OK: open, synchronize and close worked; the tool then crashed on exit (rc=$rc: $crash), which is no device fault${iommu:+; $iommu}"
+    exit 0
 fi
 
 case "$rc" in
