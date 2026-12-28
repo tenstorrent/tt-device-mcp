@@ -114,6 +114,9 @@ def _reset_facts(argv: list, text: str) -> dict:
 # needs_hw_init, so from here every read of that chip is a real bus read again.
 GLX_POST_RESET_FAILED = re.compile(r"POST_RESET failed for device /dev/tenstorrent/(\d+)\.")
 
+# Spec 04 I123: the pinned tt-smi gave up on its own PCI rescan and left that process blocked in the kernel.
+GLX_RESCAN_STUCK = re.compile(r"Warning: PCI rescan not done after \d+ s")
+
 # A PCI rescan write or a chip's `remove` waits on the kernel's PCI rescan/remove lock and
 # on the device it walks; behind a hung endpoint it can block for good. Every such write goes through
 # the one in-flight writer (health.pci_writer): the first that does not return in this long latches
@@ -632,6 +635,7 @@ class RecoveryMechanism:
         # sequence and they must build it identically, because the scope name is what every other
         # protection keys on.
         self.reset_scope_seq = 0
+        self.ended_scopes: set[str] = set()  # reset scopes whose tt-smi ended but left a blocked process (spec 04 I123)
         self._power_cycle_backstop_logged: float = 0.0
         # Spec 04 I73: the chips of the whole tray(s) the last class check saw off the bus (None when
         # the off-bus set is not class A), the AC-needed page's monotonic stamp (0.0 = never) and the
@@ -1080,6 +1084,29 @@ class RecoveryMechanism:
             os.close(fd)
         return False
 
+    @staticmethod
+    def _listed_reset_scopes() -> Optional[list[str]]:
+        """The reset scopes systemd lists as running, or None when it did not answer."""
+        try:
+            out = subprocess.run(
+                [
+                    "systemctl",
+                    "list-units",
+                    "--type=scope",
+                    "--state=running",
+                    "--no-legend",
+                    "--no-pager",
+                    f"{RESET_SCOPE_PREFIX}*",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        units = [line.strip().lstrip("*• ").split(" ", 1)[0] for line in out.stdout.splitlines()]
+        return [u for u in units if u.startswith(RESET_SCOPE_PREFIX)]
+
     def scope_active(self) -> Optional[str]:
         """Name of a restart-safe reset still running, including one started by a
         previous broker process — or by a different user's broker on this host.
@@ -1092,28 +1119,9 @@ class RecoveryMechanism:
         a dead chip.
         """
         if privileges.has_systemd():
-            try:
-                out = subprocess.run(
-                    [
-                        "systemctl",
-                        "list-units",
-                        "--type=scope",
-                        "--state=running",
-                        "--no-legend",
-                        "--no-pager",
-                        f"{RESET_SCOPE_PREFIX}*",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-            except (OSError, subprocess.SubprocessError):
-                out = None
-            if out is not None:
-                for line in out.stdout.splitlines():
-                    unit = line.strip().lstrip("*• ").split(" ", 1)[0]
-                    if unit.startswith(RESET_SCOPE_PREFIX):
-                        return unit
+            for unit in self._listed_reset_scopes() or []:
+                if unit.removesuffix(".scope") not in self.ended_scopes:
+                    return unit
         if self.local_reset_active():
             return LOCAL_RESET_NAME
         return None
@@ -1409,7 +1417,24 @@ class RecoveryMechanism:
             **_reset_facts(argv, text),
         )
         self._write_action_log(owner, " ".join(argv), dt, "completed" if rc == 0 else "failed", rc)
+        if GLX_RESCAN_STUCK.search(text):
+            await self._adopt_stuck_rescan(unit, log)
         return rc, text
+
+    async def _adopt_stuck_rescan(self, unit: str, log) -> None:
+        """Spec 04 I123: tt-smi has ended but the rescan it left in scope ``unit`` may still hold the PCI lock. Treat it
+        as the broker's own PCI write in flight, so it latches PCI-wedged on the same bound and no hold lifts over it.
+        The scope is no reset any more: it must not defer the power cycle, which alone frees that lock."""
+        self.ended_scopes.add(unit)
+
+        def wait_gone() -> None:
+            while (units := self._listed_reset_scopes()) is None or f"{unit}.scope" in units:
+                time.sleep(1)
+
+        try:
+            await PCI_WRITER.write("tt-smi's PCI rescan", wait_gone, timeout=PCI_SYSFS_WRITE_TIMEOUT_SEC)
+        except PciWedged as e:
+            log(f"tt-smi's PCI rescan is still blocked in the kernel: {e}")
 
     async def bmc_preflight(self) -> str:
         """Spec 04 I91: '' when the BMC may take a mesh reset, else why not (read-only, bounded)."""

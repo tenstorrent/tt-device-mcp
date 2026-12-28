@@ -1053,6 +1053,46 @@ async def test_a_reset_without_systemd_runs_detached_and_returns_its_output(monk
     assert mechanism.scope_active() is None
 
 
+def _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed):
+    """A mechanism whose one reset prints tt-smi's stuck-rescan warning and exits 4; ``listed`` is what systemd lists."""
+    mechanism = _local_reset_mechanism(tmp_path, monkeypatch)
+    monkeypatch.setitem(privileges._LATCHED, "systemd", True)
+    monkeypatch.setattr(mechanism, "_scoped_reset_backend", lambda: True)
+    monkeypatch.setattr(mechanism, "_reset_scope_argv", lambda argv: ("ttdev-reset-7-1", argv))
+    monkeypatch.setattr(mechanism, "_listed_reset_scopes", lambda: list(listed))
+    said = " Warning: PCI rescan not done after 30 s. Continuing..."
+    return mechanism, [sys.executable, "-c", f"print({said!r}); raise SystemExit(4)"]
+
+
+@pytest.mark.asyncio
+async def test_a_rescan_tt_smi_left_blocked_does_not_defer_the_power_cycle(monkeypatch, tmp_path):
+    """Spec 04 I123: tt-smi ended, its rescan did not. The scope is no running reset any more, PCI-wedged is latched, and
+    the latch cannot clear while the rescan is there. Any other reset scope still counts."""
+    listed = ["ttdev-reset-7-1.scope"]
+    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed)
+    monkeypatch.setattr(recovery_base, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.1)
+    writer = recovery_base.PCI_WRITER
+    try:
+        assert mechanism.scope_active() == "ttdev-reset-7-1.scope", "while tt-smi runs it is a reset"
+        rc, _ = await mechanism.run_scoped(argv, lambda _m: None)
+        assert rc == 4
+        assert mechanism.scope_active() is None
+        assert writer.latched and writer.clear("full check passed") is False
+        listed.append("ttdev-reset-7-2.scope")
+        assert mechanism.scope_active() == "ttdev-reset-7-2.scope"
+    finally:
+        listed.clear()  # the rescan ends, and with it the waiting thread
+    await asyncio.wait({writer._task}, timeout=10)
+    assert writer.clear("full check passed") is True
+
+
+@pytest.mark.asyncio
+async def test_a_late_rescan_of_tt_smi_that_ends_latches_nothing(monkeypatch, tmp_path):
+    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, [])
+    rc, _ = await mechanism.run_scoped(argv, lambda _m: None)
+    assert rc == 4 and not recovery_base.PCI_WRITER.latched
+
+
 @pytest.mark.asyncio
 async def test_a_restarted_daemon_adopts_the_local_reset_lock(monkeypatch, tmp_path):
     """A second daemon must see the kernel-owned lock from the first daemon's child, or its startup

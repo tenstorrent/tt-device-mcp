@@ -6,7 +6,7 @@
 # released tt-smi. The repo is a literal, like the updater's own source (I16).
 #
 # Full 40-char SHA: pip fetches it by hash.
-TT_SMI_PIN=45de5fa1f26ffcdd4104e2a3323f07a67463d161
+TT_SMI_PIN=431ce57d8001f16ad5e745bf3e2141415c8c0b04
 TT_SMI_PIN_REPO=https://github.com/tenstorrent/tt-smi
 
 # Whether venv $1 already has the tt-smi the setting asks for. The version does not tell a pinned commit from the
