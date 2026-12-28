@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import importlib.metadata
 import json
 import logging
 import math
@@ -42,23 +43,32 @@ LOCAL_RESET_LOCK = "local-reset.lock"
 
 # `tt-smi -glx_reset` re-powers every tray, counts a 30 s settle, then waits up to 100 s for every chip
 # to show up in /dev/tenstorrent. Either line marks the start of that wait (spec 04 I81).
-GLX_DRIVER_WAIT = re.compile(r"Waiting for all \d+ chips to show up|Waiting for (\d+) seconds: \1\b")
+# The pinned tt-smi (I123) prints GLX_RECOUNT instead, right after the re-power and with no settle.
+GLX_RECOUNT = r"Recount after reset: \d+/\d+ chips present"
+GLX_DRIVER_WAIT = re.compile(rf"Waiting for all \d+ chips to show up|Waiting for (\d+) seconds: \1\b|{GLX_RECOUNT}")
 
 # Spec 04 I97: tt-smi's last line when a chip never showed up in that wait. It then exits 1 with no
 # POST_RESET and no board re-init, so every chip it did find is left ARC-not-ready: the reset FAILED.
-GLX_DRIVER_WAIT_GAVE_UP = re.compile(r"Didn't find all (\d+) chips\b[^\n]*giving up")
+# The pinned tt-smi (I123) says GLX_CHIPS_MISSING there and exits 4: it ran POST_RESET on the chips that are back,
+# but no board re-init.
+GLX_CHIPS_MISSING = r"Only \d+/\d+ chips back\."
+GLX_DRIVER_WAIT_GAVE_UP = re.compile(rf"Didn't find all \d+ chips\b[^\n]*giving up|{GLX_CHIPS_MISSING}")
+
+# Spec 04 I123: the pinned tt-smi exits 1 with this when every chip is back, took POST_RESET and has its ARC running,
+# and only Ethernet links inside the box are down (it looks at the links in no other case).
+GLX_ONLY_LINKS_DOWN = re.compile(r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down after reset\.")
 
 # Spec 04 I97 (c): tt-smi's tray re-power, the IPMI UBB reset it runs before the 30 s settle (tt-smi's only
 # raw IPMI call in a mesh reset; the bytes are not spelled out here, spec 04 I23), or the settle or driver
 # wait that follow it. A failed mesh reset whose output has neither never re-powered the trays: the reset
 # did not run, as opposed to a re-power that ran and left a chip off the bus.
 GLX_TRAY_REPOWER = re.compile(
-    r"ipmitool raw\b|Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up", re.IGNORECASE
+    rf"ipmitool raw\b|Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up|{GLX_RECOUNT}", re.IGNORECASE
 )
 # The settle and the driver wait start only once that IPMI call returned. tt-smi raises this when the call
 # failed in both of its modes and exits before the settle: its command line alone then re-powered nothing.
 GLX_TRAY_REPOWER_FOLLOWED = re.compile(
-    r"Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up", re.IGNORECASE
+    rf"Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up|{GLX_RECOUNT}", re.IGNORECASE
 )
 GLX_TRAY_REPOWER_FAILED = re.compile(r"IPMI command failed\b", re.IGNORECASE)
 
@@ -69,6 +79,34 @@ def glx_tray_repower_ran(text: str) -> bool:
     if GLX_TRAY_REPOWER_FOLLOWED.search(text):
         return True
     return bool(GLX_TRAY_REPOWER.search(text)) and not GLX_TRAY_REPOWER_FAILED.search(text)
+
+
+def tt_smi_installed() -> tuple[str, bool]:
+    """Spec 04 I123: the tt-smi in the broker's venv, read from disk on each call (an update may swap it), as
+    (its version, plus ``+g<commit>`` for one installed from git, whether that git one has ``--glx_reset_tries``).
+    A release carries no commit and never gets the flag. ("", False) when it cannot be read. Never raises."""
+    try:
+        dist = importlib.metadata.distribution("tt-smi")
+        origin = json.loads(dist.read_text("direct_url.json") or "{}")
+        commit = (origin.get("vcs_info") or {}).get("commit_id")
+        if not commit:
+            return dist.version, False
+        main = Path(str(dist.locate_file("tt_smi/tt_smi.py"))).read_text(encoding="utf-8")
+        return f"{dist.version}+g{commit}", '"--glx_reset_tries"' in main
+    except Exception:  # noqa: BLE001 - a reset never waits on its label
+        return "", False
+
+
+def _reset_facts(argv: list, text: str) -> dict:
+    """What ``reset_done`` says about the tool and the reset: which tt-smi ran and, for a mesh reset, whether the tray
+    re-power ran (spec 04 I97 (c)) and, when tt-smi printed it, how many tries it took (I123)."""
+    facts: dict = {"tt_smi": tt_smi_installed()[0]}
+    if "-glx_reset" in argv:
+        facts["tray_repower"] = glx_tray_repower_ran(text)
+        again = re.findall(r"Resetting again \(try (\d+) of \d+\)", text)
+        if again or re.search(GLX_RECOUNT, text):
+            facts["tries"] = int(again[-1]) if again else 1
+    return facts
 
 
 # Spec 03 I83. tt-smi prints this when the driver's POST_RESET on a chip fails after a mesh reset's
@@ -128,6 +166,9 @@ RESET_COOLDOWN_SEC = 600
 # still missing, at most this many rescans in all: 20 x 5 s spans tt-smi's 100 s driver wait.
 DRIVER_WAIT_RESCAN_EVERY_SEC = 5
 DRIVER_WAIT_RESCAN_TRIES = 20
+# Spec 04 I123: the pinned tt-smi counts chips right after the re-power, so the first rescan waits this long by
+# itself: the 30 s the released one settles first. 30 + 20 x 5 s spans its 120 s wait.
+RECOUNT_SETTLE_SEC = 30
 # Spec 04 I69: the settle after the rescan of removed chips' bridges that runs before a mesh reset.
 BRIDGE_RESCAN_SETTLE_SEC = 3
 # Spec 04 I97: once this many rescans in the driver wait have not brought an isolated chip back, its
@@ -1246,7 +1287,7 @@ class RecoveryMechanism:
             seconds=dt,
             argv=argv,
             tail=tail[-3:] if tail else [],
-            **({"tray_repower": glx_tray_repower_ran(text)} if "-glx_reset" in argv else {}),
+            **_reset_facts(argv, text),
         )
         self._write_action_log(owner, command, dt, "completed" if rc == 0 else "failed", rc)
         output_path.unlink(missing_ok=True)
@@ -1365,7 +1406,7 @@ class RecoveryMechanism:
             seconds=dt,
             argv=argv,
             tail=tail[-3:] if tail else [],
-            **({"tray_repower": glx_tray_repower_ran(text)} if "-glx_reset" in argv else {}),
+            **_reset_facts(argv, text),
         )
         self._write_action_log(owner, " ".join(argv), dt, "completed" if rc == 0 else "failed", rc)
         return rc, text
@@ -1764,16 +1805,23 @@ class RecoveryMechanism:
             rc not in (None, 0) and self.last_reset_driver_wait_failed
         )
         repowered = glx_tray_repower_ran(text)
-        if gave_up and not failed:
+        if gave_up:
             self.last_reset_driver_wait_failed = True
             self.last_reset_tray_repower = repowered
             ran = "the tray re-power ran, but" if repowered else "no tray re-power in tt-smi's output, and"
+            left = (
+                "POST_RESET ran on the chips that are back, no board re-init"
+                if re.search(GLX_CHIPS_MISSING, str(text or ""))
+                else "so no POST_RESET and no board re-init ran; the chips it found are left ARC-not-ready"
+            )
             log(
                 f"mesh reset FAILED (rc {rc}): {ran} tt-smi gave up at its driver wait — not every chip showed "
-                "up, so no POST_RESET and no board re-init ran; the chips it found are left ARC-not-ready"
+                f"up, {left}"
             )
             health_event("reset_driver_wait_gave_up", rc=rc, tray_repower=repowered)
-            return True
+            if not failed:
+                return True
+            # The pinned tt-smi (spec 04 I123) ran POST_RESET on the chips that are back: a failed one is cut below.
         if not failed and rc not in (None, 0) and not repowered:
             ipmi_failed = bool(GLX_TRAY_REPOWER_FAILED.search(str(text or "")))
             why = "tt-smi's IPMI tray re-power failed" if ipmi_failed else "tt-smi exited before the tray re-power"
@@ -1812,7 +1860,8 @@ class RecoveryMechanism:
         chip is still missing the rescan repeats every DRIVER_WAIT_RESCAN_EVERY_SEC, at most
         DRIVER_WAIT_RESCAN_TRIES in all, and stops as soon as every chip is back or the reset ends.
         The trigger is the settle's last count, which both backends deliver only once the settle is
-        over (tt-smi prints the count with end='' and \\r, so a line reader gets it at the newline and a
+        over; the pinned tt-smi (I123) starts its count with no settle, so there the first rescan waits
+        RECOUNT_SETTLE_SEC of its own (tt-smi prints the count with end='' and \\r, so a line reader gets it at the newline and a
         file reader sees `seconds: 30` only then): never before the re-power has had its 30 s.
 
         Spec 03 I83: on every mesh reset the watch also records each chip tt-smi reports as failing
@@ -1829,7 +1878,11 @@ class RecoveryMechanism:
         chips = sorted(isolated, key=int) if isolated else []
         state: dict = {"tail": "", "ptail": "", "task": None, "stop": asyncio.Event()}
 
-        async def rescan() -> None:
+        async def rescan(settle: float) -> None:
+            if settle:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(state["stop"].wait(), timeout=settle)
+                    return
             for attempt in range(1, DRIVER_WAIT_RESCAN_TRIES + 1):
                 try:
                     await pci_rescan()
@@ -1881,7 +1934,8 @@ class RecoveryMechanism:
                 # refusal or an unarmed guard before the wait withholds it for this reset.
                 if ipmi_guard.scan_reset_output(seen) is not None:
                     state["bmc_failed"] = True
-                if GLX_DRIVER_WAIT.search(seen):
+                started = GLX_DRIVER_WAIT.search(seen)
+                if started:
                     state["seen"] = True
                     if chips and state.get("bmc_failed"):
                         state["withheld"] = True
@@ -1898,7 +1952,9 @@ class RecoveryMechanism:
                             at="driver_wait",
                         )
                     elif chips:
-                        state["task"] = asyncio.get_running_loop().create_task(rescan())
+                        state["task"] = asyncio.get_running_loop().create_task(
+                            rescan(RECOUNT_SETTLE_SEC if started.group().startswith("Recount") else 0)
+                        )
                 else:
                     state["tail"] = seen[-200:]  # a marker split across two reads still matches
             if on_output is not None:

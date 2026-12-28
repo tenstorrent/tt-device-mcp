@@ -15,6 +15,9 @@
 # and pyvenv.cfg name the directory it was created in. The installer calls venv_prune only once the
 # restarted broker answers /health, so a failed install leaves the old venv for a rollback.
 
+# shellcheck source=deploy/tt-smi-pin.sh
+. "$(dirname "${BASH_SOURCE[0]}")/tt-smi-pin.sh"
+
 venv_verify() {
     local v="$1"
     # The broker's own entry point (the unit runs `python -m tt_device_mcp.server`) and the tt-smi its
@@ -37,6 +40,7 @@ venv_build() {
     python3 -m venv "$new" >&2 \
         && "$new/bin/pip" install -q --upgrade pip >&2 \
         && "$new/bin/pip" install -q "$repo" >&2 \
+        && tt_smi_apply "$new" >&2 \
         && venv_verify "$new" \
         || { echo "install: building the new venv failed; the live venv is untouched" >&2; rm -rf "$new"; return 1; }
     echo "$new"

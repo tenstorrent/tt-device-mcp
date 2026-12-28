@@ -26,6 +26,7 @@ from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.health import recovery as recovery_pkg
 from tt_device_mcp.health.recovery import _declared_reset_mode, reset_mode_known, select_recovery
 from tt_device_mcp.health.recovery import base as recovery_base
+from tt_device_mcp.health.recovery import galaxy as recovery_galaxy
 from tt_device_mcp.health.recovery.galaxy import _is_galaxy as _galaxy_is_galaxy
 
 
@@ -62,6 +63,10 @@ def test_reset_argv_is_machine_type_aware(monkeypatch, health_deps):
     # 6U Galaxy: reset all ASICs, no targets.
     monkeypatch.setenv("TT_DEVICE_MCP_RESET_MODE", "galaxy")
     assert select_recovery(None, srv.recovery_mechanism, health_deps).reset_argv(["0", "1"]) == ["tt-smi", "-glx_reset"]
+    # The pinned tt-smi tries once per call (spec 04 I123): the ladder decides on another reset.
+    monkeypatch.setattr(recovery_galaxy, "tt_smi_installed", lambda: ("6.8.2+gabc", True))
+    argv = select_recovery(None, srv.recovery_mechanism, health_deps).reset_argv(["0", "1"])
+    assert argv == ["tt-smi", "-glx_reset", "--glx_reset_tries", "1"]
     # Explicit override wins over mode.
     monkeypatch.setenv("TT_DEVICE_MCP_RESET_ARGS", "tt-smi -glx_reset_auto")
     assert select_recovery(None, srv.recovery_mechanism, health_deps).reset_argv(["0"]) == ["tt-smi", "-glx_reset_auto"]

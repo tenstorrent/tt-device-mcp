@@ -604,6 +604,26 @@ job log, so every "installed" claim below is verified, not assumed.
   Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
   the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
 
+- **I36 — `TTDEV_TT_SMI_PINNED=1` puts one exact tt-smi commit into the broker's venv; unset or anything else, a
+  release.** The commit and its repo are literals in `deploy/tt-smi-pin.sh`, the only place they are written (I16's
+  reason: root installs it). The setting is per host, off by default.
+  - The installer applies it to the new venv before it is verified (I26) and keeps it across a rerun, from the caller's environment
+    or else the box's own file; an explicit `0` turns it off.
+  - The updater applies it to the live venv in every install, before the package. The setting alone is enough: a lap at the installed sha
+    whose venv has another tt-smi than the setting asks for (told by the commit pip records, never by the version) is not current,
+    and it goes through every gate of an update (rate limit, quiet period, idle, window, hold), then installs and restarts. A
+    venv that has it already runs no pip for it, so later updates keep it.
+  - A pin that cannot be fetched or built leaves the installed tt-smi as it was, and one that does not start
+    is replaced by the release; in both cases the installer keeps the live venv and the updater ends the lap without a restart, not marking current. The
+    next lap tries again, and the host takes no other update until it works or the setting is off.
+  - An install that swapped the tt-smi and ended before its restart is not current (`tt-smi.pending` in the broker root, removed at the
+    restart): the next lap runs it again. A lap at the installed sha leaves the recorded previous build (I34) alone, and on a box
+    rolled back from the branch's head it changes the tt-smi of the build that runs, never installing that head.
+  - Accepted gap: a reset the broker starts in the seconds pip swaps the tt-smi may fail to run, and is a failed reset. The
+    lap holds dispatch and has just seen no operation or recovery.
+  - A pulled tree from before the pin (a rollback, another branch) has a broker that knows only a released tt-smi, so the updater puts
+    one back. How the broker runs the pinned one: spec 04 I123.
+
 ## Interfaces
 
 **`/etc/default/tt-device-broker`** — written by the installer, sourced by `apply-host-config.sh`,
@@ -973,6 +993,7 @@ script exists, the claim stands on the script (listed below).
 | I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built`, `tests/test_fabric_open_stagger_patch.py` (all), `tests/test_fabric_rtprof_terminate_patch.py` (all) |
 | I34 | `tests/test_deploy_autoupdate_rollback.py` (all) |
 | I35 | `tests/test_deploy_autoupdate_validator_wait.py` (all) |
+| I36 | `tests/test_deploy_tt_smi_pin.py` (all) |
 | I33 | `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_under_a_live_job_end_mark_do_not_defer_the_lap`, `tests/test_deploy_autoupdate_idle_gate.py::test_queued_specs_with_a_dead_or_stale_job_end_mark_still_defer`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_running_job_still_defers_under_a_live_job_end_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_mark_is_read_again_under_the_lap_s_own_hold`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_busy_deferral_says_the_update_is_ready_and_the_install_clears_it`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_only_the_lap_is_excused_under_a_live_mark`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_lap_child_is_counted_without_a_live_mark`, `tests/test_deploy_autoupdate_coalesce.py::test_a_coalescing_lap_says_when_it_applies_and_logs_its_deferral` |
 | I30 (the pin's patches applied to every build, one that does not apply fails it; prefix keyed on SHA plus patch hash) | `tests/test_deploy_install_live_swap.py::test_validator_build_applies_the_pins_patches_under_a_patch_keyed_prefix`, `tests/test_deploy_install_live_swap.py::test_validator_patch_that_does_not_apply_fails_the_build`, `tests/test_deploy_install_live_swap.py::test_validator_retry_after_an_interrupted_build_applies_the_patches_again`, `tests/test_deploy_install_live_swap.py::test_validator_changed_patch_builds_a_new_prefix_beside_the_live_one`, `tests/test_deploy_install_live_swap.py::test_host_config_counts_either_build_slot_as_built` |
 | Autoupdate flow: one `autoupdate_apply` event per apply (`ts`, `iso`, `kind`, `from_sha`, `to_sha`, `restart_rc`), in the broker's journal dir and schema; `restart_rc` records a failed restart; a failed write only warns | `tests/test_deploy_autoupdate_idle_gate.py::test_apply_appends_one_autoupdate_apply_event_in_the_broker_schema`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_restart_is_recorded_as_failed`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_event_goes_to_the_brokers_journal_dir`, `tests/test_deploy_autoupdate_idle_gate.py::test_a_failed_event_write_only_warns`, `tests/test_deploy_autoupdate_idle_gate.py::test_the_obsolete_pending_defer_marker_is_removed_once` |

@@ -306,7 +306,21 @@ if [ -e "$ROLLBACK_REQUEST" ]; then
         echo "autoupdate: rolling back ${rb_bad:0:9} -> ${prev_sha:0:9}: the broker's start check failed on a healthy device" >&2
     fi
 fi
-if [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
+# Whether the venv has another tt-smi than the box's TTDEV_TT_SMI_PINNED asks for (spec 08 I36): then a lap at the
+# installed sha is not current, and it applies through every gate below like an update. TT_SMI_PENDING: an install
+# that swapped the tt-smi has not reached its restart.
+TT_SMI_PENDING="$ROOT/tt-smi.pending"
+tt_smi_differs() {
+    [ -e "$TT_SMI_PENDING" ] && return 0
+    [ -r "${CLONE:-}/deploy/tt-smi-pin.sh" ] || return 1
+    . "$CLONE/deploy/tt-smi-pin.sh"
+    ! tt_smi_current "$VENV"
+}
+tt_smi_stale=""
+if [ "$rollback" = 0 ] && tt_smi_differs; then tt_smi_stale="TTDEV_TT_SMI_PINNED=${TTDEV_TT_SMI_PINNED:-0} asks for another tt-smi than the installed one"; fi
+if [ "$rollback" = 0 ] && [ -n "$bad_sha" ] && [ -n "$tt_smi_stale" ]; then
+    remote_sha="$installed_sha"   # the build stays; only its tt-smi changes
+elif [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
     echo "autoupdate: head ${remote_sha:0:9} failed its start check and was rolled back; waiting for the branch to move past it" >&2
     exit 0
 fi
@@ -322,7 +336,7 @@ validator_abandon() {
 }
 # Already current. A coalescing record (I21, below) belongs to an unapplied sha: with none left, it goes.
 # Tested first: the rm is the only process an idle lap would start.
-if [ "$installed_sha" = "$remote_sha" ]; then
+if [ "$installed_sha" = "$remote_sha" ] && [ -z "${tt_smi_stale:-}" ]; then
     if [ -e "$ROOT/pending-head" ] || [ -L "$ROOT/pending-head" ]; then rm -f "$ROOT/pending-head" 2>/dev/null; fi
     if [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null; fi
     if [ -e "$ROOT/validator.defer" ]; then validator_abandon; fi
@@ -551,6 +565,7 @@ restart_needed() {
 # Decided before any reset: restart_needed reads where the clone was left.
 why_restart="$(restart_needed)"
 [ "${rollback:-0}" = 0 ] || why_restart="rolling back ${installed_sha:0:9}, whose start check failed, to ${remote_sha:0:9}"
+[ -n "$why_restart" ] || why_restart="${tt_smi_stale:-}"
 changed_paths=""
 if [ -z "$why_restart" ]; then
     # For the event: restart_needed ran in a subshell, so its list is listed again here.
@@ -1112,6 +1127,17 @@ done
 [ -x "$clone/deploy/apply-host-config.sh" ] \
     || { echo "autoupdate: deploy/apply-host-config.sh missing from the pulled tree or not executable (required); nothing changed, not marking current" >&2; exit 1; }
 
+# The box's tt-smi first (spec 08 I36): a pin that cannot be fetched or built ends the lap with nothing changed. A tree
+# from before the pin (a rollback, another branch) has a broker that knows only a released tt-smi.
+if [ -r "$clone/deploy/tt-smi-pin.sh" ]; then
+    . "$clone/deploy/tt-smi-pin.sh"
+    tt_smi_current "$VENV" || : > "$TT_SMI_PENDING"
+    tt_smi_apply "$VENV" \
+        || { echo "autoupdate: the tt-smi TTDEV_TT_SMI_PINNED=${TTDEV_TT_SMI_PINNED:-0} asks for could not be installed; not marking current" >&2; exit 1; }
+elif grep -qs '"commit_id"' "$VENV"/lib/python*/site-packages/tt_smi-*.dist-info/direct_url.json; then
+    "$VENV/bin/pip" install -q --force-reinstall tt-smi \
+        || { echo "autoupdate: the released tt-smi could not be put back for a tree from before the pin; not marking current" >&2; exit 1; }
+fi
 if ! "$VENV/bin/pip" install -q "$clone"; then
     # Recover from a venv left half-installed by an earlier crash/race: pip refuses
     # to uninstall a dist-info it can't inventory ("no RECORD file"), which would
@@ -1205,12 +1231,12 @@ if [ "${rollback:-0}" = 1 ]; then
     # Marked before installed.sha moves, so a lap that dies between the two never applies the bad head again.
     printf '%s\n' "$bad_sha" > "$BAD_HEAD" || echo "autoupdate: warning: could not write $BAD_HEAD" >&2
     rm -f "$ROLLBACK_REQUEST" 2>/dev/null || true
-elif [[ "$installed_sha" =~ ^[0-9a-f]{7,64}$ ]]; then
+elif [ "$installed_sha" != "$remote_sha" ] && [[ "$installed_sha" =~ ^[0-9a-f]{7,64}$ ]]; then
     # The build that ran until this restart, for a rollback if the new one's start check fails.
     printf '%s\n' "$installed_sha" > "$PREVIOUS_SHA" 2>/dev/null || true
 fi
 echo "$remote_sha" > "$STATE"
-rm -f "$ROOT/pending-head" "$READY" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
+rm -f "$ROOT/pending-head" "$READY" "${TT_SMI_PENDING:-}" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
 
 # A pin change moves `current` to the key the build left beside it (spec 08 I35): the old broker kept the old tool
 # through the wait, and the one that starts next finds the new one. Nothing is built, and only an installer that

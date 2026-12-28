@@ -111,6 +111,12 @@ closes it. An install starts only in the first 50 minutes, so it can finish insi
 build is done. Outside the window the lap defers, takes no hold and removes `update-ready`, so
 the broker holds no job end for it. Spec 08 I24.
 
+### A pinned tt-smi
+
+`TTDEV_TT_SMI_PINNED=1` in `/etc/default/tt-device-broker` gives this host's broker the one tt-smi commit named in
+`tt-smi-pin.sh`; `0` or no line gives it a release. A change applies on the next idle lap, with a broker restart.
+`reset_done` in the health events names the tt-smi each reset used. Specs 08 I36, 04 I123.
+
 ## Autoupdate source: local mirror
 
 The updater fetches the public repository, or a local bare mirror at `$TTDEV_ROOT/mirror.git`

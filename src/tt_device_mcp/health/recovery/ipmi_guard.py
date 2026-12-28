@@ -51,7 +51,10 @@ TT_SMI_FALLBACK_TEXT = "falling back to legacy retimer reset"
 # tt-smi prints its 30 s settle count, then its wait for every chip, only once the BMC tray reset
 # returned without raising (tt_smi/reset.py: run_galaxy_ipmi_reset, timed_wait(30),
 # run_ubb_wait_for_driver_load). Any of them is the output's proof that the re-power went out.
-TT_SMI_REPOWERED = re.compile(r"Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up")
+# The pinned tt-smi (spec 04 I123) prints a recount of the chips there instead.
+TT_SMI_REPOWERED = re.compile(
+    r"Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up|Recount after reset: \d+/\d+ chips present"
+)
 # Ubuntu's default sudo secure_path, in its order, then the broker's own PATH: every directory a
 # `sudo ipmitool` or a bare `ipmitool` from tt-smi can resolve.
 SECURE_PATH_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin")

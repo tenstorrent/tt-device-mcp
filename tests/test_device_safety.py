@@ -2768,6 +2768,56 @@ async def test_a_reset_that_exits_nonzero_still_arms_the_cooldown(monkeypatch):
     assert srv.recovery_mechanism.last_reset_failed is True, "a real non-zero exit must arm the cooldown"
 
 
+_LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] down after reset.\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rc, out, verify_ok, checked",
+    [
+        (1, _LINKS_DOWN, True, True),
+        (1, _LINKS_DOWN, False, True),
+        (1, "Error: chip 0000:07:00.0 (tray 1) ARC does not answer after reset.\n", True, False),
+        (1, _LINKS_DOWN + "Resetting again (try 2 of 3)...\nError: chip x ARC does not answer.\n", True, False),
+        (4, "Only 31/32 chips back.\n", True, False),
+    ],
+    ids=[
+        "links-down-check-passes",
+        "links-down-check-fails",
+        "silent-arc",
+        "links-down-in-an-earlier-try",
+        "chip-missing",
+    ],
+)
+async def test_only_a_reset_with_just_links_down_goes_on_to_the_full_check(monkeypatch, rc, out, verify_ok, checked):
+    """Spec 04 I123: every chip is back with its ARC running, so the reset completed and the full check, fabric
+    included, decides. Every other non-zero exit stays a failed reset."""
+    checks, events = [], []
+
+    async def no_foreign(log):
+        return False
+
+    async def exited(argv, log):
+        return rc, out
+
+    async def verify(expected, log, run_fabric=True, **_):
+        checks.append(run_fabric)
+        return verify_ok, {"snapshot": {"detail": "ok"}}
+
+    monkeypatch.setattr(srv.recovery_mechanism, "await_foreign_scope", no_foreign)
+    monkeypatch.setattr(srv.recovery_mechanism, "reset_with_quiesce", exited)
+    patch_recovery(monkeypatch, "_verify_device", verify)
+    patch_health_event(monkeypatch, lambda kind, **_: events.append(kind))
+    srv.recovery_mechanism.last_reset_failed = False
+
+    ok = await srv.galaxy_recovery._reset_and_verify_device(["0", "1"], lambda m: None)
+
+    assert checks == ([True] if checked else [])
+    assert ok is (checked and verify_ok)
+    assert srv.recovery_mechanism.last_reset_failed is not ok
+    assert ("reset_links_down" in events) is checked and ("reset_failed" in events) is not checked
+
+
 @pytest.mark.asyncio
 async def test_an_adopted_foreign_reset_that_failed_arms_the_cooldown(monkeypatch):
     """A reset scope adopted from a prior gate (or one still cycling after a broker restart) is a

@@ -29,6 +29,9 @@ echo "==> build venv + install broker from $REPO"
 # shellcheck source=deploy/broker-venv.sh
 . "$REPO/deploy/broker-venv.sh"
 mkdir -p "$R"
+# The tt-smi the new venv gets (spec 08 I36): the caller's TTDEV_TT_SMI_PINNED, else the box's own, kept below.
+[ -n "${TTDEV_TT_SMI_PINNED:-}" ] || [ ! -r /etc/default/tt-device-broker ] \
+    || TTDEV_TT_SMI_PINNED="$(. /etc/default/tt-device-broker >/dev/null 2>&1; printf %s "${TTDEV_TT_SMI_PINNED:-}")"
 NEW_VENV="$(venv_build "$R" "$REPO")" || exit 1
 rm -rf "$R/wheel"; "$NEW_VENV/bin/pip" wheel -q --no-deps -w "$R/wheel" "$REPO"
 chmod -R a+rX "$R"
@@ -143,8 +146,9 @@ GUEST_IDLE="${TTDEV_GUEST_IDLE_CMD:-}"
 [ -z "$GUEST_IDLE" ] && [ -r /etc/default/tt-device-broker ] \
     && GUEST_IDLE="$(. /etc/default/tt-device-broker >/dev/null 2>&1; printf %s "${TTDEV_GUEST_IDLE_CMD:-}")"
 # The owner's update window settings (spec 08 I24) survive it too: without them the host would update at any time.
+# So does the tt-smi choice (I36).
 UPDATE_WINDOW="$(
-    for k in TTDEV_UPDATE_WINDOW_FILE TTDEV_UPDATE_WINDOW_ONLY TTDEV_UPDATE_IDLE_CMD; do
+    for k in TTDEV_UPDATE_WINDOW_FILE TTDEV_UPDATE_WINDOW_ONLY TTDEV_UPDATE_IDLE_CMD TTDEV_TT_SMI_PINNED; do
         v="${!k:-}"
         [ -n "$v" ] || [ ! -r /etc/default/tt-device-broker ] \
             || v="$(unset "$k"; . /etc/default/tt-device-broker >/dev/null 2>&1; printf %s "${!k:-}")"

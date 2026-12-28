@@ -533,3 +533,125 @@ async def test_a_mesh_reset_that_exited_before_the_tray_repower_is_logged_as_not
     assert not any("no POST_RESET failure" in m for m in logs)
     assert mechanism.last_reset_driver_wait_failed is False
     assert mechanism.last_reset_tray_repower is False, "no I102 late-chip step after a reset that did not run"
+
+
+# --- spec 04 I123: the pinned tt-smi, which counts the chips right after the re-power and waits for them itself ------
+RECOUNT = "Recount after reset: 30/32 chips present\n"
+CHIPS_MISSING = "Only 30/32 chips back. Missing: 0000:07:00.0 (tray 1), 0000:81:00.0 (tray 3)\n"
+
+
+@pytest.mark.asyncio
+async def test_the_pinned_tt_smis_recount_starts_the_rescans_after_a_settle(monkeypatch):
+    isolated, sysfs, events, seen = {"6"}, FakeSysfs(back_after=2), [], {}
+    mechanism = _mechanism(monkeypatch, isolated, sysfs, events)
+    monkeypatch.setattr(recovery_base, "RECOUNT_SETTLE_SEC", 0.3)
+    _fake_glx_reset(mechanism, sysfs, isolated, ["Recount after re", "set: 30/32 chips present\n"], seen)
+    began = time.time()
+
+    rc, _ = await mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None)
+
+    assert rc == 0 and isolated == set()
+    assert seen["rescans_after_chunk"] == [0, 0] and seen["rescans_at_wait_end"] == 2
+    assert sysfs.at[0] - began >= 0.3, "no rescan before the re-power had its settle"
+
+
+@pytest.mark.asyncio
+async def test_a_reset_that_ends_in_the_recount_settle_leaves_no_rescan_behind(monkeypatch):
+    isolated, sysfs, events = {"6"}, FakeSysfs(back_after=10_000), []
+    mechanism = _mechanism(monkeypatch, isolated, sysfs, events)
+    monkeypatch.setattr(recovery_base, "RECOUNT_SETTLE_SEC", 60)
+
+    async def run_scoped(argv, log, owner, on_output=None):
+        on_output(RECOUNT)
+        await _settle()
+        return 1, RECOUNT
+
+    mechanism.run_scoped = run_scoped
+    await asyncio.wait_for(mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None), timeout=10)
+
+    assert sysfs.rescans == 1, "only the one after the reset"
+
+
+@pytest.mark.asyncio
+async def test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset(monkeypatch):
+    sysfs, events, logs = FakeSysfs(), [], []
+    mechanism = _mechanism(monkeypatch, set(), sysfs, events)
+
+    async def run_scoped(argv, log, owner, on_output=None):
+        on_output(RECOUNT + CHIPS_MISSING)
+        return 4, RECOUNT + CHIPS_MISSING
+
+    mechanism.run_scoped = run_scoped
+    rc, _ = await mechanism.reset_with_quiesce(MESH_RESET, logs.append)
+
+    assert rc == 4 and mechanism.last_reset_driver_wait_failed is True
+    assert ("reset_driver_wait_gave_up", {"rc": 4, "tray_repower": True}) in events
+    (failed,) = [m for m in logs if m.startswith("mesh reset FAILED (rc 4): the tray re-power ran")]
+    assert "POST_RESET ran on the chips that are back" in failed
+
+
+@pytest.mark.asyncio
+async def test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_failed_driver_wait(monkeypatch):
+    """The steps after a failed driver wait (I102, I104) read the two flags; the failed chip still goes to the cut."""
+    events, cut = [], []
+    mechanism = _mechanism(monkeypatch, set(), FakeSysfs(), events)
+
+    async def post_reset_cut(chips):
+        cut.append(chips)
+        return True
+
+    mechanism.post_reset_cut = post_reset_cut
+    mechanism.post_reset_failed = {"5"}
+    assert await mechanism._post_reset_cut(MESH_RESET, lambda _m: None, rc=4, text=RECOUNT + CHIPS_MISSING)
+    assert mechanism.last_reset_driver_wait_failed and mechanism.last_reset_tray_repower
+    assert cut == [["5"]] and "reset_driver_wait_gave_up" in [n for n, _ in events]
+
+
+def test_the_recount_proves_the_tray_repower():
+    assert recovery_base.glx_tray_repower_ran(RECOUNT)
+    assert recovery_base.ipmi_guard.TT_SMI_REPOWERED.search(RECOUNT)
+
+
+class _FakeDist:
+    version = "6.8.2"
+
+    def __init__(self, root, commit, flag):
+        self.root, self.commit = root, commit
+        (root / "tt_smi").mkdir()
+        (root / "tt_smi" / "tt_smi.py").write_text('add_argument("--glx_reset_tries")\n' if flag else "pass\n")
+
+    def read_text(self, _name):
+        return f'{{"url": "u", "vcs_info": {{"vcs": "git", "commit_id": "{self.commit}"}}}}' if self.commit else None
+
+    def locate_file(self, rel):
+        return self.root / rel
+
+
+@pytest.mark.parametrize(
+    "commit, flag, want",
+    [
+        (None, False, ("6.8.2", False)),
+        (None, True, ("6.8.2", False)),  # a release never gets the flag
+        ("abc123", True, ("6.8.2+gabc123", True)),
+        ("abc123", False, ("6.8.2+gabc123", False)),
+    ],
+)
+def test_only_a_tt_smi_from_git_with_the_flag_is_told_to_try_once(monkeypatch, tmp_path, commit, flag, want):
+    dist = _FakeDist(tmp_path, commit, flag)
+    monkeypatch.setattr(recovery_base.importlib.metadata, "distribution", lambda _n: dist)
+    assert recovery_base.tt_smi_installed() == want
+
+
+def test_an_unreadable_tt_smi_install_is_no_error(monkeypatch):
+    monkeypatch.setattr(recovery_base.importlib.metadata, "distribution", lambda _n: 1 / 0)
+    assert recovery_base.tt_smi_installed() == ("", False)
+
+
+def test_reset_done_names_the_tt_smi_and_its_tries(monkeypatch):
+    monkeypatch.setattr(recovery_base, "tt_smi_installed", lambda: ("6.8.2+gabc", True))
+    facts = recovery_base._reset_facts
+    assert facts(["tt-smi", "-r"], "") == {"tt_smi": "6.8.2+gabc"}
+    assert facts(MESH_RESET, SETTLE) == {"tt_smi": "6.8.2+gabc", "tray_repower": True}
+    assert facts(MESH_RESET, RECOUNT)["tries"] == 1
+    again = RECOUNT + "Resetting again (try 2 of 3)...\n" + RECOUNT + "Resetting again (try 3 of 3)...\n" + RECOUNT
+    assert facts(MESH_RESET, again)["tries"] == 3

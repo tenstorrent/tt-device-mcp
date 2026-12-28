@@ -74,6 +74,7 @@ from tt_device_mcp.health.recovery.base import (
     drop_returned_isolated,
     pci_rescan,
     reenumerate_withheld,
+    tt_smi_installed,
 )
 from tt_device_mcp.health.recovery.power_cycle_reason import PowerCycleReason, build_chips
 from tt_device_mcp.health.recovery.stages.bridge_reset import gone_chip_bridge_reset_enabled
@@ -1129,7 +1130,9 @@ class GalaxyRecovery(Recovery):
     def _platform_reset_argv(self, indices: list) -> list:
         # All ASICs, no targets: a 6U Galaxy needs -glx_reset — per-PCIe-target -r does not
         # recover it (the other trays never take part in a per-target reset).
-        return ["tt-smi", "-glx_reset"]
+        argv = ["tt-smi", "-glx_reset"]
+        # The pinned tt-smi (spec 04 I123) would reset up to three times by itself; the ladder decides that.
+        return argv + ["--glx_reset_tries", "1"] if tt_smi_installed()[1] else argv
 
     # ---- idle/forced hold-escalation ladder --------------------------------------------------
     #
