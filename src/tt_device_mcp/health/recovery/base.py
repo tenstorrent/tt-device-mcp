@@ -183,7 +183,8 @@ RESET_COOLDOWN_SEC = 600
 DRIVER_WAIT_RESCAN_EVERY_SEC = 5
 DRIVER_WAIT_RESCAN_TRIES = 20
 # Spec 04 I123: the pinned tt-smi counts chips right after the re-power, so the first rescan waits this long by
-# itself: the 30 s the released one settles first. 30 + 20 x 5 s spans its 120 s wait.
+# itself: the 30 s the released one settles first. That tt-smi can end sooner than this; the reset then waits out the
+# rest, so the broker touches no chip earlier after a re-power than with the released one.
 RECOUNT_SETTLE_SEC = 30
 # Spec 04 I69: the settle after the rescan of removed chips' bridges that runs before a mesh reset.
 BRIDGE_RESCAN_SETTLE_SEC = 3
@@ -1669,6 +1670,11 @@ class RecoveryMechanism:
                     # removed is also kept out when the BMC re-power did not reach it.
                     withheld = mesh and self._withhold_failed_mesh_rescan(rc, text, log)
                     self.last_reset_rescan_withheld = bool(withheld)
+                    if rc is not None and "recount_at" in driver_wait:
+                        # After a late cancel the first rescan may still be writing: no second round then.
+                        more = rescan_ok and not withheld and not late_cancel
+                        if await self._finish_driver_wait(driver_wait, log, rescan=more):
+                            late_cancel = True
                     if not withheld:
                         # A reset can leave endpoints un-enumerated — and any chip we isolated earlier is
                         # still out of the kernel, because `remove` is not undone by a reset. Rescan, or the
@@ -1702,6 +1708,41 @@ class RecoveryMechanism:
 
             if late_cancel:
                 raise asyncio.CancelledError()
+
+    async def _finish_driver_wait(self, driver_wait: dict, log, *, rescan: bool) -> bool:
+        """Spec 04 I123: the pinned tt-smi can end within seconds of the tray re-power. Wait out the rest of
+        RECOUNT_SETTLE_SEC, then (``rescan``) give a chip still isolated the rescans and the SBR of I78 and I97 that
+        tt-smi's short wait left no time for. The sampler stays off meanwhile. A cancel ends the rescans, not the
+        settle: the caller's cleanup must not read the chips earlier. Returns whether one came; never raises."""
+
+        async def finish() -> None:
+            left = driver_wait["recount_at"] + RECOUNT_SETTLE_SEC - time.monotonic()
+            if left > 0:
+                log(f"tt-smi ended early; the chips settle {left:.0f}s more after the tray re-power")
+                await asyncio.sleep(left)
+            if not rescan or "rescan" not in driver_wait or driver_wait.get("sbr_done") or driver_wait["stop"].is_set():
+                return
+            if self._isolated_chips():
+                driver_wait["disarmed"] = False
+                await driver_wait["rescan"](0)
+
+        cancelled = False
+        if rescan:
+            driver_wait["stop"].clear()
+        self.reset_in_flight = True
+        task = asyncio.create_task(finish())
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                cancelled = True
+                driver_wait["stop"].set()
+                driver_wait["disarmed"] = True  # no SBR after it either
+        driver_wait["disarmed"] = True
+        self.reset_in_flight = False
+        if not task.cancelled() and task.exception():
+            log(f"the wait after the reset did not complete ({task.exception()!r})")
+        return cancelled
 
     async def _rescan_removed_chip_bridges(self, log) -> str:
         """Spec 04 I69: before a mesh reset, rescan the bus below the recorded bridge of every chip the broker removed.
@@ -1975,6 +2016,8 @@ class RecoveryMechanism:
                 started = GLX_DRIVER_WAIT.search(seen)
                 if started:
                     state["seen"] = True
+                    if started.group().startswith("Recount"):
+                        state["recount_at"] = time.monotonic()
                     if chips and state.get("bmc_failed"):
                         state["withheld"] = True
                         removed = pci.removed_chip_ids()
@@ -1990,8 +2033,9 @@ class RecoveryMechanism:
                             at="driver_wait",
                         )
                     elif chips:
+                        state["rescan"] = rescan
                         state["task"] = asyncio.get_running_loop().create_task(
-                            rescan(RECOUNT_SETTLE_SEC if started.group().startswith("Recount") else 0)
+                            rescan(RECOUNT_SETTLE_SEC if "recount_at" in state else 0)
                         )
                 else:
                     state["tail"] = seen[-200:]  # a marker split across two reads still matches

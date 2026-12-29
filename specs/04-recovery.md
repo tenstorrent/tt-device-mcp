@@ -1300,7 +1300,7 @@ each rung fires only when the gentler one failed or cannot apply.
   rescans in all, which span the 100 s wait. After `DRIVER_WAIT_SBR_AFTER_TRIES` (4) rescans that left
   a chip missing, one SBR of its recorded bridge comes first and the rescans go on (I97). It stops as
   soon as no chip is isolated, the reset ends
-  (its cleanup sets a stop event, so the reset never waits on a repeat), the reset is cancelled, or
+  (its cleanup sets a stop event, so the reset never waits on a repeat; the pinned tt-smi's early end is the exception, I123), the reset is cancelled, or
   the tries are spent, journaled `reset_driver_wait_rescan_spent` with the tries and the chips still
   missing. The trigger is I81's: the settle's last count, never its first. tt-smi prints the first
   count as soon as the IPMI re-power returns, and a rescan then can enumerate a chip whose firmware
@@ -1315,7 +1315,8 @@ each rung fires only when the gentler one failed or cannot apply.
   about 245 s (123 s, one 62 s healing reset, 60 s check); a chip that trains late in the wait adds
   at most the rest of the 100 s wait instead of a failed reset and a retry. Worst case, a chip that
   never comes back: the failed 263 s reset, then the sweep and the power cycle (I87), inside the 10 min ladder bound and
-  then the power cycle; the repeat adds no time to it, since it ends with the reset.
+  then the power cycle; the repeat adds no time to it, since it ends with the reset. With the pinned tt-smi
+  (I123) that reset ends in about 15 s and the settle and the repeat then run after it, about 130 s in all: still less than 263 s.
 - **I79 — A hold whose reset and full check already failed climbs at once, not at the ceiling.**
   The stuck-hold ceiling (600 s) bounds how long the host rungs wait for the gentler rungs to have
   their try; it never adds a wait once they had it. Three cases climb as soon as their last gentler
@@ -2496,7 +2497,7 @@ each rung fires only when the gentler one failed or cannot apply.
   left an isolated chip missing, the rescan loop fires one Secondary Bus Reset through each such
   chip's recorded bridge (`reset_removed_chip`, as in I69: no rescan of its own, the loop's next
   rescan adds the chip back), waits the link-retrain settle, and the rescans go on to their tries.
-  Once per reset, only with the SBR capability (I17), never after the reset ended. Each SBR owes the
+  Once per reset, only with the SBR capability (I17), never after the reset ended (I123 has the one exception). Each SBR owes the
   fabric pass like every bridge reset, and is journaled `reset_driver_wait_sbr`
   with the chip and `ok`. A write still in flight when tt-smi exits finishes before the reset's
   closing rescan, and no further rescan runs in the wait.
@@ -3291,14 +3292,21 @@ each rung fires only when the gentler one failed or cannot apply.
 
 - **I123 — The pinned tt-smi (08 I36) resets once per call, and its output and exit codes are read for what they
   mean.** The tt-smi in the broker's venv is read from disk at each reset, never cached: an update may swap it.
-  - **One try.** That tt-smi would by itself reset the mesh up to three times. When the installed one comes from
+  - **One try.** That tt-smi would by itself reset the mesh more than once. When the installed one comes from
     git and has the flag, the mesh reset is `tt-smi -glx_reset --glx_reset_tries 1`: whether another reset follows is
     the ladder's decision (I6, I7, I89), and no re-power runs that the guards of I23 and the cooldown did not see. A released tt-smi
     gets the argv it always had. `TT_DEVICE_MCP_RESET_ARGS` still wins.
   - **Its recount is the driver wait's start.** It prints `Recount after reset: N/M chips present` right after the tray
     re-power, with no 30 s settle before it. The line proves the re-power (I97 (c)) and starts the rescans of I81 and I78,
     the first one `RECOUNT_SETTLE_SEC` (30 s) later, so no rescan runs earlier after a re-power than with a release.
-  - **Exit 4, `Only N/M chips back.`**, after its wait of up to 120 s, is the failed driver wait of I97: the
+    That tt-smi can end within those 30 s (a good reset takes it about 7 s, one with a chip missing about 15 s). The cut
+    (03 I83) still runs at once. Then the reset waits out the rest before the rescan, the pollers and the full check, with
+    the sampler off: links to other boxes come up some seconds after it ends, and a check soon after a re-power has lost
+    chips (I32). If a chip isolated before the reset is then still missing and the driver wait's SBR was not reached, the
+    rescans of I78 and the SBR of I97 (b) run now, with their usual limits, so a short driver wait costs no step; not when
+    the rescan is withheld (I69) or a remove is still blocked. A cancel in this time ends the rescans, not the settle; the
+    closing rescan and the pollers follow, then it reaches the caller.
+  - **Exit 4, `Only N/M chips back.`**, is the failed driver wait of I97: the
     mesh reset failed. It ran POST_RESET on the chips that are back and no board re-init, and the log line says that. A chip
     that failed that POST_RESET is cut (03 I83) as well; the steps after a failed driver wait (I102, I104) stay due.
   - **Exit 1 with only links down** (`Error: chip ... has Ethernet port(s) [...] down after reset.`, also with a note after `down`, printed only once every chip
@@ -3310,8 +3318,8 @@ each rung fires only when the gentler one failed or cannot apply.
     the type right only on a chip that was off the bus when it started or rescanned, and that nobody holds; one that the
     broker's rescan added during the reset is left to the broker. The full check puts it right first where 03 I134
     allows it; where not, its fabric part opens all chips and fails on the mix, as after exit 0.
-  - Every other non-zero exit (a silent ARC, a chip that stopped answering, a slow PCIe
-    link, an unknown line) stays a failed reset with no check after it, and so does any non-zero exit of an operator's own reset.
+  - Every other non-zero exit (a silent ARC, a chip that stopped answering, an unknown line) stays a failed reset with
+    no check after it, and so does any non-zero exit of an operator's own reset. A slow PCIe link is only a warning of tt-smi, with exit 0: the full check judges the link (03).
   - **Its own PCI write blocked in the kernel** (`Warning: PCI rescan not done after N s`, or `IOMMU type change` for a
     chip's unbind, type or bind): tt-smi goes on and ends, and
     leaves that process behind in the reset's scope. The broker treats it as its own PCI write in flight (I76): still there
@@ -3321,9 +3329,8 @@ each rung fires only when the gentler one failed or cannot apply.
   - **`reset_done` names the tool.** `tt_smi` is the version, with `+g<commit>` for one installed from git
     (`""` when it cannot be read), so resets can be counted per tool; a mesh reset also carries `tries` when tt-smi's
     output shows them.
-  - No rung, power cycle, cooldown or timeout changes. A reset with a chip missing takes up to about 350 s (30 s more with a blocked
-    rescan, 60 s more with a blocked IOMMU type change, after which it changes no other chip's), inside the reset timeout,
-    so tt-smi is never killed in it.
+  - No rung, power cycle, cooldown or timeout changes. tt-smi's part of a reset that never gets a Blackhole chip back ends in
+    about a minute, also with a PCI write of its own blocked, far inside the reset timeout, so tt-smi is never killed in it.
 
 ## Interfaces
 
@@ -4075,7 +4082,9 @@ sees a silent fabric pass.
 | I122 a passing full check, a different chip set read once settled (the startup check then runs; a broker start keeps the record open) or the operator clear closes the record; the clear never lifts the hold | `tests/test_hardware_fault.py::test_a_passing_full_check_closes_the_record`, `tests/test_hardware_fault.py::test_a_different_chip_set_closes_the_record_and_the_next_cycle_is_normal`, `tests/test_hardware_fault.py::test_a_broker_start_on_a_booting_host_keeps_the_record_open_and_a_settled_different_chip_set_closes_it`, `tests/test_hardware_fault.py::test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold`, `tests/test_hardware_fault.py::test_the_clear_command_fails_where_the_record_cannot_be_written` |
 | I122 the record survives a broker restart and a host boot | `tests/test_hardware_fault.py::test_the_record_survives_a_broker_restart_and_a_host_boot` |
 | I123 only a tt-smi from git that has the flag gets `--glx_reset_tries 1`; the override wins | `tests/test_mesh_reset_readd.py::test_only_a_tt_smi_from_git_with_the_flag_is_told_to_try_once`, `tests/test_mesh_reset_readd.py::test_an_unreadable_tt_smi_install_is_no_error`, `tests/test_reset.py::test_reset_argv_is_machine_type_aware` |
-| I123 the recount proves the re-power and starts the rescans after a settle | `tests/test_mesh_reset_readd.py::test_the_recount_proves_the_tray_repower`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_recount_starts_the_rescans_after_a_settle`, `tests/test_mesh_reset_readd.py::test_a_reset_that_ends_in_the_recount_settle_leaves_no_rescan_behind` |
+| I123 the recount proves the re-power and starts the rescans after a settle | `tests/test_mesh_reset_readd.py::test_the_recount_proves_the_tray_repower`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_recount_starts_the_rescans_after_a_settle` |
+| I123 a reset that ends early cuts at once, then waits out the settle before the rescan, also when cancelled; one that ran longer, or did not end, does not wait | `tests/test_mesh_reset_readd.py::test_a_pinned_reset_that_ends_early_waits_out_the_settle`, `tests/test_mesh_reset_readd.py::test_a_cancel_in_the_settle_after_an_early_end_still_runs_the_whole_cleanup`, `tests/test_mesh_reset_readd.py::test_a_cancel_in_the_rescans_after_an_early_end_fires_no_sbr` |
+| I123 a chip still missing after an early end gets the driver wait's rescans and SBR; not with the rescan withheld or a remove blocked | `tests/test_mesh_reset_readd.py::test_a_chip_missing_after_an_early_end_still_gets_the_rescans_and_the_sbr`, `tests/test_mesh_reset_readd.py::test_no_rescan_follows_an_early_end_while_a_remove_is_blocked` |
 | I123 exit 4 is a failed driver wait; exit 1 with only links down or only an IOMMU type that differs runs the full check, any other non-zero exit does not | `tests/test_mesh_reset_readd.py::test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_failed_driver_wait`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset`, `tests/test_device_safety.py::test_only_a_reset_with_just_links_down_or_an_iommu_type_goes_on_to_the_full_check` |
 | I123 a rescan or IOMMU type change tt-smi left blocked latches PCI-wedged until it ends, and its scope no longer counts as a running reset; one that ends in time latches nothing | `tests/test_reset.py::test_a_pci_write_tt_smi_left_blocked_does_not_defer_the_power_cycle`, `tests/test_reset.py::test_a_late_rescan_of_tt_smi_that_ends_latches_nothing` |
 | I123 `reset_done` names the tt-smi and its tries | `tests/test_mesh_reset_readd.py::test_reset_done_names_the_tt_smi_and_its_tries` |

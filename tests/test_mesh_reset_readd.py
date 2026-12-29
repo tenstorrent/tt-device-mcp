@@ -555,21 +555,142 @@ async def test_the_pinned_tt_smis_recount_starts_the_rescans_after_a_settle(monk
     assert sysfs.at[0] - began >= 0.3, "no rescan before the re-power had its settle"
 
 
-@pytest.mark.asyncio
-async def test_a_reset_that_ends_in_the_recount_settle_leaves_no_rescan_behind(monkeypatch):
-    isolated, sysfs, events = {"6"}, FakeSysfs(back_after=10_000), []
-    mechanism = _mechanism(monkeypatch, isolated, sysfs, events)
-    monkeypatch.setattr(recovery_base, "RECOUNT_SETTLE_SEC", 60)
-
+def _early_end(mechanism, rc: int = 4):
     async def run_scoped(argv, log, owner, on_output=None):
         on_output(RECOUNT)
         await _settle()
-        return 1, RECOUNT
+        return rc, RECOUNT + (CHIPS_MISSING if rc else "")
 
     mechanism.run_scoped = run_scoped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heals", [True, False], ids=["sbr-heals", "chip-stays-out"])
+async def test_a_chip_missing_after_an_early_end_still_gets_the_rescans_and_the_sbr(monkeypatch, heals):
+    isolated, sysfs, events = {"6"}, FakeSysfs(back_after=10_000), []
+    mechanism = _mechanism(monkeypatch, isolated, sysfs, events)
+    sbrs = _arm_sbr(monkeypatch, sysfs, heals=heals)
+    monkeypatch.setattr(recovery_base, "RECOUNT_SETTLE_SEC", 0.3)
+    _early_end(mechanism)
+
+    rc, _ = await asyncio.wait_for(mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None), timeout=10)
+
+    assert rc == 4, "a chip that comes back later does not make tt-smi's reset a good one"
+    assert sbrs == [("6", recovery_base.DRIVER_WAIT_SBR_AFTER_TRIES)]
+    assert isolated == (set() if heals else {"6"})
+    tries = recovery_base.DRIVER_WAIT_SBR_AFTER_TRIES + 1 if heals else recovery_base.DRIVER_WAIT_RESCAN_TRIES
+    assert sysfs.rescans == tries + 1, "the closing rescan still runs"
+    assert mechanism.reset_in_flight is False
+
+
+@pytest.mark.asyncio
+async def test_no_rescan_follows_an_early_end_while_a_remove_is_blocked(monkeypatch):
+    sysfs = FakeSysfs(back_after=10_000)
+    mechanism = _mechanism(monkeypatch, {"6"}, sysfs, [])
+    sbrs = _arm_sbr(monkeypatch, sysfs, heals=False)
+    _early_end(mechanism)
+
+    async def cut(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(mechanism, "_post_reset_cut", cut)
     await asyncio.wait_for(mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None), timeout=10)
 
-    assert sysfs.rescans == 1, "only the one after the reset"
+    assert sysfs.rescans == 0 and sbrs == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_in_the_settle_after_an_early_end_still_runs_the_whole_cleanup(monkeypatch):
+    sysfs, steps, settling, settled = FakeSysfs(back_after=10_000), [], asyncio.Event(), asyncio.Event()
+    mechanism = _mechanism(monkeypatch, {"6"}, sysfs, [])
+    sbrs = _arm_sbr(monkeypatch, sysfs, heals=False)
+    _early_end(mechanism, rc=0)
+
+    async def sleep(sec, *_a):
+        if sec > 20:
+            settling.set()
+            await settled.wait()
+            steps.append(("settled", mechanism.reset_in_flight, sysfs.rescans))
+
+    async def restore(_quiesced, _log, *, ok, after):
+        steps.append(("pollers", ok, sysfs.rescans))
+
+    monkeypatch.setattr(recovery_base.asyncio, "sleep", sleep)
+    monkeypatch.setattr(mechanism, "restore_pollers", restore)
+    reset = asyncio.create_task(mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None))
+    await asyncio.wait_for(settling.wait(), timeout=10)
+    reset.cancel()
+    await _settle()
+    assert not reset.done() and mechanism.reset_in_flight is True, "the chips keep their settle"
+    settled.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(reset, timeout=10)
+
+    assert steps == [("settled", True, 0), ("pollers", True, 1)], "only the closing rescan, then the pollers"
+    assert sbrs == [] and mechanism.reset_in_flight is False
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_in_the_rescans_after_an_early_end_fires_no_sbr(monkeypatch):
+    sysfs, resets = FakeSysfs(back_after=10_000), []
+    mechanism = _mechanism(monkeypatch, {"6"}, sysfs, [])
+    sbrs = _arm_sbr(monkeypatch, sysfs, heals=False)
+    monkeypatch.setattr(recovery_base, "RECOUNT_SETTLE_SEC", 0.3)
+    _early_end(mechanism)
+    count = sysfs.rescan
+
+    def rescan():
+        ports = count()
+        if sysfs.rescans == recovery_base.DRIVER_WAIT_SBR_AFTER_TRIES:
+            resets[0].get_loop().call_soon_threadsafe(resets[0].cancel)
+        return ports
+
+    monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", rescan)
+    resets.append(asyncio.create_task(mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None)))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(resets[0]), timeout=10)
+
+    assert sbrs == [] and sysfs.rescans == recovery_base.DRIVER_WAIT_SBR_AFTER_TRIES + 1, "then only the closing rescan"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rc, out, took, waits",
+    [
+        (0, RECOUNT, 0, True),
+        (4, RECOUNT, 0, True),
+        (0, RECOUNT, 0.2, False),
+        (None, RECOUNT, 0, False),
+        (0, "", 0, False),
+    ],
+    ids=["good", "failed", "ran-longer", "did-not-end", "a-released-tt-smi"],
+)
+async def test_a_pinned_reset_that_ends_early_waits_out_the_settle(monkeypatch, rc, out, took, waits):
+    """Spec 04 I123: nothing touches the chips earlier after the re-power than with a released tt-smi."""
+    mechanism, steps = _mechanism(monkeypatch, set(), FakeSysfs(), []), []
+    settle = 0.1 if took else 30
+    monkeypatch.setattr(recovery_base, "RECOUNT_SETTLE_SEC", settle)
+
+    async def run_scoped(argv, log, owner, on_output=None):
+        on_output(out)
+        await _real_sleep(took)
+        steps.append("ended")
+        return rc, out
+
+    async def sleep(sec):
+        steps.append(round(sec))
+
+    async def cut(*_a, **_k):
+        steps.append("cut")
+        return True
+
+    mechanism.run_scoped = run_scoped
+    monkeypatch.setattr(recovery_base.asyncio, "sleep", sleep)
+    monkeypatch.setattr(mechanism, "_post_reset_cut", cut)
+    await mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None)
+
+    after = steps[steps.index("ended") + 1 :]
+    assert after == (["cut", 30, 3] if waits else ["cut", 3]), "a chip that failed POST_RESET is cut without a wait"
 
 
 @pytest.mark.asyncio
