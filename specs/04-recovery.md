@@ -3304,9 +3304,16 @@ each rung fires only when the gentler one failed or cannot apply.
   - **Exit 1 with only links down** (`Error: chip ... has Ethernet port(s) [...] down after reset.`, also with a note after `down`, printed only once every chip
     is back and its ARC runs) is a completed reset: the broker journals `reset_links_down` and runs the full
     check with fabric, as after exit 0. That check decides; a failed one is a failed reset, with the cooldown and the
-    ladder as before. Every other non-zero exit (a silent ARC, a chip that stopped answering, a slow PCIe
+    ladder as before.
+  - **Exit 1 with only an IOMMU type that differs** (`Error: chip ... does not have the IOMMU type ... of the others`,
+    printed only once everything else passed) is a completed reset too, journaled `reset_iommu_type_differs`. tt-smi puts
+    the type right only on a chip that was off the bus when it started or rescanned, and that nobody holds; one that the
+    broker's rescan added during the reset is left to the broker. The full check puts it right first where 03 I134
+    allows it; where not, its fabric part opens all chips and fails on the mix, as after exit 0.
+  - Every other non-zero exit (a silent ARC, a chip that stopped answering, a slow PCIe
     link, an unknown line) stays a failed reset with no check after it, and so does any non-zero exit of an operator's own reset.
-  - **Its own PCI rescan blocked in the kernel** (`Warning: PCI rescan not done after N s`): tt-smi goes on and ends, and
+  - **Its own PCI write blocked in the kernel** (`Warning: PCI rescan not done after N s`, or `IOMMU type change` for a
+    chip's unbind, type or bind): tt-smi goes on and ends, and
     leaves that process behind in the reset's scope. The broker treats it as its own PCI write in flight (I76): still there
     after 30 s more, it latches PCI-wedged, and no hold lifts while it is there; gone by then, nothing is latched. That
     scope no longer counts as a running reset, so the power cycle is not deferred by it. This is known only to the
@@ -3314,8 +3321,9 @@ each rung fires only when the gentler one failed or cannot apply.
   - **`reset_done` names the tool.** `tt_smi` is the version, with `+g<commit>` for one installed from git
     (`""` when it cannot be read), so resets can be counted per tool; a mesh reset also carries `tries` when tt-smi's
     output shows them.
-  - No rung, power cycle, cooldown or timeout changes. A reset with a chip missing takes up to about 350 s (30 s more with a blocked rescan), inside the reset
-    timeout, so tt-smi is never killed in it.
+  - No rung, power cycle, cooldown or timeout changes. A reset with a chip missing takes up to about 350 s (30 s more with a blocked
+    rescan, 60 s more with a blocked IOMMU type change, after which it changes no other chip's), inside the reset timeout,
+    so tt-smi is never killed in it.
 
 ## Interfaces
 
@@ -4068,6 +4076,6 @@ sees a silent fabric pass.
 | I122 the record survives a broker restart and a host boot | `tests/test_hardware_fault.py::test_the_record_survives_a_broker_restart_and_a_host_boot` |
 | I123 only a tt-smi from git that has the flag gets `--glx_reset_tries 1`; the override wins | `tests/test_mesh_reset_readd.py::test_only_a_tt_smi_from_git_with_the_flag_is_told_to_try_once`, `tests/test_mesh_reset_readd.py::test_an_unreadable_tt_smi_install_is_no_error`, `tests/test_reset.py::test_reset_argv_is_machine_type_aware` |
 | I123 the recount proves the re-power and starts the rescans after a settle | `tests/test_mesh_reset_readd.py::test_the_recount_proves_the_tray_repower`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_recount_starts_the_rescans_after_a_settle`, `tests/test_mesh_reset_readd.py::test_a_reset_that_ends_in_the_recount_settle_leaves_no_rescan_behind` |
-| I123 exit 4 is a failed driver wait; exit 1 with only links down runs the full check, any other non-zero exit does not | `tests/test_mesh_reset_readd.py::test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_failed_driver_wait`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset`, `tests/test_device_safety.py::test_only_a_reset_with_just_links_down_goes_on_to_the_full_check` |
-| I123 a rescan tt-smi left blocked latches PCI-wedged until it ends, and its scope no longer counts as a running reset; one that ends in time latches nothing | `tests/test_reset.py::test_a_rescan_tt_smi_left_blocked_does_not_defer_the_power_cycle`, `tests/test_reset.py::test_a_late_rescan_of_tt_smi_that_ends_latches_nothing` |
+| I123 exit 4 is a failed driver wait; exit 1 with only links down or only an IOMMU type that differs runs the full check, any other non-zero exit does not | `tests/test_mesh_reset_readd.py::test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_failed_driver_wait`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset`, `tests/test_device_safety.py::test_only_a_reset_with_just_links_down_or_an_iommu_type_goes_on_to_the_full_check` |
+| I123 a rescan or IOMMU type change tt-smi left blocked latches PCI-wedged until it ends, and its scope no longer counts as a running reset; one that ends in time latches nothing | `tests/test_reset.py::test_a_pci_write_tt_smi_left_blocked_does_not_defer_the_power_cycle`, `tests/test_reset.py::test_a_late_rescan_of_tt_smi_that_ends_latches_nothing` |
 | I123 `reset_done` names the tt-smi and its tries | `tests/test_mesh_reset_readd.py::test_reset_done_names_the_tt_smi_and_its_tries` |

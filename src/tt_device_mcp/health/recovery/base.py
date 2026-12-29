@@ -59,6 +59,8 @@ GLX_DRIVER_WAIT_GAVE_UP = re.compile(rf"Didn't find all \d+ chips\b[^\n]*giving 
 GLX_ONLY_LINKS_DOWN = re.compile(
     r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down\b.* after reset\."
 )
+# The same for a chip left with another IOMMU type than the others: it prints this only when all else passed.
+GLX_ONLY_IOMMU_TYPE = re.compile(r"Error: chip \S+ does not have the IOMMU type \S+ of the others\b")
 
 # Spec 04 I97 (c): tt-smi's tray re-power, the IPMI UBB reset it runs before the 30 s settle (tt-smi's only
 # raw IPMI call in a mesh reset; the bytes are not spelled out here, spec 04 I23), or the settle or driver
@@ -116,8 +118,9 @@ def _reset_facts(argv: list, text: str) -> dict:
 # needs_hw_init, so from here every read of that chip is a real bus read again.
 GLX_POST_RESET_FAILED = re.compile(r"POST_RESET failed for device /dev/tenstorrent/(\d+)\.")
 
-# Spec 04 I123: the pinned tt-smi gave up on its own PCI rescan and left that process blocked in the kernel.
-GLX_RESCAN_STUCK = re.compile(r"Warning: PCI rescan not done after \d+ s")
+# Spec 04 I123: the pinned tt-smi gave up on a PCI write of its own (its rescan, or a chip's unbind, IOMMU type or
+# bind) and left that process blocked in the kernel.
+GLX_PCI_WRITE_STUCK = re.compile(r"Warning: (?:PCI rescan|IOMMU type change)[^\n]* not done after \d+ s")
 
 # A PCI rescan write or a chip's `remove` waits on the kernel's PCI rescan/remove lock and
 # on the device it walks; behind a hung endpoint it can block for good. Every such write goes through
@@ -1427,13 +1430,13 @@ class RecoveryMechanism:
             **_reset_facts(argv, text),
         )
         self._write_action_log(owner, " ".join(argv), dt, "completed" if rc == 0 else "failed", rc)
-        if GLX_RESCAN_STUCK.search(text):
-            await self._adopt_stuck_rescan(unit, log)
+        if GLX_PCI_WRITE_STUCK.search(text):
+            await self._adopt_stuck_pci_write(unit, log)
         return rc, text
 
-    async def _adopt_stuck_rescan(self, unit: str, log) -> None:
-        """Spec 04 I123: tt-smi has ended but the rescan it left in scope ``unit`` may still hold the PCI lock. Treat it
-        as the broker's own PCI write in flight, so it latches PCI-wedged on the same bound and no hold lifts over it.
+    async def _adopt_stuck_pci_write(self, unit: str, log) -> None:
+        """Spec 04 I123: tt-smi has ended but the PCI write it left in scope ``unit`` may still hold a kernel lock. Treat
+        it as the broker's own PCI write in flight, so it latches PCI-wedged on the same bound and no hold lifts over it.
         The scope is no reset any more: it must not defer the power cycle, which alone frees that lock."""
         self.ended_scopes.add(unit)
 
@@ -1442,9 +1445,9 @@ class RecoveryMechanism:
                 time.sleep(1)
 
         try:
-            await PCI_WRITER.write("tt-smi's PCI rescan", wait_gone, timeout=PCI_SYSFS_WRITE_TIMEOUT_SEC)
+            await PCI_WRITER.write("tt-smi's PCI write", wait_gone, timeout=PCI_SYSFS_WRITE_TIMEOUT_SEC)
         except PciWedged as e:
-            log(f"tt-smi's PCI rescan is still blocked in the kernel: {e}")
+            log(f"tt-smi's PCI write is still blocked in the kernel: {e}")
 
     async def bmc_preflight(self) -> str:
         """Spec 04 I91: '' when the BMC may take a mesh reset, else why not (read-only, bounded)."""

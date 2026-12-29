@@ -1053,23 +1053,26 @@ async def test_a_reset_without_systemd_runs_detached_and_returns_its_output(monk
     assert mechanism.scope_active() is None
 
 
-def _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed):
-    """A mechanism whose one reset prints tt-smi's stuck-rescan warning and exits 4; ``listed`` is what systemd lists."""
+def _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed, write="PCI rescan"):
+    """A mechanism whose one reset prints tt-smi's stuck-write warning and exits 4; ``listed`` is what systemd lists."""
     mechanism = _local_reset_mechanism(tmp_path, monkeypatch)
     monkeypatch.setitem(privileges._LATCHED, "systemd", True)
     monkeypatch.setattr(mechanism, "_scoped_reset_backend", lambda: True)
     monkeypatch.setattr(mechanism, "_reset_scope_argv", lambda argv: ("ttdev-reset-7-1", argv))
     monkeypatch.setattr(mechanism, "_listed_reset_scopes", lambda: list(listed))
-    said = " Warning: PCI rescan not done after 30 s. Continuing..."
+    said = f" Warning: {write} not done after 30 s. Continuing..."
     return mechanism, [sys.executable, "-c", f"print({said!r}); raise SystemExit(4)"]
 
 
 @pytest.mark.asyncio
-async def test_a_rescan_tt_smi_left_blocked_does_not_defer_the_power_cycle(monkeypatch, tmp_path):
-    """Spec 04 I123: tt-smi ended, its rescan did not. The scope is no running reset any more, PCI-wedged is latched, and
-    the latch cannot clear while the rescan is there. Any other reset scope still counts."""
+@pytest.mark.parametrize(
+    "write", ["PCI rescan", "IOMMU type change", "IOMMU type change failed (is sudo tee allowed?),"]
+)
+async def test_a_pci_write_tt_smi_left_blocked_does_not_defer_the_power_cycle(monkeypatch, tmp_path, write):
+    """Spec 04 I123: tt-smi ended, its PCI write did not. The scope is no running reset any more, PCI-wedged is latched, and
+    the latch cannot clear while the write is there. Any other reset scope still counts."""
     listed = ["ttdev-reset-7-1.scope"]
-    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed)
+    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed, write)
     monkeypatch.setattr(recovery_base, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.1)
     writer = recovery_base.PCI_WRITER
     try:

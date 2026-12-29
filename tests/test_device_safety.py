@@ -2769,6 +2769,10 @@ async def test_a_reset_that_exits_nonzero_still_arms_the_cooldown(monkeypatch):
 
 
 _LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] down after reset.\n"
+_IOMMU_TYPE = (
+    " Error: chip 0000:07:00.0 does not have the IOMMU type DMA-FQ of the others: workloads can fail."
+    " Reboot the host. \n"
+)
 
 
 @pytest.mark.asyncio
@@ -2783,6 +2787,10 @@ _LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] do
         (1, "Error: chip 0000:07:00.0 (tray 1) has a slow PCIe link (2.5 GT/s x8) after reset.\n", True, False),
         (1, _LINKS_DOWN + "Resetting again (try 2 of 3)...\nError: chip x ARC does not answer.\n", True, False),
         (4, "Only 31/32 chips back.\n", True, False),
+        (1, _IOMMU_TYPE, True, True),
+        (1, _IOMMU_TYPE, False, True),
+        (1, " Warning: IOMMU type change not done: process 7 has the chip open. Continuing...\n", True, False),
+        (4, "Only 31/32 chips back.\n" + _IOMMU_TYPE, True, False),
     ],
     ids=[
         "links-down-check-passes",
@@ -2793,9 +2801,15 @@ _LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] do
         "slow-pcie-link",
         "links-down-in-an-earlier-try",
         "chip-missing",
+        "iommu-type-check-passes",
+        "iommu-type-check-fails",
+        "iommu-warning-alone",
+        "chip-missing-and-iommu-type",
     ],
 )
-async def test_only_a_reset_with_just_links_down_goes_on_to_the_full_check(monkeypatch, rc, out, verify_ok, checked):
+async def test_only_a_reset_with_just_links_down_or_an_iommu_type_goes_on_to_the_full_check(
+    monkeypatch, rc, out, verify_ok, checked
+):
     """Spec 04 I123: every chip is back with its ARC running, so the reset completed and the full check, fabric
     included, decides. Every other non-zero exit stays a failed reset."""
     checks, events = [], []
@@ -2821,7 +2835,8 @@ async def test_only_a_reset_with_just_links_down_goes_on_to_the_full_check(monke
     assert checks == ([True] if checked else [])
     assert ok is (checked and verify_ok)
     assert srv.recovery_mechanism.last_reset_failed is not ok
-    assert ("reset_links_down" in events) is checked and ("reset_failed" in events) is not checked
+    kind = "reset_iommu_type_differs" if _IOMMU_TYPE in out else "reset_links_down"
+    assert (kind in events) is checked and ("reset_failed" in events) is not checked
 
 
 @pytest.mark.asyncio

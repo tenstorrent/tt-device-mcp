@@ -42,6 +42,7 @@ from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.health.recovery import base as _base
 from tt_device_mcp.health.recovery import pcie_guard
 from tt_device_mcp.health.recovery.base import (
+    GLX_ONLY_IOMMU_TYPE,
     GLX_ONLY_LINKS_DOWN,
     RESET_COOLDOWN_SEC,
     RecoveryMechanism,
@@ -1213,12 +1214,18 @@ class Recovery(ABC):
             # resolve to the galaxy ladder rather than repeating the `-r` tt-smi just disowned.
             self.mechanism.cpld_forces_galaxy = True
 
-        links_down = rc == 1 and GLX_ONLY_LINKS_DOWN.search((out or "").rsplit("Resetting again", 1)[-1])
+        last_try = (out or "").rsplit("Resetting again", 1)[-1]
+        links_down = rc == 1 and GLX_ONLY_LINKS_DOWN.search(last_try)
+        iommu_type = rc == 1 and GLX_ONLY_IOMMU_TYPE.search(last_try)
         if links_down:
             # Spec 04 I123: a completed reset with a link missing. The full check below measures the links.
             log("tt-smi: every chip is back, but Ethernet links inside the box are down; running the full health check")
             health_event("reset_links_down", rc=rc, argv=argv)
-        if rc is None or (rc != 0 and not links_down):
+        elif iommu_type:
+            # Spec 04 I123: also a completed reset. The full check puts the type right first (03 I134), or fails.
+            log("tt-smi: every chip is back, but not all with the same IOMMU type; running the full health check")
+            health_event("reset_iommu_type_differs", rc=rc, argv=argv)
+        if rc is None or (rc != 0 and not links_down and not iommu_type):
             log(f"reset {'timed out' if rc is None else f'exited {rc}'}; device not recovered")
             health_event("reset_failed", rc=rc, argv=argv)
             # rc is None means the reset either timed out with its scope still running (we never
@@ -1239,9 +1246,9 @@ class Recovery(ABC):
                 return await self._reset_and_verify_device_once(indices, log, arc_retry=False)
             return False
 
-        # rc == 0, or 1 with only links down: the reset command itself completed, independent of whatever the verify below
-        # finds — a stage's own firing outcome is about the ACTION, not the fault it was meant to
-        # clear, so this always reports "ok" whether or not the device comes back healthy.
+        # rc == 0, or 1 with only links down or an IOMMU type that differs: the reset command itself completed,
+        # independent of whatever the verify below finds. A stage's own firing outcome is about the ACTION, not the
+        # fault it was meant to clear, so this always reports "ok" whether or not the device comes back healthy.
         metrics.stage_fired("smi_reset", "ok")
         # The reset re-inited every eth core, so a fabric FAIL measured before it no longer describes
         # this mesh. Left standing, a post-reset 77 read as a measured fault and took the hold to the
