@@ -1143,6 +1143,8 @@ class TelemetrySampler:
         re-dirtying it would turn the gate's hold back into a reset owed on every admission poll."""
         if self._mechanism.reset_in_flight or await asyncio.to_thread(self._mechanism.scope_active):
             return
+        if chip_state.recovering():  # a chip unbound for its IOMMU mode (I134) is back in a moment
+            return
         self.short_count_strikes += 1
         self._mark_bad("short")
         if self.short_count_strikes < 2 or not self._lasted("short") or self._deps.episode_open():

@@ -1,17 +1,20 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Spec 03 I134: a re-added chip gets the IOMMU mode of the others back before the fabric check. Fake sysfs only."""
+"""Spec 03 I134: a re-added chip gets the IOMMU mode of the others back, after a rescan of ours and before the fabric
+check. Fake sysfs only."""
 
+import shutil
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 import tt_device_mcp.server as srv
-from tt_device_mcp import health
-from tt_device_mcp.health import chip_state, iommu_mode, pci_writer
+from tt_device_mcp import device_holders, health
+from tt_device_mcp.health import chip_state, iommu_mode, pci_writer, pcie_quiet
 from tt_device_mcp.health import monitor as monitor_mod
 from tt_device_mcp.health.monitors import pci
+from tt_device_mcp.health.recovery import base, pcie_guard
 
 DMA = "DMA-FQ"
 
@@ -21,6 +24,7 @@ class Bus:
 
     def __init__(self, root):
         self.root, self.devices, self.driver = root, root / "devices", root / "drivers" / "tenstorrent"
+        self.proc = root / "proc"
         self.driver.mkdir(parents=True)
         self.devices.mkdir()
         self.writes: list = []
@@ -33,8 +37,18 @@ class Bus:
             (dev / "iommu_group" / "devices" / dev.name).mkdir(parents=True)
             (dev / "vendor").write_text("0x1e52\n")
             (dev / "iommu_group" / "type").write_text(mode + "\n")
-            (dev / "driver").symlink_to(self.driver)
+            (dev / "config").write_bytes(b"\x52\x1e")
+            (self.proc / str(n)).mkdir(parents=True)
+            (self.proc / str(n) / "pids").write_text("")
+            self.bind(dev)
         return self
+
+    def bind(self, dev):
+        (dev / "driver").symlink_to(self.driver)
+        (dev / "tenstorrent" / f"tenstorrent!{int(dev.name[5:7], 16)}").mkdir(parents=True)
+
+    def modes(self):
+        return [self.mode(d.name) for d in sorted(self.devices.iterdir())]
 
     def mode(self, bdf):
         return (self.devices / bdf / "iommu_group" / "type").read_text().strip()
@@ -49,8 +63,9 @@ class Bus:
             raise OSError(16, f"{path.name} refused")
         if path.name == "unbind":
             (self.devices / text / "driver").unlink()
+            shutil.rmtree(self.devices / text / "tenstorrent")
         elif path.name == "bind":
-            (self.devices / text / "driver").symlink_to(self.driver)
+            self.bind(self.devices / text)
         else:
             assert not (path.parent.parent / "driver").exists(), "the kernel refuses the mode of a bound device"
             path.write_text(text + "\n")
@@ -60,6 +75,7 @@ class Bus:
 def bus(tmp_path, monkeypatch):
     b = Bus(tmp_path / "pci")
     monkeypatch.setattr(pci, "PCI_DEVICES_DIR", b.devices)
+    monkeypatch.setattr(device_holders, "DRIVER_PROC_DIR", str(b.proc))
     monkeypatch.setattr(iommu_mode, "_write", b.write)
     monkeypatch.setattr(iommu_mode, "REBIND_SETTLE_SEC", 0.0)
     monkeypatch.setattr(iommu_mode, "BIND_RETRY_SEC", 0.0)
@@ -71,11 +87,9 @@ def bus(tmp_path, monkeypatch):
 def check(bus, monkeypatch):
     """Run the fabric check; it records the modes it starts on."""
     seen: list = []
-    scan = SimpleNamespace(holders=[], complete=True)
-    monkeypatch.setattr(srv._recovery_deps, "enumerate_device_holders", lambda: scan)
 
     async def body(timeout_sec):
-        seen.append([bus.mode(d.name) for d in sorted(bus.devices.iterdir())])
+        seen.append(bus.modes())
         return True, "ok"
 
     monkeypatch.setattr(srv.health_monitor, "_verify_fabric_health_timed", body)
@@ -83,7 +97,7 @@ def check(bus, monkeypatch):
     async def run():
         return await srv.health_monitor.verify_fabric_health()
 
-    return SimpleNamespace(run=run, seen=seen, scan=scan)
+    return SimpleNamespace(run=run, seen=seen)
 
 
 def _rows():
@@ -133,27 +147,105 @@ async def test_a_chip_that_shares_its_group_is_left_alone(bus, check):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("block", ["holder", "incomplete", "scan raises", "lost", "fenced", "step", "wedged"])
+@pytest.mark.parametrize(
+    "block", ["held", "holders unreadable", "off the bus", "no firmware", "fenced", "step", "wedged"]
+)
 async def test_a_chip_in_use_or_in_recovery_is_not_unbound_and_the_check_still_runs(bus, check, monkeypatch, block):
     bus.add(DMA, DMA, DMA, "identity")
-    if block == "holder":
-        check.scan.holders.append(SimpleNamespace(pid=4242))
-    elif block == "incomplete":
-        check.scan.complete = False
-    elif block == "scan raises":
-        monkeypatch.setattr(srv._recovery_deps, "enumerate_device_holders", lambda: 1 / 0)
-    elif block == "lost":
-        chip_state.mark_lost(["3"], "test")
+    if block == "held":
+        (bus.proc / "4" / "pids").write_text("4242\n4242\n")
+    elif block == "holders unreadable":
+        (bus.proc / "4" / "pids").unlink()
+    elif block == "off the bus":
+        (bus.devices / "0000:04:00.0" / "config").write_bytes(b"\xff\xff")
+    elif block == "no firmware":
+        (bus.devices / "0000:04:00.0" / "tenstorrent" / "tenstorrent!4" / "tt_heartbeat").write_text("4294967295\n")
     elif block == "fenced":
-        monkeypatch.setattr(chip_state, "_present", lambda: ["2"])
-        chip_state.fence(["2"], "test")
+        monkeypatch.setattr(chip_state, "_present", lambda: ["4"])
+        chip_state.fence(["4"], "test")
     elif block == "step":
         chip_state.set_recovering("scope", True)
     else:
         monkeypatch.setattr(pci_writer.PCI_WRITER, "latched_at", 1.0)
     assert (await check.run())[0] is True
     assert bus.writes == [] and len(check.seen) == 1
-    assert [r["ok"] for r in _rows()] == [False] and "not tried" in _rows()[0]["why"]
+    assert [r["ok"] for r in _rows()] == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_holder_of_other_chips_does_not_stop_the_repair_of_a_free_one(bus, check):
+    """A telemetry server that opened every chip at its start holds all but the one added back since."""
+    bus.add(DMA, DMA, DMA, "identity", "identity", DMA)
+    for n in "12356":
+        (bus.proc / n / "pids").write_text("4242\n")
+    assert (await check.run())[0] is True
+    assert bus.modes() == [DMA] * 4 + ["identity", DMA] and {t for _, t in bus.writes} == {"0000:04:00.0", DMA}
+    assert "0000:05:00.0 not touched: pid(s) 4242 hold it" in _rows()[0]["why"]
+
+
+@pytest.mark.asyncio
+async def test_the_mode_the_chips_agreed_on_before_the_drop_beats_the_majority_after_it(bus, check):
+    bus.add(*[DMA] * 8)
+    await check.run()
+    for n in range(1, 7):
+        (bus.devices / f"0000:{n:02x}:00.0" / "iommu_group" / "type").write_text("identity\n")
+    await check.run()
+    assert bus.modes() == [DMA] * 8 and len(bus.writes) == 18
+
+
+@pytest.mark.asyncio
+async def test_a_lost_or_fenced_chip_stays_unread_after_the_repair_of_another(bus, check, monkeypatch):
+    bus.add(DMA, DMA, DMA, "identity")
+    monkeypatch.setattr(chip_state, "_present", lambda: ["1", "2"])
+    chip_state.mark_lost(["1"], "test")
+    chip_state.fence(["2"], "test")
+    await check.run()
+    assert bus.modes() == [DMA] * 4
+    assert chip_state.read_blocked("1") and chip_state.read_blocked("2")
+
+
+@pytest.fixture
+def rescan(bus, monkeypatch):
+    """A rescan of ours that adds one chip back in the boot default."""
+    monkeypatch.setattr(pcie_guard, "tt_endpoints", lambda: {"x": SimpleNamespace(root_port="0000:00:01.1")})
+    monkeypatch.setattr(pcie_guard, "tt_root_ports", lambda eps: ["0000:00:01.1"])
+    monkeypatch.setattr(pcie_guard, "_rescan_below", lambda port: bool(bus.add("identity")))
+
+
+@pytest.mark.asyncio
+async def test_a_rescan_repairs_the_chip_it_added_back_at_once_by_the_mode_seen_before_it(bus, rescan):
+    bus.add(DMA)  # one chip left: no majority after the rescan
+    chip_state.set_recovering("op:1", True)
+    chip_state.set_recovering("op:1", False)
+    assert pcie_quiet.active(), "right after a reset step"
+    await base.pci_rescan("test")
+    assert bus.modes() == [DMA, DMA] and [r["ok"] for r in _rows()] == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_rescan_during_a_reset_step_unbinds_no_chip(bus, rescan):
+    bus.add(DMA)
+    chip_state.set_recovering("op:1", True)
+    await base.pci_rescan("test")
+    assert bus.modes() == [DMA, "identity"] and bus.writes == [] and _rows() == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_repair_does_not_fail_the_rescan(bus, rescan):
+    bus.add(DMA)
+    bus.fail = {"unbind"}
+    await base.pci_rescan("test")
+    assert [r["ok"] for r in _rows()] == [False]
+
+
+@pytest.mark.asyncio
+async def test_the_check_waits_out_the_settle_of_a_repair_made_after_a_rescan(bus, check, rescan, monkeypatch):
+    monkeypatch.setattr(iommu_mode, "REBIND_SETTLE_SEC", 0.3)
+    bus.add(DMA)
+    await base.pci_rescan("test")
+    assert iommu_mode.settle_left() > 0
+    await check.run()
+    assert iommu_mode.settle_left() == 0 and len(check.seen) == 1
 
 
 @pytest.mark.asyncio
@@ -197,7 +289,7 @@ async def test_a_failed_bind_is_tried_once_more_and_a_chip_without_a_driver_fail
     if failures == 1:
         assert ok is True and bus.bound("0000:04:00.0") and _rows()[0]["ok"] is True
     else:
-        assert ok is False and "0000:04:00.0 lost its driver" in detail and check.seen == []
+        assert ok is False and "0000:04:00.0 has no driver" in detail and check.seen == []
 
 
 @pytest.mark.asyncio
@@ -222,6 +314,40 @@ async def test_a_hanging_unbind_ends_at_the_bound_and_fails_the_check(bus, check
         assert [r["ok"] for r in _rows()] == [False]
     finally:
         go.set()
+
+
+@pytest.mark.asyncio
+async def test_a_hang_after_a_rescan_fails_the_rescan_and_the_check_while_it_is_stuck(bus, check, rescan, monkeypatch):
+    bus.add(DMA)
+    go = threading.Event()
+
+    def write(path, text):
+        bus.write(path, text)
+        if path.name == "bind":
+            go.wait(10)
+
+    monkeypatch.setattr(iommu_mode, "_write", write)
+    monkeypatch.setattr(pci_writer, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.1)
+    try:
+        with pytest.raises(pci_writer.PciWedged):
+            await base.pci_rescan("test")
+        assert bus.modes() == [DMA, DMA], "no chip is odd any more"
+        ok, detail = await check.run()
+        assert ok is False and "was not run" in detail and check.seen == []
+    finally:
+        go.set()
+
+
+@pytest.mark.asyncio
+async def test_a_chip_unbound_for_its_mode_is_not_counted_as_missing(monkeypatch):
+    sampler = srv.sampler
+    monkeypatch.setattr(sampler, "short_count_strikes", 0)
+    chip_state.set_recovering(iommu_mode.RECOVERING_OWNER, True)
+    await sampler._check_short_count(3, 4, None)
+    assert sampler.short_count_strikes == 0
+    chip_state.set_recovering(iommu_mode.RECOVERING_OWNER, False, reset=False)
+    await sampler._check_short_count(3, 4, None)
+    assert sampler.short_count_strikes == 1
 
 
 @pytest.mark.asyncio

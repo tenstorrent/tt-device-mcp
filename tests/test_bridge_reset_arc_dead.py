@@ -89,6 +89,25 @@ async def test_a_chip_back_with_a_live_heartbeat_is_recovered(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hung", ["", "timed out"])
+async def test_the_iommu_mode_is_put_right_once_the_arc_of_the_chip_brought_back_is_up(monkeypatch, hung):
+    """Spec 03 I134. A repair that failed leaves the rung as it is; one that hung latched PCI-wedged, so the pass ends."""
+    _bridge_rung(monkeypatch, "13", ["12345"])
+    order = []
+    read = heartbeat._read_beat
+    monkeypatch.setattr(heartbeat, "_read_beat", lambda n: order.append("beat") or read(n))
+
+    async def restore(log=None):
+        assert (pci.SYSFS_CLASS_DIR / "tenstorrent!13").exists()
+        order.append("restore")
+        return ["0000:46:00.0"], hung
+
+    monkeypatch.setattr(recovery_pkg.iommu_mode, "restore", restore)
+    assert await srv.galaxy_recovery._recover_isolated_chips(lambda m: None) is (not hung)
+    assert order == ["beat", "restore"] and srv.isolated_chips == ({"13"} if hung else set())
+
+
+@pytest.mark.asyncio
 async def test_an_arc_that_comes_up_within_the_wait_is_recovered(monkeypatch):
     """The ARC boots a little after the node appears: the rung waits up to BRIDGE_RESET_ARC_WAIT_SEC."""
     _bridge_rung(monkeypatch, "13", [None, None, "777"])

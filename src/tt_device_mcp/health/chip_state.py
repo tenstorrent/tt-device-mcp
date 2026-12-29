@@ -171,9 +171,10 @@ def node_identity(node: Path) -> Optional[tuple]:
         return None
 
 
-def set_recovering(owner: str, on: bool) -> None:
+def set_recovering(owner: str, on: bool, reset: bool = True) -> None:
     """A reset or recovery step started (``on``) or ended on the chips. The end opens the post-reset
-    grace window, so the step's verify reads every lost chip for real."""
+    grace window, so the step's verify reads every lost chip for real. ``reset=False``: the step reset
+    no chip, so the lost and fenced ones stay unread."""
     global _grace_until, _step_ended
     changed = False
     with _lock:
@@ -182,13 +183,14 @@ def set_recovering(owner: str, on: bool) -> None:
             changed = True
         elif not on and owner in _recovering:
             del _recovering[owner]
-            _grace_until = time.monotonic() + GRACE_SEC
             _step_ended = time.monotonic()
-            for rec in _lost.values():
-                rec["next"] = 0.0
-            # A reset step ends every fence: the post-reset check reads the chips for real.
-            _fenced.clear()
-            _evidence.clear()
+            if reset:
+                _grace_until = time.monotonic() + GRACE_SEC
+                for rec in _lost.values():
+                    rec["next"] = 0.0
+                # A reset step ends every fence: the post-reset check reads the chips for real.
+                _fenced.clear()
+                _evidence.clear()
             changed = True
     if changed:
         publish()

@@ -822,6 +822,11 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     from tt_device_mcp.health import chip_state
 
     chip_state.reset()
+    # Spec 03 I134: no remembered IOMMU mode or rebind time leaks from one test into the next.
+    from tt_device_mcp.health import iommu_mode
+
+    monkeypatch.setattr(iommu_mode, "_host_mode", "")
+    monkeypatch.setattr(iommu_mode, "_rebound_at", float("-inf"))
     # Spec 03 I101: no quiet window or cached link value leaks from one test into the next.
     from tt_device_mcp.health import pcie_quiet
 

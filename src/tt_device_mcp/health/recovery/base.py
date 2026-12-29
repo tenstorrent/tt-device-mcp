@@ -25,7 +25,7 @@ from typing import Awaitable, Callable, Optional
 
 from tt_device_mcp import aio, metrics, pre_reset_scan, privileges
 from tt_device_mcp.constants import DEVICE_RESET_OVERRUN_SEC, DEVICE_RESET_TIMEOUT_SEC
-from tt_device_mcp.health import chip_state, cpld_dump, hardware_fault, pcie_quiet
+from tt_device_mcp.health import chip_state, cpld_dump, hardware_fault, iommu_mode, pcie_quiet
 from tt_device_mcp.health import pci_writer as _pci_writer_mod
 from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.monitors import pci
@@ -139,7 +139,11 @@ async def pci_rescan(context: str = "", write: Optional[Callable[[], object]] = 
     PCI_SYSFS_WRITE_TIMEOUT_SEC. Raises OSError, or PciWedged (an asyncio.TimeoutError) on a timeout or when the writer
     refuses it (PCI-wedged, or an earlier write still blocked): either way the calling rung failed. A timeout is
     journaled (pci_rescan_timeout) and latches PCI-wedged, which requests the power cycle. ``write`` replaces the bare
-    sysfs write (a module's own stubbable rescan function); ``context`` names the rung in the journal."""
+    sysfs write (a module's own stubbable rescan function); ``context`` names the rung in the journal.
+
+    A chip it added back gets the others' IOMMU mode at once, before a process opens it (spec 03 I134); not while a
+    reset step runs, as tt-smi counts the chips then. A failure there fails no rung; a hang there is a hang of this call.
+    """
     fn = write if write is not None else _scoped_rescan
     refused = PCI_WRITER.latched or bool(PCI_WRITER.pending())
     try:
@@ -148,6 +152,10 @@ async def pci_rescan(context: str = "", write: Optional[Callable[[], object]] = 
         if not refused:
             health_event("pci_rescan_timeout", context=context, timeout_s=PCI_SYSFS_WRITE_TIMEOUT_SEC)
         raise
+    if not chip_state.recovering():
+        _, hung = await iommu_mode.restore(log.info)
+        if hung:
+            raise PciWedged(hung)
 
 
 def pci_wedged_refusal(context: str, log) -> str:

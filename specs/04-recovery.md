@@ -433,7 +433,9 @@ each rung fires only when the gentler one failed or cannot apply.
   the full verify (fabric included): the ladder is not needed and the chips leave the isolated set.
   As after the bridge rung, a runtime-reported fault is kept: a rescan re-inits no eth core and the
   verify cannot see a stuck one, so the fault escalates to the galaxy reset at the next gate. Every
-  chip back but not verifying, or any chip still off, runs the ladder. The rescan writes to the PCI
+  chip back but not verifying, or any chip still off, runs the ladder. After this and every other
+  rescan or bridge reset of ours the re-added chips get the others' IOMMU mode (spec 03 I134), which
+  is no rung and fails none unless its write hangs (I76). The rescan writes to the PCI
   subsystem, so it waits while a tenant holds the device (or the holder scan is incomplete); the
   capture only reads and never waits. Each runs once per episode, before that pass's ladder.
   Everything else gets no prelude and keeps the ladder: the whole bus off (it has its own route

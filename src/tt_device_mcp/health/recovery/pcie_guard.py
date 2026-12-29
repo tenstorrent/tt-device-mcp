@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from tt_device_mcp.health import iommu_mode
 from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.monitors.heartbeat import dead_chips, read_heartbeats
 from tt_device_mcp.health.monitors.hostpci import link_down
@@ -292,6 +293,7 @@ def rescan_tt_root_ports() -> list:
     step) when no port is known or none could be rescanned; there is no global fallback. A port that is only remembered
     (no Tenstorrent function below it now) is trusted only while no other device sits below it: its slot may since hold
     another card, whose bus a rescan would resize, so it is skipped."""
+    iommu_mode.odd_chips()  # remembers the chips' IOMMU mode before one is added back (spec 03 I134)
     eps = tt_endpoints()
     present = {e.root_port for e in (eps or {}).values() if e.root_port}
     ports = tt_root_ports(eps)
@@ -315,6 +317,7 @@ def rescan_bridge_buses(bridges: list) -> list:
     kernel's ``<bridge>/pci_bus/<bus>/rescan``. The write a removed chip needs to be listed again, aimed at its own
     port and no other. Blocking: callers run it through the one in-flight PCI writer. Returns the bridges rescanned;
     raises :class:`NoTtRootPort` (an OSError) when none could be."""
+    iommu_mode.odd_chips()  # as in rescan_tt_root_ports
     done = [bridge for bridge in bridges if _rescan_below(bridge)]
     if not done:
         raise NoTtRootPort(f"no removed chip's bridge could be rescanned (asked: {bridges or 'none'})")

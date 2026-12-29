@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from tt_device_mcp import constants, metrics
 from tt_device_mcp.device_holders import HolderScan, is_tenant
+from tt_device_mcp.health import iommu_mode
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import FABRIC_KILLED_BY_ISOLATION, fabric_killed_by_aer
 from tt_device_mcp.health.monitors import eth, fabric, pci
@@ -850,6 +851,12 @@ class Recovery(ABC):
         lost.extend(arc_dead)
         for idx in arc_dead:
             metrics.stage_fired("bridge_reset", "failed")
+        if recovered and not wedged:
+            # Spec 03 I134: with their firmware up, and before a process opens the chips added back.
+            _, hung = await iommu_mode.restore(log)
+            if hung:  # PCI-wedged now: the pass failed, as for a bridge write that hangs
+                lost.extend(recovered)
+                recovered = []
         for idx in recovered:
             metrics.stage_fired("bridge_reset", "ok")
             isolated_chips.discard(idx)

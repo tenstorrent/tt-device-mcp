@@ -132,7 +132,7 @@ cooldown (spec 04 I65) holds longer.
   place. Judging on the address alone reports every healthy device as broken and holds it.
 
   Everything else the probe reads is evidence and never alerts: IOMMU grouping and mode
-  (a chip whose mode differs from the others' is put right before a fabric check, I134), the speed of a device whose speed is not judged, and AER totals on the endpoints **and their upstream bridges**. A correctable
+  (a chip whose mode differs from the others' is put right, I134), the speed of a device whose speed is not judged, and AER totals on the endpoints **and their upstream bridges**. A correctable
   count is a trend, not a state — non-zero is ordinary on a healthy link — but the bridge half of
   the documented wedge-to-host-reboot path was not being recorded at all. `Verdict` has no third
   state by design (`health/core.py`), so a fact that must not alert belongs in `evidence`, never
@@ -2548,20 +2548,29 @@ cooldown (spec 04 I65) holds longer.
   the device back needs every chip flashed to one firmware bundle, done today with the broker stopped (the startup
   gate re-proves the mesh after, I4); an operator may also turn the automatic fabric pass off
   (`TT_DEVICE_MCP_AUTO_FABRIC=0`).
-- **I134 — A re-added chip gets the IOMMU mode of the others back before the fabric check.** A host may boot its chips
-  in one IOMMU mode (`iommu_group/type`: `identity`, `DMA`, `DMA-FQ`) and move them to another once they are up; a chip
-  that leaves the bus and is added again, by a rescan of ours, by tt-smi or by a hot-plug, gets the boot default and the
-  host can no longer pin memory for it. So every fabric check that is about to run, with the readers stopped, first
-  compares the modes (sysfs reads). When at least two thirds of the chips share one mode, each other chip that is
-  alone in its IOMMU group is unbound from its driver, given that mode and bound again, also when the mode write failed
-  (a failed bind is tried once more). All in one mode, or no mode that common: nothing is written. No other chip is
-  touched and nothing is reset or rebooted. It is not tried while a chip reads off the bus, is lost or fenced, a reset
-  step runs, a process holds the device or the holder scan is incomplete, or a PCI write is stuck. The chips count as
-  `recovering` (I66) meanwhile, so neither the pollers nor the dead-chip watch take the unbind for a drop, and the check
-  starts `REBIND_SETTLE_SEC` (10 s) later. Each chip is one bounded write of the one-in-flight PCI writer (04 I76). A
-  failure is one log line and one `iommu_mode_restore` row (ok, chips, mode, why), and the check runs and judges the
-  chips as they are. A write past its bound latches PCI-wedged as any other does. After that, or when a chip is left
-  without its driver, the check fails without opening the chips and recovery goes on.
+- **I134 — A re-added chip gets the IOMMU mode of the others back.** A host may boot its chips in one IOMMU mode
+  (`iommu_group/type`: `identity`, `DMA`, `DMA-FQ`) and move them to another once they are up; a chip that leaves the
+  bus and is added again, by a rescan of ours, by tt-smi or by a hot-plug, gets the boot default and the host can no
+  longer pin memory for it. The kernel binds the driver within the rescan (`drivers_autoprobe` holds back no hot-added
+  PCI device before Linux 6.19), so the mode is set by an unbind, at two moments: right after a PCI rescan or a bridge
+  reset of ours, before a process opens the chip, and, for a chip added back in any other way, before every fabric
+  check that is about to run, with the readers stopped.
+  - The right mode is the one all chips had when this broker last saw them agree (it looks before each rescan of its
+    own too); if it never did, the one at least two thirds of the chips have. All in one mode, or no mode known this
+    way: nothing is written.
+  - Each other chip that is alone in its IOMMU group is unbound from its driver, given that mode and bound again, also
+    when the mode write failed (a failed bind is tried once more). No other chip is touched, nothing is reset or
+    rebooted, and the lost and fenced marks of other chips stay.
+  - A chip that is fenced, does not answer on the bus, whose firmware gives no heartbeat (the bind would wait for it
+    past the writer's bound), or is held by a process by the driver's own record of that chip
+    (an unreadable record counts as held) is skipped; the other odd chips are still put right. Nothing is tried while
+    a reset step runs (tt-smi counts the chips then) or a PCI write is stuck.
+  - The chips count as `recovering` (I66) meanwhile, so neither the pollers, the count of the chips (I31) nor the
+    dead-chip watch take the unbind for a drop, and no fabric check starts within `REBIND_SETTLE_SEC` (10 s) of a rebind.
+  - Each chip is one bounded write of the one-in-flight PCI writer (04 I76). A failure is one log line and one
+    `iommu_mode_restore` row (ok, chips, mode, why); it fails no rung, and the check runs and judges the chips as they
+    are. A write past its bound latches PCI-wedged as any other does and fails the rung it ran in. While it is stuck,
+    or when a chip is left without its driver, the check fails without opening the chips and recovery goes on.
 
 ## Interfaces
 
@@ -3313,7 +3322,7 @@ refuses.
 | I131 | `tests/test_slow_link_contain.py` (all), `tests/test_offbus_early_watch.py::test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends`, `tests/test_offbus_early_watch.py::test_a_chip_the_jobs_reset_left_all_ones_is_picked_and_isolated_after_it`, `tests/test_offbus_abort_readers.py::test_an_aer_rise_during_a_jobs_own_reset_corroborates_no_first_sample` |
 | I132 | `tests/test_link_guard.py` (all), `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 | I133 | `tests/test_fabric_version_mismatch.py` (all) |
-| I134 | `tests/test_iommu_mode.py` (all) |
+| I134 | `tests/test_iommu_mode.py` (all), `tests/test_bridge_reset_arc_dead.py::test_the_iommu_mode_is_put_right_once_the_arc_of_the_chip_brought_back_is_up` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

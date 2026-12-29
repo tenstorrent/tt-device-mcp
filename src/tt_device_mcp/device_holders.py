@@ -22,6 +22,7 @@ import re
 import signal
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterable
 
 from tt_device_mcp.peercred import username_for_uid
@@ -433,6 +434,15 @@ def _driver_holder_map() -> "tuple[dict[int, set[int]], bool] | None":
         # ones the gate's rules were written against.
         return None
     return by_chip, complete
+
+
+def chip_held(index: str) -> str:
+    """Why a process holds chip ``index``, or may, by the driver's own record of that one chip, or "" when none does."""
+    try:
+        pids = Path(DRIVER_PROC_DIR, index, "pids").read_text().split()
+    except OSError as e:
+        return f"its holders cannot be read ({e})"
+    return f"pid(s) {', '.join(sorted(set(pids)))} hold it" if pids else ""
 
 
 def _driver_holder_pids() -> "tuple[set[int], bool] | None":
