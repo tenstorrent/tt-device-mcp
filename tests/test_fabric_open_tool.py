@@ -128,11 +128,17 @@ _ABORT = "ulimit -c 0; kill -ABRT $$"
     ],
 )
 def test_a_heap_abort_on_exit_after_a_clean_close_passes_and_says_so(tmp_path, message):
-    mismatch = "IOMMU state mismatch for chip 28: expected enabled, got disabled"
-    r, _ = run_wrapper(tmp_path, f"echo '{mismatch}'\n{_CLOSED}echo '{message}' >&2\n{_ABORT}")
+    r, _ = run_wrapper(tmp_path, f"{_CLOSED}echo '{message}' >&2\n{_ABORT}")
     assert r.returncode == 0, r.stderr
     lines = [line for line in r.stderr.splitlines() if "crashed on exit" in line]
-    assert len(lines) == 1 and f"(rc=134: {message})" in lines[0] and mismatch in lines[0]
+    assert len(lines) == 1 and f"(rc=134: {message})" in lines[0]
+
+
+def test_an_exit_crash_with_a_chip_in_the_wrong_iommu_mode_fails_and_names_it(tmp_path):
+    mismatch = "IOMMU state mismatch for chip 28: expected enabled, got disabled"
+    r, _ = run_wrapper(tmp_path, f"echo '{mismatch}'\n{_CLOSED}{_HEAP}{_ABORT}")
+    assert r.returncode == 1, r.stderr
+    assert f"(rc=134): {mismatch} -> UNHEALTHY" in r.stderr and "crashed on exit" not in r.stderr
 
 
 @pytest.mark.parametrize(

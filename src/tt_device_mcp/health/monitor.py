@@ -40,11 +40,11 @@ from tt_device_mcp.constants import (
     FABRIC_CHECK_TIMEOUT_SEC,
 )
 from tt_device_mcp.device_holders import note_broker_internal
-from tt_device_mcp.health import chip_state, pcie_quiet
+from tt_device_mcp.health import chip_state, iommu_mode, pcie_quiet
 from tt_device_mcp.health.core import HealthState, Observation, Verdict
 from tt_device_mcp.health.evidence import capture_incident, health_dir, health_event, health_event_detached
 from tt_device_mcp.health.monitors import eth, fabric, hostpci, pci
-from tt_device_mcp.health.pci_writer import PCI_WRITER
+from tt_device_mcp.health.pci_writer import PCI_WRITER, PciWedged
 from tt_device_mcp.health.post_reset import DEVICE_CLOSE_CLOCK, FABRIC_DEBT, LAST_ENDED, fabric_check_configured
 from tt_device_mcp.health.shutdown import CheckInterruptedByShutdown, interrupted_by_shutdown
 
@@ -1106,6 +1106,9 @@ class HealthMonitor:
                 refusal = self._off_bus_refusal()
                 if refusal:
                     return False, refusal
+            refusal = await self._restore_iommu_mode()
+            if refusal:
+                return False, refusal
             # Spec 03 I101: the traffic pass starts the device; no gated chip config read until it ends.
             with pcie_quiet.window("fabric"):
                 return await self._verify_fabric_health_timed(timeout_sec)
@@ -1125,6 +1128,59 @@ class HealthMonitor:
         if log:
             log.error(f"FABRIC {detail}")
         return f"fabric check FAILED: {detail}"
+
+    async def _restore_iommu_mode(self) -> str:
+        """Spec 03 I134: before the fabric check, a chip whose IOMMU mode differs from the others' (it was re-added to
+        the bus) gets that mode back. Runs with the readers stopped. Returns the failed-check detail when the check must
+        not run (a chip is off the bus or has no driver, or the kernel did not return), else "": any other failure is logged and the
+        check judges the chips as they are."""
+        if not fabric_check_configured():
+            return ""
+        odd, mode = await asyncio.to_thread(iommu_mode.odd_chips)
+        if not odd:
+            return ""
+        refusal = self._off_bus_refusal()
+        if refusal:
+            return refusal
+        why = await self._iommu_restore_blocked()
+        failed = [f"not tried: {why}"] if why else []
+        wedged = False
+        for bdf in [] if why else odd:
+            try:
+                await PCI_WRITER.write(f"IOMMU mode of {bdf}", iommu_mode.set_mode, bdf, mode)
+            except PciWedged as e:
+                chip_state.set_recovering(iommu_mode.RECOVERING_OWNER, False)
+                failed.append(str(e))
+                wedged = True
+                break
+            except Exception as e:  # noqa: BLE001 - the check judges the chips as they are
+                failed.append(str(e))
+        health_event("iommu_mode_restore", ok=not failed, chips=odd, mode=mode, why="; ".join(failed))
+        what = f"IOMMU mode of {', '.join(odd)} back to {mode}, as the other chips have"
+        self._readers_log(f"{what}: {'FAILED, ' + '; '.join(failed) if failed else 'done'}")
+        if wedged:
+            return f"fabric check FAILED: {what}: {failed[-1]}; the fabric check was not run"
+        if why:
+            return ""
+        unbound = [bdf for bdf in odd if not iommu_mode.bound(bdf)]
+        if unbound:
+            return f"fabric check FAILED: {', '.join(unbound)} lost its driver ({what}); the fabric check was not run"
+        await asyncio.sleep(iommu_mode.REBIND_SETTLE_SEC)
+        return self._off_bus_refusal()
+
+    async def _iommu_restore_blocked(self) -> str:
+        """Why no chip may be unbound from its driver now, or ""."""
+        if PCI_WRITER.latched or PCI_WRITER.pending():
+            return "an earlier PCI write is stuck"
+        if chip_state.recovering() or any(map(chip_state.read_blocked, chip_state.snapshot()["chips"])):
+            return "a reset step is running or a chip is lost or fenced"
+        try:
+            scan = await asyncio.to_thread(self._deps.enumerate_device_holders)
+        except Exception as e:  # noqa: BLE001 - an unknown holder counts as one
+            return f"the holder scan failed ({e})"
+        if scan.holders:
+            return f"pid(s) {', '.join(str(h.pid) for h in scan.holders)} hold the device"
+        return "" if scan.complete else "the holder scan is incomplete"
 
     async def _fabric_start_settle(self) -> float:
         """Spec 03 I120: the broker's first fabric pass after a start waits until the start-up device reads (the eth

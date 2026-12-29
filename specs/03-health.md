@@ -131,8 +131,8 @@ cooldown (spec 04 I65) holds longer.
   second slot that way too — so a start of zero only means "unplaced" when there was something to
   place. Judging on the address alone reports every healthy device as broken and holds it.
 
-  Everything else the probe reads is evidence and never alerts: IOMMU grouping and mode, the speed
-  of a device whose speed is not judged, and AER totals on the endpoints **and their upstream bridges**. A correctable
+  Everything else the probe reads is evidence and never alerts: IOMMU grouping and mode
+  (a chip whose mode differs from the others' is put right before a fabric check, I134), the speed of a device whose speed is not judged, and AER totals on the endpoints **and their upstream bridges**. A correctable
   count is a trend, not a state — non-zero is ordinary on a healthy link — but the bridge half of
   the documented wedge-to-host-reboot path was not being recorded at all. `Verdict` has no third
   state by design (`health/core.py`), so a fact that must not alert belongs in `evidence`, never
@@ -2354,7 +2354,8 @@ cooldown (spec 04 I65) holds longer.
   77 cannot check (tool or runtime root absent, the 1G hugepage pool not ready, or the time cap hit with no verdict),
   anything else unhealthy. One exception, in the wrapper: a tool that printed `fabric-open: OK closed` and was then
   aborted (exit 134) by glibc's own heap check while it exited, with no error printed after that line, passes, and the
-  log says that the tool crashed on exit, with the IOMMU mismatch line if it printed one. The open, the synchronize and
+  log says that the tool crashed on exit. It does not pass when the tool printed `IOMMU state mismatch for chip N`: the
+  host cannot pin memory for that chip (I134), and the failure line names it. The open, the synchronize and
   the close had all worked, and a reset or power cycle does not mend the tool. The AER and PCIe tree checks below come
   first and still fail it, and so does any other signal (a bus error is a chip that stopped answering). The open's own strict link check fails a missing or down link, so no cabling descriptor is
   read and no link count is compared with one. Around the open the wrapper keeps the per-chip PCIe AER watch and kill
@@ -2547,6 +2548,20 @@ cooldown (spec 04 I65) holds longer.
   the device back needs every chip flashed to one firmware bundle, done today with the broker stopped (the startup
   gate re-proves the mesh after, I4); an operator may also turn the automatic fabric pass off
   (`TT_DEVICE_MCP_AUTO_FABRIC=0`).
+- **I134 — A re-added chip gets the IOMMU mode of the others back before the fabric check.** A host may boot its chips
+  in one IOMMU mode (`iommu_group/type`: `identity`, `DMA`, `DMA-FQ`) and move them to another once they are up; a chip
+  that leaves the bus and is added again, by a rescan of ours, by tt-smi or by a hot-plug, gets the boot default and the
+  host can no longer pin memory for it. So every fabric check that is about to run, with the readers stopped, first
+  compares the modes (sysfs reads). When at least two thirds of the chips share one mode, each other chip that is
+  alone in its IOMMU group is unbound from its driver, given that mode and bound again, also when the mode write failed
+  (a failed bind is tried once more). All in one mode, or no mode that common: nothing is written. No other chip is
+  touched and nothing is reset or rebooted. It is not tried while a chip reads off the bus, is lost or fenced, a reset
+  step runs, a process holds the device or the holder scan is incomplete, or a PCI write is stuck. The chips count as
+  `recovering` (I66) meanwhile, so neither the pollers nor the dead-chip watch take the unbind for a drop, and the check
+  starts `REBIND_SETTLE_SEC` (10 s) later. Each chip is one bounded write of the one-in-flight PCI writer (04 I76). A
+  failure is one log line and one `iommu_mode_restore` row (ok, chips, mode, why), and the check runs and judges the
+  chips as they are. A write past its bound latches PCI-wedged as any other does. After that, or when a chip is left
+  without its driver, the check fails without opening the chips and recovery goes on.
 
 ## Interfaces
 
@@ -3298,6 +3313,7 @@ refuses.
 | I131 | `tests/test_slow_link_contain.py` (all), `tests/test_offbus_early_watch.py::test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends`, `tests/test_offbus_early_watch.py::test_a_chip_the_jobs_reset_left_all_ones_is_picked_and_isolated_after_it`, `tests/test_offbus_abort_readers.py::test_an_aer_rise_during_a_jobs_own_reset_corroborates_no_first_sample` |
 | I132 | `tests/test_link_guard.py` (all), `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 | I133 | `tests/test_fabric_version_mismatch.py` (all) |
+| I134 | `tests/test_iommu_mode.py` (all) |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

@@ -342,19 +342,19 @@ fi
 
 # Prints glibc's message when the tool died on a damaged heap while it exited, after it had closed the mesh: a fault of
 # the tool's own memory, which no reset fixes. Any other end is no exit crash: another signal (a bus error is a chip
-# that stopped answering), an abort for another reason, an error printed after the close, or no "OK closed" line.
+# that stopped answering), an abort for another reason, an error printed after the close, or no "OK closed" line. Nor is
+# one with a chip in the wrong IOMMU mode: the host cannot pin memory for that chip, so it must not go to a job.
 exit_crash() {
     local after
     [ "$rc" -eq 134 ] || return 1
+    grep -q 'IOMMU state mismatch for chip' "$RUNLOG" && return 1
     after="$(sed -n '/^fabric-open: OK closed$/,$p' "$RUNLOG")"
     grep -qE 'fabric-open: FAILED|terminate called|what\(\)|TT_THROW|TT_FATAL|\| *(error|critical) ' <<<"$after" && return 1
     grep -m1 -E '^(double free or corruption|corrupted (size|double-linked)|(malloc|free|realloc|munmap_chunk|malloc_consolidate)\(\): )' <<<"$after"
 }
 if crash="$(exit_crash)"; then
     save_to_last "$RUNLOG"
-    # The state every such crash was seen in: a chip the host cannot pin memory for. Named, because it outlives resets.
-    iommu="$(grep -m1 -oE 'IOMMU state mismatch for chip.*' "$RUNLOG")"
-    log "fabric open OK: open, synchronize and close worked; the tool then crashed on exit (rc=$rc: $crash), which is no device fault${iommu:+; $iommu}"
+    log "fabric open OK: open, synchronize and close worked; the tool then crashed on exit (rc=$rc: $crash), which is no device fault"
     exit 0
 fi
 
@@ -371,7 +371,8 @@ case "$rc" in
          cannot_check "the open tool could not be started (exit $rc)" ;;
     *)   # what() carries the cause; "terminate called" sits above it and names only the type.
          reason=""
-         for pat in 'fabric-open: FAILED.*' 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*'; do
+         for pat in 'fabric-open: FAILED.*' 'what\(\):.*' 'TT_THROW.*' 'Timed out.*' 'terminate called.*' \
+                    'IOMMU state mismatch for chip.*'; do
              reason="$(grep -m1 -oE "$pat" "$RUNLOG")"
              [ -n "$reason" ] && break
          done
