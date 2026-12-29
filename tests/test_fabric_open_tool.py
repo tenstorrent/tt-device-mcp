@@ -172,7 +172,9 @@ def test_an_exit_crash_never_hides_a_chip_gone_or_new_aer_errors(tmp_path, fault
     chip.mkdir(parents=True)
     (chip / "vendor").write_text("0x1e52\n")
     (chip / "aer_dev_nonfatal").write_text("TOTAL_ERR_NONFATAL 0\n")
-    env = {"TTDEV_PCI_DEVICES_DIR": str(chip.parent)}
+    pool = tmp_path / "nr_hugepages"
+    pool.write_text("1\n")  # the wrapper wants one 1G page per chip; a CI host has none
+    env = {"TTDEV_PCI_DEVICES_DIR": str(chip.parent), "TTDEV_HUGEPAGES_1G_NR": str(pool)}
     r, _ = run_wrapper(tmp_path, _CLOSED + _HEAP + _ABORT, extra_env=env)
     assert r.returncode == 0, r.stderr
     r, _ = run_wrapper(tmp_path, _CLOSED + fault.format(chip=chip) + "\n" + _HEAP + _ABORT, extra_env=env)
