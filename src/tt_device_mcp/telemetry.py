@@ -465,6 +465,13 @@ class TelemetrySampler:
                     # awaited: under an AER storm its fsync stalls for seconds, and the dead-chip
                     # check below (the poller stop, the fast cadence, the remove) must not wait on it.
                     self._deps.append_trace(sample, read_ts)
+                    steps = [t for t in (chip_state.step_ended_at(), self._step_seen_at) if t is not None]
+                    settled = not steps or self._cycle_at - max(steps) > POST_STEP_AER_QUIET_SEC
+                    if settled and any(v and v[0] == ALL_ONES for v in sample.values()):
+                        # An AER storm can stall the sample itself for seconds, with no watch read in between: read
+                        # the counters now, so a rise during it corroborates this sample, not the next (I86). Not for
+                        # a sample begun just after a step, whose own late errors a stall would carry past the quiet time.
+                        await self.poll_link()
 
                     await self.check_for_dead_chips(sample, read_ts)
                 else:

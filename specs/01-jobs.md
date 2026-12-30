@@ -508,7 +508,7 @@ the queue and a running job outlive the broker process.
   is not itself yield-at-once is queued, a pending broker update or an open hold's blocked
   10-min bound (I20) included, and the grace is 0 s instead of `PREEMPT_GRACE_SEC`. The runner
   sees it within one `PREEMPT_POLL_SEC` and runs the I20 kill: SIGTERM once, then SIGKILL after
-  `PREEMPT_KILL_GRACE_SEC` at the latest, so the device is free about 20 s after the waiter
+  `PREEMPT_KILL_GRACE_SEC` at the latest, so the device is free at most about 20 s after the waiter
   arrives. Another yield-at-once job in the queue is no waiter for it: such jobs run in turn and
   never end each other. A queued yield-at-once job is also no waiter for a plain preemptable
   job, a serving worker above all, unless the operator's idle command says its holder is idle:

@@ -666,7 +666,7 @@ async def _preempt(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [1, 143, None])
 async def test_a_preempted_job_that_ends_cleanly_on_sigterm_takes_the_fast_check(monkeypatch, clear_job_state, status):
-    """Case (b): SIGTERM was sent and the kernel saw every process of the tree exit through its own code inside the 10 s
+    """Case (b): SIGTERM was sent and the kernel saw every process of the tree exit through its own code inside the 20 s
     grace."""
     fsm_healthy(srv)
     made = _witness(monkeypatch, clean=True, status=status)
@@ -739,7 +739,7 @@ async def test_a_preempted_exit_0_that_left_chips_at_the_busy_clock_still_owes_t
 
 @pytest.mark.asyncio
 async def test_a_preempted_job_with_a_signal_death_is_reset_and_fully_checked(monkeypatch, clear_job_state):
-    """Case (c): the tree was gone inside the 10 s grace, but a process of it died from the signal
+    """Case (c): the tree was gone inside the 20 s grace, but a process of it died from the signal
     (the kernel's exit record says so): reset + full check, fabric included."""
     _witness(monkeypatch, clean=False, why="pid 4242 of the job died from a signal")
     job, sent, gate, dirty, owed = await _preempt(monkeypatch, "962", "sleep 60", kill_grace=5)

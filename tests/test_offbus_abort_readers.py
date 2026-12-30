@@ -149,6 +149,53 @@ async def test_after_the_abort_only_a_fresh_full_fabric_pass_lets_the_hold_lift(
     assert not FABRIC_DEBT.owed and srv._hold_lift_unproven() == ""
 
 
+async def _run_one_sample(s, clock, monkeypatch, after, stall):
+    """One pass of the sampler's loop: its sample takes ``stall`` s, reads chip 13 all-ones, and the counters move to
+    ``after`` meanwhile, with no watch read in between."""
+    counters = [_sig(0)]
+    monkeypatch.setattr(srv, "append_trace", lambda sample, ts=None: None)
+    monkeypatch.setattr(srv, "link_signals", lambda: counters[0])
+    await s.poll_link()
+
+    def sample():
+        clock.t += stall
+        counters[0] = after
+        return {"13": DEAD, "14": LIVE}
+
+    class _Stop(Exception):
+        pass
+
+    async def stop():
+        raise _Stop
+
+    monkeypatch.setattr(srv, "chip_sample", sample)
+    monkeypatch.setattr(s, "wait_for_next_sample", stop)
+    with pytest.raises(_Stop):
+        await s.run()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("port1, port2, out", [(14, 0, ["13"]), (0, 14, [])])
+async def test_an_aer_rise_during_the_sample_confirms_on_that_sample(watch, monkeypatch, port1, port2, out):
+    s, clock, isolated, _ = watch
+    await _run_one_sample(s, clock, monkeypatch, _sig(port1, port2), stall=5)
+    assert isolated == out, "only a rise on the chip's own path proves its first all-ones read"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seen, ended", [(-1, None), (None, -1), (None, 2)])
+async def test_a_stalled_sample_begun_just_after_a_step_is_not_confirmed_by_the_steps_own_errors(
+    watch, monkeypatch, seen, ended
+):
+    """The step was last seen, or ended, 1 s before the sample began, or ended while it was stalled."""
+    s, clock, isolated, _ = watch
+    monkeypatch.setattr(s, "_step_seen_at", None if seen is None else clock.t + seen)
+    ended_at = None if ended is None else clock.t + ended
+    monkeypatch.setattr(telemetry.chip_state, "step_ended_at", lambda: ended_at)
+    await _run_one_sample(s, clock, monkeypatch, _sig(14), stall=telemetry.POST_STEP_AER_QUIET_SEC + 3)
+    assert isolated == [], "a rise read past the quiet time may still be the step's own"
+
+
 @pytest.mark.asyncio
 async def test_an_aer_rise_just_after_a_reset_corroborates_no_first_sample(watch, monkeypatch):
     """The reset's own errors can post a poll after it ends: such a rise leaves the I79 proof in place."""
