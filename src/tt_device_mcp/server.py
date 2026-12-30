@@ -220,6 +220,7 @@ from tt_device_mcp.health import (  # the /health hold report's probes (spec 03 
     hold_report,
     host_action_pending_sec,
     host_pci_verdict,
+    iommu_mode,
     isolate_chip,
     journal_interrupted_fabric_check,
     link_down,
@@ -4731,6 +4732,12 @@ def _hold_device_fabric_unverified(why: str) -> None:
 ISOLATION_KILLED_UNVERIFIED = "fabric check killed by dead-chip isolation"
 
 
+def _iommu_modes_differ(evidence: "dict | None") -> str:
+    """The pass's detail when the chips' IOMMU modes still differ (spec 03 I134), or ''."""
+    detail = str(((evidence or {}).get("fabric") or {}).get("detail") or "")
+    return detail if detail.startswith(iommu_mode.DIFFER) else ""
+
+
 def _isolation_unverified_reason(evidence: "dict | None") -> str:
     """Why an enum+ARC healthy read proves nothing (spec 03 I82), or ''. A chip the dead-chip
     isolation took off the bus, or a fabric run in ``evidence`` that isolation killed, leaves the
@@ -5329,10 +5336,10 @@ def _fabric_77_eth_drop() -> str:
 
 def _fabric_77_no_reset_cause() -> bool:
     """Whether the 77 has a cause no reset fixes: a known cable fault (a 78), or a missing prerequisite (hugepages,
-    the validator)."""
+    the validator, one IOMMU mode on all chips)."""
     if health_monitor.known_fabric_fault():
         return True
-    if _last_77_was_hugepages() or fabric.validator_missing() is not None:
+    if _last_77_awaited() or fabric.validator_missing() is not None:
         return True
     return "hugepages not yet allocated" in str(fsm.record.detail or "")  # the startup pass's hugepages hold
 
@@ -5805,6 +5812,9 @@ def _release_cut_episode(job_id: str) -> bool:
         _cut_episode_release = ""
 
 
+_CUT_FABRIC_ROW = "a fabric pass ran"
+
+
 def _cut_quick_failed(state, expected: int) -> str:
     """Spec 01 I76: the first condition of the quick after-cut check this pass did not prove, or "". Each must be a
     positive reading: a skipped probe or a read with no verdict is no pass, and the fabric pass never runs here."""
@@ -5818,7 +5828,7 @@ def _cut_quick_failed(state, expected: int) -> str:
         if o is None or o.verdict is not Verdict.HEALTHY:
             return f"{what} not proven ({f'{o.verdict.value}: {o.detail}' if o is not None else 'not read'})"
     if state.of("fabric") is not None:
-        return "a fabric pass ran"
+        return _CUT_FABRIC_ROW
     return ""
 
 
@@ -5930,7 +5940,7 @@ def _fabric_77_bound_reached() -> bool:
         opened = datetime.strptime(str(fsm.record.since), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError:
         opened = None
-    if opened is None or not _last_77_was_hugepages():
+    if opened is None or not _last_77_awaited():
         _fabric_77_streak += 1
         if _fabric_77_climb_owed():
             # The episode's one reset already came back UNKNOWN, or this boot is the host cycle a 77
@@ -5961,13 +5971,18 @@ _fabric_aer_kills: int = 0
 # ready", or UMD's own "Failed to pin pages for hugepage") re-checks every 30 s instead: boot fills the
 # pool seconds to a minute after the broker starts, and nothing about the device is in doubt meanwhile.
 FABRIC_77_HUGEPAGES_RECHECK_SEC = 30
-_HUGEPAGES_77_RE = re.compile(r"hugepage pool not ready|Failed to pin pages for hugepage")
+# So does one whose cause is a chip in another IOMMU mode than the rest (spec 03 I134): each re-check tries the repair
+# first, and what stops that (a process that holds the chip, a chip still starting) ends on its own.
+_AWAITED_77_RE = re.compile(
+    rf"hugepage pool not ready|Failed to pin pages for hugepage|^{re.escape(iommu_mode.DIFFER)}"
+)
 
 
-def _last_77_was_hugepages() -> bool:
-    """Whether the last fabric pass got no verdict because the 1G hugepage pool was not ready."""
+def _last_77_awaited() -> bool:
+    """Whether the last fabric pass got no verdict because the 1G hugepage pool was not ready, or the chips' IOMMU modes
+    differed."""
     return bool(health_monitor.last_fabric_skipped) and bool(
-        _HUGEPAGES_77_RE.search(health_monitor.last_fabric_output or "")
+        _AWAITED_77_RE.search(health_monitor.last_fabric_output or "")
     )
 
 
@@ -5989,10 +6004,10 @@ def _fabric_aer_kill_retry_open() -> bool:
 def _fabric_77_recheck_due() -> bool:
     """Whether the open 77-only hold is due its next fabric re-check (I48): the first step after the
     hold opened, then each further step after the last re-check that 77'd again. A hugepage 77 re-checks
-    every FABRIC_77_HUGEPAGES_RECHECK_SEC."""
+    every FABRIC_77_HUGEPAGES_RECHECK_SEC, and so does one on chips whose IOMMU modes differ (I134)."""
     if _fabric_aer_kill_retry_open():
         return True  # I119: an AER-killed check measured nothing; re-check now, a bounded number of times
-    steps = [FABRIC_77_HUGEPAGES_RECHECK_SEC] if _last_77_was_hugepages() else FABRIC_77_BACKOFF_SEC
+    steps = [FABRIC_77_HUGEPAGES_RECHECK_SEC] if _last_77_awaited() else FABRIC_77_BACKOFF_SEC
     if _fabric_77_climb_owed():
         steps = steps[:1]  # the climb is owed: its first step only, never the longer backoff (04 I79)
     if _fabric_77_recheck_since != fsm.record.since or not _fabric_77_rechecks:
@@ -6119,7 +6134,7 @@ async def _attempt_idle_relift() -> None:
         return
     global last_relift_monotonic, _startup_fabric_owed_since
     interval = SELFHEAL_RELIFT_INTERVAL_SEC
-    if fabric and _fabric_77_only_hold() and (_last_77_was_hugepages() or _fabric_aer_kill_retry_open()):
+    if fabric and _fabric_77_only_hold() and (_last_77_awaited() or _fabric_aer_kill_retry_open()):
         interval = min(interval, FABRIC_77_HUGEPAGES_RECHECK_SEC)
     if last_relift_monotonic and (time.monotonic() - last_relift_monotonic) < interval:
         return
@@ -6231,10 +6246,11 @@ async def _attempt_idle_relift() -> None:
             # Spec 03 I119: with the automatic pass off a hold that only lacks a verdict (no fault measured or reported) is
             # lifted by the quick check; any other fabric-unverified hold still needs a passing pass.
             quick_lifts = fabric and not _auto_fabric_on() and _fabric_77_only_hold() and not _known_fabric_fault_hold()
-            fabric_verdict = fabric and not quick_lifts
             healthy, evidence = await fsm.observe(
                 expected, _log, run_fabric=fabric, phase="hold-lift", recovery=galaxy_recovery
             )
+            # With the pass off, the quick check records a fabric row only when the IOMMU modes differ (spec 03 I134).
+            fabric_verdict = fabric and (not quick_lifts or "fabric" in evidence)
             if not healthy or (fabric_verdict and (evidence.get("fabric") or {}).get("ok") is not True):
                 # Spec 04 I76: a full check after the bound's ladder that ends with no pass hands the
                 # hold to the host rung on the next sampler tick, not at the end of the check bound.
@@ -6273,6 +6289,8 @@ async def _attempt_idle_relift() -> None:
                     fabric_ok is None
                     and _fabric_77_only_hold()
                     and not _known_fabric_fault_hold()
+                    # Spec 03 I134: after the bound's ladder the repair has its window; the watchdog ends it.
+                    and not (_iommu_modes_unrepaired() and _hold_bound_check_pending(_hold_age_now()))
                     and _fabric_77_bound_reached()
                 ):
                     # I40: a pass that cannot run is retried a bounded number of times, never forever. Past the bound
@@ -6376,6 +6394,11 @@ async def _attempt_idle_relift() -> None:
                     if not gate_ok:
                         return
                     evidence = gate_evidence or evidence
+                differ = _iommu_modes_differ(evidence)
+                if differ:
+                    _log(f"{differ} — holding; each re-check repairs them first")
+                    _hold_device_fabric_unverified(f"idle relift: {differ}")
+                    return
             # Re-assert under the lock AFTER the long awaits above: the sampler's dead-chip path is
             # lock-free (_isolate_dead_chips marks the device dirty without _device_op), so a chip can
             # have dropped during _verify_device or the eth read, re-raising dirty after the guard at
@@ -6447,6 +6470,10 @@ async def _full_check_gate(
         # Spec 04 I76: a failed check after the bound's ladder hands the hold to the host rung on the
         # next tick, whichever lift path ran it (eth_frozen, off-bus floor, foreign holder, DOWN).
         _note_hold_bound_check_failed(log)
+        differ = _iommu_modes_differ(evidence)
+        if healthy and differ and not device_fault_reported and fsm.state is ServerState.RECOVERING:
+            # Spec 03 I134: nothing else is wrong, so the fabric-unverified re-check owns the hold and repairs them.
+            _hold_device_fabric_unverified(f"full check: {differ}")
         return False, evidence
     return True, evidence
 
@@ -6506,6 +6533,15 @@ async def _attempt_down_offbus_recheck() -> None:
             ok, evidence = await _full_check_gate(expected, _log)
             if not ok:
                 return  # _full_check_gate noted a failed check for the 10-min bound (spec 04 I76)
+            if (
+                not evidence
+            ):  # no fabric pass runs here (03 I119): the quick check still compares the IOMMU modes (I134)
+                _, evidence = await fsm.observe(
+                    expected, _log, run_fabric=False, phase="hold-lift", recovery=galaxy_recovery
+                )
+                if _iommu_modes_differ(evidence):
+                    _log(f"{_iommu_modes_differ(evidence)} — holding")
+                    return
             # Re-assert after the long awaits: the sampler's dead-chip mark is lock-free.
             now_episode = (fsm.record.since, fsm.record.why, fsm.record.detail, fsm.record.dirty)
             if fsm.state is not ServerState.DOWN or now_episode != episode:
@@ -6585,11 +6621,18 @@ async def _foreign_holder_fast_verify(expected: int, log: Callable[[str], None])
         healthy, evidence = await _full_check_gate(expected, log, recovery=select_recovery())
         if not healthy and not evidence:
             return True  # the full check waits on the 1G hugepage pool: nothing ran, nothing failed
+        if fsm.record.why == FABRIC_RELIFT_WHY:
+            return True  # the IOMMU modes differ (I134): the fabric-unverified re-check owns the hold now
     else:
         log("foreign-holder hold: the holder is gone and no job runs — running the pre-job verify now")
         healthy, evidence = await fsm.observe(
             expected, log, run_fabric=False, phase="pre-job", recovery=select_recovery()
         )
+    differ = _iommu_modes_differ(evidence)
+    if healthy and differ and not device_fault_reported and fsm.record.why == "foreign_holder":
+        log(f"foreign-holder hold: {differ} — holding; each re-check repairs them first")
+        _hold_device_fabric_unverified(f"foreign holder gone: {differ}")
+        return True
     if not healthy or device_fault_reported or health_monitor.last_fabric_ok is False:
         fabric_ok = (evidence.get("fabric") or {}).get("ok")
         why = (
@@ -8540,7 +8583,7 @@ async def device_health_gate(
             phase=phase,
             recovery=recovery,
         )
-        if reuse_fabric:
+        if reuse_fabric and "fabric" not in evidence:
             reused = {"ok": True, "detail": f"reused: the full check passed {reused_age:.0f}s ago"}
             evidence = {**evidence, "fabric": reused}
         state = HealthState.from_evidence(evidence, phase=phase, expected=expected)
@@ -8606,6 +8649,15 @@ async def device_health_gate(
             kill_reset_due = False
         else:
             kill_reset_due = (kill_reset and healthy) or owed_reset or core_reset
+        if (
+            _iommu_modes_differ(evidence)
+            and healthy
+            and not (owed_reset or core_hit)
+            and (deferral is not None or cut_failed == _CUT_FABRIC_ROW)
+        ):
+            # Spec 03 I134: the check that may spare this reset has no answer yet. The gate holds the device; the re-check
+            # repairs the modes and runs the full check, and its failure brings the reset.
+            kill_reset_due = False
         if core_hit:
             _log(
                 (
@@ -8666,7 +8718,7 @@ async def device_health_gate(
             )
             health_event("cut_quick_check_passed", phase=phase, expected=expected, job=cut_quick["job"])
         elif cut_quick is not None and not cut_passed:
-            if healthy:
+            if healthy and kill_reset_due:
                 _log(
                     f"{kill_debt}: the after-cut check did not pass ({cut_failed or 'the device owed a reset'}) — one "
                     f"reset, then the full check, before release"
@@ -8802,6 +8854,8 @@ async def device_health_gate(
                 # The FSM is still written: a fault this pass saw and did not record is a fault
                 # the very next queue job would be dispatched onto.
                 _mark_device_dirty(f"gate/{phase}: read-only pass found the device unhealthy", why="probe_unhealthy")
+            elif _iommu_modes_differ(evidence) and fsm.state is ServerState.HEALTHY:
+                _hold_device_fabric_unverified(f"gate/{phase}: {_iommu_modes_differ(evidence)}")
             return
 
         # Fix A: a runtime eth fault the fabric traffic pass now CLEARS (a real OK verdict — every
@@ -8968,10 +9022,14 @@ async def device_health_gate(
             # core reads "verified healthy" in the timeline and the next tenant finds out.
             # Mark it fabric-unverified so the opt-in fabric relift can re-run the pass while
             # idle — a transient 77 otherwise strands the mesh here until a broker restart.
-            _hold_device_fabric_unverified(f"gate/{phase}: enum+ARC healthy, fabric unverified")
+            detail = str((evidence.get("fabric") or {}).get("detail") or "")
+            named = f": {detail}" if detail.startswith(iommu_mode.DIFFER) else ""
+            _hold_device_fabric_unverified(f"gate/{phase}: enum+ARC healthy, fabric unverified{named}")
             if phase == "startup":
                 _reopen_boot_carried_fabric_hold()
-            _note_tenant_gate_verdict(f"device unverified: gate/{phase}: enum+ARC healthy, fabric unverified (rc 77)")
+            _note_tenant_gate_verdict(
+                f"device unverified: gate/{phase}: enum+ARC healthy, fabric unverified{named or ' (rc 77)'}"
+            )
             await _restart_guard_holds(_log, context=f"gate/{phase}", check=_guard_failed_check(state))
             return
 
@@ -10831,6 +10889,7 @@ async def _force_escalate_stuck_hold() -> None:
         # hold outlives every ceiling with no rung ever attempted.
         device_hold_tenant_deferred = False
         note_cycle_possible(f"recovery ladder at hold age {int(held_age)}s (past {trigger})")
+        checked_before = health_monitor.last_fabric_output_at if health_monitor is not None else None
         outcome = await galaxy_recovery.escalate(
             "offbus-forced" if off_bus > 0 else "present-forced",
             indices,
@@ -10843,8 +10902,14 @@ async def _force_escalate_stuck_hold() -> None:
             _defer_to_startup_verify(kind, log, journaled=True)  # spec 03 I75: the job ended inside the ladder
             return
         stood_down = outcome == OUTCOME_WAITING and galaxy_recovery.tenant_deferred
-        if not stood_down:
-            _note_hold_bound_ladder(held_age, outcome, early=early)  # one that stood down on a tenant ran none
+        # Spec 03 I134: the mesh is back but its IOMMU modes differ: the check window goes to the repair and its full check.
+        repairing = (
+            outcome == OUTCOME_TERMINAL
+            and _iommu_modes_unrepaired()
+            and health_monitor.last_fabric_output_at != checked_before  # the ladder's own check said so
+        )
+        if not stood_down:  # one that stood down on a tenant ran none
+            _note_hold_bound_ladder(held_age, OUTCOME_RECOVERED if repairing else outcome, early=early)
         elif bound:
             blocker = await asyncio.to_thread(_bound_tenant_blocker, True)
             if blocker is not None:
@@ -10863,7 +10928,7 @@ async def _force_escalate_stuck_hold() -> None:
         if (bound or early) and _recovery_degraded() and not _host_action_blocks_escalation():
             if outcome == OUTCOME_RECOVERED:
                 _note_hold_bound_check_failed(log)
-            if outcome != OUTCOME_RECOVERED or _hold_bound_cycle_due(_hold_age_now()):
+            if (outcome != OUTCOME_RECOVERED and not repairing) or _hold_bound_cycle_due(_hold_age_now()):
                 await _hold_bound_host_rung(_hold_age_now(), log, sweep=True)
 
 
@@ -10901,6 +10966,11 @@ _hold_bound_tenant_blocker: Optional[dict] = None
 # that is still running, hangs or waits on the hugepage pool: past it the host rung fires anyway. A
 # check that ends with no pass does not wait it out; the host rung fires then.
 _HOLD_BOUND_CHECK_SEC = 300
+
+
+def _iommu_modes_unrepaired() -> bool:
+    """Whether the last check found the chips' IOMMU modes still different after the repair (spec 03 I134)."""
+    return health_monitor is not None and health_monitor.last_fabric_output.startswith(iommu_mode.DIFFER)
 
 
 def _hold_age_now(now: Optional[datetime] = None) -> float:
@@ -10984,7 +11054,7 @@ def _note_hold_bound_check_failed(log) -> bool:
     _HOLD_BOUND_CHECK_SEC (spec 04 I76). A no-op unless such a check is pending. Returns whether it recorded one."""
     global _hold_bound_check_failed_age
     age = _hold_age_now()
-    if not _hold_bound_check_pending(age) or _last_77_was_hugepages():
+    if not _hold_bound_check_pending(age) or _last_77_awaited():
         return False
     _hold_bound_check_failed_age = age
     health_event(
@@ -11202,13 +11272,20 @@ async def _hold_bound_host_rung(age: float, log, skipped: str = "", *, sweep: bo
         return
     # Spec 04 I79: a 77 climb's own full sweep already ran and read a 77 right before it asked for this cycle; the
     # cooldown that denied it changed nothing on the device, so no second sweep runs at the cooldown's end.
-    swept_77 = recovery_mechanism.unverified_sweep_77_since == device_hold_episode_since
+    # With IOMMU modes that differ (03 I134) the check window lay between that sweep and this cycle: it runs again.
+    unrepaired = _iommu_modes_unrepaired()
+    swept_77 = recovery_mechanism.unverified_sweep_77_since == device_hold_episode_since and not unrepaired
     if sweep and not (skipped or _hold_bound_skip or swept_77) and not PCI_WRITER.latched:
         # Spec 04 I58/I76: the full ladder runs right before every power cycle the bound requests. A cooldown that
         # deferred the cycle denied it before the climb's sweep, so the sweep runs here, now that the cycle may fire.
         expected = health_monitor.expected(len(_present_chip_indices()))
         swept = await galaxy_recovery._settle_and_verify_before_host_rung(
-            expected, log, "idle-escalation", context="10-min hold bound, before the power cycle", at_bound=True
+            expected,
+            log,
+            "idle-escalation",
+            context="10-min hold bound, before the power cycle",
+            at_bound=True,
+            fabric_77_unverified=unrepaired,
         )
         if swept is not False:
             if swept is None:
@@ -15198,6 +15275,8 @@ async def _settle_verification_job(job: "Job") -> bool:
         # Re-checked after the read: the sampler's dead-chip path is lock-free and a fault can land during the await.
         if not healthy:
             return _not_lifted("the enum+ARC read is not healthy")
+        if _iommu_modes_differ(evidence):
+            return _not_lifted(_iommu_modes_differ(evidence))  # spec 03 I134: the pass was luck
         # The live probe is read off the loop (03 I87); nothing awaits between the checks below and
         # the lift, so the reset check after it still sees any reset that ran during the read.
         if not await _fabric_hold_only_live(own_op=VERIFICATION_LIFT_OP):

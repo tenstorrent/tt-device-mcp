@@ -584,9 +584,10 @@ def _route(
             return _HOST_ESCALATION_STAGE.get(host_escalation, host_escalation)
         return WAIT
     if healthy and not fault_reported:
-        # Spec 03 I119: with the automatic pass off, a missing fabric verdict is no 77 and holds nothing.
+        # Spec 03 I119: with the automatic pass off, a missing fabric verdict is no 77 and holds nothing. A recorded one
+        # still does: the quick check records it only when the chips' IOMMU modes differ (I134).
         if (
-            fabric_auto
+            (fabric_auto or fabric_ran)
             and fabric_ok is None
             and (dirty or holding_fabric_unverified or (fabric_forced and expected > 1))
         ):

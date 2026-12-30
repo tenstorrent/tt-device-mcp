@@ -13485,7 +13485,7 @@ def test_an_owed_77_hold_skips_the_i40_retries_and_the_i48_backoff_and_a_first_t
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 30))
     monkeypatch.setattr(srv.fsm.record, "since", since)
     monkeypatch.setattr(srv, "device_hold_episode_since", "2026-10-17T00:00:00")
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: False)
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: False)
     monkeypatch.setattr(srv, "_fabric_77_streak_since", None)
     monkeypatch.setattr(srv.FABRIC_DEBT, "passed_since_start", False)
     monkeypatch.setattr(srv.recovery_mechanism, "boot_from_broker_escalation", lambda boot: None)

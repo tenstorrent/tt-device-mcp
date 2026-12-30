@@ -826,6 +826,7 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     from tt_device_mcp.health import iommu_mode
 
     monkeypatch.setattr(iommu_mode, "_host_mode", "")
+    monkeypatch.setattr(iommu_mode, "_last_failure", "")
     monkeypatch.setattr(iommu_mode, "_rebound_at", float("-inf"))
     # Spec 03 I101: no quiet window or cached link value leaks from one test into the next.
     from tt_device_mcp.health import pcie_quiet
@@ -863,6 +864,7 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
         monkeypatch.setattr(srv.galaxy_recovery, "_sbr_hold", None, raising=False)
     monkeypatch.setattr(srv, "_host_action_suppressed_logged", None, raising=False)
     monkeypatch.setattr(srv, "last_fabric_check_monotonic", 0.0)
+    monkeypatch.setattr(srv, "last_relift_monotonic", 0.0)
     # When the last job's device work ended, the anchor the inter-job cooldown measures from.
     # Left set, a prior test's value would make the next runner test wait (or not) unexpectedly.
     # raising=False so a base tree without the cooldown (a fails-on-base stash) still sets up.

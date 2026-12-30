@@ -210,7 +210,7 @@ async def test_a_check_still_waiting_on_hugepages_is_bounded_by_the_check_window
         monkeypatch, why="eth_frozen", detail="gate/post-job: eth/fabric fault on a present mesh", age_min=10.1
     )
     _watchdog(monkeypatch)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: True)
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: True)
 
     async def recovered_ladder(kind, indices, expected, log, **_):
         escalations.append(kind)
@@ -246,7 +246,7 @@ async def test_another_run_inside_the_check_bound_does_not_cut_the_full_check_sh
         return OUTCOME_RECOVERED
 
     monkeypatch.setattr(srv.galaxy_recovery, "escalate", recovered_ladder)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: True)  # the check has no verdict yet
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: True)  # the check has no verdict yet
     monkeypatch.setattr(srv, "device_hold_escalation_kind", "ceiling_window")
     await srv._force_escalate_stuck_hold()
     assert escalations == ["present-forced"] and "host_rung" not in events
@@ -319,7 +319,7 @@ async def test_a_relift_that_fails_after_the_bound_ladder_cycles_on_the_next_tic
     )
     _watchdog(monkeypatch)
     pending = {"hugepages": True}
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: pending["hugepages"])
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: pending["hugepages"])
 
     async def recovered_ladder(kind, indices, expected, log, **_):
         escalations.append(kind)
@@ -343,7 +343,7 @@ async def _bound_check_pending(monkeypatch, why, detail):
     escalations, _alerts, events = _arm_fabric_only_deadline_hold(monkeypatch, why=why, detail=detail, age_min=10.1)
     _watchdog(monkeypatch)
     pending = {"hugepages": True}
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: pending["hugepages"])
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: pending["hugepages"])
 
     async def recovered_ladder(kind, indices, expected, log, **_):
         escalations.append(kind)

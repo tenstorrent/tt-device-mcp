@@ -227,7 +227,7 @@ async def test_a_power_cycle_denied_before_the_ten_minute_ladder_waits_for_that_
 
     monkeypatch.setattr(srv.recovery_mechanism, "auto_recovery_allowed", allowed)
     monkeypatch.setattr(srv, "_auto_power_cycle_host", power_cycle)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: state["hugepages"])
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: state["hugepages"])
     monkeypatch.setattr(srv.galaxy_recovery, "escalate", ladder)
     await _walk(clock, 0, BOUND - 20)
     assert len(ladders) == 1 and srv._hold_bound_rung_pending, "denied below the bound, no retry: pending"
@@ -353,7 +353,7 @@ async def test_a_check_still_waiting_gets_the_power_cycle_by_the_bound(monkeypat
     """(d) a full check with no verdict yet (a 77 while the 1G hugepage pool fills) keeps the hold and asks for no cycle
     while it runs; it has until min(ladder end + _HOLD_BOUND_CHECK_SEC, the 10-min bound), then the host rung."""
     escalations, _alerts, events = _arm(monkeypatch, hold, age_sec=1)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: True)
+    monkeypatch.setattr(srv, "_last_77_awaited", lambda: True)
     clock = _clock(monkeypatch)
     ladder_sec = 120
 

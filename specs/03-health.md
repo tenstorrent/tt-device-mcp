@@ -717,7 +717,8 @@ cooldown (spec 04 I65) holds longer.
   runtime fault goes DOWN on a terminal rung as before. A 77 whose output names the hugepage pool
   (`hugepage pool not ready`, or `Failed to pin pages for hugepage`) re-checks every
   `FABRIC_77_HUGEPAGES_RECHECK_SEC` (30 s) instead, below the relift interval too: boot fills the pool
-  within a minute or two of the broker's start. Those re-checks spend none of the I40 retries, which
+  within a minute or two of the broker's start. A check withheld because the chips' IOMMU modes differ
+  (I134) is treated the same. Those re-checks spend none of the I40 retries, which
   at 30 s would release a box no job can open yet; the I40 age bound still applies and ends such a
   hold on its own. The age counts from the episode's `since` as the FSM writes it
   (`%Y-%m-%dT%H:%M:%SZ`, UTC); a stamp in any other form has no age, and every 77 on it, a hugepage
@@ -2116,8 +2117,8 @@ cooldown (spec 04 I65) holds longer.
   reset, every ladder rung, `glx_reset` and its re-init, the last-chance sweep, the power-cycle
   request, the 10-minute escalation, the dead-chip guard and the infra-holder rule are unchanged; a
   fabric debt is not owed (`FabricDebt.runs_here` is false), the router does not hold a present mesh
-  as fabric-unverified for lack of a verdict, and the post-reset settle and off-bus release deferral
-  that exist for the fabric pass are not taken. The 1G hugepage pool is still a prerequisite of the
+  as fabric-unverified for lack of a verdict (except on chips whose IOMMU modes differ, I134), and the
+  post-reset settle and off-bus release deferral that exist for the fabric pass are not taken. The 1G hugepage pool is still a prerequisite of the
   startup check: it waits for the pool as on the default path (up to `STARTUP_HUGEPAGES_WAIT_SEC`)
   before the quick check, because a device opened before the pool exists fails every early job. A pool
   that stays short holds the device fabric-unverified with no reset for it, and the idle relift's quick
@@ -2568,9 +2569,25 @@ cooldown (spec 04 I65) holds longer.
   - The chips count as `recovering` (I66) meanwhile, so neither the pollers, the count of the chips (I31) nor the
     dead-chip watch take the unbind for a drop, and no fabric check starts within `REBIND_SETTLE_SEC` (10 s) of a rebind.
   - Each chip is one bounded write of the one-in-flight PCI writer (04 I76). A failure is one log line and one
-    `iommu_mode_restore` row (ok, chips, mode, why); it fails no rung, and the check runs and judges the chips as they
-    are. A write past its bound latches PCI-wedged as any other does and fails the rung it ran in. While it is stuck,
-    or when a chip is left without its driver, the check fails without opening the chips and recovery goes on.
+    `iommu_mode_restore` row (ok, chips, mode, why), and it fails no rung. A write past its
+    bound latches PCI-wedged as any other does and fails the rung it ran in. While it is stuck, or when a chip is left
+    without its driver, the check fails without opening the chips and recovery goes on.
+  - While a chip still differs after the repair, the mesh is never called healthy: the fabric check, which passes or
+    fails such a mesh by luck, does not run and gives no verdict, and its detail names each such chip with its mode, the
+    mode of the others and why the repair failed. A check that opens no mesh (pre-job, a clean post-job read, the pass
+    turned off by I119) compares the modes too and gives the same no verdict. So the gate holds the device
+    fabric-unverified (I34) and no job starts. The idle re-check runs every 30 s as for a hugepage 77 (I48) and spends no
+    retry (I40); each one tries the repair, then runs the full check. With the pass off it only repairs, and the quick
+    check lifts the hold. A read-only pass, the check after a stopped or cut job and the lift of any other hold that
+    find the modes differ hold the device the same way, without the reset a failed check would bring.
+    An operator's own fabric check that passed (01 I21) lifts nothing while the modes differ, and a DOWN hold stays.
+  - No reset and no power cycle is asked for this alone before the 10-min bound, whoever holds the chip; no holder is
+    signalled for it. At the bound the usual ladder runs (04 I76): the mesh reset, which takes every chip off the bus and
+    so from its holder, then the repair and the full check, repeated while its check window is open; then the
+    last-chance sweep, whose check must pass too; only then the power cycle, after which the host sets the modes at boot.
+  - A difference the broker cannot judge or cannot repair holds nothing: no mode is known to be the host's (above), or
+    the chip shares its IOMMU group. The fabric check judges those chips as they are. Nothing is compared or repaired
+    on a host without a fabric check, where no full check could lift the hold.
 
 ## Interfaces
 
@@ -3322,7 +3339,7 @@ refuses.
 | I131 | `tests/test_slow_link_contain.py` (all), `tests/test_offbus_early_watch.py::test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends`, `tests/test_offbus_early_watch.py::test_a_chip_the_jobs_reset_left_all_ones_is_picked_and_isolated_after_it`, `tests/test_offbus_abort_readers.py::test_an_aer_rise_during_a_jobs_own_reset_corroborates_no_first_sample` |
 | I132 | `tests/test_link_guard.py` (all), `tests/test_install_modes.py::test_the_link_guard_is_installed_only_when_asked_for` |
 | I133 | `tests/test_fabric_version_mismatch.py` (all) |
-| I134 | `tests/test_iommu_mode.py` (all), `tests/test_bridge_reset_arc_dead.py::test_the_iommu_mode_is_put_right_once_the_arc_of_the_chip_brought_back_is_up` |
+| I134 | `tests/test_iommu_mode.py` (all), `tests/test_iommu_mode_holds.py` (all), `tests/test_bridge_reset_arc_dead.py::test_the_iommu_mode_is_put_right_once_the_arc_of_the_chip_brought_back_is_up` |
 
 Env vars named here (`TT_DEVICE_MCP_HEALTH_CHECK`, `TT_DEVICE_MCP_EXPECTED_CHIPS`,
 `TT_DEVICE_MCP_FABRIC_CHECK_CMD`, `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD`, `TT_DEVICE_MCP_RESET_MODE`,

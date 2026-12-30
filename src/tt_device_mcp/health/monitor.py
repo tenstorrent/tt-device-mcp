@@ -483,6 +483,7 @@ class HealthMonitor:
                 indices = await asyncio.to_thread(self._present_chip_indices)
             expected = self.expected(len(indices))
         self._check_expected = expected
+        self._forget_iommu_modes_differ()
         observations: list[Observation] = []
 
         def _record(monitor: str, ok: Optional[bool], detail: str, evidence: Optional[dict] = None) -> None:
@@ -544,11 +545,13 @@ class HealthMonitor:
         if log:
             log(f"snapshot: {'OK' if ok else 'UNHEALTHY'} — {detail}")
         _record("pci", ok, detail)
+        repair_only = reset_due = False
         if not fabric.auto_enabled() and (run_fabric or force_fabric or run_eth):
             # Spec 03 I119: the automatic pass is off by setting. No eth read and no traffic pass runs, and no
             # `fabric` observation is recorded: a skip is no 77, so nothing reads it as a pass that could not run.
             if log:
                 log(fabric.AUTO_FABRIC_SKIP_LINE)
+            repair_only = run_fabric or force_fabric
             run_fabric = force_fabric = run_eth = False
         fabric_asked = run_fabric or force_fabric
         if ok and (fabric_asked or run_eth):
@@ -642,6 +645,23 @@ class HealthMonitor:
                 fok, fdetail = await self.verify_fabric_health()
                 if log:
                     log(f"fabric: {'SKIPPED' if fok is None else ('OK' if fok else 'UNHEALTHY')} — {fdetail}")
+                _record("fabric", fok, fdetail)
+
+        # Spec 03 I134: no fabric check ran over the modes, so they are compared here: never healthy while they differ.
+        # The repair needs the readers stopped and the full check after it, so the hold's own re-check runs both.
+        if (
+            ok
+            and not reset_due
+            and not any(o.monitor == "fabric" or o.verdict is Verdict.UNHEALTHY for o in observations)
+        ):
+            if repair_only:
+                fok, fdetail = await self._repair_iommu_modes()
+            else:
+                fdetail = await self._iommu_modes_differ()
+                fok = None if fdetail else True
+            if fok is not True:
+                if log:
+                    log(f"fabric: {'SKIPPED' if fok is None else 'UNHEALTHY'} — {fdetail}")
                 _record("fabric", fok, fdetail)
 
         return _store()
@@ -1078,7 +1098,7 @@ class HealthMonitor:
 
         Returns ``(ok, detail)``:
           * ``None`` => SKIPPED (not configured, no built-in validator installed, the command
-            isn't runnable, or the check ran but reached no verdict) — the caller must NOT
+            isn't runnable, the chips' IOMMU modes differ, or the check ran but reached no verdict) — the caller must NOT
             reset on a skip.
           * ``True``  => fabric healthy.
           * ``False`` => fabric unhealthy, including a broker-side timeout — the caller should
@@ -1098,9 +1118,7 @@ class HealthMonitor:
         refusal = self._off_bus_refusal()
         if refusal:
             return False, refusal
-        quiesce = getattr(self._deps, "quiesce_readers", None)
-        scope = quiesce("the fabric check", self._readers_log) if quiesce is not None else contextlib.nullcontext()
-        async with scope:
+        async with self._readers_stopped("the fabric check"):
             if await self._fabric_start_settle():
                 # The wait is long enough for a chip to leave the bus: the pass is not run over one that did.
                 refusal = self._off_bus_refusal()
@@ -1109,9 +1127,16 @@ class HealthMonitor:
             refusal = await self._restore_iommu_mode()
             if refusal:
                 return False, refusal
+            differ = await self._iommu_modes_differ()
+            if differ:
+                return None, differ
             # Spec 03 I101: the traffic pass starts the device; no gated chip config read until it ends.
             with pcie_quiet.window("fabric"):
                 return await self._verify_fabric_health_timed(timeout_sec)
+
+    def _readers_stopped(self, what: str):
+        quiesce = getattr(self._deps, "quiesce_readers", None)
+        return quiesce(what, self._readers_log) if quiesce is not None else contextlib.nullcontext()
 
     def _off_bus_refusal(self) -> str:
         """The failed-check detail when a chip's config vendor ID reads all-ones (off the bus), else "": the pass is
@@ -1133,7 +1158,7 @@ class HealthMonitor:
         """Spec 03 I134: before the fabric check, a chip whose IOMMU mode differs from the others' (it was re-added to
         the bus) gets that mode back. Runs with the readers stopped. Returns the failed-check detail when the check must
         not run (a chip is off the bus or has no driver, or the kernel did not return), else "": any other failure is
-        logged and the check judges the chips as they are."""
+        logged, and ``_iommu_modes_differ`` then stops the check."""
         if not fabric_check_configured():
             return ""
         odd, hung = await iommu_mode.restore(self._readers_log)
@@ -1147,6 +1172,37 @@ class HealthMonitor:
             return ""
         await asyncio.sleep(settle)
         return self._off_bus_refusal()
+
+    async def _repair_iommu_modes(self) -> tuple[Optional[bool], str]:
+        """Spec 03 I134 with the automatic pass off (I119): the repair alone, no mesh is opened."""
+        if await self._iommu_modes_differ(note=False):
+            async with self._readers_stopped("the IOMMU mode repair"):
+                refusal = await self._restore_iommu_mode()
+            if refusal:
+                return False, refusal
+        differ = await self._iommu_modes_differ()
+        return None if differ else True, differ
+
+    def _forget_iommu_modes_differ(self) -> None:
+        """A new check ends the last one's I134 answer, also when it fails before it opens the mesh."""
+        if self.last_fabric_output.startswith(iommu_mode.DIFFER):
+            self.last_fabric_skipped, self.last_fabric_output = False, ""
+
+    async def _iommu_modes_differ(self, note: bool = True) -> str:
+        """Spec 03 I134: names the chips whose IOMMU mode still differs from the others', else "". No fabric check runs
+        over them: it would pass or fail by luck. Noted as a check without a verdict, so the hold it leaves is a 77-only
+        one. A host with no fabric check could never lift that hold: nothing is compared there."""
+        if not fabric_check_configured():
+            return ""
+        try:
+            why = await asyncio.to_thread(iommu_mode.mismatch)
+        except Exception:  # noqa: BLE001 - modes that cannot be read are not known to differ
+            return ""
+        if why and note:
+            self.last_fabric_skipped, self.last_fabric_output = True, why
+            self.last_fabric_output_at = datetime.now()
+            self._note_fabric_verdict(None, why)
+        return why
 
     async def _fabric_start_settle(self) -> float:
         """Spec 03 I120: the broker's first fabric pass after a start waits until the start-up device reads (the eth

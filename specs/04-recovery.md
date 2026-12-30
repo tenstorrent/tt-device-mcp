@@ -1429,7 +1429,8 @@ each rung fires only when the gentler one failed or cannot apply.
   leaves the mesh unrecovered, the broker's own code asks for the host rung at once: the BMC power
   cycle (I71). When the ladder brings the mesh back, only its
   full check, fabric included, releases the hold. A full check that ends with no pass (a failed
-  verdict, or a fabric pass that could not run for any cause but a 1G hugepage pool still filling)
+  verdict, or a fabric pass that could not run for any cause but a 1G hugepage pool still filling or
+  IOMMU modes that differ, 03 I134)
   asks for the host rung at once (event `hold_bound_check_failed`): inside the forced run when the
   ladder's own check gave it, on the next sampler tick when a relift check did (any idle lift's
   `_full_check_gate`: eth_frozen, off-bus, foreign holder, DOWN off-bus; spec 03 I78). 300 s
@@ -3317,7 +3318,7 @@ each rung fires only when the gentler one failed or cannot apply.
     printed only once everything else passed) is a completed reset too, journaled `reset_iommu_type_differs`. tt-smi puts
     the type right only on a chip that was off the bus when it started or rescanned, and that nobody holds; one that the
     broker's rescan added during the reset is left to the broker. The full check puts it right first where 03 I134
-    allows it; where not, its fabric part opens all chips and fails on the mix, as after exit 0.
+    allows it; where not, its fabric part does not run and the device stays held, as after exit 0.
   - Every other non-zero exit (a silent ARC, a chip that stopped answering, an unknown line) stays a failed reset with
     no check after it, and so does any non-zero exit of an operator's own reset. A slow PCIe link is only a warning of tt-smi, with exit 0: the full check judges the link (03).
   - **Its own PCI write blocked in the kernel** (`Warning: PCI rescan not done after N s`, or `IOMMU type change` for a
