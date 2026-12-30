@@ -664,7 +664,7 @@ class TelemetrySampler:
         - else each confirmed chip is removed, all within INFLIGHT_DETACH_TIMEOUT_SEC; a remove that
           fails or does not return in time kills nobody (reset_inflight_cut_refused, host_at_risk);
         - then the pollers stop (owed to the next close to HEALTHY) and the readers get SIGTERM,
-          SIGKILL PREEMPT_KILL_GRACE_SEC later, awaited at most INFLIGHT_KILL_TIMEOUT_SEC.
+          SIGKILL PRE_RESET_TERM_GRACE_SEC later, awaited at most INFLIGHT_KILL_TIMEOUT_SEC.
 
         Returns False only when a remove is still blocked in the kernel (the caller then skips its
         rescan). Releases nothing and lifts no hold."""

@@ -1016,7 +1016,7 @@ busy_gate() {  # <where>
 # FULL_CHECK_PER_CHIP_SEC (3) on 32 chips: 660 + 276.
 POLL_SEC=2
 START_POLLS=15   # the preempt starts about 10 s after the hold; defer if it has not by ~30 s
-END_POLLS=50     # then the job ends within the broker's grace (60 s) and kill grace (10 s): ~100 s
+END_POLLS=50     # then the job ends within the broker's grace (60 s) and kill grace (20 s): ~100 s
 POST_GATE_SEC=936
 QUIET_POLLS=15
 await_handover() {

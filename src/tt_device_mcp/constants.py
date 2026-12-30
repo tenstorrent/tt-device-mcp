@@ -48,8 +48,8 @@ HUNG_SIGINT_GRACE_SEC = 10
 
 # After a job is finalized, any of its processes still alive (a child that left the process group, or one the ladder
 # never reached) gets SIGTERM, then SIGKILL after this window. The job itself is already gone, so this is a sweep of
-# leftovers, not a teardown: it is kept short because the next job waits on it, but never shorter than the 10 s every
-# job process gets between SIGTERM and SIGKILL (preemption's PREEMPT_KILL_GRACE_SEC).
+# leftovers, not a teardown: it is kept short because the next job waits on it, but never shorter than 10 s between
+# SIGTERM and SIGKILL, so a handler can release the device.
 SURVIVOR_TERM_GRACE_SEC = 10
 
 # How long to wait after the survivors' SIGKILL before naming whoever is still alive. A process that outlives SIGKILL is
@@ -81,11 +81,12 @@ HUNG_SILENCE_MAX_SEC = 3600
 # long (or the job's own limit, if longer): a job that loops on IO without ever printing is still reaped.
 HUNG_IO_CAP_SEC = 1800
 
-# Once the grace minute is spent, the job's whole process tree gets SIGTERM and, at most this much later, SIGKILL: 10 s
-# for its handlers to release the device. The job already had its minute to end itself. A tree that all exits through
+# Once the grace minute is spent, the job's whole process tree gets SIGTERM and, at most this much later, SIGKILL: 20 s
+# for its handlers to release the device. A model worker can close its mesh some 8 s after the SIGTERM and then still
+# run the runtime's own exit; a SIGKILL in that exit costs a mesh reset. The job already had its minute to end itself. A tree that all exits through
 # its own code on SIGTERM inside it gets the fast post-job check; a SIGKILL, any signal death or an unwitnessed exit
 # gets a reset and the full check.
-PREEMPT_KILL_GRACE_SEC = 10
+PREEMPT_KILL_GRACE_SEC = 20
 
 # A cut waits at most this long for a chip reset already running in the job's own tree (tt-smi -r, --reset or -glx_reset,
 # tt_smi_rescan.sh) to finish before it sends SIGTERM: a reset cut half-way leaves the mesh needing the broker's own reset
@@ -98,9 +99,10 @@ PREEMPT_RESET_WAIT_SEC = 60
 CLASS_C_PREEMPT_EXIT_WAIT_SEC = 30
 
 # Before any reset, a process other than a tenant that still maps the device gets SIGTERM and
-# this long to let go before SIGKILL (spec 04 I92): the same 10 s a preempted job's handlers get.
+# this long to let go before SIGKILL (spec 04 I92). The cut of in-flight readers (spec 03 I83) and of a
+# job whose every chip is off the bus (spec 04 I121) use it too: neither has a mesh left to close.
 # A reader that keeps its mapping through a reset reads chips that are off the bus.
-PRE_RESET_TERM_GRACE_SEC = PREEMPT_KILL_GRACE_SEC
+PRE_RESET_TERM_GRACE_SEC = 10
 
 # The longest the pre-reset scan waits for the off-bus chips' detach (a sysfs PCI remove, spec 04
 # I92) before it gives up: a remove that does not return in this time counts as not detached, the

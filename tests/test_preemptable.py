@@ -28,7 +28,7 @@ import pytest
 from pydantic import ValidationError
 
 import tt_device_mcp.server as srv
-from tests.conftest import fsm_healthy, patch_recovery
+from tests.conftest import fsm_healthy, patch_health_event, patch_recovery
 from tt_device_mcp import exit_witness, metrics
 from tt_device_mcp.cli import overview_lines
 from tt_device_mcp.device_holders import HolderScan
@@ -2110,25 +2110,41 @@ async def test_a_silent_job_past_its_limit_is_preempted_not_reaped(monkeypatch, 
     assert gate == [{"job_failed": False}], "a clean end on SIGTERM takes the fast post-job check"
 
 
-def test_sigkill_comes_ten_seconds_after_sigterm_and_the_docs_say_so():
-    """The job gets 10 s between SIGTERM and SIGKILL, not 5: the broker's constant, the spec and the
-    README, the CLI help and the submit field state the same number."""
+def test_sigkill_comes_twenty_seconds_after_sigterm_and_the_docs_say_so():
+    """The job gets 20 s between SIGTERM and SIGKILL: the broker's constant, the spec and the
+    README, the CLI help and the submit field state the same number. Every other cut keeps its own 10 s."""
     from pathlib import Path
 
     from tt_device_mcp import constants
 
-    assert constants.PREEMPT_KILL_GRACE_SEC == 10
+    assert constants.PREEMPT_KILL_GRACE_SEC == 20
+    assert constants.PRE_RESET_TERM_GRACE_SEC == constants.SURVIVOR_TERM_GRACE_SEC == 10
     assert srv.PREEMPT_KILL_GRACE_SEC == constants.PREEMPT_KILL_GRACE_SEC
     root = Path(__file__).resolve().parents[1]
     readme = " ".join((root / "README.md").read_text().split())
     spec = " ".join((root / "specs" / "01-jobs.md").read_text().split())
-    assert "(SIGTERM, then SIGKILL at most 10 s later)" in readme
-    assert "SIGKILL to both at most `PREEMPT_KILL_GRACE_SEC` (10 s) later" in spec
+    assert "(SIGTERM, then SIGKILL at most 20 s later)" in readme
+    assert "SIGKILL to both at most `PREEMPT_KILL_GRACE_SEC` (20 s) later" in spec
     import tt_device_mcp.cli as cli
 
     doc = srv.JobSubmitInput.model_fields["no_timeout_except_on_contention"].description
-    assert "SIGKILL 10s later" in doc, doc
-    assert "10s later, SIGKILL" in cli._NO_TIMEOUT_HELP, cli._NO_TIMEOUT_HELP
+    assert "SIGKILL 20s later" in doc, doc
+    assert "20s later, SIGKILL" in cli._NO_TIMEOUT_HELP, cli._NO_TIMEOUT_HELP
+
+
+@pytest.mark.asyncio
+async def test_the_cut_of_inflight_readers_keeps_its_own_10_s(monkeypatch):
+    """Spec 03 I83: a preemption's longer grace does not reach the readers cut during a reset."""
+    seen = {}
+
+    def reclaim(**kw):
+        seen.update(kw)
+        raise RuntimeError("the grace is all this test needs")
+
+    monkeypatch.setattr(srv, "reclaim_foreign_holders", reclaim)
+    patch_health_event(monkeypatch, lambda *a, **k: None)
+    await srv._cut_inflight_readers("test")
+    assert seen["grace_sec"] == 10
 
 
 # A pending broker update is contention too (spec 01 I20, spec 08 I20): the auto-updater's live

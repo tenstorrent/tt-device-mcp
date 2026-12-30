@@ -84,6 +84,7 @@ from tt_device_mcp.constants import (
     POST_KILL_SETTLE_SEC,
     POST_STEP_DEADLINE_DEFAULT_SEC,
     POST_STEP_DEADLINE_ENV,
+    PRE_RESET_TERM_GRACE_SEC,
     PRE_RESET_ZOMBIE_DEFAULT_CHIPS,
     PRE_RESET_ZOMBIE_WAIT_SEC,
     PRE_STEP_DEADLINE_DEFAULT_SEC,
@@ -7207,12 +7208,12 @@ def _find_inflight_readers() -> tuple:
 async def _cut_inflight_readers(reason: str) -> list:
     """Spec 03 I83: stop every process that is not the broker's or the reset's from reading a chip
     that failed POST_RESET and reads all-ones after a mesh reset. SIGTERM, then SIGKILL
-    PREEMPT_KILL_GRACE_SEC later (the same grace as a preemption). The sampler calls this only once
+    PRE_RESET_TERM_GRACE_SEC later. The sampler calls this only once
     every confirmed chip is detached (removed from the kernel), so the readers' fd close sends no
     message to an off-bus chip. Fails no job: the broker runs none during a reset. Never raises."""
     try:
         result = await asyncio.to_thread(
-            reclaim_foreign_holders, grace_sec=PREEMPT_KILL_GRACE_SEC, select=_inflight_reader
+            reclaim_foreign_holders, grace_sec=PRE_RESET_TERM_GRACE_SEC, select=_inflight_reader
         )
     except Exception as e:  # noqa: BLE001 - the reset goes on either way
         if logger:
@@ -11666,7 +11667,7 @@ def _host_action_reset_refusal(force: bool) -> Optional[str]:
 def _on_all_chips_blackout(chips: set, expected: int) -> None:
     """Spec 04 I121: the sampler confirmed every expected chip off the bus. A broker job still RUNNING gets ended at once
     and the class C power cycle requested, once per job; nothing on an all-off device can be saved. Detached from the
-    sampler like the forced escalation, since the kill waits up to PREEMPT_KILL_GRACE_SEC."""
+    sampler like the forced escalation, since the kill waits up to PRE_RESET_TERM_GRACE_SEC."""
     global _class_c_preempt_task
     if expected <= 0 or len(chips) < expected or not _auto_power_cycle_enabled():
         return
@@ -11683,7 +11684,7 @@ def _on_all_chips_blackout(chips: set, expected: int) -> None:
 
 
 async def _class_c_preempt_job(job: "Job", chips: set, expected: int) -> None:
-    """End the running job through the preempt kill (SIGTERM, then SIGKILL PREEMPT_KILL_GRACE_SEC later) and ask for the
+    """End the running job through the preempt kill (SIGTERM, then SIGKILL PRE_RESET_TERM_GRACE_SEC later) and ask for the
     class C power cycle with no mesh reset first. Under the device op, so the runner's post-job gate cannot run its
     mesh reset ahead of the request. The request keeps every guard of the direct cycle; one that holds it leaves the
     device dirty for the ordinary path, and the hold lifts only on a passing full check (spec 03 I78)."""
@@ -11698,7 +11699,7 @@ async def _class_c_preempt_job(job: "Job", chips: set, expected: int) -> None:
         health_event("class_c_job_preempted", job_id=job.id, chips=len(chips), expected=expected)
         log(f"every one of {expected} chips is off the bus under running job {job.id}: ending it, then the power cycle")
         _mark_job_device_fault_failed(job.id, "device recovery kill: every chip dropped off the PCIe bus")
-        await _preempt_kill(job.id, job.pid)
+        await _preempt_kill(job.id, job.pid, grace_sec=PRE_RESET_TERM_GRACE_SEC)
         deadline = time.monotonic() + CLASS_C_PREEMPT_EXIT_WAIT_SEC
         while job.status == JobStatus.RUNNING and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
@@ -12349,11 +12350,17 @@ async def _wait_out_chip_reset(job_id: str, pid: Optional[int], scope: Optional[
 
 
 async def _preempt_kill(
-    job_id: str, pid: Optional[int], *, witness: bool = False, reset_wait: bool = False, tag: Optional[str] = None
+    job_id: str,
+    pid: Optional[int],
+    *,
+    witness: bool = False,
+    reset_wait: bool = False,
+    tag: Optional[str] = None,
+    grace_sec: Optional[float] = None,
 ) -> bool:
     """Kill a preempted job's whole process tree once its grace minute is spent: SIGTERM once, to its scope's cgroup
-    when the scope is live, else to its process group (never both), then SIGKILL to both PREEMPT_KILL_GRACE_SEC later at
-    the latest. Bounded, and never cut short by the waiter leaving: the runner awaits it.
+    when the scope is live, else to its process group (never both), then SIGKILL to both ``grace_sec``
+    (PREEMPT_KILL_GRACE_SEC when None) later at the latest. Bounded, and never cut short by the waiter leaving: the runner awaits it.
 
     Spec 03 I69: a job that did not end itself owes the mesh one reset, then the full check, fabric included
     (preempt_forced_job_ids), whoever is still waiting by then. The one exception: ``witness`` is set and the kernel's
@@ -12361,6 +12368,8 @@ async def _preempt_kill(
     death). Then nothing was cut mid-flight, the debt is dropped, and this returns True. The job's own exit status as
     witnessed (ExitWitness.exit_status, None when unproven) goes on its Job: 0 there means no post-job check at all,
     anything else the fast one. Any other end, or any doubt, returns False and keeps the debt."""
+    if grace_sec is None:
+        grace_sec = PREEMPT_KILL_GRACE_SEC
     scope = job_scope_unit(job_id)
     scoped = await asyncio.to_thread(_scope_active, scope)
     if not reset_wait:
@@ -12454,7 +12463,7 @@ async def _preempt_kill(
 
     try:
         await _send(signal.SIGTERM)
-        deadline = time.monotonic() + PREEMPT_KILL_GRACE_SEC
+        deadline = time.monotonic() + grace_sec
         while time.monotonic() < deadline:
             _drain()
             if await _gone():
@@ -12478,7 +12487,7 @@ async def _preempt_kill(
                 return clean
             await asyncio.sleep(0.1)
         if logger:
-            logger.warning(f"PREEMPT job_id={job_id} survived SIGTERM for {PREEMPT_KILL_GRACE_SEC}s; SIGKILL")
+            logger.warning(f"PREEMPT job_id={job_id} survived SIGTERM for {grace_sec}s; SIGKILL")
         await _send(signal.SIGKILL)
         _log_job_tree_killed(job_id, reason, f"{stopped}; ladder ended at SIGKILL (preempt kill)")
         return False

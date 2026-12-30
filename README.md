@@ -73,7 +73,7 @@ stopped for time, before or after x. Once x has passed and another job is waitin
 the job has one minute to see the waiter and end itself; the broker sends it no
 signal in that minute. The minute starts at the later of x and the waiting job's
 arrival (inside x: the later of the job's start and that arrival). If a job is still waiting when the minute runs out, the broker kills the
-job's whole process tree (SIGTERM, then SIGKILL at most 10 s later). The job ends
+job's whole process tree (SIGTERM, then SIGKILL at most 20 s later). The job ends
 `preempted`. If the job returns 0, either by ending itself inside the minute or by
 handling SIGTERM so that every process exits through its own code with status 0 (read from
 the kernel's exit records, past the job wrapper's own `exit 143`; the job then reports exit

@@ -2234,7 +2234,7 @@ each rung fires only when the gentler one failed or cannot apply.
     signalled and a zombie's parent is never killed. Whatever the verdict, no hold lifts unless the
     full health check with fabric, all cabled links up, has just passed (03 I78), and every hold still
     gets the full ladder at 10 min, then the power cycle (I76).
-  - Each reader gets SIGTERM, `PRE_RESET_TERM_GRACE_SEC` (10 s, the preemption grace) to let go,
+  - Each reader gets SIGTERM, `PRE_RESET_TERM_GRACE_SEC` (10 s) to let go,
     SIGKILL, then up to `HOLDER_RELEASE_WAIT_SEC` for the driver's release (01 I67). Each signal
     re-checks pid and start time, so a reused pid is never signalled.
   - A reader still holding after that and stuck in the kernel (state D or a pending SIGKILL) is
@@ -3233,8 +3233,8 @@ each rung fires only when the gentler one failed or cannot apply.
   power cycle.** The telemetry sampler confirms a blackout when every expected chip reads `0xFFFFFFFF`
   on two consecutive samples, the second a real heartbeat read, and the reading has lasted (03 I79).
   While a broker job is RUNNING and the power cycle is opted in (I71), the broker then, once per job:
-  - ends the job through the preempt kill, SIGTERM and then SIGKILL after `PREEMPT_KILL_GRACE_SEC`,
-    never the 60 s `GRACEFUL_KILL_GRACE_SEC` ladder, and waits a bounded time for the job to leave
+  - ends the job through the preempt kill, SIGTERM and then SIGKILL after `PRE_RESET_TERM_GRACE_SEC`
+    (10 s, not a preemption's 20 s: no mesh is left to close), never the 60 s `GRACEFUL_KILL_GRACE_SEC` ladder, and waits a bounded time for the job to leave
     RUNNING;
   - requests the class C power cycle (I37) with no mesh reset first, under the device lock, without
     waiting for the job's own exit or for the post-job gate. Nothing on a device with every chip off the
@@ -3934,7 +3934,7 @@ sees a silent fabric pass.
 | I119 an AER-killed check with no chip lost is re-checked at the next relift tick with no backoff, at most twice per episode, then the hold climbs instead of idling toward the bound | `tests/test_aer_kill_recovery.py::test_an_aer_killed_check_is_rechecked_at_once`, `tests/test_aer_kill_recovery.py::test_the_relift_tick_for_an_aer_kill_is_the_short_one`, `tests/test_aer_kill_recovery.py::test_the_immediate_retries_are_bounded_then_the_hold_climbs`, `tests/test_aer_kill_recovery.py::test_a_killed_check_with_a_lost_chip_keeps_the_backoff` |
 | I119 the AER reason texts the stop writes are the ones the monitor reads, and the retry count resets with the episode | `tests/test_aer_kill_recovery.py::test_the_telemetry_reasons_match_the_monitors_aer_markers`, `tests/test_aer_kill_recovery.py::test_only_an_aer_kill_reads_as_one`, `tests/test_aer_kill_recovery.py::test_the_retry_count_resets_with_the_episode` |
 | I119 a hold released after AER-killed checks still needs a later full fabric pass | `tests/test_aer_kill_recovery.py::test_a_release_after_aer_kills_still_needs_a_full_fabric_pass` |
-| I121 a confirmed all-chips blackout under a running job preempts it (SIGTERM, SIGKILL after `PREEMPT_KILL_GRACE_SEC`) and requests the class C power cycle without waiting for the job's exit or the post-job gate | `tests/test_class_c_preempt.py::test_a_confirmed_blackout_under_a_job_preempts_it_and_requests_the_power_cycle` |
+| I121 a confirmed all-chips blackout under a running job preempts it (SIGTERM, SIGKILL after `PRE_RESET_TERM_GRACE_SEC`) and requests the class C power cycle without waiting for the job's exit or the post-job gate | `tests/test_class_c_preempt.py::test_a_confirmed_blackout_under_a_job_preempts_it_and_requests_the_power_cycle` |
 | I121 a partial drop under a running job keeps the deferral and the ladder; the preemption fires once per job and only with the power cycle opted in | `tests/test_class_c_preempt.py::test_a_partial_drop_under_a_job_keeps_the_deferral`, `tests/test_class_c_preempt.py::test_the_preemption_fires_once_per_job`, `tests/test_class_c_preempt.py::test_no_power_cycle_opted_in_leaves_the_job_alone`, `tests/test_class_c_preempt.py::test_a_power_cycle_already_requested_is_not_asked_again`, `tests/test_class_c_preempt.py::test_a_job_a_reset_is_already_killing_is_not_preempted_again`, `tests/test_class_c_preempt.py::test_a_job_that_ends_while_the_device_op_is_busy_is_left_alone` |
 | I121 after the power cycle the hold lifts only on a just-passed full check with fabric | `tests/test_class_c_preempt.py::test_after_the_cycle_the_hold_needs_a_passing_full_check_with_fabric` |
 | I94 a chip the bridge rung re-creates with no live ARC heartbeat (missing, ENODATA, all-ones) stays isolated, its rung counts failed; a live heartbeat within the bounded wait recovers it; the hold reaches the off-bus one-shot in one sampler tick and lifts only through the full post-reset check, fabric included | `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_on_the_bus_with_a_dead_arc_stays_isolated`, `tests/test_bridge_reset_arc_dead.py::test_an_all_ones_heartbeat_is_not_a_live_arc`, `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_with_a_live_heartbeat_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_that_comes_up_within_the_wait_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_dead_reenumeration_reaches_the_one_shot_on_its_short_clock`, `tests/test_bridge_reset_arc_dead.py::test_the_arc_wait_is_bounded`, `tests/test_bridge_reset_arc_dead.py::test_a_pci_wedged_pass_reads_no_heartbeat` |

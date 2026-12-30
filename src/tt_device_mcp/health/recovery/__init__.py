@@ -380,7 +380,7 @@ class RecoveryDeps:
     # Spec 03 I83: (pids, scan complete) of the device holders that are not the broker's own or the
     # reset's (server._find_inflight_readers). Read-only.
     find_inflight_readers: Optional[Callable[[], tuple]] = None
-    # Spec 03 I83: SIGTERM, then SIGKILL PREEMPT_KILL_GRACE_SEC later, to those holders
+    # Spec 03 I83: SIGTERM, then SIGKILL PRE_RESET_TERM_GRACE_SEC later, to those holders
     # (server._cut_inflight_readers). The cut calls it only once every confirmed chip is detached.
     cut_inflight_readers: Optional[Callable[[str], Awaitable[list]]] = None
     # Records the holders the dead-chip valve refused to kill (server._note_dead_kill_refused, spec 03

@@ -50,7 +50,7 @@ def rig(monkeypatch, clear_job_state):
     """A 32-chip host with the power cycle opted in, a stubborn tenant job RUNNING, and the
     signals sent to its process group recorded."""
     monkeypatch.setenv("TT_DEVICE_MCP_EXPECTED_CHIPS", str(CHIPS))
-    monkeypatch.setattr(srv, "PREEMPT_KILL_GRACE_SEC", GRACE)
+    monkeypatch.setattr(srv, "PRE_RESET_TERM_GRACE_SEC", GRACE)  # a preemption's longer grace is not used here
     monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: True)
     monkeypatch.setattr(srv, "_scope_active", lambda unit: False)
     monkeypatch.setattr(srv.recovery_mechanism, "reset_in_flight", False)
@@ -125,7 +125,7 @@ async def _two_samples(sample: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_a_confirmed_blackout_under_a_job_preempts_it_and_requests_the_power_cycle(rig):
-    """I121: SIGTERM, then SIGKILL after PREEMPT_KILL_GRACE_SEC, then the class C request with no mesh
+    """I121: SIGTERM, then SIGKILL after PRE_RESET_TERM_GRACE_SEC, then the class C request with no mesh
     reset first, with the job already out of RUNNING and no wait for its own exit or the post-job gate."""
     proc, job, cycle, sent, marks, cleared, events = rig
     await srv.sampler.check_for_dead_chips(_blackout())
