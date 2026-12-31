@@ -451,6 +451,7 @@ def cmd_run_bg(args) -> int:
             "yield_at_once": bool(getattr(args, "yield_at_once", False)),
             "job_class": getattr(args, "job_class", DEFAULT_JOB_CLASS),
             "hung_silence_sec": getattr(args, "hung_silence", None),
+            "background": True,
         },
     )
 

@@ -1105,6 +1105,113 @@ def _persist_in_boot(monkeypatch, boot_id, job_id, *, owner="tenant", peer_uid=N
     return log
 
 
+def _persist_background(monkeypatch, boot_id, job_id, age_sec=60):
+    monkeypatch.setattr(srv, "_current_boot_id", lambda: boot_id)
+    queued_at = datetime.fromtimestamp(time.time() - age_sec).isoformat()
+    srv._persist_queued_job(
+        srv.Job(id=job_id, owner="o", workspace="/w", command="echo hi", queued_at=queued_at, background=True)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_background_job_survives_one_host_reboot_and_expires_at_the_second(
+    monkeypatch, tmp_path, clear_job_state
+):
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    _persist_background(monkeypatch, "boot-a", "301")
+    spec_path = tmp_path / srv.QUEUED_SPEC_DIR / "301.json"
+
+    monkeypatch.setattr(srv, "_current_boot_id", lambda: "boot-b")
+    await _restart_and_restore()
+
+    assert list(srv.jobs) == ["301"] and srv.get_job_queue().get_nowait() == "301"
+    spec = json.loads(spec_path.read_text())
+    assert spec["boot_id"] == "boot-b" and spec["background"] is False
+
+    monkeypatch.setattr(srv, "_current_boot_id", lambda: "boot-c")
+    await _restart_and_restore()
+
+    assert srv.jobs == {} and srv.get_job_queue().empty()
+    assert spec_path.with_suffix(".expired").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_background_job_older_than_a_day_expires_after_a_reboot(monkeypatch, tmp_path, clear_job_state):
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    _persist_background(monkeypatch, "boot-a", "302", age_sec=srv.QUEUED_REBOOT_MAX_AGE_SEC + 60)
+
+    monkeypatch.setattr(srv, "_current_boot_id", lambda: "boot-b")
+    await _restart_and_restore()
+
+    assert srv.jobs == {} and srv.get_job_queue().empty()
+    assert (tmp_path / srv.QUEUED_SPEC_DIR / "302.expired").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_background_job_whose_spec_cannot_be_rewritten_expires(monkeypatch, tmp_path, clear_job_state):
+    """A spec left with the old boot id would bring the job back at every reboot."""
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    _persist_background(monkeypatch, "boot-a", "304")
+    monkeypatch.setattr(srv, "_persist_queued_job", lambda job: False)
+
+    monkeypatch.setattr(srv, "_current_boot_id", lambda: "boot-b")
+    await _restart_and_restore()
+
+    assert srv.jobs == {} and srv.get_job_queue().empty()
+    assert (tmp_path / srv.QUEUED_SPEC_DIR / "304.expired").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_background_job_killed_by_recovery_is_still_dropped(monkeypatch, tmp_path, clear_job_state):
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    _persist_background(monkeypatch, "boot-a", "303")
+    srv._mark_job_device_fault_failed("303", "wedge")
+
+    monkeypatch.setattr(srv, "_current_boot_id", lambda: "boot-b")
+    await _restart_and_restore()
+
+    assert srv.jobs == {} and srv.get_job_queue().empty()
+    assert not (tmp_path / srv.QUEUED_SPEC_DIR / "303.json").exists()
+
+
+@pytest.mark.parametrize("sub, expected", [("run-bg", True), ("run", None)])
+def test_only_run_bg_sends_background(monkeypatch, sub, expected):
+    import tt_device_mcp.cli as cli
+
+    sent = {}
+
+    def fake_call(port, tool, payload):
+        sent.update(payload)
+        return {"error": "stop here"}
+
+    monkeypatch.setattr(cli, "is_daemon_running", lambda *a, **k: True)
+    monkeypatch.setattr(cli, "mcp_tool_call", fake_call)
+    monkeypatch.setattr(sys, "argv", ["tt-device-mcp", sub, "true"])
+    try:
+        cli.main()
+    except SystemExit:
+        pass
+    assert sent["command"] == "true" and sent.get("background") is expected
+
+
+def test_a_submit_stores_the_background_flag_in_its_spec(monkeypatch, tmp_path, clear_job_state):
+    from starlette.testclient import TestClient
+
+    srv.device_op_lock = None
+    monkeypatch.setattr(srv, "job_log_dir", tmp_path)
+    monkeypatch.setattr(srv, "get_activation_script", lambda *a, **k: ("", {}))
+    monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", "/proc/nonexistent/nope")
+    monkeypatch.setenv("TT_DEVICE_MCP_JOB_EXIT_DIR", str(tmp_path))
+    monkeypatch.setattr(srv, "job_runner_task", None)
+    monkeypatch.setattr(srv, "job_runner", lambda: asyncio.Event().wait())
+    body = {"workspace": "/tmp", "command": "true", "timeout_sec": 300}
+    with TestClient(srv.build_asgi_app(srv.create_mcp_server())) as client:
+        bg = client.post("/api/tt_device_job_run_bg", json={**body, "background": True}).json()
+        plain = client.post("/api/tt_device_job_run_bg", json=body).json()
+    for reply, expected in ((bg, True), (plain, False)):
+        assert json.loads(srv._queued_spec_path(reply["job_id"]).read_text())["background"] is expected
+
+
 @pytest.mark.asyncio
 async def test_a_job_queued_before_the_host_rebooted_is_expired_not_requeued(monkeypatch, tmp_path, clear_job_state):
     """A host power-off or reboot takes every client with it: the submitter, a waiter streaming the log, an MCP session.

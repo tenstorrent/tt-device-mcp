@@ -955,6 +955,7 @@ class Job:
     yield_at_once: bool = False  # preemptable with no limit and no grace: ended when a non-yielding job queues (I73)
     job_class: str = DEFAULT_JOB_CLASS  # orders the queue; a higher class ends a preemptable job early (I75)
     hung_silence_sec: Optional[int] = None  # the job's own silence limit; None = HUNG_SILENCE_SEC
+    background: bool = False  # no client waits on it (spec 01 I6)
     # Preemption state, all on time.monotonic() and in memory only (a restart re-derives it):
     queued_monotonic: Optional[float] = None  # time.monotonic() at queueing: the preemption clock's arrival
     contention_since_monotonic: Optional[float] = None  # start of the running job's current grace minute
@@ -16558,17 +16559,17 @@ def _queued_spec_path(job_id: str) -> Optional[Path]:
     return Path(job_log_dir) / QUEUED_SPEC_DIR / f"{job_id}.json"
 
 
-def _persist_queued_job(job: "Job") -> None:
+def _persist_queued_job(job: "Job") -> bool:
     """Write a queued job's spec beside the logs so a broker restart does not silently eat it.
 
     The queue is an in-memory asyncio.Queue: a restart re-adopts what is RUNNING (its scope
     outlives us) and drops everything merely WAITING, with no trace beyond the tenant noticing
     their job never ran. The device is shared and a restart is routine — an autoupdate deploys
-    on any idle window — so the queue has to survive one.
+    on any idle window — so the queue has to survive one. False when it was not written.
     """
     path = _queued_spec_path(job.id)
     if not path:
-        return
+        return False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -16588,14 +16589,17 @@ def _persist_queued_job(job: "Job") -> None:
                     "job_class": job.job_class,
                     "hung_silence_sec": job.hung_silence_sec,
                     "log_file": job.log_file,
+                    "background": job.background,
                     # The host boot it was queued in: a restart in another boot expires it (I6).
                     "boot_id": _current_boot_id(),
                 }
             )
         )
+        return True
     except (OSError, TypeError, ValueError) as e:  # a job that cannot be persisted still runs
         if logger:
             logger.warning(f"could not persist queued job_id={job.id}: {e}")
+        return False
 
 
 def _forget_queued_job(job_id: str) -> None:
@@ -16732,6 +16736,10 @@ def _restore_order_key(job: "Job") -> tuple:
     return (at is None, at or 0.0, num, str(job.id))
 
 
+# How long a background job may wait across a host reboot and still be requeued (spec 01 I6).
+QUEUED_REBOOT_MAX_AGE_SEC = 86400
+
+
 def _queued_client_gone(spec: dict) -> Optional[str]:
     """Why a persisted queued job has no client left, or None if one may still wait on it.
 
@@ -16739,11 +16747,20 @@ def _queued_client_gone(spec: dict) -> Optional[str]:
     down since the job was queued took the submitter, any waiter streaming its log and any MCP session with it: the job
     would run for nobody, hours later, on whatever the device looks like now. A restart within the same boot (an update,
     a crash) leaves clients alive, and they keep polling across it, so those jobs keep their place. A spec with no boot
-    id (written before it was recorded) or an unreadable id cannot tell, and is kept."""
+    id (written before it was recorded) or an unreadable id cannot tell, and is kept. A background job has no waiting
+    client to lose: it is kept while younger than QUEUED_REBOOT_MAX_AGE_SEC."""
     queued_boot = str(spec.get("boot_id") or "")
     this_boot = _current_boot_id()
     if not queued_boot or not this_boot or queued_boot == this_boot:
         return None
+    if spec.get("background"):
+        try:
+            age = time.time() - datetime.fromisoformat(spec.get("queued_at")).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            age = math.inf
+        if age < QUEUED_REBOOT_MAX_AGE_SEC:
+            return None
+        return "the host rebooted since it was queued, more than 24 h ago"
     return "the host rebooted since it was queued, so its client is gone"
 
 
@@ -16780,7 +16797,8 @@ async def _restore_queued_jobs() -> None:
     Only specs we can actually read are restored: a spec that will not parse is moved aside, never guessed at and never
     silently dropped. A spec whose job log already carries the FINISHED footer is moved aside too (``.finished``): the
     job is over, and a spec that outlived it must not run it again. A spec queued in an earlier host boot is expired
-    (``.expired``, STATUS: expired in its log): its client went down with the host (``_queued_client_gone``). Ordered by
+    (``.expired``, STATUS: expired in its log): its client went down with the host (``_queued_client_gone``), except a
+    recent background job, requeued once. Ordered by
     queue time, then numeric job id, so a restart preserves the order tenants queued in across the 999 -> 000 id wrap;
     an operator verification job goes back to the head (spec 01 I6, I21)."""
     if not job_log_dir:
@@ -16808,6 +16826,7 @@ async def _restore_queued_jobs() -> None:
                 job_class=_valid_job_class(spec.get("job_class")),
                 hung_silence_sec=_bounded_hung_silence(spec.get("hung_silence_sec")),
                 log_file=spec.get("log_file"),
+                background=bool(spec.get("background", False)),
             )
         except (OSError, ValueError, TypeError, KeyError) as e:
             broken += 1
@@ -16851,6 +16870,20 @@ async def _restore_queued_jobs() -> None:
             _expire_restored_job(p, job, gone)
             expired += 1
             continue
+        queued_boot, this_boot = str(spec.get("boot_id") or ""), _current_boot_id()
+        if queued_boot and this_boot and queued_boot != this_boot:
+            # Rewritten before it can run, so a job that takes the host down is not started again and again.
+            job.background = False
+            if not _persist_queued_job(job):
+                _expire_restored_job(
+                    p, job, "the host rebooted since it was queued, and its spec could not be rewritten"
+                )
+                expired += 1
+                continue
+            if logger:
+                logger.warning(
+                    f"QUEUE-RESTORE requeued background job_id={job.id} after a host reboot; a second reboot expires it"
+                )
         job.verification = operator_verification_kind(job.command, job.peer_uid)
         jobs[job.id] = job
         await _enqueue_job(job)
@@ -18308,6 +18341,7 @@ def create_mcp_server() -> MCPServer:
             yield_at_once=bool(data.get("yield_at_once", False)),
             hung_silence_sec=data.get("hung_silence_sec"),
             job_class=data.get("job_class", DEFAULT_JOB_CLASS),
+            background=bool(data.get("background", False)),
         )
         return JSONResponse(result)
 
@@ -18855,6 +18889,7 @@ def create_mcp_server() -> MCPServer:
         yield_at_once: bool = False,
         on_registered: Optional[Callable[["Job"], None]] = None,
         job_class: str = DEFAULT_JOB_CLASS,
+        background: bool = False,
     ) -> dict:
         """Internal helper to queue a job.
 
@@ -19029,6 +19064,7 @@ def create_mcp_server() -> MCPServer:
             yield_at_once=yield_at_once,
             job_class=job_class,
             hung_silence_sec=hung_silence_sec,
+            background=background,
             log_file=job_log_file,
             queued_monotonic=time.monotonic(),
         )
@@ -19137,6 +19173,7 @@ def create_mcp_server() -> MCPServer:
             params.hung_silence_sec,
             yield_at_once=params.yield_at_once,
             job_class=params.job_class,
+            background=True,
         )
 
     @mcp.tool(
