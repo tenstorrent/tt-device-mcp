@@ -4600,9 +4600,11 @@ def _hold_lift_unproven() -> str:
         return ""
     if not FABRIC_DEBT.runs_here(health_monitor.expected(len(_present_chip_indices()))):
         return ""
-    if recovery_mechanism is not None and recovery_mechanism.failed_sbr_chips:
-        chips = sorted(recovery_mechanism.failed_sbr_chips, key=int)
-        return f"the bridge reset of chip(s) {chips} failed and no mesh reset has run since (spec 04 I124)"
+    if recovery_mechanism is not None and recovery_mechanism.reset_owed_chips:
+        chips = sorted(recovery_mechanism.reset_owed_chips, key=int)
+        return (
+            f"chip(s) {chips} left the bus, no bridge reset brought them back and no mesh reset has run since (04 I124)"
+        )
     return _fresh_full_pass_unproven()
 
 
@@ -6420,9 +6422,9 @@ async def _attempt_idle_relift() -> None:
                     "the pre-job gate owns it now"
                 )
                 return
-            _log("mesh verified healthy — hold lifted")
-            health_event("device_relift", evidence=evidence)
             if _clear_device_dirty(verified=True, why="idle relift: verified healthy"):
+                _log("mesh verified healthy — hold lifted")
+                health_event("device_relift", evidence=evidence)
                 _stamp_verified_release(evidence, "idle relift")
     except Exception:  # noqa: BLE001 - a detached relift task must never raise unretrieved
         _log("pass aborted on an unexpected error — holding; the sampler retries next window")
@@ -6552,9 +6554,9 @@ async def _attempt_down_offbus_recheck() -> None:
             if fsm.state is not ServerState.DOWN or now_episode != episode:
                 _log("state changed mid-verify (a chip dropped, or a gate took over) — holding")
                 return
-            _log("mesh verified healthy, fabric included — DOWN off-bus hold lifted")
-            health_event("device_relift", evidence=evidence, from_state="down")
             if _clear_device_dirty(verified=True, why="idle relift: every chip back on the bus, full gate passed"):
+                _log("mesh verified healthy, fabric included — DOWN off-bus hold lifted")
+                health_event("device_relift", evidence=evidence, from_state="down")
                 _stamp_verified_release(evidence, "idle relift: off-bus return")
     except Exception:  # noqa: BLE001 - a detached task must never raise unretrieved
         _log("DOWN off-bus re-check aborted on an unexpected error — holding; the next idle tick retries")
@@ -8664,14 +8666,14 @@ async def device_health_gate(
             # repairs the modes and runs the full check, and its failure brings the reset.
             kill_reset_due = False
         if (
-            recovery_mechanism.failed_sbr_chips
+            recovery_mechanism.reset_owed_chips
             and (healthy or _fast_checks_ok(state))
             and expected > 1
             and deferral is None
             and not (cut_passed or core_hit or _dispatch_reset_spent)
         ):
             # Spec 04 I124: the chips are back since the last pass, and no mesh reset has run.
-            kill_debt = f"the failed bridge reset of chip(s) {sorted(recovery_mechanism.failed_sbr_chips, key=int)}"
+            kill_debt = f"chip(s) {sorted(recovery_mechanism.reset_owed_chips, key=int)} back without a reset"
             kill_reset_due = True
         if core_hit:
             _log(
@@ -8765,8 +8767,8 @@ async def device_health_gate(
                             "a core the job left running owes the mesh one reset"
                             if core_reset
                             else (
-                                "a rescan alone does not prove the chip fit for work"
-                                if recovery_mechanism.failed_sbr_chips
+                                "a chip back without a reset is not proven fit for work"
+                                if recovery_mechanism.reset_owed_chips
                                 else "a kill mid-run can leave the mesh wedged"
                             )
                         )
@@ -9256,7 +9258,7 @@ async def device_health_gate(
             return outcome == OUTCOME_RECOVERED
 
         async def _after_chip_rung(began: datetime) -> tuple:
-            """The evidence and heartbeats after a per-chip rung (bridge reset, below-floor rescan) that started at
+            """The evidence and heartbeats after a per-chip rung (bridge reset, below-floor rungs) that started at
             ``began`` and did not recover the mesh. Spec 03 I69: that rung covered only its own chips, the others still
             owe the job's reset, so a fabric pass that ran after it and failed, with every chip on the bus, makes that
             reset due now."""
@@ -9270,10 +9272,10 @@ async def device_health_gate(
                 last_action_recovered=False,
                 kill_reset_due=False,
             )
-            sbr_failed = sorted(recovery_mechanism.failed_sbr_chips, key=int)
-            if sbr_failed and after.off_bus == 0 and not after.frozen_chips:
+            owing = sorted(recovery_mechanism.reset_owed_chips, key=int)
+            if owing and after.off_bus == 0 and not after.frozen_chips:
                 # Spec 04 I124: back on the bus, but not by the bridge reset: the mesh reset runs now.
-                reasons.append(f"chip(s) {sbr_failed} came back after a failed bridge reset: mesh reset before release")
+                reasons.append(f"chip(s) {owing} came back without a reset: mesh reset before release")
                 return replace(after, kill_reset_due=True), now_beats
             debt = kill_debt or plain_shortcut
             if (
@@ -9322,7 +9324,7 @@ async def device_health_gate(
             rung_began = datetime.now()
             if await _fire(STAGE_BRIDGE_RESET):
                 return
-            # That rung ended in a system-wide PCI rescan, so re-read the bus before the floor
+            # That rung ended in a PCI rescan, so re-read the bus before the floor
             # decides on it: a chip that came back changes the count the floor keys on. No scope
             # re-read — our own rescan cannot open a foreign reset scope, and the reset left below
             # carries its own scope guard (it adopts the scope).
@@ -9342,7 +9344,7 @@ async def device_health_gate(
                 after, fresh = await _after_chip_rung(rung_began)
                 # Spec 04 I96: these chips arm the off-bus one-shot even when none is isolated (an
                 # enumerated chip with an unreadable heartbeat, or any chip after a broker restart).
-                # Read after the rungs: their rescan can bring a chip back, and a chip counted from the
+                # Read after the rungs: they can bring a chip back, and a chip counted from the
                 # read before them would arm a reset for a chip that is on the bus again.
                 _offbus_hold_chips.clear()
                 _offbus_hold_chips.update(await asyncio.to_thread(offbus_chip_ids, fresh, expected))
@@ -9591,7 +9593,7 @@ async def device_health_gate(
         _log(
             "device did NOT verify healthy this pass. It stays flagged, and no tenant job "
             "runs on it: with the tenant hold armed they wait at the door, otherwise they are "
-            "refused at the gate. A reset already in flight plus the next gate's PCI rescan "
+            "refused at the gate. A reset already in flight plus the next gate's recovery "
             "usually bring it back within minutes; a power-cycle is only needed if it stays "
             "short across many gates."
         )

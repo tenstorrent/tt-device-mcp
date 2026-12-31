@@ -22,7 +22,8 @@ import threading
 
 import pytest
 
-from tests.test_glx_reset_isolated_rescan import SETTLE, _hw, _real_reset_path
+from tests.test_glx_reset_isolated_rescan import _hw, _real_reset_path
+from tests.test_mesh_reset_readd import SETTLE
 from tests.test_no_repeat_failed_rung import EXPECTED
 from tt_device_mcp import server as srv
 from tt_device_mcp import telemetry
@@ -212,8 +213,8 @@ def test_the_watch_records_post_reset_failures_split_across_reads(monkeypatch):
     monkeypatch.setattr(mech, "_isolated_chips", lambda: set())
     monkeypatch.setattr(mech, "post_reset_failed", set())
     seen = []
-    stream, _ = mech._driver_wait_rescan_hook(["tt-smi", "-glx_reset"], seen.append, lambda m: None)
-    stream("Issuing USER_RESET on 32 devices before IPMI reset...\n" + SETTLE + "\n")
+    stream, _ = mech._watch_mesh_reset(["tt-smi", "-glx_reset"], seen.append)
+    stream("Issuing USER_RESET on 32 devices before IPMI reset...\n" + SETTLE)
     assert mech.post_reset_failed == set(), "the re-power and the driver wait are no trigger"
     stream("Error: POST_RESET failed for device /dev/tenstorrent/3")
     stream("1.\nError: POST_RESET failed for device /dev/tenstorrent/7.\n")
@@ -224,7 +225,7 @@ def test_the_watch_records_post_reset_failures_split_across_reads(monkeypatch):
 def test_a_reset_that_is_not_a_mesh_reset_records_nothing(monkeypatch):
     mech = srv.recovery_mechanism
     cb = object()
-    stream, state = mech._driver_wait_rescan_hook(["tt-smi", "-r", "0"], cb, lambda m: None)
+    stream, state = mech._watch_mesh_reset(["tt-smi", "-r", "0"], cb)
     assert stream is cb and state == {}
 
 
@@ -242,23 +243,17 @@ def _glx(hw, lines, rc, during=None):
 
     async def run_scoped(argv, log, owner="[broker]health-gate", on_output=None):
         emit = on_output or (lambda s: None)
-        hw["in_reset"] = True
-        try:
-            hw["resets"].append(list(argv))
-            # Like the real backends, the reset returns everything tt-smi printed.
-            out = ["Issuing USER_RESET on 32 devices before IPMI reset...\n"]
-            emit(out[0])
-            hw["repowered"] = True
-            out.append(SETTLE + "\n")
-            emit(out[-1])
-            if during is not None:
-                during()
-            for line in lines:
-                out.append(line)
-                emit(line)
-            return rc, "".join(out)
-        finally:
-            hw["in_reset"] = False
+        hw["resets"].append(list(argv))
+        # Like the real backends, the reset returns everything tt-smi printed.
+        out = ["Issuing USER_RESET on 32 devices before IPMI reset...\n", SETTLE]
+        emit(out[0])
+        emit(out[1])
+        if during is not None:
+            during()
+        for line in lines:
+            out.append(line)
+            emit(line)
+        return rc, "".join(out)
 
     return run_scoped
 
@@ -273,6 +268,7 @@ def _reset_world(monkeypatch, hw, lines, rc, during=None, cut=None):
 
     async def record(chips):
         calls.append(("cut", list(chips), list(hw["rescans"])))
+        srv.isolated_chips.update(chips)  # as the real cut leaves a chip it removed
         return True
 
     monkeypatch.setattr(mech, "post_reset_cut", cut or record)
@@ -317,7 +313,7 @@ async def test_a_post_reset_failure_is_cut_after_tt_smi_exits_and_before_the_clo
     rc, _ = await mech.reset_with_quiesce(["tt-smi", "-glx_reset"], logs.append)
     assert rc == 1
     assert calls == [("cut", ["31"], [])], "cut once tt-smi exited, before any rescan"
-    assert hw["rescans"] == ["after"]
+    assert hw["rescans"] == ["rescan"]
     assert any("POST_RESET failed on chip(s) ['31']" in m for m in logs)
 
 
@@ -332,7 +328,7 @@ async def test_a_chip_the_cut_removes_is_readded_by_the_closing_rescan_when_it_a
     rc, _ = await mech.reset_with_quiesce(["tt-smi", "-glx_reset"], logs.append)
     assert rc == 1
     assert w.steps() == ["read", "detach", "pollers", "owe", "kill"]
-    assert hw["rescans"] == ["after"]
+    assert hw["rescans"] == ["rescan"]
     assert srv.isolated_chips == set(), "the re-powered chip answered the rescan: no longer isolated"
 
 
@@ -341,6 +337,7 @@ async def test_a_blocked_remove_skips_the_closing_rescan(monkeypatch):
     hw = _hw()
 
     async def blocked(chips):
+        srv.isolated_chips.update(chips)
         return False
 
     mech, _, logs = _reset_world(monkeypatch, hw, [FAILED_31], 1, cut=blocked)
@@ -351,9 +348,8 @@ async def test_a_blocked_remove_skips_the_closing_rescan(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_closing_rescan_that_blocks_is_bounded(monkeypatch):
-    hw = _hw()
-    hw["off"] = set()
-    mech, _, logs = _reset_world(monkeypatch, hw, [], 0)
+    mech, _, logs = _reset_world(monkeypatch, _hw(), [], 0)
+    srv.isolated_chips.add("31")
     monkeypatch.setattr(base, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.05)
     never = asyncio.Event()
 

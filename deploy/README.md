@@ -113,8 +113,9 @@ the broker holds no job end for it. Spec 08 I24.
 
 ### A pinned tt-smi
 
-`TTDEV_TT_SMI_PINNED=1` in `/etc/default/tt-device-broker` gives this host's broker the one tt-smi commit named in
-`tt-smi-pin.sh`; `0` or no line gives it a release. A change applies on the next idle lap, with a broker restart.
+The broker gets the one tt-smi commit named in `tt-smi-pin.sh`. `TTDEV_TT_SMI_PINNED=0` in
+`/etc/default/tt-device-broker` gives this host a release instead. A change applies on the next idle lap, with a
+broker restart. A host that cannot fetch the pin keeps its running broker and takes no update until it can.
 `reset_done` in the health events names the tt-smi each reset used. Specs 08 I36, 04 I123.
 
 ## Autoupdate source: local mirror

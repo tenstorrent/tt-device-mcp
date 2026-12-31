@@ -3,19 +3,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Spec 04 I89: the kept rungs of a below-floor off-bus hold.
 
-At the gate the hold gets one PCI rescan at once, and an SBR only for the chips the defaults allow
+At the gate the hold gets an SBR at once, only for the chips the defaults allow
 (an isolated chip, or a chip gone from the bus when TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET is set),
 once per hold episode and off-bus set. Only a passing full check, fabric included, lifts it.
 
-At the 10-min bound (I76) the ladder runs every kept rung in order: PCI rescan, SBR of the bridged
+At the 10-min bound (I76) the ladder runs every kept rung in order: SBR of the bridged
 off-bus chips (an isolated or broker-removed chip, or a gone chip with the opt-in: without it a gone chip
 has no bridge, so no SBR is tried and it is not queued), its one mesh reset, the full check with fabric,
 then the power cycle. A chip still enumerated with its link up is on the bus: never SBR'd, the mesh
 reset covers it. One whose node is present but whose link reads down or whose heartbeat reads all-ones
 is removed first (the broker's readers stopped), then SBR'd; the climb's sweep runs its SBR when this
 hold has run none on those chips.
-Below the bound a forced run keeps its own path (the mesh reset, no rescan or SBR: the gate ran those at
-once). Spec 04 I97: when the SBR before the host rung has every chip back but the full check fails on
+Below the bound a forced run keeps its own path (the mesh reset, no SBR: the gate ran it at once). Spec 04 I97: when the SBR before the host rung has every chip back but the full check fails on
 chips left ARC-not-ready, one mesh reset of the whole mesh and the full check with fabric run before the
 power cycle, once per hold and only when it ends before the bound. No test reaches a real reset, setpci
 or power cycle."""
@@ -63,14 +62,13 @@ def _rig(
     *,
     opt_in=False,
     enumerated=False,
-    rescan_heals=False,
     sbr_heals=False,
     mesh_rc=1,
     verdicts=(),
     held_min=21,
 ):
     """A 32-chip mesh holding with chip 31 off the bus. ``enumerated``: its PCIe node is still present (an ARC stall,
-    not a drop). ``rescan_heals``/``sbr_heals``: that rung brings it back."""
+    not a drop). ``sbr_heals``: that rung brings it back. ``order`` would show a bare rescan: none may run."""
     counters = _arm_offbus_stuck_hold(
         monkeypatch, off_bus=1, isolated=set(), reset_result=False, sbr_verify_healthy=False
     )
@@ -93,16 +91,9 @@ def _rig(
     monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda off_bus: (True, ""))
     monkeypatch.setattr(pcie_guard, "mask_for_mesh_reset", lambda log: None)
     monkeypatch.setattr(galaxy, "MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC", 0)  # no real settle in these tests
-    monkeypatch.setattr(galaxy, "TRAY_DOWN_RESCAN_SETTLE_SEC", 0)
     monkeypatch.setattr(srv, "GONE_CHIP_CONFIRM_SETTLE_SEC", 0)
-    monkeypatch.setattr(recovery_pkg, "BARE_RESCAN_SETTLE_SEC", 0)
     order, events = [], []
     patch_health_event(monkeypatch, lambda name, *a, **k: events.append(name))
-
-    def rescan():
-        order.append("rescan")
-        if rescan_heals:
-            bus["beats"] = dict(ALL)
 
     async def sbr(log):
         order.append(f"sbr {sorted(srv.isolated_chips, key=int)}")
@@ -134,7 +125,6 @@ def _rig(
     async def power_cycle(log, reason):
         order.append("power cycle")
 
-    monkeypatch.setattr(galaxy, "_pci_rescan", rescan)
     patch_recovery(monkeypatch, "_recover_isolated_chips", sbr)
     monkeypatch.setattr(srv.recovery_mechanism, "reset_with_quiesce", mesh)
     patch_recovery(monkeypatch, "_reset_and_verify_device", bare_mesh)
@@ -162,13 +152,12 @@ async def _gate():
     [
         # No bridge for a gone chip without the opt-in: no SBR is tried. The mesh reset failed, so the
         # last-chance sweep runs it again with its full check right before the power cycle.
-        (False, ["rescan", "mesh reset", "full check", "mesh reset", "full check", "power cycle"]),
+        (False, ["mesh reset", "full check", "mesh reset", "full check", "power cycle"]),
         # Opted in, the stuck-hold ladder's own bridge rung SBRs it first; the sweep SBRs it again.
         (
             True,
             [
                 "sbr ['31']",
-                "rescan",
                 "mesh reset",
                 "full check",
                 "sbr ['31']",
@@ -191,17 +180,15 @@ async def test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle(
 
 
 @pytest.mark.asyncio
-async def test_the_bound_rescans_and_sbrs_before_the_cycle_after_a_failed_mesh_reset(
-    monkeypatch, tmp_path, clear_job_state
-):
+async def test_the_bound_sbrs_before_the_cycle_after_a_failed_mesh_reset(monkeypatch, tmp_path, clear_job_state):
     """An earlier forced run below the bound does not stand in for the bound's ladder: the bound runs its full ladder
-    again, the SBR, the rescan and the mesh reset that already failed on the same chips included, each mesh reset
+    again, the SBR and the mesh reset that already failed on the same chips included, each mesh reset
     followed by its full check, and its last-chance sweep runs every rung once more right before the power cycle. The
     order is the one an unspent hold gets (test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle)."""
     sweep = ["mesh reset", "full check", "power cycle"]
     for opt_in, expected_order in (
-        (True, ["sbr ['31']", "rescan", "mesh reset", "full check", "sbr ['31']", *sweep]),
-        (False, ["rescan", "mesh reset", "full check", *sweep]),
+        (True, ["sbr ['31']", "mesh reset", "full check", "sbr ['31']", *sweep]),
+        (False, ["mesh reset", "full check", *sweep]),
     ):
         (tmp_path / str(opt_in)).mkdir()
         order, _events, _counters = _rig(monkeypatch, tmp_path / str(opt_in), opt_in=opt_in)
@@ -243,15 +230,15 @@ async def test_sbr_that_heals_at_the_bound_lifts_on_the_full_check_with_no_mesh_
 async def test_an_enumerated_chip_is_never_sbrd_even_at_the_bound(monkeypatch, tmp_path, clear_job_state):
     order, _events, _counters = _rig(monkeypatch, tmp_path, opt_in=True, enumerated=True)
     await _bound_ladder()
-    assert order == ["rescan", "mesh reset", "full check", "mesh reset", "full check", "power cycle"]
+    assert order == ["mesh reset", "full check", "mesh reset", "full check", "power cycle"]
 
 
 @pytest.mark.asyncio
 async def test_below_the_bound_a_gone_chip_waits_for_the_opt_in_and_the_host_rung_for_the_bound(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """A forced run on a young hold keeps its own path: the mesh reset, no rescan and no SBR of a gone chip (the gate
-    ran the rescan at once; the SBR waits for the opt-in or the bound), and the host rung waits for the ladder's end
+    """A forced run on a young hold keeps its own path: the mesh reset and no SBR of a gone chip (it waits
+    for the opt-in), and the host rung waits for the ladder's end
     (I38; a reset with no recorded failure, so I58 does not climb at once)."""
     order, events, _counters = _rig(monkeypatch, tmp_path, held_min=3, mesh_rc=None)
     await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
@@ -273,7 +260,6 @@ async def test_below_the_bound_a_mesh_reset_that_failed_on_the_same_chips_climbs
     srv.device_hold_episode_since = (datetime.now() - timedelta(minutes=10, seconds=5)).isoformat()
     await _bound_ladder()
     assert order == [
-        "rescan",
         "mesh reset",
         "full check",
         "mesh reset",
@@ -305,7 +291,7 @@ async def test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the
 
     monkeypatch.setattr(rm, "auto_recovery_allowed", allowed)
     await _bound_ladder()
-    assert order == ["rescan", "mesh reset", "full check"], "every rung ran; the cycle waits"
+    assert order == ["mesh reset", "full check"], "every rung ran; the cycle waits"
     assert rm.power_cycle_retry is not None and not rm.power_cycle_retry_due(until - 1)
     assert rm.power_cycle_retry_due(until), "asked again the moment the cooldown ends"
     state["cooling"] = False
@@ -323,19 +309,14 @@ async def test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the
 async def test_a_remove_blocked_in_the_kernel_still_lets_the_bound_reach_the_power_cycle(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """Spec 03 I83 / 04 I76: a post-reset cut whose PCI remove blocks in the kernel holds the PCI rescan/remove lock, so
-    every later rescan would queue behind it."""
+    """Spec 03 I83 / 04 I76: a post-reset cut whose PCI remove blocks in the kernel holds the PCI rescan/remove lock: a
+    rescan would queue behind it."""
     order, events, _counters = _rig(monkeypatch, tmp_path)
     kernel_lock = threading.Event()  # never released while the test runs: the blocked remove
     w = _World(monkeypatch, detach_ok=lambda idx: kernel_lock.wait(30) and True, beats={GONE: ALL_ONES})
     monkeypatch.setattr(telemetry, "INFLIGHT_DETACH_TIMEOUT_SEC", 0.2)
     monkeypatch.setattr(base, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.2)
 
-    def blocked_rescan():
-        order.append("rescan")
-        kernel_lock.wait(30)
-
-    monkeypatch.setattr(galaxy, "_pci_rescan", blocked_rescan)
     try:
         assert await srv.sampler.cut_post_reset_failed([GONE]) is False
         assert w.events[-1][1]["remove_blocked"] is True
@@ -345,7 +326,7 @@ async def test_a_remove_blocked_in_the_kernel_still_lets_the_bound_reach_the_pow
     finally:
         kernel_lock.set()  # free the worker threads
     # The latch asks for the power cycle at once (the watchdog's tick), before any ladder runs; the
-    # bound's own ladder then skips the refused rescan and ends in the power cycle too, after its sweep
+    # bound's own ladder then ends in the power cycle too, after its sweep
     # repeats the failed mesh reset and its full check.
     assert order[0] == "power cycle", "the PCI-wedged latch requested the power cycle at once"
     assert order[1:] == [
@@ -354,9 +335,9 @@ async def test_a_remove_blocked_in_the_kernel_still_lets_the_bound_reach_the_pow
         "mesh reset",
         "full check",
         "power cycle",
-    ], "the rescan never started a second write"
+    ], "no rescan"
     assert srv.PCI_WRITER.latched, "the blocked remove latched PCI-wedged"
-    assert "pci_rescan_timeout" not in events, "one PCI timeout per ladder: the refused rescan did not wait"
+    assert "pci_rescan_timeout" not in events
 
 
 def _real_bridge_rung(monkeypatch, tmp_path):
@@ -418,7 +399,7 @@ async def test_without_the_opt_in_the_bound_tries_no_sbr_on_a_gone_chip_and_queu
         assert spy["find"] == [] and spy["setpci"] == [], "no SBR is tried on a gone chip without the opt-in"
         assert srv.isolated_chips == set(), "the bound leaves isolated_chips as it found it"
         assert "below_floor_sbr_skipped" in events, "the skipped SBR is journaled"
-        assert order[0] == "rescan" and order[-1] == "power cycle"
+        assert "rescan" not in order and order[-1] == "power cycle"
     stage = _rung(monkeypatch, srv.galaxy_recovery.deps, off_bus=1, sbr_candidates=len(srv.isolated_chips))
     assert stage != STAGE_BRIDGE_RESET, "the next gate pass is not sent to a no-op bridge rung"
 
@@ -441,9 +422,7 @@ async def test_a_bridged_gone_chip_reaches_the_bridge_write_at_the_bound(monkeyp
     assert writes and all(a[2] == "0000:40:1f.0" for a in writes), spy["setpci"]
     if case == "opt_in":
         assert spy["find"] and set(spy["find"]) == {"0000:5f:00.0"}, "found by the secondary bus (once per try)"
-        assert order[0] == "rescan"
-    else:
-        assert order[0] != "rescan", "a removed chip withholds the bare rescan (I69)"
+    assert "rescan" not in order
     assert order[-1] == "power cycle", "still off after the SBR: the ladder goes on"
 
 
@@ -475,43 +454,37 @@ async def test_an_opted_in_gone_chip_with_no_bridge_is_unqueued(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-async def test_the_gate_rescans_at_once_and_lifts_only_on_the_full_check(monkeypatch, tmp_path, clear_job_state):
-    order, _events, counters = _rig(monkeypatch, tmp_path, rescan_heals=True, verdicts=[True])
-    assert await _gate() == OUTCOME_RECOVERED
-    assert order == ["rescan", "full check"], "the rescan brought it back: no SBR, no mesh reset"
-    assert counters["dirty_cleared"] == 1
-
-
-@pytest.mark.asyncio
 async def test_the_gate_sbrs_a_gone_chip_when_opted_in_once_per_episode_and_set(monkeypatch, tmp_path, clear_job_state):
     order, _events, _counters = _rig(monkeypatch, tmp_path, opt_in=True)
     assert await _gate() == OUTCOME_WAITING
-    assert order == ["rescan", "sbr ['31']"], "still off after the SBR: no check, the hold stands"
+    assert order == ["sbr ['31']"], "still off after the SBR: no check, the hold stands"
     order.clear()
     assert await _gate() == OUTCOME_WAITING
     assert order == [], "latched: once per hold episode and off-bus set"
     srv.device_hold_episode_since = datetime.now().isoformat()  # a new episode
     await _gate()
-    assert order[0] == "rescan"
+    assert order == ["sbr ['31']"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("opt_in, enumerated", [(False, False), (True, True)])
 async def test_the_gate_keeps_the_sbr_defaults(monkeypatch, tmp_path, clear_job_state, opt_in, enumerated):
-    """Before the bound: a gone chip without the opt-in, and an enumerated chip ever, get no SBR."""
+    """Before the bound: a gone chip without the opt-in, and an enumerated chip ever, get no SBR, and no
+    rescan takes its place."""
     order, _events, counters = _rig(monkeypatch, tmp_path, opt_in=opt_in, enumerated=enumerated)
     assert await _gate() == OUTCOME_WAITING
-    assert order == ["rescan"]
+    assert order == []
     assert counters["dirty_cleared"] == 0
 
 
 @pytest.mark.asyncio
 async def test_the_gate_waits_and_retries_when_a_tenant_holds_the_device(monkeypatch, tmp_path, clear_job_state):
-    order, _events, _counters = _rig(monkeypatch, tmp_path, rescan_heals=True, verdicts=[True])
+    order, _events, _counters = _rig(monkeypatch, tmp_path, opt_in=True)
     monkeypatch.setattr(srv.galaxy_recovery, "_tenant_active", lambda scan, **k: True)
     assert await _gate() == OUTCOME_WAITING and order == []
     monkeypatch.setattr(srv.galaxy_recovery, "_tenant_active", lambda scan, **k: False)
-    assert await _gate() == OUTCOME_RECOVERED, "nothing ran, so no latch: the next pass runs the rungs"
+    assert await _gate() == OUTCOME_WAITING, "nothing ran, so no latch: the next pass runs the rungs"
+    assert order == ["sbr ['31']"]
 
 
 # --- a chip off the bus with its PCIe node still present ---------------------------------------
@@ -723,16 +696,15 @@ async def test_a_chip_the_valve_isolates_during_the_settle_is_sbrd_before_the_ho
         return 1, ""
 
     monkeypatch.setattr(srv.recovery_mechanism, "reset_with_quiesce", mesh_then_valve)
-    monkeypatch.setattr(galaxy, "TRAY_DOWN_RESCAN_SETTLE_SEC", 0)
     await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
     assert order[:2] == ["mesh reset", "full check"], "the sweep: no SBR target yet"
-    assert order[2:4] == ["rescan", f"sbr ['{GONE}']"], "the SBR runs before the host rung"
+    assert order[2] == f"sbr ['{GONE}']", "the SBR runs before the host rung"
     assert "host_rung_sbr_owed" in events
     if heals and verdict:
-        assert order[4:] == ["full check"] and counters["dirty_cleared"] == 1
+        assert order[3:] == ["full check"] and counters["dirty_cleared"] == 1
     else:
         # A chip still off after the SBR gets no check (nothing could pass); a failed one keeps the hold.
-        assert order[4:] == (["full check"] if heals else []) + ["power cycle"]
+        assert order[3:] == (["full check"] if heals else []) + ["power cycle"]
         assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
 
 

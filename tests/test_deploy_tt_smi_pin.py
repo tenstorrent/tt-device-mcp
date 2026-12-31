@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Spec 08 I36: TTDEV_TT_SMI_PINNED=1 puts one exact tt-smi commit into the broker's venv, from the installer and the
-updater alike, and unset puts a released one there. The scripts' own lines run against a fake pip that writes the
+"""Spec 08 I36: the broker's venv gets one exact tt-smi commit, from the installer and the updater alike;
+TTDEV_TT_SMI_PINNED=0 puts a released one there. The scripts' own lines run against a fake pip that writes the
 direct_url.json a real one records for a git install; no network, no real venv."""
 
 import re
@@ -29,6 +29,7 @@ _DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 _PIN_SH = (_DEPLOY / "tt-smi-pin.sh").read_text()
 _PIN = re.search(r"^TT_SMI_PIN=([0-9a-f]{40})$", _PIN_SH, re.M).group(1)
 _ON = "TTDEV_TT_SMI_PINNED=1\n"
+_OFF = "TTDEV_TT_SMI_PINNED=0\n"
 
 # Like pip: the first plain install of a git tt-smi whose version is the installed one changes nothing, --force-reinstall
 # does. FAIL (a word in the arguments) makes that call fail.
@@ -83,8 +84,8 @@ def _apply(tmp, setting):
     [
         (_ON, "", _PIN),
         (_ON, "0" * 40, _PIN),  # an older pin
-        ("", _PIN, ""),
-        ("TTDEV_TT_SMI_PINNED=0\n", _PIN, ""),
+        ("", "", _PIN),
+        (_OFF, _PIN, ""),
     ],
     ids=["on", "on-older-pin", "unset", "off"],
 )
@@ -98,9 +99,9 @@ def test_the_setting_decides_which_tt_smi_is_installed(tmp_path, setting, has, w
     assert done.returncode == 0 and ran == [], "a venv that has it already is left alone"
 
 
-def test_an_unset_setting_on_a_released_tt_smi_runs_no_pip(tmp_path):
+def test_the_released_setting_on_a_released_tt_smi_runs_no_pip(tmp_path):
     _venv(tmp_path)
-    done, ran = _apply(tmp_path, "")
+    done, ran = _apply(tmp_path, _OFF)
     assert done.returncode == 0 and ran == []
 
 
@@ -129,24 +130,25 @@ def pin_box(box):  # noqa: F811
     return box
 
 
-def test_turning_it_on_at_the_installed_sha_installs_the_pin_and_restarts(pin_box):
-    done, lines, _ = _lap(pin_box, pin_box["installed"], stand_ins=_ON)
+@pytest.mark.parametrize("setting", ["", _ON], ids=["unset", "on"])
+def test_a_released_tt_smi_at_the_installed_sha_gets_the_pin_and_a_restart(pin_box, setting):
+    done, lines, _ = _lap(pin_box, pin_box["installed"], stand_ins=setting)
     assert done.returncode == 0, done.stderr
     assert _commit_in(pin_box["venv"]) == _PIN
     assert _restarts(lines), lines
-    done, lines, _ = _lap(pin_box, pin_box["installed"], stand_ins=_ON)
+    done, lines, _ = _lap(pin_box, pin_box["installed"], stand_ins=setting)
     assert done.returncode == 0 and lines == [], "the next lap is current"
 
 
 def test_turning_it_off_at_the_installed_sha_puts_the_release_back(pin_box):
     _lap(pin_box, pin_box["installed"], stand_ins=_ON)
-    done, lines, _ = _lap(pin_box, pin_box["installed"], now=100_000)
+    done, lines, _ = _lap(pin_box, pin_box["installed"], now=100_000, stand_ins=_OFF)
     assert done.returncode == 0, done.stderr
     assert _commit_in(pin_box["venv"]) == "" and _restarts(lines), lines
 
 
-def test_unset_on_a_released_tt_smi_is_current(pin_box):
-    done, lines, _ = _lap(pin_box, pin_box["installed"])
+def test_off_on_a_released_tt_smi_is_current(pin_box):
+    done, lines, _ = _lap(pin_box, pin_box["installed"], stand_ins=_OFF)
     assert done.returncode == 0 and lines == [], (done.stderr, lines)
 
 
@@ -165,10 +167,17 @@ def test_an_update_keeps_the_pin(pin_box):
     assert not any("tt-smi" in x for x in lines), lines
 
 
-def test_an_update_whose_pin_cannot_be_fetched_changes_nothing(pin_box):
+@pytest.mark.parametrize("installed", ["this-build", "an-older-one"])
+def test_an_update_whose_pin_cannot_be_fetched_changes_nothing(pin_box, installed):
+    """Also on a box with no setting whose installed build still took a released tt-smi by default."""
+    if installed == "an-older-one":
+        old = _PIN_SH.replace('"${TTDEV_TT_SMI_PINNED:-1}" = 0', '"${TTDEV_TT_SMI_PINNED:-0}" = 0')
+        assert old != _PIN_SH
+        pin_box["installed"] = _commit(pin_box["clone"], {"deploy/tt-smi-pin.sh": old})
+        (pin_box["tmp"] / "root" / "installed.sha").write_text(pin_box["installed"] + "\n")
     (pin_box["venv"] / "fail").write_text("tt-smi @ git")
-    new = _push(pin_box, {"src/tt_device_mcp/server.py": "x = 2\n"})
-    done, lines, _ = _lap(pin_box, new, stand_ins=_ON)
+    new = _push(pin_box, {"src/tt_device_mcp/server.py": "x = 2\n", "deploy/tt-smi-pin.sh": _PIN_SH})
+    done, lines, _ = _lap(pin_box, new)
     assert done.returncode == 1 and "not marking current" in done.stderr
     assert _installed(pin_box) == pin_box["installed"] and not _restarts(lines)
     assert [x for x in lines if x.startswith("pip")] == [
@@ -206,10 +215,10 @@ def test_turning_it_off_after_a_rollback_changes_the_tt_smi_of_the_running_build
     (pin_box["tmp"] / "root" / "bad-head").write_text(bad + "\n")
     info = next((pin_box["venv"] / "lib").glob("python*/site-packages/tt_smi-*.dist-info"))
     (info / "direct_url.json").write_text(f'{{"vcs_info": {{"commit_id": "{_PIN}"}}}}')
-    done, lines, _ = _lap(pin_box, bad)
+    done, lines, _ = _lap(pin_box, bad, stand_ins=_OFF)
     assert done.returncode == 0 and _restarts(lines), (done.stderr, lines)
     assert _commit_in(pin_box["venv"]) == "" and _installed(pin_box) == pin_box["installed"]
-    done, lines, _ = _lap(pin_box, bad)
+    done, lines, _ = _lap(pin_box, bad, stand_ins=_OFF)
     assert done.returncode == 0 and lines == [], "still waiting for the branch to move past it"
 
 
@@ -224,7 +233,8 @@ def test_an_installer_run_keeps_the_setting(tmp_path, caller, kept):
 
 
 @pytest.mark.parametrize(
-    "config, want", [(_ON, "1"), ('TTDEV_TT_SMI_PINNED="1"\n', "1"), ("TTDEV_BRANCH=main\n", ""), (None, "")]
+    "config, want",
+    [(_ON, "1"), ('TTDEV_TT_SMI_PINNED="1"\n', "1"), (_OFF, "0"), ("TTDEV_BRANCH=main\n", ""), (None, "")],
 )
 def test_the_installer_builds_the_new_venv_with_the_boxs_setting(tmp_path, config, want):
     text = (_DEPLOY / "install-tt-device-broker.sh").read_text()

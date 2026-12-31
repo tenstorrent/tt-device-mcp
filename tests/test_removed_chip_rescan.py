@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Spec 04 I69: a chip the broker removed is reset before anything re-enumerates it.
 
-The bridge rung used to run a bare PCI rescan after every pass, even when no reset reached a chip
-the broker had removed while it was hung. The rescan re-enumerates that chip and the driver probes
-it. These tests build a fake sysfs (one bridge per chip) and record the order of setpci writes and
+The bridge rung's one rescan is the batch rescan after its bridge resets, and it runs only when every
+removed chip was reset: a rescan re-enumerates a hung chip and the driver probes it. These tests build a fake sysfs (one bridge per chip) and record the order of setpci writes and
 rescans."""
 
 import asyncio
@@ -151,7 +150,6 @@ async def test_a_removed_chip_is_reset_through_its_recorded_bridge_then_rescanne
     assert bus.trace[:2] == [("sbr", "0000:40:01.1"), ("rescan",)], bus.trace
     assert srv.isolated_chips == set()
     assert pci.removed_chip("13") is None, "a chip back on the bus keeps no removal record"
-    assert not _kinds(rung, "pci_rescan_withheld")
 
 
 @pytest.mark.asyncio
@@ -210,7 +208,6 @@ async def test_a_stale_recorded_bridge_is_refused(tmp_path, monkeypatch, rung, s
     assert bus.trace == [], "no reset through a stale bridge, and no rescan of the un-reset chip"
     assert [f["reason"] for f in _kinds(rung, "recorded_bridge_refused")] == [stale]
     assert srv.galaxy_recovery.last_bridge_reset_reasons == {"13": {"reason": "no_bridge"}}
-    assert _kinds(rung, "pci_rescan_withheld")[0]["reason"] == "removed_chip_not_reset"
     assert srv.isolated_chips == {"13"}
 
 
@@ -228,8 +225,6 @@ async def test_no_rescan_when_a_removed_chip_has_no_usable_bridge(tmp_path, monk
         "13": {"reason": "rescan_withheld"},
         "14": {"reason": "no_bridge"},
     }
-    withheld = _kinds(rung, "pci_rescan_withheld")
-    assert withheld and withheld[0]["unreset"] == ["14"]
     assert srv.isolated_chips == {"13", "14"}
 
 
@@ -249,7 +244,6 @@ async def test_a_partial_round_resets_only_the_new_chip_and_the_spent_one_does_n
     assert await srv.galaxy_recovery._sbr(lambda m: None) is False, "13 is still off the bus"
     assert [t for t in bus.trace if t[0] == "sbr"] == [("sbr", "0000:40:01.2")], bus.trace
     assert ("rescan",) in bus.trace, bus.trace
-    assert not _kinds(rung, "pci_rescan_withheld")
     assert srv.isolated_chips == {"13"}
     assert pci.removed_chip("14") is None
     assert srv.galaxy_recovery.last_bridge_reset_reasons.get("13") == {"reason": "sbr_spent_this_hold"}
@@ -262,7 +256,6 @@ async def test_no_rescan_for_a_removed_chip_without_privilege(tmp_path, monkeypa
     monkeypatch.setattr(recovery_pkg, "bridge_reset_enabled", lambda: False)
     assert await _run({"13"}) is False
     assert bus.trace == []
-    assert _kinds(rung, "pci_rescan_withheld")[0]["reason"] == "removed_chip_not_reset"
     assert srv.isolated_chips == {"13"}
 
 
@@ -274,22 +267,6 @@ async def test_no_rescan_when_the_host_reset_gate_refuses(tmp_path, monkeypatch,
     monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda n: (False, "too many resets"))
     assert await _run({"13"}) is False
     assert bus.trace == []
-    assert _kinds(rung, "pci_rescan_withheld")[0]["reason"] == "host_reset_gated"
-
-
-@pytest.mark.asyncio
-async def test_a_gate_refusal_keeps_the_bare_rescan_for_a_chip_the_broker_did_not_remove(tmp_path, monkeypatch, rung):
-    """A gate refusal stops the SBR, not the rescan: with no removed chip in the pass the 3 s rescan
-    still runs, as before I69, and a chip whose /dev node only went missing comes back on it."""
-    bus = FakeBus(tmp_path, monkeypatch)
-    (bus.cls / "tenstorrent!13" / "device").unlink()
-    (bus.cls / "tenstorrent!13").rmdir()
-    bus.reset_since_remove.add("13")  # the rescan re-creates its node
-    monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda n: (False, "too many resets"))
-    assert await _run({"13"}) is True
-    assert bus.trace == [("rescan",)], "no SBR past the gate, one bare rescan"
-    assert not _kinds(rung, "pci_rescan_withheld")
-    assert srv.isolated_chips == set()
 
 
 @pytest.mark.asyncio
@@ -317,8 +294,7 @@ async def test_the_link_retrains_after_the_last_sbr_before_the_rescan(tmp_path, 
 @pytest.mark.asyncio
 async def test_a_removed_chip_rung_stays_inside_its_stated_worst_case(tmp_path, monkeypatch, rung):
     """The I69 time bound for a removed chip that never returns: three SBRs, each followed by the 1 s
-    retrain settle and the 10 s re-bind poll, with the 4 s settle between tries, then the 3 s rescan
-    the pass ends with (the chip was reset this pass, so it may run): 44.3 s of waits."""
+    retrain settle and the 10 s re-bind poll, with the 4 s settle between tries: 41.3 s of waits."""
     bus = FakeBus(tmp_path, monkeypatch, come_back=False)
     bus.remove("13")
     monkeypatch.setattr(recovery_pkg, "BRIDGE_RESET_SETTLE_SEC", 4)
@@ -334,21 +310,25 @@ async def test_a_removed_chip_rung_stays_inside_its_stated_worst_case(tmp_path, 
     assert await _run({"13"}) is False
     tries = recovery_pkg.BRIDGE_RESET_MAX_TRIES
     assert [t[0] for t in bus.trace].count("sbr") == tries
-    bound = tries * (0.1 + bridge.SBR_RETRAIN_SETTLE_SEC + 20 * 0.5) + (tries - 1) * 4 + 3
-    assert sum(waited) == pytest.approx(bound) and bound == pytest.approx(44.3), waited
+    bound = tries * (0.1 + bridge.SBR_RETRAIN_SETTLE_SEC + 20 * 0.5) + (tries - 1) * 4
+    assert sum(waited) == pytest.approx(bound) and bound == pytest.approx(41.3), waited
 
 
 @pytest.mark.asyncio
-async def test_the_bare_rescan_stays_for_a_chip_the_broker_did_not_remove(tmp_path, monkeypatch, rung):
-    """A chip whose node vanished without a broker remove (measured: still bound, only its /dev node
-    gone) keeps the cheap rescan: nothing says it is hung."""
+async def test_a_chip_no_bridge_write_reaches_gets_no_rescan_of_its_own(tmp_path, monkeypatch, rung):
+    """Spec 04 I124: a rescan is only ever part of a reset, also for a chip the broker did not remove. The chip stays
+    isolated and owes the mesh reset."""
     bus = FakeBus(tmp_path, monkeypatch)
     (bus.cls / "tenstorrent!13" / "device").unlink()
     (bus.cls / "tenstorrent!13").rmdir()
-    monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", lambda idx, bdf: None)
-    assert await _run({"13"}) is False
-    assert ("rescan",) in bus.trace
-    assert not _kinds(rung, "pci_rescan_withheld")
+    for refuse in ("no bridge", "gate"):
+        if refuse == "gate":
+            monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda n: (False, "too many resets"))
+        else:
+            monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", lambda idx, bdf: None)
+        assert await _run({"13"}) is False
+        assert bus.trace == [], refuse
+        assert srv.isolated_chips == {"13"} and srv.recovery_mechanism.reset_owed_chips == {"13"}
 
 
 def test_a_returned_chip_drops_its_removal_record(tmp_path, monkeypatch):
@@ -481,16 +461,12 @@ async def test_a_pass_for_another_chip_resets_the_reloaded_chip_before_any_resca
 
 
 @pytest.mark.asyncio
-async def test_an_unreset_record_outside_the_targets_withholds_the_bare_rescan(tmp_path, monkeypatch, rung):
-    """The bare-rescan withhold counts every removal record not reset this pass, not only the pass's
-    targets: with the host reset gate closed nothing is reset, so no rescan runs at all."""
+async def test_with_the_host_reset_gate_closed_nothing_is_reset_and_no_rescan_runs(tmp_path, monkeypatch, rung):
     bus = FakeBus(tmp_path, monkeypatch, come_back=False)
     monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda n: (False, "test gate"))
     bus.remove("13")
     assert await _run({"14"}) is False
     assert ("rescan",) not in bus.trace, bus.trace
-    (withheld,) = _kinds(rung, "pci_rescan_withheld")
-    assert withheld["unreset"] == ["13"]
 
 
 def test_a_record_from_an_earlier_boot_is_dropped_at_start(tmp_path, monkeypatch):
@@ -531,8 +507,8 @@ def test_a_record_clears_when_its_address_is_enumerated_again(tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_the_removed_chip_rung_worst_case_for_two_chips(tmp_path, monkeypatch, rung):
     """The N-chip bound: the first pass asserts each chip's SBR (0.1 s each), then one 1 s retrain
-    settle and one 10 s re-bind poll before the batched rescan; the retries then run serially per
-    chip (4 + 11.1 s, twice: 30.2 s each); then the closing 3 s rescan. 14 + 30.3*N s in all."""
+    settle, the batched rescan and one 10 s re-bind poll; the retries then run serially per chip
+    (4 + 11.1 s, twice: 30.2 s each). 11 + 30.3*N s in all."""
     bus = FakeBus(tmp_path, monkeypatch, come_back=False)
     bus.remove("13")
     bus.remove("14")
@@ -548,7 +524,7 @@ async def test_the_removed_chip_rung_worst_case_for_two_chips(tmp_path, monkeypa
     monkeypatch.setattr(bridge.time, "sleep", lambda s: waited.append(s))
     assert await _run({"13", "14"}) is False
     assert [t[0] for t in bus.trace].count("sbr") == 2 * recovery_pkg.BRIDGE_RESET_MAX_TRIES
-    assert sum(waited) == pytest.approx(14 + 30.3 * 2) == pytest.approx(74.6), waited
+    assert sum(waited) == pytest.approx(11 + 30.3 * 2) == pytest.approx(71.6), waited
 
 
 def test_a_record_is_kept_while_only_its_index_is_reused(tmp_path, monkeypatch):
@@ -610,7 +586,7 @@ async def test_status_shows_the_bridge_rung_as_a_device_reset(tmp_path, monkeypa
     assert srv._get_queue_status()["device_resetting"] is False, "over once the op ends"
 
 
-# --- spec 04 I101: a chip with no usable removal record reaches its bridge through the banked baseline -
+# --- spec 04 I101: a chip whose record has no usable bridge reaches it through the banked baseline -----
 
 
 def _bank(*bdfs):
@@ -623,44 +599,31 @@ def _bank(*bdfs):
     (evidence.health_dir() / hostpci.PCIE_LINK_BASELINE_FILE).write_text(json.dumps({"links": links}))
 
 
-def _drop_again(bus, idx):
-    """Isolated, brought back by a reset (its record dropped), then off the bus again on its own."""
+def _removed_with_no_bridge(bus, idx):
     bus.remove(idx)
-    bus.enumerate(idx)
-    assert pci.removed_chip(idx) is None, "back on the bus: the record is gone"
-    bdf, _ = CHIPS[idx]
-    (bus.devices / bdf).unlink()
-    (bus.cls / f"tenstorrent!{idx}" / "device").unlink()
-    (bus.cls / f"tenstorrent!{idx}").rmdir()
+    pci.REMOVED_CHIPS[idx]["bridge"] = None
 
 
-def test_a_chip_whose_record_was_dropped_gets_its_sbr_through_the_banked_port(tmp_path, monkeypatch, rung):
-    """The mesh reset's driver wait asks for the SBR of a chip that an earlier SBR brought back (so its removal record
-    is gone) and that left the bus again."""
+def test_a_removed_chip_with_no_recorded_bridge_gets_its_sbr_through_the_banked_port(tmp_path, monkeypatch, rung):
     bus = FakeBus(tmp_path, monkeypatch)
     _bank("0000:46:00.0", "0000:47:00.0")
-    _drop_again(bus, "13")
-    assert bridge.reset_removed_chip("13", "0000:46:00.0") is True
+    _removed_with_no_bridge(bus, "13")
+    assert bridge.reset_removed_chip("13") is True
     assert [t for t in bus.trace if t[0] == "sbr"] == [("sbr", "0000:40:01.1")]
     assert ("rescan",) not in bus.trace, "no rescan of its own (I69): the caller's next one adds it"
     assert _kinds(rung, "saved_topology_bridge") == [{"chip": "13", "bdf": "0000:46:00.0", "bridge": "0000:40:01.1"}]
     assert not _kinds(rung, "bridge_reset_failed")
 
 
-@pytest.mark.parametrize("why", ["no_bdf", "not_banked", "no_baseline"])
+@pytest.mark.parametrize("why", ["not_banked", "no_baseline"])
 def test_a_chip_with_no_saved_mapping_keeps_no_bridge(tmp_path, monkeypatch, rung, why):
-    """No address from the startup map, no banked link for it, or no baseline at all: nothing fires,
-    the same no_bridge as before (a spent no_bridge chip still withholds the I69 rescan)."""
     bus = FakeBus(tmp_path, monkeypatch)
     if why == "not_banked":
         _bank("0000:47:00.0")
-    elif why == "no_bdf":
-        _bank("0000:46:00.0", "0000:47:00.0")
-    _drop_again(bus, "13")
-    bdf = None if why == "no_bdf" else "0000:46:00.0"
-    assert bridge.reset_removed_chip("13", bdf) is None
+    _removed_with_no_bridge(bus, "13")
+    assert bridge.reset_removed_chip("13") is None
     assert bus.trace == []
-    assert _kinds(rung, "bridge_reset_failed") == [{"chip": "13", "bdf": bdf, "reason": "no_bridge"}]
+    assert _kinds(rung, "bridge_reset_failed") == [{"chip": "13", "bdf": "0000:46:00.0", "reason": "no_bridge"}]
     assert not _kinds(rung, "saved_topology_bridge")
 
 
@@ -670,7 +633,7 @@ def test_a_stale_banked_port_is_refused(tmp_path, monkeypatch, rung, stale):
     (or a malformed entry) fires no reset through it."""
     bus = FakeBus(tmp_path, monkeypatch)
     _bank("0000:46:00.0")
-    _drop_again(bus, "13")
+    _removed_with_no_bridge(bus, "13")
     br = "0000:40:01.1"
     if stale == "bridge_gone":
         (bus.devices / br).unlink()
@@ -681,7 +644,7 @@ def test_a_stale_banked_port_is_refused(tmp_path, monkeypatch, rung, stale):
     else:
         path = evidence.health_dir() / hostpci.PCIE_LINK_BASELINE_FILE
         path.write_text(json.dumps({"links": {"0000:46:00.0": {"port": "../../evil"}}}))
-    assert bridge.reset_removed_chip("13", "0000:46:00.0") is None
+    assert bridge.reset_removed_chip("13") is None
     assert bus.trace == []
     reason = "bad_port" if stale == "port_not_a_bdf" else stale
     assert [f["reason"] for f in _kinds(rung, "saved_topology_bridge_refused")] == [reason]
@@ -693,15 +656,9 @@ def test_a_usable_record_still_wins_over_the_banked_port(tmp_path, monkeypatch, 
     bus = FakeBus(tmp_path, monkeypatch)
     _bank("0000:46:00.0")
     bus.remove("13")
-    assert bridge.reset_removed_chip("13", "0000:46:00.0") is True
+    assert bridge.reset_removed_chip("13") is True
     assert [t for t in bus.trace if t[0] == "sbr"] == [("sbr", "0000:40:01.1")]
     assert not _kinds(rung, "saved_topology_bridge")
-
-
-def test_the_broker_hands_the_driver_wait_sbr_its_live_startup_map(monkeypatch):
-    """The shared mechanism reads the broker's startup map at SBR time, not a copy from construction."""
-    monkeypatch.setattr(srv, "device_pci_map", {"24": "0000:81:00.0"})
-    assert srv.recovery_mechanism.chip_pci_map() == {"24": "0000:81:00.0"}
 
 
 def test_the_records_file_write_never_holds_up_the_remove(tmp_path, monkeypatch):

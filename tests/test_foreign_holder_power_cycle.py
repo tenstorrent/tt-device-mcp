@@ -295,7 +295,7 @@ async def test_an_unreadable_scan_at_the_bound_runs_the_ladder_and_sweep_resets_
     rig["beats"] = _beats_without(_off(rig["map"], {3: 1}))
     off = sorted(set(map(str, range(EXPECTED))) - set(rig["beats"]), key=int)
     await rig["g"].escalate("offbus-forced", off, EXPECTED, lambda m: None, bound=True)
-    assert rig["order"] == ["rescan", "glx_reset", "sweep", "power_cycle"], "no tenant: the rescan rung runs first"
+    assert rig["order"] == ["glx_reset", "sweep", "power_cycle"]
     assert [name for name, refused in rig["refusals"] if refused] == []
     assert box.sent == {} and "released" not in rig["order"]
     scans = [f for kind, f in events if kind == "pre_reset_holder_scan"]

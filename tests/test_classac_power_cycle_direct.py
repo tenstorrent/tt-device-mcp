@@ -42,7 +42,7 @@ def _beats_without(off: set) -> dict:
 
 @pytest.fixture
 def rig(monkeypatch, tmp_path, galaxy_trays):
-    """srv.galaxy_recovery with the rescan, the capture, the mesh reset, the sweep's resets and the power cycle recorded
+    """srv.galaxy_recovery with a rescan, the capture, the mesh reset, the sweep's resets and the power cycle recorded
     in ``rig['order']`` and timed on ``rig['clock']``; the bus is read from ``rig['beats']``."""
     g = srv.galaxy_recovery
     state = {
@@ -73,7 +73,6 @@ def rig(monkeypatch, tmp_path, galaxy_trays):
     monkeypatch.setattr(g.mechanism, "whole_tray_off", None)  # spec 04 I73 latch: the mechanism is shared
     monkeypatch.setattr(g.mechanism, "_ac_power_paged", 0.0)
     monkeypatch.setattr(g.mechanism, "_ac_power_logged", set())
-    monkeypatch.setattr(galaxy, "TRAY_DOWN_RESCAN_SETTLE_SEC", 0)
     monkeypatch.setattr(galaxy, "_settle_before_host_rung_sec", lambda: 0)
     # No operator check installed or configured: nothing objects.
     monkeypatch.setenv("TTDEV_ROOT", str(tmp_path))
@@ -83,7 +82,6 @@ def rig(monkeypatch, tmp_path, galaxy_trays):
     ):
         monkeypatch.delenv(name, raising=False)
 
-    monkeypatch.setattr(galaxy, "_pci_rescan", lambda: order.append("rescan"))
     monkeypatch.setattr(g, "_tray_down_capture", lambda onset, expected: order.append("capture") or {})
 
     async def power_cycle(log, reason):
@@ -160,7 +158,7 @@ def test_the_fault_class_of_an_off_bus_set(galaxy_trays):
 async def test_a_whole_tray_goes_to_the_power_cycle_with_no_reset(rig, spec):
     rig["beats"] = _beats_without(_off(rig["map"], spec))
     assert await _gate(rig, galaxy.STAGE_SMI_RESET) == galaxy.OUTCOME_WAITING
-    assert rig["order"] == ["rescan", "capture", "power_cycle"], "no mesh reset, tray re-power or sweep"
+    assert rig["order"] == ["capture", "power_cycle"], "no mesh reset, tray re-power or sweep"
     ((_, fired),) = [(k, f) for k, f in rig["events"] if k == "power_cycle_direct"]
     assert fired["fault_class"] == galaxy.FAULT_CLASS_WHOLE_TRAY and fired["phase"] == "firing"
 
@@ -172,7 +170,7 @@ async def test_an_idle_whole_tray_hold_cycles_with_no_reset(rig, monkeypatch, ph
     monkeypatch.setattr(rig["g"], "_escalate_offbus_stuck_hold", lambda *a, **k: _record(ladders, "offbus"))
     rig["beats"] = _beats_without(_off(rig["map"], {2: 8}))
     assert await rig["g"].escalate(phase, [], EXPECTED, lambda m: None) == galaxy.OUTCOME_TERMINAL
-    assert rig["order"] == ["rescan", "capture", "power_cycle"] and ladders == []
+    assert rig["order"] == ["capture", "power_cycle"] and ladders == []
 
 
 @pytest.mark.asyncio
@@ -284,7 +282,7 @@ async def test_the_failed_reset_mark_is_set_by_a_failed_reset_and_cleared_at_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("spec, prelude", [({3: 1}, []), ({3: 4}, ["rescan", "capture"])])
+@pytest.mark.parametrize("spec, prelude", [({3: 1}, []), ({3: 4}, ["capture"])])
 async def test_a_partial_drop_keeps_the_ladder(rig, monkeypatch, spec, prelude):
     monkeypatch.setattr(srv, "device_hold_episode_since", (datetime.now() - timedelta(minutes=2)).isoformat())
     rig["beats"] = _beats_without(_off(rig["map"], spec))
@@ -330,7 +328,7 @@ async def test_with_no_power_cycle_opted_in_the_ladder_runs(rig, monkeypatch):
     monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: False)
     rig["beats"] = _beats_without(_off(rig["map"], {3: 8}))
     await _gate(rig, galaxy.STAGE_SMI_RESET)
-    assert rig["order"] == ["rescan", "capture", "glx_reset"]
+    assert rig["order"] == ["capture", "glx_reset"]
     assert ("power_cycle_direct", "not_opted_in") in [(k, f.get("phase")) for k, f in rig["events"]]
 
 
@@ -345,7 +343,7 @@ async def test_a_and_c_on_a_set_whose_reset_failed_in_an_earlier_hold_still_cycl
     mech.note_rung_failed(earlier, "mesh_reset", off, off, rc=1)
     assert not mech.mesh_reset_failed_since_release and mech.rung_failed_unchanged("", "mesh_reset", off)
     rig["beats"] = _beats_without(off)
-    prelude = ["rescan", "capture"] if case == "whole_tray" else []
+    prelude = ["capture"] if case == "whole_tray" else []
     assert await _gate(rig, galaxy.STAGE_SMI_RESET) == galaxy.OUTCOME_WAITING
     assert rig["order"] == prelude + ["power_cycle"], "no mesh reset, tray re-power or sweep"
     ((_, fired),) = [(k, f) for k, f in rig["events"] if k == "power_cycle_direct"]

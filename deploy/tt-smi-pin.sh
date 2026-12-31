@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The tt-smi in the broker's venv, sourced by broker-venv.sh (the installer) and tt-device-autoupdate.sh
-# (spec 08 I36). TTDEV_TT_SMI_PINNED=1 in /etc/default/tt-device-broker: exactly TT_SMI_PIN. Anything else: a
-# released tt-smi. The repo is a literal, like the updater's own source (I16).
+# (spec 08 I36): exactly TT_SMI_PIN. TTDEV_TT_SMI_PINNED=0 in /etc/default/tt-device-broker: a released tt-smi.
+# The repo is a literal, like the updater's own source (I16).
 #
 # Full 40-char SHA: pip fetches it by hash.
 TT_SMI_PIN=848aefcddd13a8f345ce24f2d9bfdb090b6e8caa
@@ -17,7 +17,7 @@ tt_smi_current() {
         [ ! -r "$f" ] || IFS= read -r -d '' s < "$f" || true
     done
     if [[ $s =~ $re ]]; then have="${BASH_REMATCH[1]}"; fi
-    if [ "${TTDEV_TT_SMI_PINNED:-0}" = 1 ]; then [ "$have" = "$TT_SMI_PIN" ]; else [ -z "$have" ]; fi
+    if [ "${TTDEV_TT_SMI_PINNED:-1}" = 0 ]; then [ -z "$have" ]; else [ "$have" = "$TT_SMI_PIN" ]; fi
 }
 
 tt_smi_stock() {
@@ -30,7 +30,7 @@ tt_smi_stock() {
 tt_smi_apply() {
     local want="tt-smi @ git+$TT_SMI_PIN_REPO@$TT_SMI_PIN"
     tt_smi_current "$1" && return 0
-    if [ "${TTDEV_TT_SMI_PINNED:-0}" != 1 ]; then tt_smi_stock "$1"; return; fi
+    if [ "${TTDEV_TT_SMI_PINNED:-1}" = 0 ]; then tt_smi_stock "$1"; return; fi
     "$1/bin/pip" install -q "$want" || return 1
     tt_smi_current "$1" || "$1/bin/pip" install -q --force-reinstall --no-deps "$want" || return 1
     if tt_smi_current "$1" && timeout 120 "$1/bin/tt-smi" --help >/dev/null; then return 0; fi

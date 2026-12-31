@@ -604,18 +604,20 @@ job log, so every "installed" claim below is verified, not assumed.
   Reason: with `current` still on the old build, the start check (spec 03 I4) runs the wrong tool or exits 77 and holds
   the device for the whole build (about 3 minutes of a 5-minute hold measured), against a restart that costs a serving box seconds.
 
-- **I36 — `TTDEV_TT_SMI_PINNED=1` puts one exact tt-smi commit into the broker's venv; unset or anything else, a
-  release.** The commit and its repo are literals in `deploy/tt-smi-pin.sh`, the only place they are written (I16's
-  reason: root installs it). The setting is per host, off by default.
+- **I36 — The broker's venv gets one exact tt-smi commit; only `TTDEV_TT_SMI_PINNED=0` gives a release.** The commit
+  and its repo are literals in `deploy/tt-smi-pin.sh`, the only place they are written (I16's reason: root installs it).
+  The setting is per host.
   - The installer applies it to the new venv before it is verified (I26) and keeps it across a rerun, from the caller's environment
-    or else the box's own file; an explicit `0` turns it off.
+    or else the box's own file; an explicit `0` is the way back to a release.
   - The updater applies it to the live venv in every install, before the package. The setting alone is enough: a lap at the installed sha
     whose venv has another tt-smi than the setting asks for (told by the commit pip records, never by the version) is not current,
     and it goes through every gate of an update (rate limit, quiet period, idle, window, hold), then installs and restarts. A
     venv that has it already runs no pip for it, so later updates keep it.
   - A pin that cannot be fetched or built leaves the installed tt-smi as it was, and one that does not start
     is replaced by the release; in both cases the installer keeps the live venv and the updater ends the lap without a restart, not marking current. The
-    next lap tries again, and the host takes no other update until it works or the setting is off.
+    next lap tries again, and the host takes no other update until it works or the setting is `0`. A host with no line for the
+    setting, updated from a build whose default was the release, takes the same path: the updater reads the default from the pulled
+    tree. An updater from before the pin installs the new build with a release, and its own next lap, now the new updater's, puts the pin in.
   - An install that swapped the tt-smi and ended before its restart is not current (`tt-smi.pending` in the broker root, removed at the
     restart): the next lap runs it again. A lap at the installed sha leaves the recorded previous build (I34) alone, and on a box
     rolled back from the branch's head it changes the tt-smi of the build that runs, never installing that head.

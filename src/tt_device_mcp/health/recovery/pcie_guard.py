@@ -312,18 +312,6 @@ def rescan_tt_root_ports() -> list:
     return done
 
 
-def rescan_bridge_buses(bridges: list) -> list:
-    """Rescan only the bus below each of ``bridges`` (the recorded parents of chips the broker removed), through the
-    kernel's ``<bridge>/pci_bus/<bus>/rescan``. The write a removed chip needs to be listed again, aimed at its own
-    port and no other. Blocking: callers run it through the one in-flight PCI writer. Returns the bridges rescanned;
-    raises :class:`NoTtRootPort` (an OSError) when none could be."""
-    iommu_mode.odd_chips()  # as in rescan_tt_root_ports
-    done = [bridge for bridge in bridges if _rescan_below(bridge)]
-    if not done:
-        raise NoTtRootPort(f"no removed chip's bridge could be rescanned (asked: {bridges or 'none'})")
-    return done
-
-
 def tray_bus_groups(endpoints: Optional[dict] = None) -> Optional[dict]:
     """tt-smi's ``{tray: bus group}`` table for this host's architecture, or None when it cannot be known (tt-smi
     missing, an unreadable or mixed architecture, or no Tenstorrent function now or ever seen). With every chip off the

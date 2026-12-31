@@ -9597,11 +9597,21 @@ async def test_an_offbus_hold_with_a_reported_fault_lifts_only_on_the_full_gate(
     assert srv.fsm.record.why == "off_bus", "an off-bus drop was tagged as a present-mesh eth freeze"
 
     _chips_back(monkeypatch, tmp_path)
+    srv.recovery_mechanism.reset_owed_chips.clear()  # a mesh reset ran (spec 04 I124)
     monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", None, raising=False)
     unverified = _relift_verify(monkeypatch, None)
     await srv._attempt_idle_relift()
     assert True in unverified, "the relift's full gate must run the fabric pass"
     assert srv.fsm.state is ServerState.RECOVERING, "lifted on a fabric pass that could not verify"
+
+    _relift_verify(monkeypatch, True)
+    events = []
+    patch_health_event(monkeypatch, lambda name, *a, **k: events.append(name))
+    srv.recovery_mechanism.reset_owed_chips.add("3")
+    await srv._attempt_idle_relift()
+    assert "hold_lift_refused" in events and "device_relift" not in events, "a refused lift is not reported as one"
+    assert srv.fsm.state is ServerState.RECOVERING, "lifted with an owed mesh reset (spec 04 I124)"
+    srv.recovery_mechanism.reset_owed_chips.clear()
 
     passed = _relift_verify(monkeypatch, True)
     await srv._attempt_idle_relift()
@@ -9619,6 +9629,7 @@ async def test_a_down_episode_of_a_reported_fault_offbus_hold_is_rechecked(monke
     assert srv.fsm.state is ServerState.DOWN
 
     _chips_back(monkeypatch, tmp_path)
+    srv.recovery_mechanism.reset_owed_chips.clear()  # a mesh reset ran (spec 04 I124)
     monkeypatch.setattr(srv, "_down_offbus_recheck_monotonic", 0.0)
     monkeypatch.setattr(srv, "heartbeat_supported", lambda *a: False)
     monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: None)
@@ -14320,48 +14331,26 @@ def test_a_failed_recovery_delays_the_ladder_but_never_ends_it(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_bridge_less_chip_is_rescanned_before_anything_destructive(monkeypatch, tmp_path):
-    """A chip with no parent bridge is not automatically a departed ASIC. Measured twice on a
-    loudbox: the endpoint was still in lspci and still bound to the driver, and only its /dev node
-    was missing — a state the gate reports as 'off the PCIe bus' because it counts sysfs nodes. Left
-    to the old ladder that routes past every cheap remedy to a reboot or a chassis power cycle, when
-    a bare PCI rescan restores it in about a second with no downtime. The rescan must be tried, and
-    a chip it brings back must end the recovery there."""
+async def test_a_bridge_less_chip_gets_no_rescan_of_ours_and_owes_the_mesh_reset(monkeypatch):
+    """Spec 04 I81/I124: a chip with no parent bridge gets no bare rescan. The rung fails, the chip stays out and owes the
+    mesh reset, which runs next."""
     rescans = []
     monkeypatch.setattr(srv, "isolated_chips", {"0"})
     monkeypatch.setattr(srv, "device_pci_map", {"0": "0000:61:00.0"})
     monkeypatch.setattr(srv, "write_action_log", lambda *a, **k: None)
     patch_health_event(monkeypatch, lambda *a, **k: None)
-    # No bridge for this chip -> the per-chip rung is inapplicable, which is the case under test.
-    # None (not a falsy string) is what the code reads as "no bridge to write to".
-    monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", lambda idx, bdf: None)
-
-    class FakePath:
-        def __init__(self, p):
-            self.p = str(p)
-
-        def write_text(self, v):
-            raise AssertionError(f"no bare sysfs write expected here: {self.p}")
-
-        def exists(self):
-            # The node reappears only AFTER a rescan has run — exactly the real behaviour.
-            return "tenstorrent!0" in self.p and bool(rescans)
-
-    monkeypatch.setattr(recovery_pkg, "Path", FakePath)
-    # The rescan is scoped to the Tenstorrent root ports (spec 04 I95), never /sys/bus/pci/rescan.
+    monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", lambda idx, bdf: None)  # None: no bridge to write to
     monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", lambda: rescans.append("tt root ports") or ["p"])
 
-    ok = await srv.galaxy_recovery._recover_isolated_chips(lambda *a, **k: None)
-
-    assert rescans, "the rescan rung never ran — the cheap recovery was skipped"
-    assert ok, "the chip came back on the rescan, so recovery must succeed and not escalate further"
+    assert await srv.galaxy_recovery._recover_isolated_chips(lambda *a, **k: None) is False
+    assert rescans == [] and srv.isolated_chips == {"0"}
+    assert srv.recovery_mechanism.reset_owed_chips == {"0"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", ["bridge reset", "bare rescan"])
-async def test_an_isolated_chip_rung_blocked_in_the_kernel_fails_in_bounded_time(monkeypatch, blocked):
-    """A PCI remove blocked in the kernel holds the rescan/remove lock, so a bridge reset (its own rescan) or a bare
-    rescan behind it never returns."""
+async def test_an_isolated_chip_rung_blocked_in_the_kernel_fails_in_bounded_time(monkeypatch):
+    """A PCI remove blocked in the kernel holds the rescan/remove lock, so a bridge reset (its own rescan) behind it
+    never returns."""
     import threading
 
     events = []
@@ -14370,34 +14359,15 @@ async def test_an_isolated_chip_rung_blocked_in_the_kernel_fails_in_bounded_time
     monkeypatch.setattr(srv, "device_pci_map", {"0": "0000:61:00.0"})
     monkeypatch.setattr(srv, "write_action_log", lambda *a, **k: None)
     patch_health_event(monkeypatch, lambda name, *a, **k: events.append(name))
-    monkeypatch.setattr(recovery_base, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.2)
     monkeypatch.setattr(recovery_pkg, "bridge_reset_call_timeout", lambda: 0.2)
-
-    def bridge(idx, bdf):
-        if blocked == "bridge reset":
-            kernel_lock.wait(30)
-        return None  # no bridge: the bare rescan rung follows
-
-    class BlockedPath:
-        def __init__(self, p):
-            self.p = str(p)
-
-        def write_text(self, v):
-            kernel_lock.wait(30)
-
-        def exists(self):
-            return False
-
-    monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", bridge)
-    monkeypatch.setattr(recovery_pkg, "Path", BlockedPath)
-    monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", lambda: kernel_lock.wait(30))
+    monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", lambda idx, bdf: kernel_lock.wait(30))
     t0 = time.monotonic()
     try:
         ok = await asyncio.wait_for(srv.galaxy_recovery._recover_isolated_chips(lambda *a, **k: None), 10)
     finally:
-        kernel_lock.set()  # free the worker threads
+        kernel_lock.set()  # free the worker thread
     assert not ok and time.monotonic() - t0 < 5
-    assert ("bridge_reset_failed" if blocked == "bridge reset" else "pci_rescan_timeout") in events
+    assert "bridge_reset_failed" in events
 
 
 async def _unreachable_gate(*a, **k):

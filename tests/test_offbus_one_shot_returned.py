@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """Spec 04 I96: the chips that arm the off-bus one-shot are the ones still off the bus. A chip that came
-back (on the below-floor rescan, or later on its own) no longer arms it, so no reset runs for it. The hold
+back on its own no longer arms it, so no reset runs for it. The hold
 stays until the full check passes, fabric included, and the 10-min bound's full ladder still runs."""
 
 from datetime import datetime, timedelta
@@ -18,7 +18,6 @@ from tests.test_post_reset_gate import _assert_settled, _verify_returning
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health.monitors import heartbeat
-from tt_device_mcp.health.recovery import galaxy
 
 mesh = prg.mesh  # the post-reset gate's fixtures, shared
 verdict = prg.verdict
@@ -55,26 +54,6 @@ async def _assert_bound_ladder_runs(monkeypatch, count, verdict, resets):
         _assert_settled(released)
     else:
         assert srv.fsm.state is not ServerState.HEALTHY, "released over an unproven fabric"
-
-
-@pytest.mark.asyncio
-async def test_a_dead_arc_chip_back_on_the_rescan_does_not_arm_the_one_shot(mesh, monkeypatch, verdict):
-    """Chip 8 enumerates with a dead ARC; the gate's below-floor rescan brings it back but the full check still fails.
-    The one-shot is not armed by the read from before the rescan: no reset on the next tick."""
-    _, bridges, count = _below_floor_hold(monkeypatch, mesh, {"now": IDLE})
-    monkeypatch.setattr(srv, "_offbus_hold_chips", set(), raising=False)
-    _dead_arc_on_bus(monkeypatch)
-    monkeypatch.setattr(galaxy, "TRAY_DOWN_RESCAN_SETTLE_SEC", 0)
-    monkeypatch.setattr(galaxy, "_pci_rescan", lambda: _chip_comes_back(monkeypatch))
-    await _gate_below_floor_pass(monkeypatch)
-    assert count("below_floor_kept_rungs") + count("below_floor_kept_rungs_unverified") >= 1
-    assert srv._offbus_hold_chips == set(), "a chip back on the bus still arms the one-shot"
-    resets = _real_mesh_reset(monkeypatch)
-    await tick(srv.SAMPLE_INTERVAL_SEC)
-    assert count("hold_deadline_forced_escalation") == 0 and resets == [], "a reset ran for a chip back on the bus"
-    assert srv.fsm.state is not ServerState.HEALTHY, "the hold lifted without a passing full check"
-    await _assert_bound_ladder_runs(monkeypatch, count, verdict, resets)
-    assert bridges == [], "the enumerated chip was bridge-reset (I89)"
 
 
 @pytest.mark.asyncio

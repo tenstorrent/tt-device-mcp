@@ -317,7 +317,7 @@ tt_smi_differs() {
     ! tt_smi_current "$VENV"
 }
 tt_smi_stale=""
-if [ "$rollback" = 0 ] && tt_smi_differs; then tt_smi_stale="TTDEV_TT_SMI_PINNED=${TTDEV_TT_SMI_PINNED:-0} asks for another tt-smi than the installed one"; fi
+if [ "$rollback" = 0 ] && tt_smi_differs; then tt_smi_stale="TTDEV_TT_SMI_PINNED=${TTDEV_TT_SMI_PINNED:-1} asks for another tt-smi than the installed one"; fi
 if [ "$rollback" = 0 ] && [ -n "$bad_sha" ] && [ -n "$tt_smi_stale" ]; then
     remote_sha="$installed_sha"   # the build stays; only its tt-smi changes
 elif [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
@@ -1133,7 +1133,7 @@ if [ -r "$clone/deploy/tt-smi-pin.sh" ]; then
     . "$clone/deploy/tt-smi-pin.sh"
     tt_smi_current "$VENV" || : > "$TT_SMI_PENDING"
     tt_smi_apply "$VENV" \
-        || { echo "autoupdate: the tt-smi TTDEV_TT_SMI_PINNED=${TTDEV_TT_SMI_PINNED:-0} asks for could not be installed; not marking current" >&2; exit 1; }
+        || { echo "autoupdate: the tt-smi TTDEV_TT_SMI_PINNED=${TTDEV_TT_SMI_PINNED:-1} asks for could not be installed; not marking current" >&2; exit 1; }
 elif grep -qs '"commit_id"' "$VENV"/lib/python*/site-packages/tt_smi-*.dist-info/direct_url.json; then
     "$VENV/bin/pip" install -q --force-reinstall tt-smi \
         || { echo "autoupdate: the released tt-smi could not be put back for a tree from before the pin; not marking current" >&2; exit 1; }

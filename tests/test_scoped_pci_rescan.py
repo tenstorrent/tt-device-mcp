@@ -13,29 +13,21 @@ goes on), and nothing at all is written.
 from __future__ import annotations
 
 import ast
-import asyncio
 import json
 from pathlib import Path
 
 import pytest
 
-from tests.test_below_floor_offbus_ladder import _bound_ladder, _rig
 from tt_device_mcp import health_probe as hp
-from tt_device_mcp import server as srv
 from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.health.pci_writer import PCI_WRITER
 from tt_device_mcp.health.recovery import (
-    OUTCOME_TERMINAL,
     _sysfs_rescan,
     base,
     bridge_reset_call_timeout,
-    galaxy,
     pcie_guard,
 )
 from tt_device_mcp.health.recovery.stages import bridge_reset as bridge
-
-# Captured at import, before conftest's autouse stub replaces it for every test.
-REAL_GALAXY_RESCAN = galaxy._pci_rescan
 
 TT_PORT, TT_EP, TT_BUS = "0000:00:01.0", "0000:01:00.0", "0000:01"
 NVME_PORT, NVME_EP, NVME_BUS = "0000:00:02.0", "0000:02:00.0", "0000:02"
@@ -213,16 +205,11 @@ def test_with_no_tenstorrent_root_port_the_rescan_fails_and_writes_nothing(no_tt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path",
-    ["reset path rescan", "bridge reset batch rescan", "bare rescan of dead chips", "tray-down and below-floor rescan"],
-)
+@pytest.mark.parametrize("path", ["reset path rescan", "bridge reset batch rescan"])
 async def test_every_rescan_rung_reaches_only_the_tenstorrent_root_port(sysfs, path):
     """Each rung's rescan goes through the one in-flight PCI writer, to the scoped target."""
     if path == "reset path rescan":
         await base.pci_rescan()
-    elif path == "tray-down and below-floor rescan":
-        await base.pci_rescan(path, lambda: REAL_GALAXY_RESCAN())
     else:
         await base.pci_rescan(path, _sysfs_rescan)
     assert sysfs.writes() == SCOPED
@@ -230,18 +217,13 @@ async def test_every_rescan_rung_reaches_only_the_tenstorrent_root_port(sysfs, p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path",
-    ["reset path rescan", "bridge reset batch rescan", "bare rescan of dead chips", "tray-down and below-floor rescan"],
-)
+@pytest.mark.parametrize("path", ["reset path rescan", "bridge reset batch rescan"])
 async def test_with_no_tenstorrent_root_port_every_rescan_rung_fails_without_a_global_write(no_tt_sysfs, path):
     """The rung fails (OSError, which each caller handles as a failed rung) and does not latch
     PCI-wedged: nothing blocked, so the ladder goes on to its next step."""
     with pytest.raises(OSError):
         if path == "reset path rescan":
             await base.pci_rescan()
-        elif path == "tray-down and below-floor rescan":
-            await base.pci_rescan(path, lambda: REAL_GALAXY_RESCAN())
         else:
             await base.pci_rescan(path, _sysfs_rescan)
     assert no_tt_sysfs.writes() == {}
@@ -292,26 +274,3 @@ def test_the_health_probe_with_no_tenstorrent_root_port_writes_nothing(no_tt_sys
     with pytest.raises(OSError):
         hp.Probe(no_tt_sysfs.root).rescan()
     assert no_tt_sysfs.writes() == {}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tt_port", [True, False], ids=["tt-port", "no-tt-port"])
-async def test_the_10_min_ladders_rescan_is_scoped_and_a_failed_one_still_reaches_the_power_cycle(
-    monkeypatch, tmp_path, clear_job_state, tt_port
-):
-    """The 10-min bound ladder with the real rescan: it writes only the Tenstorrent root port, or, with none to rescan,
-    fails that rung and still climbs to the mesh reset, the full check, the last-chance sweep (the failed mesh reset
-    again, its full check) and the power cycle. A failed check never lifts the hold."""
-    order, _events, counters = _rig(monkeypatch, tmp_path)
-    fake = FakeSysfs(tmp_path / "root", tt_port=tt_port)
-    monkeypatch.setattr(pcie_guard, "SYS_ROOT", fake.root)
-    monkeypatch.setattr(pcie_guard, "_SEEN", None)
-    monkeypatch.setattr(galaxy, "_pci_rescan", REAL_GALAXY_RESCAN)
-    PCI_WRITER.reset_for_tests()
-    assert await _bound_ladder() == OUTCOME_TERMINAL
-    assert order == ["mesh reset", "full check", "mesh reset", "full check", "power cycle"]
-    assert fake.writes() == (SCOPED if tt_port else {})
-    assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0, "a failed check never lifts"
-    assert not PCI_WRITER.latched
-    assert srv.device_hold_episode_since
-    await asyncio.sleep(0)

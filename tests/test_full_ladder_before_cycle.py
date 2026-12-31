@@ -61,7 +61,7 @@ def _age() -> float:
 async def _at_the_bound(order, events, clock):
     clock.shift = galaxy._stuck_hold_ceiling_sec() - _age()
     await _bound_ladder()
-    assert order == ["rescan", "mesh reset", "full check"], "the full ladder at 600 s, its spent mesh reset included"
+    assert order == ["mesh reset", "full check"], "the full ladder at 600 s, its spent mesh reset included"
     assert "bound_reruns_spent_rung" in events
     assert "power cycle" not in order, "the cooldown holds the cycle"
     assert srv.recovery_mechanism.power_cycle_retry is not None, "the denial armed the cooldown-end retry"
@@ -174,7 +174,7 @@ async def test_a_sweep_check_cut_at_its_deadline_at_the_cooldown_end_still_power
 async def test_the_bounds_rerun_of_a_spent_reset_with_a_chip_still_off_is_cut_at_its_deadline(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """Spec 04 I89/I100: at the 10-min bound a hold whose chip is still off after the kept rescan/SBR reruns its spent
+    """Spec 04 I89/I100: at the 10-min bound a hold whose chip is still off after the kept SBR reruns its spent
     mesh reset as the I100 repeat. A full check after it that never ends is cut at the rerun's deadline and counts as
     failed: the sweep and the power cycle follow within the stated bound, and nothing lifts the hold."""
     order, events, counters, clock, state = _cooldown_deferred(monkeypatch, tmp_path)
@@ -203,7 +203,7 @@ async def test_the_bounds_rerun_of_a_spent_reset_with_a_chip_still_off_is_cut_at
     await asyncio.wait_for(_bound_ladder(), 30)
     took = (datetime.now() - started).total_seconds()
     assert "bound_reruns_spent_rung" in events
-    assert order[:3] == ["rescan", "mesh reset", "full check"], "the kept rungs, then the spent mesh reset again"
+    assert order[:2] == ["mesh reset", "full check"], "the kept rungs, then the spent mesh reset again"
     assert order[-1] == "power cycle" and order.count("power cycle") == 1, "the cut check counts as failed"
     assert took < 15, f"bounded by the deadline, not by the check: {took:.1f}s"
     assert "whole_mesh_reset_before_host_rung_unverified" in events, "the hung check is cut at its deadline"

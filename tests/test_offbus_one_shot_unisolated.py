@@ -19,6 +19,7 @@ from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import evidence as health
 from tt_device_mcp.health.monitors import heartbeat, pci
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
+from tt_device_mcp.health.recovery import galaxy
 
 mesh = prg.mesh  # the post-reset gate's fixtures, shared
 verdict = prg.verdict
@@ -38,7 +39,8 @@ def _dead_arc_on_bus(monkeypatch):
 
     monkeypatch.setattr(heartbeat, "_read_beat", read_beat)
     srv.isolated_chips = set()
-    srv.device_pci_map = {}
+    srv.device_pci_map = {DEAD: f"0000:{0x40 + int(DEAD):02x}:00.0"}
+    monkeypatch.setattr(galaxy, "chip_node_present", lambda bdf: True)
 
 
 async def _gate_below_floor_pass(monkeypatch):
@@ -57,6 +59,8 @@ def _real_mesh_reset(monkeypatch):
 
     async def reset_cmd(argv, log, *a, **k):
         resets.append("mesh reset")
+        FABRIC_DEBT.note_reset(" ".join(argv))
+        srv.recovery_mechanism.reset_owed_chips.clear()
         return 0, ""
 
     for rec in (srv.galaxy_recovery, srv.per_target_recovery):

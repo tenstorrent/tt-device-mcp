@@ -822,7 +822,6 @@ async def test_a_whole_tray_the_gate_sends_to_the_cycle_is_marked_and_journaled_
     """A whole tray (0-7) off on the hold's first below-floor gate pass, with only the I27 command set: the whole-tray
     note sends it to the cycle before the gate fills the hold's off-bus set, and no chip is isolated."""
     _below_floor_episode(monkeypatch, tmp_path, cmd=" ".join(CYCLE))
-    monkeypatch.setattr(galaxy, "_pci_rescan", lambda: None)  # the tray-down prelude's rescan
     monkeypatch.setattr(opc, "fire_command", _real_fire_command)
     monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: False)
     written = _broker_context(escalation, monkeypatch)

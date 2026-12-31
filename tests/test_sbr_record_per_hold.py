@@ -147,24 +147,6 @@ async def test_a_partial_round_writes_no_bridge_reset_to_the_spent_chip(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_a_chip_the_driver_wait_sbr_healed_gets_a_round_when_it_drops_again(
-    monkeypatch, tmp_path, clear_job_state
-):
-    """(e) The driver-wait SBR (I97 b) fires on an isolated chip and the wait's next rescan brings it
-    back. When it drops again later in the hold, it gets its own SBR round, not sbr_skipped_spent."""
-    order, events, _counters = _rig(monkeypatch, tmp_path, opt_in=True, held_min=3)
-    _reset_still_off(monkeypatch, order)
-    srv.isolated_chips.add(GONE)
-    srv.recovery_mechanism.sbr_fired_hook([GONE])
-    _seen_back(monkeypatch, [GONE])
-    assert GONE not in srv.isolated_chips
-    srv.isolated_chips.add(GONE)  # it drops again
-    await srv.galaxy_recovery._sbr(lambda m: None)
-    assert _sbrs(order) == [f"sbr ['{GONE}']"]
-    assert "sbr_skipped_spent" not in events
-
-
-@pytest.mark.asyncio
 async def test_a_chip_the_mesh_reset_healed_gets_a_round_when_it_drops_again(monkeypatch, tmp_path, clear_job_state):
     """(f) The gate's round left the chip off; the mesh reset brought it back. A later drop in the same
     hold is a new one: the off-bus escalation gives it an SBR round."""

@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Spec 04 I124: a chip whose bridge reset (SBR) ran and failed owes one mesh reset before the hold may lift, even
-when a bare PCI rescan brings it back. No test reaches a real reset, setpci, rescan or power cycle."""
+"""Spec 04 I124: a chip that left the bus and that no bridge reset (SBR) brought back owes one mesh reset before the
+hold may lift, even when a rescan the broker did not run brings it back. No test reaches a real reset, setpci, rescan or power cycle.
+"""
 
 import time
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,20 +16,20 @@ from tests.test_classac_power_cycle_direct import _gate_in_cooldown, rig  # noqa
 from tests.test_sweep_reprobe import _arm, _sweep
 from tt_device_mcp import server as srv
 from tt_device_mcp.health import recovery as recovery_pkg
-from tt_device_mcp.health.monitors import pci
+from tt_device_mcp.health.monitors import heartbeat, pci
 from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.health.recovery import galaxy, pcie_guard
 
-BARE = "bare rescan of dead chips"
+BACK = "back by an outside rescan"
 
 
 def _debt() -> set:
-    return srv.recovery_mechanism.failed_sbr_chips
+    return srv.recovery_mechanism.reset_owed_chips
 
 
-def _real_rung(monkeypatch, tmp_path, order, bus, *, heals_on=BARE, sbr_heals=False):
-    """The real bridge-reset rung on _rig: chip 31's bridge write fires and the chip stays dead, until the rescan
-    labelled ``heals_on`` brings its node and heartbeat back."""
+def _real_rung(monkeypatch, tmp_path, order, bus, *, returns=True, sbr_heals=False):
+    """The real bridge-reset rung on _rig: chip 31's bridge write fires and the chip stays dead. ``returns``: right after the rung
+    a rescan the broker did not run brings its node and heartbeat back."""
     spy = _real_bridge_rung(monkeypatch, tmp_path)
     node = tmp_path / "class" / f"tenstorrent!{GONE}"
 
@@ -35,10 +37,17 @@ def _real_rung(monkeypatch, tmp_path, order, bus, *, heals_on=BARE, sbr_heals=Fa
         node.write_text("")
         bus["beats"] = dict(ALL)
 
+    rung = srv.galaxy_recovery._recover_isolated_chips
+
+    async def rung_then_back(log, **kw):
+        ok = await rung(log, **kw)
+        if returns and GONE not in bus["beats"]:
+            order.append(BACK)
+            back()
+        return ok
+
     async def rescan(label, fn, *a, **k):
         order.append(label)
-        if label == heals_on:
-            back()
 
     if sbr_heals:  # the bridge reset's own rescan re-enumerates the chip
         monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", back)
@@ -46,9 +55,11 @@ def _real_rung(monkeypatch, tmp_path, order, bus, *, heals_on=BARE, sbr_heals=Fa
     async def arc_alive(chips, log):
         return []
 
+    monkeypatch.setattr(srv.galaxy_recovery, "_recover_isolated_chips", rung_then_back)
     monkeypatch.setattr(recovery_pkg, "pci_rescan", rescan)
     monkeypatch.setattr(srv.galaxy_recovery, "_arc_dead_after_bridge_reset", arc_alive)
     monkeypatch.setattr(srv, "read_heartbeats", lambda: dict(bus["beats"]))
+    monkeypatch.setattr(heartbeat, "read_heartbeats", lambda **kw: dict(bus["beats"]))
     monkeypatch.setattr(pcie_guard, "chips_off_bus", lambda expected: expected - len(bus["beats"]))
     return spy
 
@@ -57,45 +68,51 @@ def _real_rung(monkeypatch, tmp_path, order, bus, *, heals_on=BARE, sbr_heals=Fa
 
 
 @pytest.mark.asyncio
-async def test_a_fired_bridge_reset_that_fails_owes_a_mesh_reset_though_a_rescan_brings_the_chip_back(
-    monkeypatch, tmp_path, clear_job_state
+@pytest.mark.parametrize("bridge", [True, False], ids=["write-failed", "no-bridge"])
+async def test_a_chip_no_bridge_reset_brought_back_owes_a_mesh_reset_however_it_returns(
+    monkeypatch, tmp_path, clear_job_state, bridge
 ):
     order, _events, _counters = _rig(monkeypatch, tmp_path, opt_in=True)
     spy = _real_rung(monkeypatch, tmp_path, order, {"beats": dict(SHORT)})
+    if not bridge:
+        (pci.PCI_DEVICES_DIR / "0000:40:1f.0" / "secondary_bus_number").write_text("1\n")
     srv.isolated_chips = {GONE}
-    lines = []
 
-    assert await srv.galaxy_recovery._recover_isolated_chips(lines.append) is False
+    assert await srv.galaxy_recovery._recover_isolated_chips(lambda m: None) is False
 
-    assert spy["setpci"], "the bridge write fired"
-    assert BARE in order
-    assert srv.isolated_chips == set(), "the rescan did bring the chip back"
+    assert bool(spy["setpci"]) is bridge
+    assert order[-1] == BACK and "rescan" not in order
     assert _debt() == {GONE}
-    assert any("came back on a PCI rescan" in m and "owes one mesh reset before release" in m for m in lines), lines
 
 
 @pytest.mark.asyncio
-async def test_a_chip_that_never_got_a_bridge_write_and_returns_by_rescan_owes_nothing(
-    monkeypatch, tmp_path, clear_job_state
+@pytest.mark.parametrize("left_bus", [True, False])
+async def test_the_below_floor_rungs_record_the_debt_only_for_a_chip_that_left_the_bus(
+    monkeypatch, tmp_path, clear_job_state, left_bus
 ):
-    order, _events, _counters = _rig(monkeypatch, tmp_path, opt_in=True)
-    spy = _real_rung(monkeypatch, tmp_path, order, {"beats": dict(SHORT)})
-    (pci.PCI_DEVICES_DIR / "0000:40:1f.0" / "secondary_bus_number").write_text("1\n")  # no bridge for chip 31
-    srv.isolated_chips = {GONE}
-    lines = []
+    """No bridge reset is allowed for it: the chip gets no rung, and may only come back by an outside rescan."""
+    order, _events, _counters = _rig(monkeypatch, tmp_path)
+    monkeypatch.setattr(galaxy, "chip_node_present", lambda bdf: not left_bus)
 
-    assert await srv.galaxy_recovery._recover_isolated_chips(lines.append) is True
+    got = await srv.galaxy_recovery._below_floor_gate_rungs({GONE}, 32, lambda m: None, "post-job", "t0")
 
-    assert spy["setpci"] == [], "no bridge write"
-    assert srv.isolated_chips == set()
-    assert _debt() == set()
-    assert any("no reset, no reboot, no power cycle" in m for m in lines), lines
+    assert got == galaxy.OUTCOME_WAITING and order == []
+    assert _debt() == ({GONE} if left_bus else set())
+
+
+def test_a_mesh_reset_that_failed_before_the_chip_was_back_does_not_spend_the_owed_one(monkeypatch, clear_job_state):
+    m = srv.recovery_mechanism
+    monkeypatch.setattr(m, "mesh_reset_failed_since_release", True)
+    monkeypatch.setattr(m, "mesh_reset_failed_episode", None)
+    assert m.mesh_reset_spent("t0", []) is True
+    _debt().add(GONE)
+    assert m.mesh_reset_spent("t0", []) is False
 
 
 @pytest.mark.asyncio
 async def test_a_later_bridge_reset_that_heals_the_chip_removes_its_debt(monkeypatch, tmp_path, clear_job_state):
     order, _events, _counters = _rig(monkeypatch, tmp_path, opt_in=True)
-    _real_rung(monkeypatch, tmp_path, order, {"beats": dict(SHORT)}, heals_on=None, sbr_heals=True)
+    _real_rung(monkeypatch, tmp_path, order, {"beats": dict(SHORT)}, returns=False, sbr_heals=True)
     _debt().add(GONE)
     srv.isolated_chips = {GONE}
 
@@ -181,8 +198,8 @@ def _gate_setup(monkeypatch, tmp_path, order):
 async def test_the_gate_runs_the_owed_mesh_reset_before_the_full_check_and_the_release(
     monkeypatch, tmp_path, clear_job_state, rung
 ):
-    """bridge-reset: the real rung fails and its own bare rescan brings the chip back. below-floor: the debt is left
-    from an earlier bridge reset, no SBR candidate is left, and the below-floor rung's rescan brings the chip back."""
+    """bridge-reset: the real rung fails and the chip then comes back by an outside rescan. below-floor: no SBR
+    candidate, and the chip comes back the same way after the below-floor rungs."""
     order, events, _counters = _rig(monkeypatch, tmp_path, opt_in=rung == "bridge-reset", verdicts=[False, True])
     bus = {"beats": dict(SHORT)}
     if rung == "bridge-reset":
@@ -191,21 +208,24 @@ async def test_the_gate_runs_the_owed_mesh_reset_before_the_full_check_and_the_r
         monkeypatch.setattr(srv, "read_heartbeats", lambda: dict(bus["beats"]))
         monkeypatch.setattr(pcie_guard, "chips_off_bus", lambda expected: expected - len(bus["beats"]))
 
-        def heal():
-            order.append("rescan")
-            bus["beats"] = dict(ALL)
+        rungs = srv.galaxy_recovery._below_floor_gate_rungs
 
-        monkeypatch.setattr(galaxy, "_pci_rescan", heal)
+        async def rungs_then_back(*a, **k):
+            got = await rungs(*a, **k)
+            order.append(BACK)
+            bus["beats"] = dict(ALL)
+            return got
+
+        monkeypatch.setattr(srv.galaxy_recovery, "_below_floor_gate_rungs", rungs_then_back)
     _clearing_mesh_resets(monkeypatch)
     _gate_setup(monkeypatch, tmp_path, order)
 
     if rung == "below-floor":
-        _debt().add(GONE)
         srv.isolated_chips = set()
 
     await srv._device_health_gate(None, phase="post-job", run_fabric=False)
 
-    assert (BARE if rung == "bridge-reset" else "rescan") in order, order
+    assert BACK in order, order
     assert "mesh reset" in order, order
     reset_at = order.index("mesh reset")
     assert "release" in order and order.index("release") > reset_at, order
@@ -251,7 +271,7 @@ async def test_the_bound_ladder_runs_the_mesh_reset_before_the_full_check(monkey
 
     await _bound_ladder()  # the outcome is read off the FSM, which the recording release leaves as it was
 
-    assert BARE in order, order
+    assert BACK in order, order
     reset_at = order.index("mesh reset")
     assert not [s for s in order[:reset_at] if "check" in s or s == "release"], order
     assert "full check" in order[reset_at:] and "release" in order[reset_at:], order
@@ -276,9 +296,9 @@ async def test_the_bound_rungs_with_the_debt_open_never_check_ahead_of_the_mesh_
         {GONE}, 32, lambda m: None, before_host_rung=before_host_rung
     )
 
-    assert BARE in order, order
+    assert BACK in order, order
     assert recovered is before_host_rung, order
-    after = order[order.index(BARE) + 1 :]
+    after = order[order.index(BACK) + 1 :]
     assert after == (["mesh reset", "full check", "release"] if before_host_rung else []), order
     assert "power cycle" not in order, order
 
@@ -298,7 +318,7 @@ async def test_before_the_host_rung_the_owed_mesh_reset_runs_past_the_bound_and_
 
     assert await srv.galaxy_recovery._below_floor_bound_rungs({GONE}, 32, lambda m: None, before_host_rung=True)
 
-    assert order[order.index(BARE) + 1 :] == ["mesh reset", "full check", "release"]
+    assert order[order.index(BACK) + 1 :] == ["mesh reset", "full check", "release"]
 
 
 @pytest.mark.asyncio
@@ -351,7 +371,7 @@ def test_the_hold_does_not_lift_on_a_passing_check_while_the_debt_is_open(monkey
     assert srv.fsm.state is not srv.ServerState.HEALTHY
 
 
-def _stub_reset_surroundings(monkeypatch, rc):
+def _stub_reset_surroundings(monkeypatch, rc, text=""):
     m = srv.recovery_mechanism
     ran = []
 
@@ -363,7 +383,7 @@ def _stub_reset_surroundings(monkeypatch, rc):
 
     async def run_scoped(argv, log, owner="[broker]health-gate", on_output=None, **k):
         ran.append(argv)
-        return rc, ""
+        return rc, text
 
     monkeypatch.setattr(m, "cpld_dump_before_recovery", nothing)
     monkeypatch.setattr(m, "clear_readers_before_reset", nothing)
@@ -387,6 +407,25 @@ async def test_a_reset_that_ran_to_an_exit_clears_the_debt_and_a_timed_out_one_k
 
     assert ran and got == rc
     assert _debt() == (set() if rc is not None else {GONE})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text, kept",
+    [("ipmitool raw\nIPMI command failed\n", True), ("Waiting for all 32 chips to show up\n", False)],
+    ids=["no-re-power", "re-powered"],
+)
+async def test_a_failed_mesh_reset_clears_the_debt_only_when_the_trays_were_re_powered(
+    monkeypatch, clear_job_state, text, kept
+):
+    _stub_reset_surroundings(monkeypatch, 1, text)
+    monkeypatch.setattr(srv.recovery_mechanism, "_post_reset_cut", AsyncMock(return_value=False))  # no rescan here
+    _debt().add(GONE)
+
+    got, _ = await srv.recovery_mechanism.reset_with_quiesce(["tt-smi", "-glx_reset"], lambda m: None)
+
+    assert got == 1
+    assert _debt() == ({GONE} if kept else set())
 
 
 @pytest.mark.asyncio

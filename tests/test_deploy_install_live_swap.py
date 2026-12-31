@@ -84,6 +84,7 @@ def _env(tmp: Path, bindir: Path, live: list[str]) -> dict:
         HOOK=str(hook),
         CHECK_LOG=str(tmp / "check.log"),
         LIVE_PATHS=" ".join(live),
+        TTDEV_TT_SMI_PINNED="0",  # the stub pip installs no commit; the pin has its own tests
     )
     return env
 

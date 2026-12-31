@@ -857,7 +857,7 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
         monkeypatch.setattr(srv.recovery_mechanism, flag, False, raising=False)
     # Spec 04 I124: a bridge reset that failed in one test must not make the next test's healed SBR
     # owe a mesh reset.
-    monkeypatch.setattr(srv.recovery_mechanism, "failed_sbr_chips", set(), raising=False)
+    monkeypatch.setattr(srv.recovery_mechanism, "reset_owed_chips", set(), raising=False)
     # A host reboot/power cycle a test requested (with a stub fire) must not suppress the NEXT
     # test's forced escalation. raising=False so a base tree without the marker still sets up.
     monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None, raising=False)
@@ -1060,16 +1060,11 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(power_cycle_stage, "_run_step", _no_os_first_step_in_tests)
     monkeypatch.setattr(offbus_power_cycle, "_pending", {})
 
-    # The tray-down prelude (spec 04 I19) rescans the bus and reads the BMC: never the real sysfs or ipmitool from the
-    # suite. Its reads answer "not run in tests", so every gate/ladder test still passes through the prelude unchanged.
+    # The tray-down prelude (spec 04 I19) reads the BMC: never the real sysfs or ipmitool from the suite. Its reads answer "not run in tests", so every gate/ladder test still passes through the prelude unchanged.
     # Its onset latch lives on the module-global GalaxyRecovery, so every test starts with none.
-    def _no_rescan_in_tests():
-        raise OSError("a test reached the real PCI rescan; _pci_rescan must be mocked")
-
     def _no_bmc_reads_in_tests(argv, **k):
         return subprocess.CompletedProcess(argv, 0, stdout="not run in tests\n", stderr="")
 
-    monkeypatch.setattr(recovery_galaxy, "_pci_rescan", _no_rescan_in_tests)
     monkeypatch.setattr(bmc_capture, "_RUN", _no_bmc_reads_in_tests)
     if getattr(srv, "galaxy_recovery", None) is not None:
         srv.galaxy_recovery.tray_down_episode_end()

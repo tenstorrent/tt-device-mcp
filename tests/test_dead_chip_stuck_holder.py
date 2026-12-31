@@ -261,25 +261,6 @@ async def test_the_bridge_rung_is_withheld(stuck, monkeypatch):
     assert len(withheld) == 1 and withheld[0]["host_at_risk"] is True, "journaled once per reason"
 
 
-async def test_the_tray_down_rescan_is_withheld(stuck, monkeypatch):
-    _note(stuck)
-    g = srv.galaxy_recovery
-    monkeypatch.setattr(galaxy, "_pci_rescan", lambda: pytest.fail("PCI rescan under a stuck holder"))
-    monkeypatch.setattr(g, "_tray_down_capture", lambda onset, expected: {})
-    g._td = {
-        "path": "TRAY_DOWN",
-        "onset": {4: 8},
-        "off": list(range(24, 32)),
-        "epoch": time.time(),
-        "rescanned": False,
-        "captured": False,
-        "prelude_done": False,
-    }
-
-    assert await g._tray_down_prelude(EXPECTED, lambda m: None, phase="gate") is False
-    assert g._td["rescanned"] is False and g._td["prelude_done"] is False, "the rescan runs once the holder is gone"
-
-
 async def test_the_back_to_back_sweep_is_withheld_and_reports_incomplete(stuck, monkeypatch):
     _note(stuck)
     g = srv.galaxy_recovery

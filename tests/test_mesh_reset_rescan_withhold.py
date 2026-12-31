@@ -6,8 +6,7 @@
 A chip the broker removed (sysfs ``remove``) is reached by ``tt-smi -glx_reset`` only through the BMC
 tray re-power. When that step did not go out on op_mode 0x3 (it failed, tt-smi fell back to 0x0, the
 guard refused, or no reset ran) and the reset failed, a global PCI rescan would re-enumerate the hung,
-un-reset chip: the rescan after the reset is withheld, journaled, and the hold climbs. The driver-wait
-rescan (I81/I78) starts only once the output shows the re-power went out. Device-free.
+un-reset chip: the rescan after the reset is withheld, journaled, and the hold climbs. Device-free.
 """
 
 import asyncio
@@ -26,7 +25,7 @@ from tt_device_mcp.health.recovery import OUTCOME_TERMINAL, galaxy, ipmi_guard
 from tt_device_mcp.health.recovery import base as recovery_base
 
 RESCAN = recovery_base._scoped_rescan  # the closing rescan: the Tenstorrent root ports only
-_REAL_SLEEP = asyncio.sleep  # the fake launch yields for real, so the driver-wait watcher's task can start
+_REAL_SLEEP = asyncio.sleep
 REMOVED = "31"
 # Nothing is enumerated at this address in the fake sysfs, so the record stands (chip still off the bus).
 REMOVED_REC = {"bdf": "0000:ff:00.0", "bridge": "0000:fe:01.1"}
@@ -115,7 +114,7 @@ async def test_a_failed_mesh_reset_withholds_the_rescan_of_an_unreset_removed_ch
     got, _ = await rig["m"].reset_with_quiesce(MESH, lambda m: None)
     assert got != 0
     assert writes == [], "no rescan re-enumerates the removed chip the reset did not reach"
-    after = [f for f in _withheld(rig) if "at" not in f]
+    after = _withheld(rig)
     assert len(after) == 1 and after[0]["reason"] == "mesh_reset_failed"
     assert after[0]["chips"] == [REMOVED] and after[0]["unreset"] == [REMOVED]
     assert pci.removed_chip_ids() == [REMOVED] and srv.isolated_chips == {REMOVED}, "the chip stays isolated"
@@ -142,47 +141,29 @@ async def test_a_failed_mesh_reset_climbs_to_the_next_rung_and_keeps_the_hold(la
     [(0, [SETTLE, DRIVER_WAIT.replace("found 31", "found 32")]), (1, [SETTLE, DRIVER_WAIT])],
     ids=["rc0", "rc1-after-the-re-power"],
 )
-async def test_a_mesh_reset_that_re_powered_the_trays_rescans_as_before(ladder, monkeypatch, rc, chunks):  # noqa: F811
-    """I81/I78 unchanged: the re-power reached every tray, so the removed chip was reset; the driver-wait
-    rescan and the rescan after the reset both run, and a returned chip drops its records."""
+async def test_a_mesh_reset_that_re_powered_the_trays_rescans_once_after_it(
+    ladder, monkeypatch, rc, chunks  # noqa: F811
+):
+    """The re-power reached every tray, so the removed chip was reset: one rescan after the reset adds it back."""
     rig = ladder
     pci.REMOVED_CHIPS[REMOVED] = dict(REMOVED_REC)
     srv.isolated_chips = {REMOVED}
+    monkeypatch.setattr(recovery_base, "returned_chips", lambda ids: [])  # tt-smi did not bring it back
     writes = _count_rescans(monkeypatch)
     _launch(monkeypatch, rig, rc, chunks)
     await rig["m"].reset_with_quiesce(MESH, lambda m: None)
-    assert len(writes) >= 2, "the driver-wait rescan and the rescan after the reset"
+    assert len(writes) == 1
     assert _withheld(rig) == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rc, chunks", [(1, [IPMI_FAILED]), (None, [])], ids=["rc1", "launch-failed"])
-async def test_a_chip_the_broker_never_removed_keeps_the_bare_rescan(ladder, monkeypatch, rc, chunks):  # noqa: F811
+@pytest.mark.parametrize("rc, chunks, rescans", [(1, [IPMI_FAILED], 0), (None, [], 1)], ids=["rc1", "launch-failed"])
+async def test_with_no_chip_removed_nothing_is_withheld(ladder, monkeypatch, rc, chunks, rescans):  # noqa: F811
     rig = ladder
     writes = _count_rescans(monkeypatch)
     _launch(monkeypatch, rig, rc, chunks)
     await rig["m"].reset_with_quiesce(MESH, lambda m: None)
-    assert len(writes) == 1 and _withheld(rig) == []
-
-
-@pytest.mark.asyncio
-async def test_the_driver_wait_rescan_starts_only_after_the_bmc_re_power_went_out(ladder, monkeypatch):  # noqa: F811
-    """A 0x0 fallback ahead of the driver wait (the guard bypassed, tt-smi still counting its settle)
-    starts no driver-wait rescan: it is journaled once, and the rescan after the reset is withheld too."""
-    rig = ladder
-    pci.REMOVED_CHIPS[REMOVED] = dict(REMOVED_REC)
-    srv.isolated_chips = {REMOVED}
-    writes = _count_rescans(monkeypatch)
-    # The fallback text split across two reads still counts.
-    half = len(FALLBACK) // 2
-    _launch(monkeypatch, rig, 1, [FALLBACK[:half], FALLBACK[half:], SETTLE, DRIVER_WAIT, DRIVER_WAIT])
-    await rig["m"].reset_with_quiesce(MESH, lambda m: None)
-    assert writes == []
-    withheld = _withheld(rig)
-    assert [f.get("at") for f in withheld] == ["driver_wait", None]
-    assert all(f["reason"] == "mesh_reset_failed" for f in withheld)
-    driver_wait = [k for k, _ in rig["events"] if k == "reset_driver_wait_rescan"]
-    assert driver_wait == []
+    assert len(writes) == rescans and _withheld(rig) == []
 
 
 @pytest.mark.asyncio
@@ -205,7 +186,7 @@ async def test_a_clean_mesh_reset_still_owes_the_full_check_before_release(
     rig = ladder
     pci.REMOVED_CHIPS[REMOVED] = dict(REMOVED_REC)
     srv.isolated_chips = {REMOVED}
-    writes = _count_rescans(monkeypatch)
+    _count_rescans(monkeypatch)
     _launch(monkeypatch, rig, 0, [SETTLE, DRIVER_WAIT.replace("found 31", "found 32")])
     verifies = []
 
@@ -219,7 +200,7 @@ async def test_a_clean_mesh_reset_still_owes_the_full_check_before_release(
         "post-job", galaxy.STAGE_SMI_RESET, [str(i) for i in range(32)], 32, lambda m: None, ev=None, beats=None
     )
     srv._fold_rung_outcome(out, lambda m: None)
-    assert rig["launches"] == [MESH] and writes, "the re-powered reset rescanned as before"
+    assert rig["launches"] == [MESH]
     assert verifies and all(verifies), "the full check ran, fabric included"
     if released:
         assert out == galaxy.OUTCOME_RECOVERED

@@ -18,7 +18,7 @@ Recovery brings a degraded device back without making it worse: the wrong reset 
 chip becomes a mesh-wide drop, and a repeat reset at a dead endpoint is how a wedge becomes a host
 reboot. The subsystem therefore separates *policy* (which rung the evidence justifies, which
 command fits the board) from *execution and safety state* (the scoped reset run, cooldowns, the
-durable rate-limit ledger), and climbs a gentlest-first ladder — PCI rescan / per-chip bridge
+durable rate-limit ledger), and climbs a gentlest-first ladder — per-chip bridge
 reset, `tt-smi` reset, last-chance sweep, cold BMC chassis power cycle — where
 each rung fires only when the gentler one failed or cannot apply.
 
@@ -247,7 +247,7 @@ each rung fires only when the gentler one failed or cannot apply.
   `reset_in_flight` before the reset (a reset takes chips off the bus; a poller reading an off-bus
   endpoint is the MMIO stall that reboots the host, and the sampler would isolate mid-reset
   all-ones chips as dead), and restores them only when no reset scope is still cycling. A PCI
-  rescan runs before restore so isolated endpoints re-enumerate. The poller list defaults to
+  rescan runs before restore where I81 keeps one. The poller list defaults to
   `tt-telemetry`, `tt-metrics-exporter` and `prometheus-node-exporter` (whose hwmon collector reads
   every chip's telemetry through the driver on each scrape) on every host. It names no clock-cap keeper, which every
   reset would otherwise stop and restart on every host. A host that runs another unit that reads or
@@ -386,7 +386,6 @@ each rung fires only when the gentler one failed or cannot apply.
   |---|---|---|
   | `tt-smi -r <present>` | per-target | — |
   | `tt-smi -glx_reset` | galaxy | — |
-  | PCI rescan | any | root |
   | bridge SBR | any | root + setpci |
   | chassis power cycle | any | ipmi |
 
@@ -421,25 +420,19 @@ each rung fires only when the gentler one failed or cannot apply.
   resets (the health gate's ladder, idle relift, forced escalation) call `reset_with_quiesce`
   directly, never through the tool, and are not subject to it.
 
-- **I19 — A tray that is down at its first sighting gets one rescan and a read-only capture, then
-  the full ladder.** On a Galaxy (`expected` at least two trays' worth of chips), the first off-bus
+- **I19 — A tray that is down at its first sighting gets a read-only capture, then the full
+  ladder.** On a Galaxy (`expected` at least two trays' worth of chips), the first off-bus
   sighting of an episode is latched before any reset fires: if the I16 tray map places every off
   chip and puts 4 or more (`TRAY_DOWN_MIN_CHIPS`) on one tray, the episode is a tray-down onset.
-  Before the ladder's first rung, an onset gets, in this order: (1) one PCI rescan; (2) a read-only
-  capture of the BMC and PCIe state, under one deadline (`CAPTURE_DEADLINE_SEC`, 10 s); then
-  (3) the full reset ladder, exactly as it runs without the prelude — the same stage from the
-  router, the same evidence, the same rungs, the same last-chance sweep; and (4) the power cycle
-  only from the ladder's own host rung, when the ladder has failed, under the same guard (opt-in,
-  tenant guard, cooldown, boot loop). The prelude never picks, skips or adds a rung and never
-  power-cycles. The one exception is a rescan that brings every chip back onto a mesh that passes
-  the full verify (fabric included): the ladder is not needed and the chips leave the isolated set.
-  As after the bridge rung, a runtime-reported fault is kept: a rescan re-inits no eth core and the
-  verify cannot see a stuck one, so the fault escalates to the galaxy reset at the next gate. Every
-  chip back but not verifying, or any chip still off, runs the ladder. After this and every other
-  rescan or bridge reset of ours the re-added chips get the others' IOMMU mode (spec 03 I134), which
-  is no rung and fails none unless its write hangs (I76). The rescan writes to the PCI
-  subsystem, so it waits while a tenant holds the device (or the holder scan is incomplete); the
-  capture only reads and never waits. Each runs once per episode, before that pass's ladder.
+  Before the ladder's first rung, an onset gets a read-only capture of the BMC and PCIe state, under
+  one deadline (`CAPTURE_DEADLINE_SEC`, 10 s); then the full reset ladder, exactly as it runs without
+  the prelude — the same stage from the router, the same evidence, the same rungs, the same
+  last-chance sweep; and the power cycle only from the ladder's own host rung, when the ladder has
+  failed, under the same guard (opt-in, tenant guard, cooldown, boot loop). The prelude never picks,
+  skips or adds a rung, never writes to a device or the PCI bus and never power-cycles. It runs once
+  per episode and never waits for a tenant. After every rescan or bridge reset of ours the re-added
+  chips get the others' IOMMU mode (spec 03 I134), which is no rung and fails none unless its write
+  hangs (I76).
   Everything else gets no prelude and keeps the ladder: the whole bus off (it has its own route
   straight to the cold rung), no banked map, a chip the map does not place, fewer than 4 off on
   every tray, or an off set first seen after a reset — one fired by the ladder this episode, any
@@ -447,7 +440,7 @@ each rung fires only when the gentler one failed or cannot apply.
   included), one still in flight, or a live reset scope (a reset can itself turn a 1-chip drop
   into a whole tray off). The latch is held in memory until the gate releases the mesh and is
   deliberately not persisted: a restarted broker starts with none and takes the latch again the
-  first time it sees the episode, so a tray still missing then gets a second rescan and capture
+  first time it sees the episode, so a tray still missing then gets a second capture
   (into a new bundle) before its ladder. That buys no extra power cycle: the ladder and its guard
   are the same, and the guard's interval and per-boot cap live in the on-disk auto-recovery
   ledger. The capture is read-only by construction (a fixed allow-list of argv shapes) and is
@@ -533,7 +526,7 @@ each rung fires only when the gentler one failed or cannot apply.
   refusal is handed to an operator, never a climb (I22), bounded by I27 and, with no power cycle
   configured, by the I33 operator hand-off. Operator and tool resets are not gated.
   The per-chip bridge SBR is gated the same way, counting its target chips as off the bus: under
-  the I25 latch it does not fire, and the PCI rescan still runs.
+  the I25 latch it does not fire, and the ladder goes on.
 
 - **I25 — Latch hold after an off-bus reset hung the host.** The last-chance sweep's
   `last_chance_reset_sweep` event and line name each off-bus chip it planned around, with its
@@ -713,8 +706,7 @@ each rung fires only when the gentler one failed or cannot apply.
 - **I32 — No reset releases the device until a fabric pass has passed since.** Every reset action
   records a post-reset fabric debt (`post_reset_fabric_owed`): a `tt-smi -r` or `-glx_reset` through
   `reset_with_quiesce` (operator reset, ladder rungs, the last-chance sweep), a reset this broker
-  adopted from a foreign scope, a bridge chip reset, a UBB tray reset or re-power, a PCI rescan (the
-  tray-down prelude, I19), every broker start (after a boot or a restart), and a reset a tenant job
+  adopted from a foreign scope, a bridge chip reset, a UBB tray reset or re-power, every broker start (after a boot or a restart), and a reset a tenant job
   ran itself: a chip heartbeat that goes back (a 2^32 wrap aside) while a live job holds the device
   and no broker reset step runs journals `tenant_reset_detected` (chips, job) and owes the debt as
   `tenant job <id>`; a job with no such evidence owes nothing. The baseline is each chip's last real heartbeat
@@ -850,8 +842,7 @@ each rung fires only when the gentler one failed or cannot apply.
   time: the startup gate also runs after a broker restart, and one mesh reset has healed an all-off
   bus there and at run time. The one exception is a blackout the sampler confirms under a running
   broker job (I121), which is class C at once. When the power cycle is opted in, `escalate()` requests it for these
-  classes before any rung fires (after the I19 rescan and capture, which still run once per
-  episode): no mesh reset, no SBR and no last-chance sweep, and the host rung's
+  classes before any rung fires (after the I19 capture, which still runs once per episode): no mesh reset, no SBR and no last-chance sweep, and the host rung's
   own sweep skips itself for these classes (`last_chance_sweep_skipped`). The request keeps every
   guard of the host rung: a reset cycling in
   its scope, a tenant or an unreadable holder scan, the manual-recovery check, and the
@@ -924,34 +915,22 @@ each rung fires only when the gentler one failed or cannot apply.
   out the ceiling with no rung left to try. With chips off the bus, a failed reset spends the
   episode's mesh reset only if it faced every one of them (I108).
 
-- **I81 — A mesh reset re-adds the chips the broker isolated at tt-smi's driver wait.**
-  `tt-smi -glx_reset` re-powers every tray, counts a 30 s settle, then waits up to 100 s for every
-  chip to show up in /dev/tenstorrent, and exits 1 with no re-init when one never does. A chip the
-  broker isolated (its PCI endpoint removed) cannot show up on its own: only a PCI rescan adds it
-  back, and the rescan `reset_with_quiesce` ends with runs after tt-smi has exited. So before I81
-  every mesh reset over an isolated chip failed after about 263 s even when the re-power had healed
-  the chip, and only a second reset finished the job. Now, when a `-glx_reset` runs with at
-  least one isolated chip, `reset_with_quiesce` watches the reset's output and, at the first marker
-  of that wait (`Waiting for 30 seconds: 30`, the settle's end, or `Waiting for all N chips to show
-  up`, matched across split reads), runs one global PCI rescan, journaled as
-  `reset_driver_wait_rescan` with `ok` and the chips. It fires once per reset (I78 repeats it, bounded, while an isolated chip is still missing, and I97 adds one SBR after four), never for
-  another reset command or with no isolated chip, and a failed write, or one still blocked in the
-  kernel after 30 s, is journaled and the reset runs on; the rescan after the reset still runs (also
-  bounded at 30 s). Spec 03 I83's cut removes chips only after tt-smi has exited, never inside this
-  wait, so it costs I81 no chip; a chip it removes is re-added by the closing rescan if it answers. A cancelled reset cancels a pending rescan and disarms the
-  watcher, so output the backend still reads after the cancel starts none; a sysfs write already
-  running in its worker thread cannot be stopped and finishes on its own. A cancel that lands after
-  tt-smi exited, while the rescan's write finishes, still runs the reset's whole cleanup (the
-  in-flight flag cleared, the rescan after the reset, returned chips dropped from the isolated set,
-  the pollers back) and only then reaches the caller. A chip still dead stays off the bus, as before.
-  The rescan comes at the start of the wait; an isolated chip whose link trains later in tt-smi's
-  100 s wait is picked up by I78's repeat. Releases nothing: the full health check, fabric included, still
-  decides (I32). TTR: class B1 with the chip isolated, from the hold, goes
-  from about 505 s (one-shot 120 s, a failed 263 s reset, the 60 s retry wait, a 62 s healing reset)
-  to about 182 s (one-shot 120 s and one 62 s reset), inside the 6 min budget; both figures leave out
-  the full check before release (about 60 s, I78 gives the measured episode). Mass or whole-tray
-  drops with isolated chips that a mesh reset heals save the same ~320 s. Paths with no isolated chip
-  or no `-glx_reset` are unchanged.
+- **I81 — No rescan of ours runs while tt-smi does; one follows a mesh reset only for a missing chip.**
+  `tt-smi -glx_reset` re-powers every tray and then waits for every chip by itself; with the pinned tt-smi (I123), the
+  default (08 I36), it also rescans the bus and gives an added chip the others' IOMMU type. A rescan of ours in that wait
+  lists a chip before tt-smi is done with it, and another process can open it in the same second. So
+  `reset_with_quiesce` runs none until tt-smi has exited. Then it re-reads the bus, drops the chips that are back from
+  the isolated set, and rescans once only when a chip is still missing: isolated, removed, or tt-smi gave up at its
+  driver wait. That rescan is bounded at 30 s; one that fails is logged and the ladder goes on; I69 can
+  withhold it. A mesh reset that brought every chip back ends without a rescan. A reset that is no mesh reset, and one
+  that never launched, keep the rescan they end with. A cancel that lands while the reset's cleanup runs is held until
+  the cleanup is done (the in-flight flag cleared, the rescan if one is due, returned chips dropped from the isolated
+  set, the pollers back). A chip still dead stays off the bus. Releases nothing: the full health check, fabric included,
+  decides (I32).
+  Time to recover, class B1 with the chip isolated, from the hold: about 182 s when one mesh reset heals it (one-shot
+  120 s and one 62 s reset), without the full check before release (about 60 s). A released tt-smi does not rescan: it
+  gives up on a removed chip after 100 s, about 263 s for that reset; the closing rescan then finds the chip and I102 or
+  I104 follows. That is the cost of `TTDEV_TT_SMI_PINNED=0`.
 
 - **I58 — A mesh reset that failed is remembered for the boot, across broker restarts.** Every mesh
   reset that launched and failed (an exit code was read: nonzero, or zero with an unhealthy verify)
@@ -1026,7 +1005,7 @@ each rung fires only when the gentler one failed or cannot apply.
   once; a sweep that could not run (a tenant, a reset cycling in its scope) keeps the cycle pending to
   the next tick (I22). No sweep runs there when the sweep already ran in full in this hold phase (I87),
   or when a 77 climb's own sweep read a 77 right before the denied cycle (I79). This adds at most the
-  readers' stop and the SBR (about 30 s) plus the I100 bound (315 s, 570 s after a give-up) between the
+  readers' stop and the SBR (about 30 s) plus the I100 bound (315 s, 540 s after a give-up) between the
   cooldown's end and the cycle request, for every class that reaches it. How the
   I97 deadline is computed and enforced does not change. Every governor denial names its
   end: the per-boot cap counts only records within the interval and never a missed request (I72),
@@ -1081,70 +1060,40 @@ each rung fires only when the gentler one failed or cannot apply.
   kernel boot id, and reloaded at broker start, where each reloaded chip is isolated again (sysfs
   gives it no node, so no scan would): a broker restart does not make a removed, un-reset chip look
   like one the broker never touched, and the bridge rung targets it. Every bridge-rung pass also
-  targets every recorded chip, whichever chips it was asked for, and the bare rescan is withheld
-  while any record, targeted or not, was not reset this pass: every rescan is global. A record from
+  targets every recorded chip, whichever chips it was asked for. A record from
   another boot is dropped at start (the boot reset every endpoint and may renumber the bus); a start
   that drops no record leaves the file as it was. A record clears whenever any device is enumerated
   again at its recorded address, whatever brought it back (the bridge rung, a mesh reset, a tray
   re-power, a power cycle); a node reusing the chip's index alone does not clear it. It is checked
-  on every read, so a stale record can neither withhold a later rescan nor aim a bridge reset at
-  live silicon. Clearing a record releases nothing: the returned chip still passes the full check,
+  on every read, so a stale record can neither withhold a rescan nor aim a bridge reset at live silicon. Clearing a record releases nothing: the returned chip still passes the full check,
   fabric included, before any release (03 I4). The bridge rung resets
   such a chip through that recorded bridge, only while the bridge is still enumerated, its
   secondary bus is the chip's bus and nothing is enumerated on that bus (a stale record is refused
   and the chip holds). Every removed chip of the pass is reset,
   then one 1 s link-retrain settle follows the last reset's release, then the pass's first rescan.
-  No PCI rescan that resets nothing runs while a still-dead chip the broker removed was not reset
-  (no usable bridge, no root/setpci, a failed write, or the per-host reset gate (I24) refused the
-  reset): the bridge rung and the tray-down prelude (I37) journal `pci_rescan_withheld` with the
-  reason (`removed_chip_not_reset`, or `host_reset_gated` when the gate's refusal left it un-reset),
-  the chips stay isolated and the hold goes on at once to the next rung, with no added wait. A
-  rescan re-enumerates a hung, un-reset chip and lets the driver probe it, the step that preceded
-  host deaths on two Galaxy hosts. A pass with no removed, un-reset chip keeps the bare 3 s rescan,
-  gate refusal or not: it recovers a chip whose /dev node vanished without a broker remove. A mesh
-  reset reaches a removed chip only through its BMC tray re-power on op_mode 0x3, so its rescans follow
-  that re-power: the driver-wait rescan (I81, I78) starts at tt-smi's wait for every chip only when the
-  output so far shows no 0x0 fallback, guard refusal or unarmed guard, and the rescan after the reset
-  runs when tt-smi exited 0 or its output shows the re-power went out (its 30 s settle count or its
+  That rescan is part of the bridge reset and needs every removed chip of the pass reset: with one not
+  reset (no usable bridge, no root/setpci, a failed write, or the per-host reset gate (I24) refused the
+  reset) it does not run, the chips stay isolated and the hold goes on at once to the next rung, with
+  no added wait. A rescan re-enumerates a hung, un-reset chip and lets the driver probe it, the step
+  that preceded host deaths on two Galaxy hosts. No rung is a rescan alone: a chip that no bridge
+  reset brings back gets the mesh reset, then the full check, then the power cycle (I124). A mesh
+  reset reaches a removed chip only through its BMC tray re-power on op_mode 0x3, so the rescan after it (I81) runs
+  when tt-smi exited 0 or its output shows the re-power went out (its 30 s settle count, its recount or its
   wait for every chip, and no fallback, refusal or unarmed guard). Otherwise, while the broker has a
-  removed chip, both are withheld: `pci_rescan_withheld` (reason `mesh_reset_failed`), the chips stay
-  isolated and the failed reset sends the hold on to its next rung at once. With no removed chip the
-  rescan after any reset stays. Time to recover, per class: no change on a mesh reset that re-powered
-  the trays on op_mode 0x3. B1, B2 and D with a removed chip, when the BMC step failed, the guard
-  refused the 0x0 fallback or the guard was not armed: the next rung comes 3 s sooner (no rescan and
-  settle). B1 and B2 with a removed chip, when tt-smi fell back to op_mode 0x0 and the guard let it
-  through: the next rung comes up to tt-smi's driver wait (about 100 s) later than before. The
-  withheld driver-wait rescan no longer re-adds the chip mid-wait, so tt-smi waits out its whole
-  driver wait before it exits 1 instead of exiting early; a 0x0 retimer reset never reached the
-  removed chip, and re-adding it un-reset is what I69 forbids. Recovered chips pass the full check,
-  fabric included, before release (03 I4).
-  Before every mesh reset that starts while the broker has a removed chip, the ladder rescans the bus
-  below the recorded bridge of each such chip (`pcie_guard.rescan_bridge_buses`: that bridge's own
-  `pci_bus/<bus>/rescan`, no other port), then settles 3 s (`BRIDGE_RESCAN_SETTLE_SEC`, not the pre-reset scan's 1 s `PRE_RESET_RESCAN_SETTLE_SEC`), so the reset counts and re-initialises the
-  chip with the others: a mesh reset alone cannot list a chip that has no node, and a rescan of the
-  chip's root port is what brings it back (journaled `pci_rescan_before_reset`). A bridge that no
-  longer proves out (gone, renumbered, bus occupied) is skipped (`pci_rescan_before_reset_skipped`),
-  as is a bridge behind the I77 fence; the write runs through the one in-flight PCI writer. A skipped
-  or failed rescan never blocks the reset (one that latches PCI-wedged is the exception, I76: it
-  refuses the reset, and its log line says "the reset goes on" only when the reset does), the rescans after it stand, and nothing is released: the
-  full check, fabric included, still decides the lift and a failure goes on to the power cycle. This is
-  the one deliberate exception to "reset before any re-enumeration": it lists a chip that may still be
-  un-reset, aimed at its own bridge, with the reset launched at once; a chip it brings back drops its
-  record and isolation like any returned chip, and the check after the reset decides whether it is
-  healthy. A rescan that times out wedges the PCI writer (I76), and no reset then runs.
+  removed chip, it is withheld: `pci_rescan_withheld` (reason `mesh_reset_failed`), the chips stay
+  isolated and the failed reset sends the hold on to its next rung at once, 3 s sooner than with the rescan and its
+  settle. Recovered chips pass the full check, fabric included, before release (03 I4).
   Time to recover, removed all-ones chip: 0.1 s SBR + 1 s settle + rescan + up to 10 s for the
   driver to re-bind when the first try lands; at most 3 tries
-  with a 4 s settle between and the 3 s closing rescan, 44.3 s of waits, when it never returns. A
-  removed chip that cannot be reset holds and reaches the next rung 3 s sooner; a tray-down onset
-  with a removed chip skips the prelude's rescan and its 3 s settle. With N removed chips that never
+  with a 4 s settle between, 41.3 s of waits, when it never returns. With N removed chips that never
   return, the first pass asserts every SBR (0.1 s each) before one 1 s settle and one 10 s re-bind
-  poll, the retries then run serially per chip (30.2 s each), then the closing 3 s rescan:
-  14 + 30.3 N s of waits (44.3 s for one chip, 74.6 s for two). A removed chip whose recorded-bridge
+  poll, the retries then run serially per chip (30.2 s each):
+  11 + 30.3 N s of waits (41.3 s for one chip, 71.6 s for two). A removed chip whose recorded-bridge
   resets all fired and left it off the bus reports `removed_not_reenumerated`, which
   `hold_report.classify_hold` reads as no window, like `no_bridge`: a whole-tray drop of removed chips keeps
   its off-bus class (tray down, no window) and its budget instead of the generic one. A removed
   chip after a broker restart (class B1, partial off-bus) gets this recorded-bridge rung, at most
-  14 + 30.3 N s of waits, instead of the full ladder. Other classes are unchanged; the I76 10-min bound (full ladder, then a power cycle) holds as
+  11 + 30.3 N s of waits, instead of the full ladder. Other classes are unchanged; the I76 10-min bound (full ladder, then a power cycle) holds as
   before.
 - **I71 — The power cycle is the only host rung.** `_host_escalation_for_drop` names the BMC power
   cycle for every climb that reaches the host rung when `_auto_power_cycle_enabled` (I14): a chip
@@ -1293,32 +1242,6 @@ each rung fires only when the gentler one failed or cannot apply.
   With no power cycle opted in the episode goes to an operator (journal stage `no_host_rung`, held
   and paged). The `gone` stage and the second scan add no wait.
 
-- **I78 — The I81 driver-wait rescan repeats, bounded, until every isolated chip is back.** I81's
-  one rescan comes at the start of tt-smi's 100 s driver wait; a chip whose link trains later in that
-  wait would still miss the reset, which then exits 1 and spends the episode's one reset (I87). So after the
-  I81 rescan, while an isolated chip is still missing, `reset_with_quiesce` drops each returned chip
-  from the isolated set (journaled `isolated_chips_returned`, context `mesh reset driver wait`) and
-  rescans again every `DRIVER_WAIT_RESCAN_EVERY_SEC` (5 s), at most `DRIVER_WAIT_RESCAN_TRIES` (20)
-  rescans in all, which span the 100 s wait. After `DRIVER_WAIT_SBR_AFTER_TRIES` (4) rescans that left
-  a chip missing, one SBR of its recorded bridge comes first and the rescans go on (I97). It stops as
-  soon as no chip is isolated, the reset ends
-  (its cleanup sets a stop event, so the reset never waits on a repeat; the pinned tt-smi's early end is the exception, I123), the reset is cancelled, or
-  the tries are spent, journaled `reset_driver_wait_rescan_spent` with the tries and the chips still
-  missing. The trigger is I81's: the settle's last count, never its first. tt-smi prints the first
-  count as soon as the IPMI re-power returns, and a rescan then can enumerate a chip whose firmware
-  is not up yet. Both reset backends deliver the last count only once the settle is over: the scoped
-  backend reads by line, and tt-smi's countdown ends its line only after the last count; the local
-  backend polls the output file and sees the last count when it is written. Releases nothing: the
-  full health check, fabric included, still decides (I32), and a failed reset keeps I36, I38, I87 and
-  the 10 min ladder bound, then the power cycle (I76). Time to recover, class B1 (one chip off the
-  bus, isolated, healed by a mesh reset). Measured before, one episode, onset to release: about
-  575 s (about 123 s to the first reset, a failed 263 s mesh reset, a 65 s wait for the second reset, a
-  62 s healing reset, about 60 s of full check with fabric before release). With I81 and I78, est.:
-  about 245 s (123 s, one 62 s healing reset, 60 s check); a chip that trains late in the wait adds
-  at most the rest of the 100 s wait instead of a failed reset and a retry. Worst case, a chip that
-  never comes back: the failed 263 s reset, then the sweep and the power cycle (I87), inside the 10 min ladder bound and
-  then the power cycle; the repeat adds no time to it, since it ends with the reset. With the pinned tt-smi
-  (I123) that reset ends in about 15 s and the settle and the repeat then run after it, about 130 s in all: still less than 263 s.
 - **I79 — A hold whose reset and full check already failed climbs at once, not at the ceiling.**
   The stuck-hold ceiling (600 s) bounds how long the host rungs wait for the gentler rungs to have
   their try; it never adds a wait once they had it. Three cases climb as soon as their last gentler
@@ -1397,7 +1320,7 @@ each rung fires only when the gentler one failed or cannot apply.
   reads as 600, so the env may shorten the bound, never lengthen it), the hold-deadline watchdog
   forces the broker's own full reset ladder, whatever the hold's class or latch: a 77-only hold
   (I29, spec 03 I40), a fabric-only present mesh (I30) or a known fabric fault (spec 03 I46). The ladder runs every rung, one this hold
-  already spent included (I89: the rescan, SBR and mesh reset again), then the full check with fabric,
+  already spent included (I89: the SBR and mesh reset again), then the full check with fabric,
   and only a failed check requests the power cycle; a power cycle the I65 cooldown denies there gets
   the last-chance sweep first at the cooldown's end (I65). The I97 deadline, taken from the hold's
   start, is computed and enforced as before. This holds whichever trigger starts the forced run
@@ -1814,8 +1737,7 @@ each rung fires only when the gentler one failed or cannot apply.
   one full check; if that fails the caller climbs to the power cycle as before (I76: ladder at
   10 min, then power cycle). A bus that is still short, or a probe that cannot read it, fires the next
   rung at once, as before. The probe never lifts a hold by itself. Whole-tray and all-off-bus classes
-  still skip the sweep (I37), and the I65 cooldown is unchanged. A chip whose bridge reset failed and that a
-  rescan brought back gets the mesh reset first, not the check (I124). Time to recover (TTR):
+  still skip the sweep (I37), and the I65 cooldown is unchanged. A chip that came back other than by its bridge reset gets the mesh reset first, not the check (I124). Time to recover (TTR):
 
   | Case | Before I86 | With I86 |
   |---|---|---|
@@ -2013,9 +1935,8 @@ each rung fires only when the gentler one failed or cannot apply.
 - **I89 — A below-floor off-bus hold gets its kept rungs at once, and the full ladder at the
   10-min bound.** A generic below-floor off-bus hold (`BELOW_FLOOR`, not a
   whole tray) no longer waits for the I76 bound for its gentle rungs. The gate's first pass runs
-  them (`_below_floor_gate_rungs`): a PCI rescan (withheld while a removed chip still owes its I69
-  reset), SBR of the chips the defaults allow, and, once every chip is back on the bus, the full
-  health check, fabric included. Only a pass lifts the hold (I32); a failed check, or a fabric check
+  them (`_below_floor_gate_rungs`): SBR of the chips the defaults allow, and, once every chip is back on the bus, the full
+  health check, fabric included (after the mesh reset, when a chip came back other than by its bridge reset, I124). Only a pass lifts the hold (I32); a failed check, or a fabric check
   that finds fewer eth links than before, keeps it (`below_floor_kept_rungs_unverified`) for
   the bound; with a stopped or failed job's reset still owed, a failed fabric pass with every chip
   back pays that one mesh reset at once instead (03 I69). The pass runs once per hold episode and off-bus set; a new set or a new episode runs it
@@ -2035,17 +1956,17 @@ each rung fires only when the gentler one failed or cannot apply.
   readers are SIGKILLed; after a failed one they stay stopped until their own timeouts end them (I86 of
   spec 03). A chip whose remove fails or wedges is not reset, and the hold stands. Every SBR the galaxy ladder fires is recorded for the hold episode.
 
-  At the 10-min bound (`escalate(..., bound=True)` from the I76 watchdog) every kept rung runs: PCI
-  rescan, then SBR of the bridged off-bus chips. A chip is bridged when the rung has a bridge to write
+  At the 10-min bound (`escalate(..., bound=True)` from the I76 watchdog) every kept rung runs:
+  SBR of the bridged off-bus chips. A chip is bridged when the rung has a bridge to write
   to: it is isolated, the broker removed it (its recorded bridge, I69), or it is gone and
   `TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET` is set (its bridge found by the secondary bus). The bound
   does not widen the opt-in: without it a gone chip has no bridge, so no SBR is tried, the skip is
   journaled (`below_floor_sbr_skipped`) and the chip is not queued. A queued chip the rung reports it
-  could not fire on (no bridge, gated, no privilege, rescan withheld) is un-queued
+  could not fire on (no bridge, gated, no privilege, another removed chip not reset) is un-queued
   (`gone_chip_bridge_reset_unqueued`), so no later gate pass routes to a no-op bridge rung; a chip still
   gone is re-detected at the next run. Chips the stuck-hold ladder's own bridge rung already reset in
   the same run are not SBR'd a second time. If they bring every chip
-  back, the full check with fabric runs at once and a pass lifts the hold with no mesh reset (after a failed
+  back, the full check with fabric runs at once and a pass lifts the hold with no mesh reset (for a chip that came back other than by its
   bridge reset the mesh reset comes first, I124).
   Otherwise the ladder goes on: the mesh reset and the full check with fabric, even when this hold's
   one mesh reset already ran and failed, on these chips or others (`bound_reruns_spent_rung`): the
@@ -2056,7 +1977,7 @@ each rung fires only when the gentler one failed or cannot apply.
   When that climb skips the sweep because its mesh reset
   already failed on the same chips, the sweep's SBR still runs if the drop is below the galaxy floor,
   is not class A or C (I37) and this hold has not SBR'd those chips (an isolated or removed chip, a node-present chip whose link reads down or whose heartbeat reads
-  all-ones, or a gone chip with the opt-in), with the rescan and the full check with fabric after it; only a pass lifts, else the power
+  all-ones, or a gone chip with the opt-in), with the full check with fabric after it; only a pass lifts, else the power
   cycle follows. The climb logs that every
   rung below the host pair has run only when no such SBR is owed. The same SBR is owed when the mesh reset
   itself dropped the chip (off before [], off after [n]: a regressed reset, I31) or no reset failed at
@@ -2064,29 +1985,29 @@ each rung fires only when the gentler one failed or cannot apply.
   chip whose node is still present and whose link reads down or heartbeat reads all-ones (readers
   stopped first, as at the gate), so its SBR runs even when nothing was isolated before. And before the
   host rung, whether the sweep ran, was skipped or was spent, any such chip this hold has not SBR'd (one
-  the dead-chip valve isolated during the sweep's settle, say) gets the rescan, its remove and the SBR,
+  the dead-chip valve isolated during the sweep's settle, say) gets its remove and the SBR,
   then the full check with fabric (`host_rung_sbr_owed`); only a pass lifts, else the power cycle. One
   SBR per chip per hold episode, apart from the bound's ladder and the last-chance sweep. A drop at or above the floor, all
   chips off included, owes no SBR: it stops no reader, removes no chip and goes straight to the power
   cycle, never nibbled at with per-chip bridge resets. A pass lifts the hold; a failure requests the power cycle (I76), or pages and
   holds when none is opted in (I31). An enumerated chip is still not SBR'd at the bound; the mesh
-  reset covers it. An earlier forced run is not the bound's ladder: the rescan and SBR run again at
+  reset covers it. An earlier forced run is not the bound's ladder: the SBR runs again at
   the bound, and so does a spent mesh reset (the bound's exception to I87). Below the bound a forced run keeps its own path:
-  the mesh reset, with no rescan or SBR (the gate ran those at once). It keeps I58 (a mesh reset that
+  the mesh reset, with no SBR (the gate ran it at once). It keeps I58 (a mesh reset that
   failed on the same chips is not repeated and the host rung fires at once); otherwise its host rung
   waits for the ceiling (I38) or the bound. A power-cycle cooldown at the bound still
   runs the ladder, and the power cycle fires when the cooldown ends (I65). Time to recover (TTR):
 
   | Case | Effect of I89 |
   |---|---|
-  | B1 below-floor partial off-bus that a PCI rescan brings back (e.g. a chip off the bus at broker start) | recovered at the gate's first pass: rescan (about 3 s settle) + full check (about 45-100 s), instead of holding to the 10-min bound |
-  | B1 gone chip, `TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET` set, SBR brings it back | rescan + SBR (about 10 s) + full check at the first pass, instead of the 10-min bound |
-  | B1 that the gate rungs do not heal | still the bound's ladder, then the power cycle; one rescan (about 3 s) added, once per episode and off-bus set |
-  | B1 at the 10-min bound, bridged chips | rescan (about 3 s settle) + SBR (about 10-20 s) ahead of the one mesh reset and its full check (or of the power cycle when this hold's mesh reset is spent, I87), then the power cycle: about 15-30 s more; an SBR that brings every chip back lifts on the full check with no mesh reset (I86) |
-  | B1 at the 10-min bound, a gone chip without the opt-in | rescan (about 3 s settle) only, ahead of the mesh reset or power cycle; no SBR is tried (no bridge) and no no-op bridge rung follows at later gate passes |
+  | B1 below-floor partial off-bus chip with no bridge the defaults may reset (e.g. a gone chip at broker start) | the gate's one-shot mesh reset (I96) on its short clock (about 1-2 min) + full check (about 45-100 s); no rescan-only recovery any more |
+  | B1 gone chip, `TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET` set, SBR brings it back | SBR (about 7 s) + full check at the first pass, instead of the 10-min bound |
+  | B1 that the gate rungs do not heal | the off-bus one-shot (I96), then the bound's ladder, then the power cycle |
+  | B1 at the 10-min bound, bridged chips | SBR (about 10-20 s) ahead of the one mesh reset and its full check (or of the power cycle when this hold's mesh reset is spent, I87), then the power cycle: about 10-20 s more; an SBR that brings every chip back lifts on the full check with no mesh reset (I86) |
+  | B1 at the 10-min bound, a gone chip without the opt-in | straight to the mesh reset or power cycle; no SBR is tried (no bridge) and no no-op bridge rung follows at later gate passes |
   | B1 forced run below the bound after a mesh reset failed on the same chips | the host rung fires at once (I58), after the sweep's SBR when this hold has not SBR'd those chips (below the floor only, never class A or C): about 15-60 s more; a drop at or above the floor, all chips off (C) or a whole tray (A) gets no SBR and no time added |
   | B1 regressed mesh reset (off before [], after [n]) or a valve-isolated chip, node present, below the floor | reader stop + PCI remove (at most 15 s) + SBR (about 10-20 s) + full check with fabric before the host rung: a pass lifts with no power cycle; else about 15-60 s more before the power cycle, well inside the 15 min B1 budget; class A and C unchanged |
-  | B1 single chip off the bus with its node present, link down or heartbeat all-ones | reader stop + PCI remove (at most 15 s) + SBR (about 10-20 s) + full check at the gate's first pass, instead of only a rescan and then the mesh reset and power cycle; about 15-60 s more when it does not heal, well inside the B1 budget |
+  | B1 single chip off the bus with its node present, link down or heartbeat all-ones | reader stop + PCI remove (at most 15 s) + SBR (about 10-20 s) + full check at the gate's first pass, instead of only the mesh reset and power cycle; about 15-60 s more when it does not heal, well inside the B1 budget |
   | B1 at the bound inside a power-cycle cooldown | ladder at the bound, power cycle at the cooldown's end (I65); budget exception unchanged |
   | Whole tray (A), at or above the floor | unchanged (I37, I27) |
 
@@ -2347,9 +2268,7 @@ each rung fires only when the gentler one failed or cannot apply.
   `/sys/bus/pci/rescan`.** A global rescan walks every root bus of the host and can reassign the
   bridge windows of root ports unrelated to the device (for example a host's NVMe drives). Every
   rescan the broker and its probe make (the reset path's rescan, the bridge reset's closing rescan,
-  the bridge-reset batch rescan, the bare rescan of dead chips, the tray-down prelude, the
-  below-floor and last-chance rescans, 03's closing and driver-wait rescans, and the health probe's
-  rescan) goes through `pcie_guard.rescan_tt_root_ports()`. It writes `1` only to
+  the bridge-reset batch rescan and the health probe's rescan) goes through `pcie_guard.rescan_tt_root_ports()`. It writes `1` only to
   `/sys/bus/pci/devices/<root port>/pci_bus/<bus>/rescan` of the root ports above Tenstorrent
   endpoints (vendor 0x1e52): those on the bus now, plus those remembered in the recorded topology
   (I24) whose port is still in sysfs, so a chip already off the bus, and a broker that starts with
@@ -2371,14 +2290,13 @@ each rung fires only when the gentler one failed or cannot apply.
   bounded power cycle follows as before. Timeouts, the latch and the lift rules are unchanged.
   Skipping a remembered port that now holds another device removes no rung on a host whose chips
   sit below their ports. A host with no recorded topology that starts with its chips off the bus
-  has no port to rescan, so it loses the rescan rung (there is no global fallback) and goes on to
-  the next rung.
+  has no port to rescan (there is no global fallback): the ladder goes on to the next rung.
 
 - **I96 — A below-floor off-bus hold arms the off-bus one-shot for every chip the gate counted off the
   bus, isolated or not.** The one-shot (spec 03 I23) and the hold report's next-rung candidate key on
   `isolated_chips | _offbus_hold_chips`. When the gate holds `BELOW_FLOOR` with chips off the bus, it
   sets `_offbus_hold_chips` to the chips still off the bus (`offbus_chip_ids`) by a read taken after
-  its kept rungs, so a chip their rescan brought back does not arm it. Three holds get the one-shot on its short clock: a chip that enumerates but whose
+  its kept rungs, so a chip their SBR brought back does not arm it. Three holds get the one-shot on its short clock: a chip that enumerates but whose
   heartbeat read fails (not ENODATA), which is counted off the bus but never isolated; a chip gone
   from the bus (no PCIe node, absent from the heartbeat reads) while
   `TT_DEVICE_MCP_GONE_CHIP_BRIDGE_RESET` is unset, which I89 leaves without an SBR; and any off-bus
@@ -2431,8 +2349,7 @@ each rung fires only when the gentler one failed or cannot apply.
   range restores the holders with the episode starting now (logged; the budget stays bounded and
   startup goes on). On top of I21, the broker's
   `reenumerate_fence` withholds every rung that re-enumerates PCI: the bridge reset (the chip stays
-  isolated, its bridge reason `stuck_holder`), the TRAY_DOWN prelude rescan (it runs once the holder is gone) and
-  the back-to-back sweep (an incomplete sweep, so the ladder does not climb on it, I22). Each refusal
+  isolated, its bridge reason `stuck_holder`) and the back-to-back sweep (an incomplete sweep, so the ladder does not climb on it, I22). Each refusal
   is logged and journaled `reenumerate_withheld` (`host_at_risk`) once per reason. The fence scans
   at most once per sampler tick: within the tick, rungs reuse its reason while the registry is
   unchanged and each holder it named is still stuck in the kernel (a /proc stat read), so a holder
@@ -2468,15 +2385,15 @@ each rung fires only when the gentler one failed or cannot apply.
   delayed or dropped the request), and across a second restart that re-adopts the victim's scope
   (before: unbounded, the re-adopted RUNNING victim held the rung).
 
-- **I97 — Before the power cycle, a mesh that has every chip back gets one mesh reset; tt-smi's driver
-  wait gets one SBR; a driver wait that gave up is a failed reset.** Seen on a Galaxy (class B1): a
+- **I97 — Before the power cycle, a mesh that has every chip back gets one mesh reset; a driver wait that gave up
+  is a failed reset.** Seen on a Galaxy (class B1): a
   mesh reset ran with one chip isolated whose link needed a Secondary Bus Reset to retrain after the
-  re-power. The rescans of I81 and I78 never brought it back, so tt-smi gave up after its 100 s driver
+  re-power. tt-smi gave up after its 100 s driver
   wait (exit 1, no POST_RESET, no board re-init) and left every chip it had found ARC-not-ready, while
   the reset's line said "no POST_RESET failure". The SBR owed before the power cycle (I89) then brought
   the chip back, all chips were on the bus, and the full check failed on ARC-not-ready. The ladder
   requested the power cycle with no reset of the now-whole mesh, and its reason still named the old
-  off-bus count. Four parts:
+  off-bus count. Three parts:
 
   (a) One mesh reset of the whole mesh before the power cycle. When the SBR before the host rung (the
   one a hold owes, and the idle escalation's SBR of a sweep whose mesh reset already failed on the
@@ -2498,16 +2415,7 @@ each rung fires only when the gentler one failed or cannot apply.
   `fired=false` with the skip `reason`), and `whole_mesh_reset_before_host_rung_unverified` when the
   check fails or is skipped (with its `reason`).
 
-  (b) One SBR in tt-smi's driver wait. When `DRIVER_WAIT_SBR_AFTER_TRIES` (4) of I78's rescans have
-  left an isolated chip missing, the rescan loop fires one Secondary Bus Reset through each such
-  chip's recorded bridge (`reset_removed_chip`, as in I69: no rescan of its own, the loop's next
-  rescan adds the chip back), waits the link-retrain settle, and the rescans go on to their tries.
-  Once per reset, only with the SBR capability (I17), never after the reset ended (I123 has the one exception). Each SBR owes the
-  fabric pass like every bridge reset, and is journaled `reset_driver_wait_sbr`
-  with the chip and `ok`. A write still in flight when tt-smi exits finishes before the reset's
-  closing rescan, and no further rescan runs in the wait.
-
-  (c) A driver wait that gave up is a failed reset. When tt-smi prints that it did not find all the
+  (b) A driver wait that gave up is a failed reset. When tt-smi prints that it did not find all the
   chips and is giving up, the reset's one line (spec 03 I83) reads `mesh reset FAILED (rc N): tt-smi
   gave up at its driver wait ...` instead of "no POST_RESET failure", journaled
   `reset_driver_wait_gave_up` with the exit code, and the mechanism keeps
@@ -2523,7 +2431,7 @@ each rung fires only when the gentler one failed or cannot apply.
   both as the failed reset they are (I36, I38, I87), and the bridge rung's escalation line names the
   power cycle that follows a chip the re-power does not bring back, never "no power-cycle required".
 
-  (d) The power-cycle reason reads the bus as it is now. Unless its caller passed a cause, the host
+  (c) The power-cycle reason reads the bus as it is now. Unless its caller passed a cause, the host
   rung's reason is rebuilt from a heartbeat read taken when it is requested: `N/M chip(s) off the bus,
   K ARC not ready after the reset ladder`, or the previous text when that read fails. A chip the SBR
   brought back no longer shows as off the bus.
@@ -2561,8 +2469,7 @@ each rung fires only when the gentler one failed or cannot apply.
   once, as before. The boot and post-cycle cooldown (I65) is unchanged. Releases nothing: only a
   just-passed full check, fabric included, lifts (I32). Time to recover, class B1 with a chip that
   needs an SBR to retrain: one episode before, about 14.3 min through the power cycle, inside its
-  15 min budget. With (a) and (b), est.: when the driver-wait SBR retrains the chip, the reset
-  succeeds and the failed 263 s reset is gone. Otherwise the best case is the climb, then (a)'s reset
+  15 min budget. With (a), est.: the best case is the climb, then (a)'s reset
   (about 35 s), the 10 s settle and the full check (about 95-120 s), with no power cycle (about
   5-8 min) or startup check (about 3 min). The worst case is the power cycle requested by 10 min plus
   its about 4.3-5 min, within 15 min, apart from the stuck-reset tail above.
@@ -2578,12 +2485,11 @@ each rung fires only when the gentler one failed or cannot apply.
   The bridge rung reports every chip a bridge write reached (`last_bridge_reset_fired`), whatever came
   of it. The hold's SBR record (`_sbr_hold`: hold episode, chips, wall time, each chip's back-on-bus
   count) keeps those still off the bus when the path records them, from every path that resets a chip through its bridge: the gate's rung, the off-bus escalation,
-  the bound's kept rungs, the last-chance sweep's owed SBR (I87, I89) and the driver-wait SBR (I97 b).
+  the bound's kept rungs and the last-chance sweep's owed SBR (I87, I89).
   A chip with no bridge to write to (`no_bridge`) counts too: no retry in the hold changes that. A chip
   the rung declined (gated, no privilege, PCI wedged, a stuck holder) is not recorded. A chip seen back
   on the bus by any path leaves the record, so a later drop in the same hold gets its own round: the
-  bridge rung, a rescan (including the driver wait's rescans after its SBR, I97 b, which run after
-  the record is written) and the mesh reset all drop the chip's removal record
+  bridge rung, a rescan and the mesh reset all drop the chip's removal record
   (`pci.forget_removed_chip`, or `pci.forget_returned_removed_chips` when a record read finds the chip
   back by an outside path), which bumps its back-on-bus count (`pci.chip_back_seq`); a recorded chip
   whose count moved is no longer spent. The record is keyed by the hold episode: a new hold starts
@@ -2658,56 +2564,50 @@ each rung fires only when the gentler one failed or cannot apply.
   the same allowance (the reset that gives up, 300 s, or the reset, settle and check, 250 s). It never
   waits idle for the 10-min bound, and the I97 reset having run this hold does not stop it. A check
   still running at that deadline is cut as in I97. So the power cycle is requested at most 315 s (the
-  allowance, the kill grace and the reap) after the repeat starts, or 570 s when its reset gave up at
-  the driver wait (that deadline then moves on by `GAVE_UP_TAIL_SEC`, 255 s, I106). A repeat that did not run (a tenant
+  allowance, the kill grace and the reap) after the repeat starts, or 540 s when its reset gave up at
+  the driver wait (that deadline then moves on by `GAVE_UP_TAIL_SEC`, 225 s, I106). A repeat that did not run (a tenant
   or a reset cycling in its scope when it would start, or a refused reset) is not a failed one: the
   sweep holds (`host_rung_held`), requests no power cycle that pass (I22) and is not spent, so the next
   pass runs it in full. It runs at most once per sweep record (I87): once below the bound and once at
   it, so at most twice per hold episode. Worst case from the hold's start to the power cycle request, per class
   (estimates for the steps before the repeat: readers stopped, up to 10 s; isolation and SBR,
-  up to about 20 s; the bus re-probe and, once the bus is whole, one full check, up to about 3 min):
+  up to about 20 s; once the bus is whole, one full check, up to about 3 min):
   - **B1/B2 partial drop** (the climb's sweep below the bound): the sweep's start plus about 3.5 min
     plus 315 s; with the climb at 5-6 min (after a mesh reset that gave up) that is about 14-15 min,
     and at most about 19 min for a sweep that starts just before the bound.
   - **Hold-deadline expiry at the 10-min bound** (I76), and a B1/B2 partial drop that reaches the bound
-    without its sweep having run: 600 s; the bound's kept rungs (rescan and SBR, about 20 s); the mesh
+    without its sweep having run: 600 s; the bound's kept rungs (SBR, about 20 s); the mesh
     reset this hold already spent, run again (`bound_reruns_spent_rung`, about 263 s, or a give-up), with
     its settle and its full check with fabric, all under the rerun's I97/I100 deadline (at most 315 s
-    from its start, 570 s after a give-up); then the sweep's own steps (up to about 3.5 min) and its
+    from its start, 540 s after a give-up); then the sweep's own steps (up to about 3.5 min) and its
     mesh reset and full check under the same bound. Both resets in budget: about 24.5 min; both give
     up: at most about 33 min.
   - **Cooldown end** (I65, the bound's cycle denied by the boot or post-cycle cooldown): the cooldown's
-    end plus about 30 s (readers stopped, SBR) plus at most the I100 bound (315 s, 570 s after a
+    end plus about 30 s (readers stopped, SBR) plus at most the I100 bound (315 s, 540 s after a
     give-up), whatever the class and the off-bus set.
   - **With the I102 late-chip step** (only when the sweep's mesh reset is not a repeat and the sweep is
     not the bound's, so it runs on the plain sweep path, gave up at its driver wait after the tray re-power, and every chip is back
-    after the rescan): the sweep's mesh reset (about 263 s), then the step (at most about 458 s: its 380 s
+    after its closing rescan): the sweep's mesh reset (about 263 s), then the step (at most about 428 s: its 350 s
     wait plus the second reset's post-reset tail of up to about 78 s; about 275 s plus that tail when
     the second reset gives up too, about 45 s plus it when it ends in budget), the settle (60 s) and the
     full check (allowance 180 s; 119.5 s slowest measured). B1/B2: the climb at 5-6 min, about 3.5 min
     to the mesh reset, then those: success (the check passes and lifts) at about 16 min with a second
     reset in budget, failure (the check fails and the power cycle is requested) at about 21 min with a
-    second give-up, at most about 25.5 min. At the 10-min bound the sweep's mesh reset runs on the
+    second give-up, at most about 25 min. At the 10-min bound the sweep's mesh reset runs on the
     I100 path, where I106 covers a give-up: the hold-deadline expiry figures above hold. Without the step the same hold power-cycles about 1 min after its mesh reset;
-    the step costs the power cycle up to about 458 s more and saves it whenever the check passes. Both
+    the step costs the power cycle up to about 428 s more and saves it whenever the check passes. Both
     classes then exceed their 15 min budget on a failure, a cost accepted for the power cycles the
     step saves.
   Remaining risk: a second mesh reset whose tray re-power hangs the host; the I25 latch records it.
 
-- **I101 — The SBR of a chip with no usable removal record finds its bridge in the banked link
-  baseline.** Seen on a Galaxy: in a last-chance sweep's mesh reset, tt-smi's driver wait asked for
-  the SBR (I97 b) of a chip that sysfs no longer listed. An earlier SBR in the hold had brought it
-  back, which dropped its removal record, and it then left the bus again. The SBR found no bridge
-  (`bridge_reset_failed`, `no_bridge`) although the banked link baseline named its root port. Now
-  `reset_removed_chip(idx, bdf)` takes the chip's startup address (the driver-wait SBR passes it from
-  the startup map). When the removal record has no usable bridge, it reads the port the banked link
-  baseline (`pcie_link_baseline.json`) stores for that address. That port gets the recorded bridge's
+- **I101 — The SBR of a removed chip whose record has no usable bridge finds it in the banked link
+  baseline.** When the removal record names no bridge that proves out, `reset_removed_chip` reads the port the banked
+  link baseline (`pcie_link_baseline.json`) stores for the recorded address. That port gets the recorded bridge's
   proof: still enumerated, its secondary bus is the chip's bus, and nothing is enumerated on that bus.
   A port that fails the proof, or a malformed entry, fires nothing (`saved_topology_bridge_refused`).
   A port that passes it gets the SBR (`saved_topology_bridge`). A usable removal record still wins. A
-  chip with no address, no banked link or no baseline keeps `no_bridge` as before, so a chip spent on
-  `no_bridge` still withholds the I69 rescan. The full check with fabric still decides every lift
-  (I32, I94).
+  chip with no banked link or no baseline keeps `no_bridge`, so it still withholds the I69 rescan. The full check with
+  fabric decides every lift (I32, I94).
 
 - **I102 — Chips that came back after a mesh reset's driver wait gave up get one more mesh reset
   before the power cycle.** Seen on a Galaxy partial drop: the sweep's `-glx_reset` re-powered the
@@ -2716,24 +2616,23 @@ each rung fires only when the gentler one failed or cannot apply.
   the power cycle followed although every chip was back on the bus by then. tt-smi has no command for
   POST_RESET or the re-init alone, so the fix is a second full mesh reset. After a sweep mesh reset
   whose tt-smi gave up at its driver wait (I97) and whose tray re-power ran
-  (`last_reset_tray_repower`), the sweep rescans the Tenstorrent root ports once. Those include the
-  ports the saved topology remembers. The rescan is one write through the PCI writer, bounded by its
-  30 s timeout (`LATE_CHIP_RESCAN_SEC`; well under a second when it succeeds), and no settle follows it.
-  When every expected chip is then enumerated and none is isolated or removed, the broker's check
+  (`last_reset_tray_repower`), the sweep reads the bus: that reset has just ended with the one rescan for a missing
+  chip (I81), so the step runs none of its own.
+  When every expected chip is enumerated and none is isolated or removed, the broker's check
   readers are stopped first (I87's host-hang note) and one more mesh reset runs under the AER mask
   (`late_chips_mesh_reset` fired, then `late_chips_mesh_reset_done`). Then the caller's own full check
   with fabric decides. Only its pass lifts the hold, through the funnel. A failed check, or one that
   finds fewer eth links than before, keeps the hold and goes on to the power cycle in
-  the same pass. A chip still missing after the rescan, a failed or refused rescan, or a rescan that
+  the same pass. A chip still missing, an unreadable bus, or a closing rescan that
   I69 withheld ends the step at once: no second reset and no added wait (`late_chips_mesh_reset` not
   fired, with the reason). It runs once per hold episode. The step is bounded from its own start
-  (`LATE_CHIP_STEP_SEC`, 380 s): the rescan (30 s), the readers' stop grace (10 s), the BMC preflight
+  (`LATE_CHIP_STEP_SEC`, 350 s): the readers' stop grace (10 s), the BMC preflight
   (10 s), the wait for a dying holder (30 s) and the second reset (`LATE_CHIP_RESET_SEC`, 300 s: one in
   budget ends with rc 0 in 32-35 s, one that gives up at its driver wait in about 263 s). The wait for
-  that reset ends at the step's start plus 380 s; the reset itself is never killed (I4). A reset that
+  that reset ends at the step's start plus 350 s; the reset itself is never killed (I4). A reset that
   returns an exit code by then still runs reset_with_quiesce's post-reset tail: the I83 cut (up to
   about 45 s), the rescan (up to 30 s) and a 3 s sleep, so up to about 78 s more. On the plain sweep
-  path the caller's settle and full check so start at most about 458 s after the step starts (about
+  path the caller's settle and full check so start at most about 428 s after the step starts (about
   275 s plus that tail when the second reset gives up, about 45 s plus it when it ends in budget).
   A second reset still cycling in its scope when the wait ends (rc None and `scope_active()`) gets no
   settle, no full check and no chip read: its pollers stay down, the sweep journals
@@ -2745,29 +2644,27 @@ each rung fires only when the gentler one failed or cannot apply.
   launched keeps the hold; later passes adopt the still-running scope and skip the verify again until
   it ends. On an I97 path (the I97 mesh
   reset, or the sweep's repeat run as one, I100) the step is taken only when it, the settle and the
-  check's allowance (570 s in all, `_late_chips_needs_sec()`) end by that path's deadline. Otherwise it
-  stops before its rescan, adds no time and journals the deadline it would miss; the check after the
+  check's allowance (540 s in all, `_late_chips_needs_sec()`) end by that path's deadline. Otherwise it
+  adds no time and journals the deadline it would miss; the check after the
   reset keeps the I97 deadline. `_late_chips_needs_sec()` does not count the post-reset tail: the check
   is bounded by that deadline from the hold start, so the tail can only shorten or skip the check, never
   move the deadline. On the I100 repeat, a reset that gave up at its driver wait moves its deadline on
-  by `GAVE_UP_TAIL_SEC` and the gate is split (I106): the rescan runs when it, the I104 re-init and the
-  check fit, the second reset only when it and the check do. After a give-up (130-263 s) the second
-  reset never fits there, so on the repeat the rescan runs and the chips present get the I104 re-init
-  instead; the full second reset runs in practice on the plain sweep path only. A mesh reset that exited
+  by `GAVE_UP_TAIL_SEC` (I106). After a give-up (130-263 s) the second reset never fits there, so the chips present get
+  the I104 re-init instead; the full second reset runs in practice on the plain sweep path only. A mesh reset that exited
   before the tray re-power did not run (`reset_did_not_run`) and gets none of this. Classes A and C
   keep their direct power cycle, and the class A cooldown sweep does not take this step. Cost
-  against the class B1 budget (15 min): the step adds the rescan write and the second reset (about
+  against the class B1 budget (15 min): the step adds the second reset (about
   35-60 s) in front of the full check the sweep runs anyway. On the replayed hold, whose power cycle
   was requested about 11.6 min in, the lift comes about 1 min later than that request, at about
   12.6 min. That is under the budget, while the power cycle's own recovery ran past it. Remaining risk: the second reset itself
   gives up at its driver wait (about 263 s); the full check still runs and decides, and its failure
-  requests the power cycle as before, later by at most about 458 s (the step's 380 s wait plus the
+  requests the power cycle as before, later by at most about 428 s (the step's 350 s wait plus the
   post-reset tail; about 275 s plus that tail seen-based).
 
   **Known gap (accepted).** Under the I97 deadline (hold start plus 585 s) the step always skips after
   a tt-smi driver-wait give-up: a give-up measured 130-263 s on a 32-chip galaxy, so the age plus the
-  step's 570 s is past the deadline. On the I100 repeat (its start plus 300 s, plus 255 s after a
-  give-up, I106) the rescan and the I104 re-init run, but the second mesh reset still does not fit. With
+  step's 540 s is past the deadline. On the I100 repeat (its start plus 300 s, plus 225 s after a
+  give-up, I106) the I104 re-init runs, but the second mesh reset still does not fit. With
   less than about 190 s left, no full check runs and the broker requests the power cycle at once,
   journaling `deadline_sec`. The climb's own mesh-reset rung has no I102 step; only the last-chance
   sweep, which runs before every power cycle, has it. The goal-10 bound wins: on these paths the broker
@@ -2883,18 +2780,17 @@ each rung fires only when the gentler one failed or cannot apply.
   |---|---|---|---|
   | Present mesh, ARC not ready, none off the bus | 13.3 min measured (held to the 10-min bound, then one reset and the full check) | about 3.5-5 min: the gate's verdict, one mesh reset (35 s measured, 32-35 s with rc 0), the full check with fabric | 6 min; 15 min when the reset fails and the I76 ladder and host rung follow |
 
-- **I106 — A repeated mesh reset that gives up at its driver wait still gets the late-chip rescan, the
+- **I106 — A repeated mesh reset that gives up at its driver wait still gets the
   re-init of the chips present and the full check before the power cycle.** Seen on a Galaxy class B1
   hold (one chip off the bus): the sweep's I100 repeat of the mesh reset started at a hold age of about
   459 s under a deadline of its start plus 300 s, and its tt-smi gave up at the driver wait after
-  133 s. With about 167 s left, the I102 step skipped its rescan (570 s needed), the I104 re-init could
+  133 s. With about 167 s left, the I102 step was skipped, the I104 re-init could
   not fit, and no full check ran: the broker requested the power cycle at about 592 s with the ladder
   in front of it incomplete (goal of I100). Now, when the repeat's reset gives up at its driver wait
   (`_mesh_reset_gave_up`, from `last_reset_driver_wait_failed`), its deadline moves on by
-  `GAVE_UP_TAIL_SEC` (255 s): the late-chip rescan (30 s), the I104 re-init (30 s) and its tail (5 s),
-  the settle (10 s) and the full check's allowance (180 s). The I102 gate is split: the rescan runs
-  when the hold age plus `GAVE_UP_TAIL_SEC` ends by the deadline; the second mesh reset runs only when
-  it, the settle and the check (`_late_chips_needs_sec()` less the rescan) still do, else the step
+  `GAVE_UP_TAIL_SEC` (225 s): the I104 re-init (30 s) and its tail (5 s),
+  the settle (10 s) and the full check's allowance (180 s). The second mesh reset of I102 runs only when
+  it, the settle and the check (`_late_chips_needs_sec()`) end by that deadline, else the step
   journals `late_chips_mesh_reset` not fired ("every chip is back, but a second mesh reset ... the
   re-init of the chips present runs instead") and the I104 re-init does POST_RESET on every chip
   present. Then the full check with fabric over every cabled link decides: only its pass lifts the
@@ -2904,7 +2800,7 @@ each rung fires only when the gentler one failed or cannot apply.
   keep their direct power cycle.
 
   Bound: the power cycle is requested at most the repeat's start plus 300 s, `GAVE_UP_TAIL_SEC`, the
-  kill grace and the reap (570 s) after a give-up, against 315 s before. This passes the 10-min bound
+  kill grace and the reap (540 s) after a give-up, against 315 s before. This passes the 10-min bound
   when the repeat starts after about 30 s of hold age; the full ladder right before every
   power cycle wins over saving those seconds, and the I97 rule that a check still running at the
   deadline is cut stays. Time to recover on the replayed hold: the request moves from a hold age of
@@ -2912,7 +2808,7 @@ each rung fires only when the gentler one failed or cannot apply.
   release after the power cycle from about 12.9 to about 13.6 min after the drop, inside the 15 min
   B1 budget. A chip back on the re-init's rescan whose check passes is released without a power cycle.
   Known gap: on three Galaxy hosts since 10-20, no chip still off the bus after the bridge reset and
-  the driver-wait rescans came back without a power cycle (0 of 7 such holds); the step's value so
+  the mesh reset came back without a power cycle (0 of 7 such holds); the step's value so
   far is that the ladder before the cycle is complete.
 
 - **I107 — A below-floor drop whose every off-bus chip a bridge reset left ARC-dead skips the early
@@ -3301,15 +3197,14 @@ each rung fires only when the gentler one failed or cannot apply.
     git and has the flag, the mesh reset is `tt-smi -glx_reset --glx_reset_tries 1`: whether another reset follows is
     the ladder's decision (I6, I7, I89), and no re-power runs that the guards of I23 and the cooldown did not see. A released tt-smi
     gets the argv it always had. `TT_DEVICE_MCP_RESET_ARGS` still wins.
-  - **Its recount is the driver wait's start.** It prints `Recount after reset: N/M chips present` right after the tray
-    re-power, with no 30 s settle before it. The line proves the re-power (I97 (c)) and starts the rescans of I81 and I78,
-    the first one `RECOUNT_SETTLE_SEC` (30 s) later, so no rescan runs earlier after a re-power than with a release.
-    That tt-smi can end within those 30 s (a good reset takes it about 7 s, one with a chip missing about 15 s). The cut
-    (03 I83) still runs at once. Then the reset waits out the rest before the rescan, the pollers and the full check, with
-    the sampler off: links to other boxes come up some seconds after it ends, and a check soon after a re-power has lost
-    chips (I32). If a chip isolated before the reset is then still missing and the driver wait's SBR was not reached, the
-    rescans of I78 and the SBR of I97 (b) run now, with their usual limits, so a short driver wait costs no step; not when
-    the rescan is withheld (I69) or a remove is still blocked. A cancel in this time ends the rescans, not the settle; the
+  - **Its recount is the driver wait's start, and it rescans by itself.** It prints `Recount after reset: N/M chips
+    present` right after the tray re-power, with no 30 s settle before it. The line proves the re-power (I97 (b)). A chip
+    that is then not on the bus, one the broker removed included, tt-smi rescans for itself and gives the others' IOMMU
+    type. Once it has exited, the closing rescan runs only when a chip is still missing (I81; exit 4 included).
+    That tt-smi can end within 30 s of the re-power (a good reset takes it about 7 s, one with a chip missing about
+    15 s). The cut (03 I83) still runs at once. Then the reset waits out the rest of `RECOUNT_SETTLE_SEC` (30 s) before
+    that rescan, the pollers and the full check, with the sampler off: links to other boxes come up some seconds after it
+    ends, and a check soon after a re-power has lost chips (I32). A cancel in this time does not cut the settle; the
     closing rescan and the pollers follow, then it reaches the caller.
   - **Exit 4, `Only N/M chips back.`**, is the failed driver wait of I97: the
     mesh reset failed. It ran POST_RESET on the chips that are back and no board re-init, and the log line says that. A chip
@@ -3337,17 +3232,27 @@ each rung fires only when the gentler one failed or cannot apply.
   - No rung, power cycle, cooldown or timeout changes. tt-smi's part of a reset that never gets a Blackhole chip back ends in
     about a minute, also with a PCI write of its own blocked, far inside the reset timeout, so tt-smi is never killed in it.
 
-- **I124 — A chip whose bridge reset failed owes the mesh one reset, however it comes back.** A bridge reset that
-  was written and did not bring its chip back records the chip (`failed_sbr_chips`). A later PCI rescan can bring the
-  chip back on the bus, but nothing has reset it, and a passing check does not prove it fit for work. Once every chip is
-  back, the gate, the last-chance sweep (I86) and the bound's ladder (I89) run the mesh reset before the full check with
-  fabric; a gate that finds every chip present and its ARC healthy with the debt open pays it too. When the bridge reset before the host rung
-  (I89) is the one that failed, the mesh reset of I97 runs once more, with the deadline of a repeat (I100). If the owed
-  reset did not end, the climb goes on to the power cycle; a sweep that ran no reset (a tenant, say) holds and tries again. No hold lifts while the debt stands, where the fabric check runs (more than one chip). A later bridge
-  reset that brings the chip back settles its debt, and so does any reset that ran to an exit; a refused reset does
-  not. A chip that is back with only its ARC silent is I94's. A chip that a rescan brings back with no failed bridge reset owes
-  nothing. The guards are those of any mesh reset (tenant, reset scope, cooldown). The debt is in memory: after a
-  broker restart the startup check decides. Time to recover: one mesh reset more (about 1-2 min), only on this path.
+- **I124 — A rescan is only ever part of a reset, and a chip that no bridge reset brought back owes the mesh one
+  reset.** The broker runs no PCI rescan as a step of its own: a rescan can bring a chip back on the bus, but nothing
+  has reset it, and a passing check does not prove it fit for work. A rescan runs after a bridge reset (I69) and after a
+  mesh reset that left a chip missing (I81), nowhere else in the broker (the idle-time probe of 08 I17 is a separate
+  timer). A chip off the bus gets its bridge reset; when that does not bring it back with a passing full check, the mesh
+  reset runs next, then the full check, then the power cycle. The off-bus floor and the tenant, scope and cooldown
+  guards stay as they are. Such a chip can still come back by itself (a rescan by someone else or the idle probe, a
+  hot-plug). So the broker records it (`reset_owed_chips`) when the bridge rung leaves it off the bus, bridge reset
+  written or not, and when the below-floor rungs (I89) find it with no PCI node. Once every chip is back, the gate, the
+  last-chance sweep (I86) and the bound's ladder (I89) run the mesh reset before the full check with fabric; a gate that
+  finds every chip present and its ARC healthy with the debt open pays it too. A mesh reset that failed earlier in the
+  hold, before the chip was back, does not spend this one (I87). Before the host rung (I89), the mesh reset of I97 runs
+  once more, with the deadline of a repeat (I100). If the owed reset did not end, the climb goes on to the power cycle;
+  a sweep that ran no reset (a tenant, say) holds and tries again. No hold lifts while the debt stands, where the fabric
+  check runs (more than one chip). A bridge reset that brings the chip back settles its debt, and so does any reset that
+  ran to an exit; a refused reset does not, nor a mesh reset that failed before its tray re-power (I97 (c)). A chip that
+  is back before the bridge rung or those rungs looked at it is not recorded: the full check decides. A chip that a mesh
+  reset took off and added back owes nothing. A chip that is back with only its ARC silent is I94's. The debt is in
+  memory: after a broker restart the startup check decides. Time to recover: a chip a rescan alone would have brought
+  back takes one mesh reset more (about 1-2 min), run on an idle box by the next pre-job gate or the 10-min bound; every
+  other class loses only the rescan's 3 s settles.
 
 ## Interfaces
 
@@ -3453,27 +3358,25 @@ recovery (no hold is cleared onto a fabric no pass ever proved) and never a fail
 cooldown, no two strikes, no host-rung climb): it settles as a 77-only fabric-unverified hold that
 spec 03 I40 bounds. The bridge-reset rung
 retries up to `BRIDGE_RESET_MAX_TRIES` with a settle (the first shot races link retrain), treats a
-structurally inapplicable chip (no bridge, no setpci) as fall-through rather than spin, tries a
-bare PCI rescan before anything heavier, and refuses a stale cached address whose target bus now
+structurally inapplicable chip (no bridge, no setpci) as fall-through rather than spin, and refuses a stale cached address whose target bus now
 holds live silicon.
 
 **Below the floor.** `BELOW_FLOOR` is not a rung: there is no tray rung (I23) and no
 back-to-back reset sweep. A whole UBB tray off the bus goes to the bounded I27 power cycle at once,
 its only wait the I65 cooldown; it runs no reset and holds the device, and the post-boot startup
-gate re-proves the mesh. Anything else gets the I89 gate rungs at once (PCI rescan, SBR per its
-defaults, a lift only on a passing full check) and otherwise holds; the I76 bound runs the full
+gate re-proves the mesh. Anything else gets the I89 gate rungs at once (SBR per its defaults, a lift only on a passing full check) and otherwise holds; the I76 bound runs the full
 ladder at 10 min.
 The power cycle honours the same tenant guard and the cooldown/boot-loop denials on every path.
 
 **Class B0: a dead chip the watch contained.** A chip that spec 03 I96's always-on watch contained
 (every user stopped, the chip PCI-removed and lost, the holders killed only after the remove) is
-class B0. It is held from the containment on and takes the partial off-bus path unchanged: the gate
-rungs (PCI rescan, SBR per its defaults), the mesh reset, the full ladder at the I76 10-min bound
+class B0. It is held from the containment on and takes the partial off-bus path unchanged: the gate rungs
+(SBR per its defaults), the mesh reset, the full ladder at the I76 10-min bound
 and right before every power cycle, then the power cycle; only a just-passed full check with fabric
 on all cabled links lifts it (spec 03 I78). Nothing here changes a rung, its order or its waits, and
 I97's deadline is unchanged. A containment whose remove failed or timed out has latched PCI-wedged
 and goes to the power cycle the latch asks for. A watch trigger that finds every chip dead is not
-B0: it stays class A or C (I37). Budgets, counted from the watch's trigger: healed by the rescan,
+B0: it stays class A or C (I37). Budgets, counted from the watch's trigger: healed by the bridge reset,
 2.5 min; by the first mesh reset, 6 min; by a second mesh reset, 10 min; through the power cycle,
 15 min, with the I65 cooldown exception as for any partial drop.
 
@@ -3481,14 +3384,13 @@ B0: it stays class A or C (I37). Budgets, counted from the watch's trigger: heal
 relift, the hold-deadline watchdog) passes through `_tray_down_latch` first, which latches
 `TRAY_DOWN` or `PARTIAL` at the first sighting (journalled as `tray_down_latched`, with whether a
 reset came first). A `TRAY_DOWN` episode whose prelude has not run goes to `_tray_down_prelude`:
-with no tenant it rescans the Tenstorrent root ports (I95); it then captures (`bmc_capture`, all reads
+it captures (`bmc_capture`, all reads
 concurrent, each under its own timeout — 8 s for the BMC, which answers slowly while a tray browns
-out — and the whole under the 10 s deadline); it waits what is left of
-`TRAY_DOWN_RESCAN_SETTLE_SEC` and re-reads the heartbeats. The lspci target is the parent of the
+out — and the whole under the 10 s deadline). The lspci target is the parent of the
 chip's sysfs node, found from the banked PCI address (I16), or, once the node is gone, the bridge
 whose secondary bus is the chip's bus, so the link status (LnkSta/LnkCap) is kept even when the
 endpoint is gone; the endpoint is read too while it is still enumerated. One `TRAY-DOWN:` error
-line names the trays, the chips off, the rescan result and the capture, and says the full ladder
+line names the trays, the chips off and the capture, and says the full ladder
 follows; `tray_down_prelude` journals the same. Then `escalate()` sends a class A or C off-bus set
 straight to the power cycle (I37, `_power_cycle_direct_from_escalate`); anything else gets the
 caller's own ladder with the caller's own stage, indices, evidence and beats, so the generic walk,
@@ -3620,8 +3522,7 @@ sees a silent fabric pass.
 - **Floors before resets.** Both floors exist because the heavy rungs are measured hazards, not
   hypothetical ones: a galaxy reset against a single-chip wedge took the other 31 chips to
   all-ones until a power cycle; a warm Galaxy reboot does not re-power the UBBs, so dropped ASICs
-  stay dropped across it. The gentle-first order (rescan → bridge → mesh → reboot → power
-  cycle) is ordered by blast radius, and each hazard has a rung below it that avoids it.
+  stay dropped across it. The gentle-first order (bridge → mesh → power cycle) is ordered by blast radius, and each hazard has a rung below it that avoids it.
 - **Two named below-floor branches, split at fire not in the router.** The one drop the data says no single
   reset recovers — a whole tray off the bus with no bridge window on any chip (0/40 episodes) —
   earns a back-to-back reset sweep straight to the power cycle, where every other drop holds for the
@@ -3663,7 +3564,7 @@ sees a silent fabric pass.
 | I17 privilege is a second conjunct, never a replacement for the opt-out | `tests/test_rung_privilege.py::test_the_opt_out_still_wins_where_the_privilege_exists` |
 | I17 the forced ladder bypasses the defers, never the arming | `tests/test_rung_privilege.py::test_the_forced_ladder_cannot_fire_a_rung_privilege_denies` |
 | I17 privilege is latched at boot, so the boot line and the ladder cannot disagree | `tests/test_privileges.py::test_the_latch_holds_the_host_it_measured` |
-| I17 a privilege shortfall is not a missing bridge, and does not license the sweep | `tests/test_rung_privilege.py::test_without_setpci_the_rescan_still_runs_and_no_chip_is_called_no_bridge` |
+| I17 a privilege shortfall is not a missing bridge, and does not license the sweep | `tests/test_rung_privilege.py::test_without_setpci_no_rescan_runs_and_no_chip_is_called_no_bridge` |
 | I5 an unprivileged daemon still adopts a foreign reset scope | `tests/test_rung_privilege.py::test_an_unprivileged_daemon_still_sees_a_root_started_reset_scope` |
 | I17 the boot line reports raw probes, not folded capabilities | `tests/test_privileges.py::test_the_boot_line_reports_a_present_binary_as_present` |
 | I17 the inventory prints in both shapes, including the per-user daemon | `tests/test_rung_privilege.py::test_a_per_user_daemon_still_prints_its_rung_inventory` |
@@ -3733,7 +3634,7 @@ sees a silent fabric pass.
 | I77 detection: D or SIGKILL pending with the node, a node map or a BAR map; not stuck, stuck on nothing of ours, zombie or gone is not the class; unreadable fails closed; the maps read is bounded | `tests/test_dead_chip_stuck_holder.py::test_refs_name_device_fds_node_maps_and_bar_maps`, `tests/test_dead_chip_stuck_holder.py::test_stuck_device_holder`, `tests/test_dead_chip_stuck_holder.py::test_a_gone_pid_is_not_stuck`, `tests/test_dead_chip_stuck_holder.py::test_a_maps_read_that_blocks_is_bounded_and_fds_still_count` |
 | I77 one maps reader thread per pid; an unanswered maps read with no device fd fails closed; the fence scans once per sampler tick and a holder that exits or leaves the kernel lifts it within the tick; every member of a killed process group is checked | `tests/test_dead_chip_stuck_holder.py::test_one_outstanding_maps_reader_per_pid`, `tests/test_dead_chip_stuck_holder.py::test_an_unanswered_maps_read_fails_closed_when_the_fds_name_nothing`, `tests/test_dead_chip_stuck_holder.py::test_the_reenumeration_fence_scans_once_per_tick`, `tests/test_dead_chip_stuck_holder.py::test_a_holder_that_leaves_the_kernel_lifts_the_fence_within_the_tick`, `tests/test_dead_chip_stuck_holder.py::test_every_member_of_a_killed_process_group_is_checked` |
 | I77 journaled host_at_risk once, the I70 episode opens with the class and 120 s in `/health`; a holder that exited or is not stuck names nothing; BARs read before the removal | `tests/test_dead_chip_stuck_holder.py::test_a_stuck_holder_is_journaled_host_at_risk_once_and_opens_the_episode`, `tests/test_dead_chip_stuck_holder.py::test_a_killed_holder_that_exited_or_is_not_stuck_names_nothing`, `tests/test_dead_chip_stuck_holder.py::test_the_bars_are_read_at_registration_not_after_the_removal` |
-| I77 the re-enumeration fence withholds the bridge reset, the prelude rescan and the sweep (incomplete), not the whole-tray power-cycle hand-off; `reset_with_quiesce` is fenced; a released or reused pid lifts it | `tests/test_dead_chip_stuck_holder.py::test_the_broker_wires_both_fences`, `tests/test_dead_chip_stuck_holder.py::test_the_bridge_rung_is_withheld`, `tests/test_dead_chip_stuck_holder.py::test_the_tray_down_rescan_is_withheld`, `tests/test_dead_chip_stuck_holder.py::test_the_back_to_back_sweep_is_withheld_and_reports_incomplete`, `tests/test_dead_chip_stuck_holder.py::test_a_whole_tray_still_goes_to_the_power_cycle_hand_off`, `tests/test_dead_chip_stuck_holder.py::test_reset_with_quiesce_is_fenced_until_the_holder_is_gone`, `tests/test_dead_chip_stuck_holder.py::test_a_released_holder_is_pruned_and_lifts_the_fence`, `tests/test_dead_chip_stuck_holder.py::test_a_reused_pid_is_not_the_stuck_holder` |
+| I77 the re-enumeration fence withholds the bridge reset and the sweep (incomplete), not the whole-tray power-cycle hand-off; `reset_with_quiesce` is fenced; a released or reused pid lifts it | `tests/test_dead_chip_stuck_holder.py::test_the_broker_wires_both_fences`, `tests/test_dead_chip_stuck_holder.py::test_the_bridge_rung_is_withheld`, `tests/test_dead_chip_stuck_holder.py::test_the_back_to_back_sweep_is_withheld_and_reports_incomplete`, `tests/test_dead_chip_stuck_holder.py::test_a_whole_tray_still_goes_to_the_power_cycle_hand_off`, `tests/test_dead_chip_stuck_holder.py::test_reset_with_quiesce_is_fenced_until_the_holder_is_gone`, `tests/test_dead_chip_stuck_holder.py::test_a_released_holder_is_pruned_and_lifts_the_fence`, `tests/test_dead_chip_stuck_holder.py::test_a_reused_pid_is_not_the_stuck_holder` |
 | I77 no rung before 120 s, then the power cycle with the chip off the bus (the I70 fresh-scan check counts a stuck holder the holder scan misses, and one that exits before the fire fires nothing); the I65 cooldown holds and the rung fires once it ends; time to request 120 s with nothing releasing the device; a job leftover alone keeps 600 s; the dead-chip path calls it | `tests/test_dead_chip_stuck_holder.py::test_no_rung_before_120s_then_a_power_cycle_with_the_chip_off_the_bus`, `tests/test_dead_chip_stuck_holder.py::test_the_i65_cooldown_holds_the_rung_and_it_fires_once_the_cooldown_ends`, `tests/test_dead_chip_stuck_holder.py::test_time_to_request_is_bounded_and_nothing_releases_the_device`, `tests/test_dead_chip_stuck_holder.py::test_a_job_leftover_alone_keeps_the_600s_budget`, `tests/test_dead_chip_stuck_holder.py::test_the_dead_chip_path_notes_stuck_holders_and_says_the_host_is_still_at_risk`, `tests/test_dead_chip_stuck_holder.py::test_the_rung_counts_a_stuck_holder_the_scan_misses_and_fires_nothing_once_it_left` |
 | I77 a stuck holder that is also a job's leftover (job scope or survivor) keeps the dead-chip label and 120 s; the dead-chip victim job still RUNNING does not hold the rung, any other running job does | `tests/test_dead_chip_stuck_holder.py::test_a_dead_chip_holder_that_is_also_a_job_leftover_keeps_the_dead_chip_label`, `tests/test_dead_chip_stuck_holder.py::test_the_dead_chip_victim_job_still_running_does_not_hold_the_rung`, `tests/test_dead_chip_stuck_holder.py::test_a_live_job_the_broker_did_not_kill_still_holds_the_rung` |
 | I77 the registry is recorded and removed once empty; a restart reloads it first, keeps the fence and resumes the 120 s clock; another boot, a reused pid, no starttime or an unreadable record restores nothing | `tests/test_dead_chip_stuck_holder.py::test_the_registry_is_recorded_and_removed_once_the_holder_is_gone`, `tests/test_dead_chip_stuck_holder.py::test_a_restart_keeps_the_fence_and_resumes_the_120s_clock`, `tests/test_dead_chip_stuck_holder.py::test_a_restart_drops_holders_that_are_not_the_recorded_process`, `tests/test_dead_chip_stuck_holder.py::test_an_unreadable_record_restores_nothing`, `tests/test_dead_chip_stuck_holder.py::test_the_broker_start_restores_before_anything_else` |
@@ -3756,7 +3657,7 @@ sees a silent fabric pass.
 | I31 a regressed galaxy reset is not repeated in its hold episode; climb or page instead | `tests/test_device_safety.py::test_forced_offbus_ladder_does_not_repeat_a_regressed_galaxy_reset`, `tests/test_device_safety.py::test_forced_offbus_ladder_after_a_regression_sweeps_then_power_cycles_when_opted_in`, `tests/test_device_safety.py::test_an_early_regression_is_latched_before_the_ceiling_deferral`, `tests/test_device_safety.py::test_a_new_hold_episode_resets_again_after_a_regression`, `tests/test_device_safety.py::test_gate_skips_a_repeat_galaxy_reset_after_a_regression`, `tests/test_device_safety.py::test_gate_latches_a_regression_seen_before_any_hold` |
 | I31 a chip dropped after the reset's own check read every chip present is a new drop, not a regression; a reset whose own check missed a chip is still one | `tests/test_post_verify_drop.py::test_post_verify_drop_not_regressed`, `::test_post_verify_drop_not_regressed_on_the_idle_path`, `::test_real_regression_still_flagged`, `::test_real_regression_still_flagged_after_an_older_verified_reset`, `tests/test_device_safety.py::test_stuck_offbus_hold_reset_regression_holds_loudly_never_reboots` |
 | I32 every reset path releases only after a passing fabric pass: the debt settles only on a healthy verdict, the funnel holds fabric-unverified, exemptions | `tests/test_post_reset_gate.py::test_the_debt_settles_only_on_a_healthy_fabric_verdict`, `::test_a_single_chip_or_a_host_with_no_fabric_check_is_exempt`, `::test_a_verified_release_after_a_reset_holds_fabric_unverified`, `::test_no_debt_releases_as_before` |
-| I32 per path: operator reset, bridge rung, idle off-bus bridge, adopted foreign scope, foreign-holder fast verify, broker start, tray-down prelude rescan | `tests/test_post_reset_gate.py::test_an_operator_reset_without_a_passing_fabric_pass_holds`, `::test_an_operator_reset_with_a_passing_fabric_pass_releases`, `::test_a_real_bridge_reset_recovers_and_settles`, `::test_the_idle_off_bus_bridge_reset`, `::test_a_reset_adopted_from_a_foreign_scope`, `::test_the_foreign_holder_fast_verify_after_a_reset_holds`, `::test_a_broker_start_owes_a_fabric_pass_before_any_release`, `tests/test_tray_down_prelude.py::test_a_rescan_recovery_releases_only_on_a_passing_fabric_pass` |
+| I32 per path: operator reset, bridge rung, idle off-bus bridge, adopted foreign scope, foreign-holder fast verify, broker start | `tests/test_post_reset_gate.py::test_an_operator_reset_without_a_passing_fabric_pass_holds`, `::test_an_operator_reset_with_a_passing_fabric_pass_releases`, `::test_a_real_bridge_reset_recovers_and_settles`, `::test_the_idle_off_bus_bridge_reset`, `::test_a_reset_adopted_from_a_foreign_scope`, `::test_the_foreign_holder_fast_verify_after_a_reset_holds`, `::test_a_broker_start_owes_a_fabric_pass_before_any_release` |
 | I32 every reset path (operator reset, glx_reset rung, bridge rung, UBB tray sweep, idle off-bus escalation, hold-deadline escalation, broker start) runs reset -> full pass, fabric included -> release; a fabric FAIL keeps the hold for the bounded ladder; startup waits for the hugepage pool before its full pass and stays held without it | `tests/test_reset_full_check_goal8.py::test_every_reset_path_runs_the_full_fabric_pass_then_releases`, `::test_fabric_fail_after_any_reset_keeps_the_hold_and_enters_bounded_recovery`, `::test_startup_waits_for_hugepages_then_full_fabric_pass`, `::test_startup_without_hugepages_stays_held` |
 | I32 no rung outcome lifts the funnel's hold: the last-chance sweep on a fabric 77, no verdict or an unavailable check holds fabric-unverified with no host rung; a 77-only hold never goes DOWN | `tests/test_post_reset_gate.py::test_the_gate_ladders_last_chance_sweep`, `::test_no_rung_outcome_lifts_a_fabric_unverified_hold`, `::test_only_the_fold_helper_feeds_a_rung_outcome_to_the_fsm`, `::test_a_terminal_rung_on_a_measured_fault_still_goes_down` |
 | I32a a reset drops the pre-reset fabric FAIL: a post-reset 77 holds RECOVERING (bounded), never DOWN | `tests/test_post_reset_gate.py::test_the_measured_fabric_failure_reset_on_the_first_relift` |
@@ -3794,7 +3695,7 @@ sees a silent fabric pass.
 | I87 the last-chance sweep runs at most once per hold phase (below the 10-min bound, then once at it); a repeat in the same phase climbs | `tests/test_removed_rungs_stay_gone.py::test_the_last_chance_sweep_runs_at_most_once_per_phase` |
 | I71/I87 the reboot rung, the tray step and a second mesh reset are gone for good: no source reads their old switches, the power cycle is the only host rung, and stale `AUTO_REBOOT`, `POST_REBOOT_VERIFY`, `AUTO_UBB_RESET`, `PROGRESS_RETRY_SEC` or `TTDEV_AUTO_REBOOT` settings change nothing | `tests/test_removed_rungs_stay_gone.py::test_no_switch_for_a_removed_rung_is_read`, `::test_the_reboot_rung_is_gone_and_the_power_cycle_is_the_only_host_rung`, `::test_stale_switches_never_make_the_chooser_name_a_reboot`, `::test_stale_switches_bring_back_no_reboot_tray_step_or_second_mesh_reset` |
 | I81 B1 replay: an isolated chip's tray is re-powered, the rescan at tt-smi's driver wait re-adds it, one mesh reset heals it inside the 6 min budget and the full verify, fabric included, runs before release | `tests/test_glx_reset_isolated_rescan.py::test_b1_replay_one_mesh_reset_heals_an_isolated_chip_inside_the_budget` |
-| I81 the rescan fires once at the driver-wait marker (one line, split read, split inside the count) and the caller still sees every output chunk; never with no isolated chip or off a mesh reset; a failed rescan is journaled and the reset runs on; a cancelled reset cancels a pending rescan and output read after the cancel starts none; a cancel while the rescan finishes still clears the in-flight flag, rescans, drops returned chips and restores the pollers before it reaches the caller | `tests/test_glx_reset_isolated_rescan.py::test_the_rescan_fires_once_at_the_driver_wait_and_the_caller_still_sees_the_output`, `::test_no_early_rescan_without_an_isolated_chip_or_off_a_mesh_reset`, `::test_a_failed_driver_wait_rescan_is_journaled_and_the_reset_runs_on`, `::test_a_cancelled_reset_cancels_a_pending_driver_wait_rescan`, `::test_output_after_a_cancelled_reset_starts_no_driver_wait_rescan`, `::test_a_cancel_while_the_driver_wait_rescan_finishes_still_runs_the_reset_cleanup` |
+| I81 no rescan runs while tt-smi does, pinned or released; after it one, only when a chip is still missing; a mesh reset with no chip missing ends without one, any other reset with one | `tests/test_mesh_reset_readd.py::test_no_rescan_runs_while_tt_smi_does_and_one_after_it_only_for_a_missing_chip`, `tests/test_glx_reset_isolated_rescan.py::test_a_mesh_reset_with_no_chip_missing_ends_without_a_rescan_and_any_other_reset_with_one` |
 | I58 the failed-reset record survives a broker restart but not a new boot; a new episode on the same set does not reset again; only a launched reset is recorded | `tests/test_no_repeat_failed_rung.py::test_the_failed_reset_survives_a_broker_restart_but_not_a_new_boot`, `::test_a_new_hold_episode_on_the_same_set_does_not_reset_again`, `::test_a_reset_that_never_launched_is_not_recorded` |
 | I59 a gap or holder left by the broker's own exiting probe or killed holder is not a tenant; any other gap still fails closed; scoped holders and reused pids are never discounted | `tests/test_broker_internal_holders.py`; the snapshot and eth self-test, each in its own session, are registered: `tests/test_offbus_abort_readers.py::test_a_running_snapshot_is_broker_internal_not_a_tenant`, `::test_an_eth_selftest_the_valve_stopped_mid_run_arms_nothing` |
 | I65/I73 a boot 3 min before startup with a whole tray off: held with the deadline on /health and no rung before the 10-min mark, the full ladder once in the I76 bound's run there, then one cycle at the deadline | `tests/test_power_cycle_cooldown.py::test_a_boot_3_min_before_startup_holds_to_a_deadline_then_cycles_once`, `::test_health_carries_the_cooldown_deadline_while_held` |
@@ -3828,7 +3729,6 @@ sees a silent fabric pass.
 | I71 with I65: a cooldown-held cycle fires at the cooldown end, with the real governor and ledger | `tests/test_power_cycle_host_rung.py::test_a_cooldown_held_cycle_fires_at_the_cooldown_end_with_the_real_governor` |
 | I37/I65 class C at startup: one mesh reset with no failed reset or broker cycle; none after the broker's own cycle, which then waits only for the cooldown | `tests/test_power_cycle_cooldown.py::test_all_off_at_startup_with_no_failed_reset_or_broker_cycle_gets_one_reset`, `::test_all_off_after_the_broker_cycle_brought_this_boot_up_skips_the_reset`, `::test_a_cycle_requested_this_episode_counts_and_one_before_it_does_not` |
 | I37/I65 the gate counts a class A/C direct cycle once: one pass with two cycles already in the backstop window requests one cycle, journals no backstop denial, pages nobody and arms no retry; a pass while it is pending asks nothing; a real fourth cycle in the window is still denied, paged and retried | `tests/test_power_cycle_backstop_once.py::test_one_gate_pass_on_all_off_counts_its_cycle_once`, `::test_a_second_pass_while_the_cycle_is_pending_asks_nothing`, `::test_the_backstop_still_denies_a_real_fourth_cycle` |
-| I78 the driver-wait rescan repeats until every isolated chip is back and then stops; it gives up after its tries, journaled; it ends with the reset and never delays its cleanup; a cancelled reset stops it; no rescan while the settle counts; on both backends (line reader and file reader) the rescan runs after the settle and inside the driver wait | `tests/test_mesh_reset_readd.py::test_the_rescan_repeats_until_the_chip_is_back_and_then_stops`, `::test_the_repeat_gives_up_after_its_tries`, `::test_the_repeat_ends_with_the_reset_and_never_delays_its_cleanup`, `::test_a_cancelled_reset_stops_the_repeats`, `::test_no_rescan_while_the_settle_counts`, `::test_both_backends_rescan_only_once_the_settle_is_over` |
 | I76 every hold kind (77-only, known fabric fault, generic) runs the full ladder at the 10-min bound, then the host rung; below the bound a no-reset hold keeps its fast path | `tests/test_hold_bound.py::test_every_hold_kind_runs_the_ladder_at_the_bound_then_the_host_rung`, `::test_below_the_bound_a_no_reset_hold_keeps_its_fast_path` |
 | I89/I76/I87: the 10-min bound runs the full ladder, the mesh reset this hold already spent included, and a cooldown-denied cycle gets the last-chance sweep (the mesh reset, then the full check with fabric) at the cooldown's end; a pass lifts with no cycle, a failure or a check cut at the I97/I100 deadline cycles, a present mesh (no chip off the bus) included (I65); the I97 deadline is unchanged | `tests/test_full_ladder_before_cycle.py::test_a_cooldown_deferred_cycle_gets_the_full_ladder_at_600s_and_the_sweep_at_the_cooldown_end`, `::test_a_sweep_that_passes_at_the_cooldown_end_lifts_the_hold_and_cycles_nothing`, `::test_a_sweep_check_cut_at_its_deadline_at_the_cooldown_end_still_power_cycles`, `::test_a_present_mesh_sweep_check_cut_at_its_deadline_at_the_cooldown_end_still_power_cycles`, `tests/test_below_floor_offbus_ladder.py::test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the_retry` |
 | I76 the I29 77 hold with no host rung (reset and sweep already ran this episode) gets the power cycle at the bound in the same run; a killed job's leftover holder (01 I16) does not stand the bound down: no reset runs over it and the host rung is asked for, which a live tenant still refuses | `tests/test_hold_bound.py::test_replay_a_77_held_with_no_host_rung_gets_the_power_cycle_at_the_bound`, `::test_a_killed_jobs_leftover_holder_does_not_stop_the_bound` |
@@ -3874,7 +3774,7 @@ sees a silent fabric pass.
 | I58/I37 class A and C on a set whose mesh reset failed in an earlier hold still cycle directly: no mesh reset, tray re-power or sweep at either stage | `tests/test_classac_power_cycle_direct.py::test_a_and_c_on_a_set_whose_reset_failed_in_an_earlier_hold_still_cycle_directly` |
 | I36/I87 a power cycle that is rate-limited or not opted in buys no second mesh reset: a shrinking off-bus set holds for the cycle, and the gate does not run the reset again once its cooldown ran out | `tests/test_host_action_suppress.py::test_a_shrinking_offbus_set_gets_no_second_reset_when_the_power_cycle_cannot_fire`, `::test_the_gate_runs_one_reset_per_episode_when_the_power_cycle_is_not_opted_in` |
 | Host-rung chooser: the power cycle is the only host rung; none when it is not armed | `tests/test_device_safety.py::test_host_escalation_for_drop_is_the_power_cycle_or_a_loud_hold` |
-| Bridge reset: recovers, retries, inapplicable falls through, stale bus refused | `tests/test_device_safety.py::test_recovery_resets_through_the_bridge_and_clears_the_chip`, `tests/test_device_safety.py::test_bridge_reset_retries_before_escalating`, `tests/test_device_safety.py::test_an_inapplicable_bridge_reset_is_not_retried`, `tests/test_device_safety.py::test_an_all_inapplicable_bridge_reset_never_reads_as_recovered`, `tests/test_device_safety.py::test_a_reused_bus_refuses_the_bridge_so_a_stale_address_never_sbrs_live_silicon`, `tests/test_device_safety.py::test_bridge_reset_does_not_reach_a_gone_endpoint_by_default`, `tests/test_device_safety.py::test_a_bridge_less_chip_is_rescanned_before_anything_destructive` |
+| Bridge reset: recovers, retries, inapplicable falls through, stale bus refused | `tests/test_device_safety.py::test_recovery_resets_through_the_bridge_and_clears_the_chip`, `tests/test_device_safety.py::test_bridge_reset_retries_before_escalating`, `tests/test_device_safety.py::test_an_inapplicable_bridge_reset_is_not_retried`, `tests/test_device_safety.py::test_an_all_inapplicable_bridge_reset_never_reads_as_recovered`, `tests/test_device_safety.py::test_a_reused_bus_refuses_the_bridge_so_a_stale_address_never_sbrs_live_silicon`, `tests/test_device_safety.py::test_bridge_reset_does_not_reach_a_gone_endpoint_by_default`, `tests/test_device_safety.py::test_a_bridge_less_chip_gets_no_rescan_of_ours_and_owes_the_mesh_reset` |
 | I16 tray identity is the bus group, per architecture, never the chip index or list position | `tests/test_ubb_tray_map.py::test_a_blackhole_tray_comes_from_the_bus_group_not_the_chip_index`, `::test_a_positional_bus_list_is_refused_not_read_by_position`, `::test_a_wormhole_tray_uses_the_wormhole_table_for_the_same_buses` |
 | I16 the map is all-or-nothing (unreadable bus, unknown group, non-Galaxy or unknown board) | `tests/test_ubb_tray_map.py::test_an_unreadable_bus_id_yields_no_map_rather_than_a_partial_one`, `::test_a_bus_group_outside_the_table_yields_no_map`, `::test_a_non_galaxy_board_type_yields_no_map`, `::test_an_unknown_board_type_yields_no_map` |
 | I16 a missing chip never shifts another chip's tray | `tests/test_ubb_tray_map.py::test_a_missing_chip_does_not_shift_any_other_chips_tray` |
@@ -3890,10 +3790,9 @@ sees a silent fabric pass.
 | I16 a new GLX board type this build cannot map surfaces as `ubb_tray_table_missing` | `tests/test_ubb_tray_map.py::test_a_glx_board_type_with_no_matching_arch_suffix_journals_once` |
 | I19 a tray with 4+ chips off at first sighting is an onset; no map, an unplaced chip, or fewer off gets no prelude | `tests/test_tray_down_prelude.py::test_a_tray_with_four_or_more_chips_off_is_a_tray_down_onset`, `::test_no_map_or_an_unplaced_chip_never_classifies_as_tray_down`, `::test_one_to_three_chips_off_get_no_prelude` |
 | I19 replay: no recorded episode that recovered without a power cycle gets the prelude | `tests/test_tray_down_prelude.py::test_replay_the_prelude_runs_only_on_onsets_that_never_recovered_without_a_power_cycle` (fixture `tests/fixtures/tray_down_replay.tsv`) |
-| I19 order: rescan, capture, the full ladder, the power cycle only when the ladder fails (a whole tray, class A, goes to the cycle after the capture: I37) | `tests/test_tray_down_prelude.py::test_a_tray_down_onset_rescans_captures_then_runs_its_ladder`, `::test_a_ladder_that_recovers_the_tray_fires_no_power_cycle`, `::test_the_last_chance_sweep_still_gates_the_power_cycle_of_a_tray_down` |
+| I19 order: capture, with no rescan, the full ladder, the power cycle only when the ladder fails (a whole tray, class A, goes to the cycle after the capture: I37) | `tests/test_tray_down_prelude.py::test_a_tray_down_onset_captures_then_runs_its_ladder_with_no_rescan`, `::test_a_ladder_that_recovers_the_tray_fires_no_power_cycle`, `::test_the_last_chance_sweep_still_gates_the_power_cycle_of_a_tray_down` |
 | I19 the prelude changes no ladder input (same stage, indices, evidence, beats and rungs as with no onset) | `tests/test_tray_down_prelude.py::test_the_prelude_changes_no_ladder_input` |
-| I19 once per episode from any caller; a tenant defers the rescan, never the capture | `tests/test_tray_down_prelude.py::test_the_prelude_runs_once_per_episode_from_any_caller`, `::test_a_tenant_defers_the_rescan_but_not_the_capture` |
-| I19 after the rescan: every chip back runs the full verify and stops only if it passes; the runtime fault is kept and the chips leave the isolated set | `tests/test_tray_down_prelude.py::test_every_chip_back_after_the_rescan_runs_the_full_verify_and_stops`, `::test_a_rescan_recovery_keeps_the_runtime_fault_and_un_isolates_the_chips`, `::test_chips_back_on_a_mesh_that_fails_verify_still_get_the_full_ladder` |
+| I19 once per episode from any caller; a tenant does not defer the capture | `tests/test_tray_down_prelude.py::test_the_prelude_runs_once_per_episode_from_any_caller`, `::test_a_tenant_does_not_defer_the_capture` |
 | I19 an off set first seen after a reset (the ladder's, a manual `reset_with_quiesce`, one in flight, a live scope) is not an onset; the latch is fresh after the episode | `tests/test_tray_down_prelude.py::test_the_latch_does_not_change_after_a_reset_and_is_fresh_after_the_episode`, `::test_a_manual_reset_before_the_first_sighting_is_not_an_onset`, `::test_a_reset_in_flight_or_a_live_scope_is_not_an_onset` |
 | I19 the latch is not persisted: a restarted broker latches a tray still missing afresh, and buys no power cycle | `tests/test_tray_down_prelude.py::test_a_restarted_broker_latches_a_tray_still_missing_afresh` |
 | I19 the gate (`device_health_gate`) runs the prelude, then its own rung | `tests/test_tray_down_prelude.py::test_the_gate_runs_the_prelude_then_its_ladder_end_to_end` |
@@ -3908,12 +3807,10 @@ sees a silent fabric pass.
 | Boot attribution: a stale escalation or one fired on this same boot is not attributed to it | `tests/test_device_safety.py::test_boot_attribution_rejects_a_stale_escalation`, `tests/test_device_safety.py::test_an_escalation_fired_on_this_same_boot_is_not_attributed_to_it` |
 | Reset tool contract: steps/attribution/no-devices/job stop | `tests/test_reset.py::test_reset_success_reports_steps_and_command`, `tests/test_reset.py::test_reset_failure_surfaces_returncode_and_output`, `tests/test_reset.py::test_explicit_reset_leaves_one_row_attributed_to_the_caller`, `tests/test_reset.py::test_reset_no_devices_does_not_call_tt_smi`, `tests/test_reset.py::test_a_reset_stops_the_running_job_gracefully`, `tests/test_reset.py::test_reset_device_quiesce_scope_routes_a_live_privsep_job` |
 | Rung inventory stated loudly at boot | `tests/test_rung_arming.py::test_a_rung_that_is_off_is_stated_loudly` |
-| I69 a removed chip is reset through its recorded bridge before the rescan; a stale record is refused; no rescan for a removed un-reset chip or when the gate left it un-reset; the bare rescan stays for a chip the broker did not remove, gate refusal or not | `tests/test_removed_chip_rescan.py::test_isolate_records_the_parent_bridge_before_the_remove`, `::test_a_removed_chip_is_reset_through_its_recorded_bridge_then_rescanned`, `::test_a_stale_recorded_bridge_is_refused`, `::test_no_rescan_for_a_removed_chip_without_privilege`, `::test_no_rescan_when_the_host_reset_gate_refuses`, `::test_a_gate_refusal_keeps_the_bare_rescan_for_a_chip_the_broker_did_not_remove`, `::test_no_rescan_when_a_removed_chip_has_no_usable_bridge`, `::test_every_removed_chip_is_reset_before_the_first_rescan`, `::test_the_bare_rescan_stays_for_a_chip_the_broker_did_not_remove`, `::test_a_returned_chip_drops_its_removal_record` |
-| I69 removal records survive a broker restart in the same boot, their chips are isolated again and reset through the recorded bridge before any rescan, also on a pass asked for another chip; any un-reset record withholds the bare rescan; an earlier boot's record is dropped; an unchanged start does not rewrite the file; a record clears whatever re-enumerates its address, not on a reused index; a failed save keeps the record; a removed chip left off the bus keeps the no-window class | `tests/test_removed_chip_rescan.py::test_a_removed_chip_record_survives_a_broker_restart`, `::test_boot_broker_reloads_and_isolates_the_removed_chips`, `::test_a_reloaded_record_still_withholds_the_bare_rescan`, `::test_a_pass_for_another_chip_resets_the_reloaded_chip_before_any_rescan`, `::test_an_unreset_record_outside_the_targets_withholds_the_bare_rescan`, `::test_a_record_from_an_earlier_boot_is_dropped_at_start`, `::test_an_unchanged_reload_does_not_rewrite_the_file`, `::test_a_record_clears_whatever_brings_the_chip_back`, `::test_a_record_clears_when_its_address_is_enumerated_again`, `::test_a_record_is_kept_while_only_its_index_is_reused`, `::test_a_failed_save_never_breaks_recovery`; the no-window class of a chip left off the bus is **unanchored** |
-| I69 one 1 s retrain settle follows the last SBR before the rescan; the never-returns worst case is 44.3 s of waits, 14 + 30.3 N s for N chips | `tests/test_removed_chip_rescan.py::test_the_link_retrains_after_the_last_sbr_before_the_rescan`, `::test_a_removed_chip_rung_stays_inside_its_stated_worst_case`, `::test_the_removed_chip_rung_worst_case_for_two_chips` |
-| I69 the tray-down prelude withholds its rescan while a removed chip is un-reset and goes straight to the ladder; with no record it rescans as before | `tests/test_tray_down_prelude.py::test_the_prelude_rescan_never_re_enumerates_a_removed_un_reset_chip` |
-| I69 a failed mesh reset (rc!=0 and no seen op_mode 0x3 re-power) withholds both rescans while a removed chip exists, journals `mesh_reset_failed` and climbs to the next rung; a seen re-power or rc 0 rescans as before; no removed chip keeps the bare rescan; the driver-wait rescan starts only past the re-power; a failed or unproven full check after the reset keeps the hold, only a passing one, fabric included, releases; the 10-min ladder still fires | `tests/test_mesh_reset_rescan_withhold.py::test_bmc_step_ok_reads_the_re_power_from_the_output`, `::test_a_failed_mesh_reset_withholds_the_rescan_of_an_unreset_removed_chip`, `::test_a_failed_mesh_reset_climbs_to_the_next_rung_and_keeps_the_hold`, `::test_a_mesh_reset_that_re_powered_the_trays_rescans_as_before`, `::test_a_chip_the_broker_never_removed_keeps_the_bare_rescan`, `::test_the_driver_wait_rescan_starts_only_after_the_bmc_re_power_went_out`, `::test_a_clean_mesh_reset_still_owes_the_full_check_before_release`, `::test_a_withheld_rescan_does_not_stop_the_ten_minute_ladder` |
-| I69 a mesh reset with a removed chip rescans the bus below that chip's recorded bridge, only that bridge, before the reset launches; an unproven bridge, a failed rescan or no removed chip never blocks the reset; a non-mesh reset rescans nothing | `tests/test_pre_reset_bridge_rescan.py::test_the_removed_chips_bridge_is_rescanned_before_the_mesh_reset_launches`, `::test_a_bridge_that_no_longer_proves_out_is_not_rescanned_and_the_reset_still_runs`, `::test_a_failed_bridge_rescan_never_blocks_the_reset`, `::test_a_rescan_that_wedges_the_pci_writer_refuses_the_reset`, `::test_a_reset_with_no_removed_chip_rescans_no_bridge`, `::test_a_non_mesh_reset_does_not_rescan_a_bridge`, `::test_rescan_bridge_buses_writes_only_the_named_bridges_and_raises_when_none_could_be`, `::test_the_two_settle_constants_have_two_names`, `::test_one_rescan_helper_serves_the_root_port_and_the_bridge_rescan`, `::test_the_log_says_the_reset_goes_on_only_when_nothing_refuses_it` |
+| I69 a removed chip is reset through its recorded bridge before the rescan; a stale record is refused; no rescan for a removed un-reset chip, when the gate left it un-reset, or for a chip no bridge write reaches | `tests/test_removed_chip_rescan.py::test_isolate_records_the_parent_bridge_before_the_remove`, `::test_a_removed_chip_is_reset_through_its_recorded_bridge_then_rescanned`, `::test_a_stale_recorded_bridge_is_refused`, `::test_no_rescan_for_a_removed_chip_without_privilege`, `::test_no_rescan_when_the_host_reset_gate_refuses`, `::test_with_the_host_reset_gate_closed_nothing_is_reset_and_no_rescan_runs`, `::test_no_rescan_when_a_removed_chip_has_no_usable_bridge`, `::test_every_removed_chip_is_reset_before_the_first_rescan`, `::test_a_chip_no_bridge_write_reaches_gets_no_rescan_of_its_own`, `::test_a_returned_chip_drops_its_removal_record` |
+| I69 removal records survive a broker restart in the same boot, their chips are isolated again and reset through the recorded bridge before any rescan, also on a pass asked for another chip; an un-reset record withholds the rescan; an earlier boot's record is dropped; an unchanged start does not rewrite the file; a record clears whatever re-enumerates its address, not on a reused index; a failed save keeps the record; a removed chip left off the bus keeps the no-window class | `tests/test_removed_chip_rescan.py::test_a_removed_chip_record_survives_a_broker_restart`, `::test_boot_broker_reloads_and_isolates_the_removed_chips`, `::test_a_reloaded_record_still_withholds_the_bare_rescan`, `::test_a_pass_for_another_chip_resets_the_reloaded_chip_before_any_rescan`, `::test_a_record_from_an_earlier_boot_is_dropped_at_start`, `::test_an_unchanged_reload_does_not_rewrite_the_file`, `::test_a_record_clears_whatever_brings_the_chip_back`, `::test_a_record_clears_when_its_address_is_enumerated_again`, `::test_a_record_is_kept_while_only_its_index_is_reused`, `::test_a_failed_save_never_breaks_recovery`; the no-window class of a chip left off the bus is **unanchored** |
+| I69 one 1 s retrain settle follows the last SBR before the rescan; the never-returns worst case is 41.3 s of waits, 11 + 30.3 N s for N chips | `tests/test_removed_chip_rescan.py::test_the_link_retrains_after_the_last_sbr_before_the_rescan`, `::test_a_removed_chip_rung_stays_inside_its_stated_worst_case`, `::test_the_removed_chip_rung_worst_case_for_two_chips` |
+| I69 a failed mesh reset (rc!=0 and no seen op_mode 0x3 re-power) withholds the rescan after it while a removed chip exists, journals `mesh_reset_failed` and climbs to the next rung; after a seen re-power it runs once; with no removed chip nothing is withheld; a failed or unproven full check after the reset keeps the hold, only a passing one, fabric included, releases; the 10-min ladder still fires | `tests/test_mesh_reset_rescan_withhold.py::test_bmc_step_ok_reads_the_re_power_from_the_output`, `::test_a_failed_mesh_reset_withholds_the_rescan_of_an_unreset_removed_chip`, `::test_a_failed_mesh_reset_climbs_to_the_next_rung_and_keeps_the_hold`, `::test_a_mesh_reset_that_re_powered_the_trays_rescans_once_after_it`, `::test_with_no_chip_removed_nothing_is_withheld`, `::test_a_clean_mesh_reset_still_owes_the_full_check_before_release`, `::test_a_withheld_rescan_does_not_stop_the_ten_minute_ladder` |
 | I69/03 I4 the bridge rung's gate path runs the full check, fabric included, before clearing dirty; a failed check holds | `tests/test_removed_chip_rescan.py::test_gate_bridge_stage_verifies_with_fabric_before_clearing_dirty`, `::test_gate_bridge_stage_failed_verify_holds` |
 | Stage metrics: structural inapplicability is not "blocked" | `tests/test_metrics.py::test_bridge_reset_missing_pci_address_is_not_applicable_not_blocked` |
 | I75 (the earliest armed deadline: cooldown end, missed retry, AC-power recheck, off-bus one-shot, ceiling window) | `tests/test_health_hold_report.py::test_class_a_inside_the_cooldown_reports_the_cycle_at_the_cooldown_end`, `tests/test_health_hold_report.py::test_missed_power_cycle_retry_is_named`, `tests/test_health_hold_report.py::test_ac_needed_reports_the_recheck`, `tests/test_health_hold_report.py::test_class_b1_isolated_chips_report_the_off_bus_one_shot`, `tests/test_health_hold_report.py::test_class_b1_after_its_one_shot_reports_the_ceiling`, `tests/test_health_hold_report.py::test_a_later_ceiling_window_is_reported_after_the_first`, `tests/test_health_hold_report.py::test_cooldown_candidate_and_next_rung` |
@@ -3930,7 +3827,7 @@ sees a silent fabric pass.
 | I86 the settle before the one check polls the chips: it ends at once when every expected chip answers, at the 60 s bound when one stays off (a failed check then goes to the power cycle) | `tests/test_settle_poll.py::test_settle_early_heal_ends_when_every_chip_answers`, `::test_settle_bound_chip_off_waits_the_bound_then_fails_the_check` |
 | I88 a broker power cycle brings the OS down first and never cuts power under a live OS: BMC pre-flight, request (with the per-try timeout), fallback unit outside the shutdown that survives its killall under an `@` argv[0], then the reboot; the fallback fires the same argv at the clamped bound; a missing hook or command, a failed pre-flight, an unwritable request, a fallback that cannot start or a failed reboot undo their steps and raise PowerCycleNotLaunched; a fallback that will not stop keeps the action pending; the escalation retracts, holds and pages once per episode and never reboots; a refuted cycle is an I72 miss, anchors no I65 cooldown and counts toward the backstop; the next boot confirms, refutes (missed, never late) or leaves the cycle unconfirmed from the BMC restart cause, and a BMC with no cause confirms it from a SEL power-off between the request and the boot (on the BMC clock's offset), never refutes from the SEL; the hook fires only on reboot with a fresh request, stops the fallback and its process tree before any wait, 3 tries at the 5-15 s clamped timeout within systemd-shutdown's 90 s, then a warm reboot; the installer installs it | `tests/test_power_cycle_os_first.py::test_clean_path_checks_the_bmc_writes_the_request_then_the_fallback_then_reboots`, `::test_the_fallback_unit_stays_out_of_the_shutdown_and_survives_its_killall`, `::test_a_hung_shutdown_reaches_the_cycle_once_the_bound_passes`, `::test_the_fallback_fires_under_an_at_sign_argv0_and_its_timeout`, `::test_the_shutdown_bound_clears_a_unit_timeout_and_stays_finite`, `::test_no_hook_installed_raises_not_launched_and_runs_no_step`, `::test_an_unwritable_request_raises_not_launched`, `::test_a_fallback_unit_that_cannot_start_never_reboots`, `::test_a_failed_reboot_stops_the_fallback_and_raises_not_launched`, `::test_a_fallback_that_will_not_stop_keeps_the_action_pending`, `::test_a_stopped_fallback_after_a_failed_stop_raises_not_launched`, `::test_an_argv_the_hook_cannot_carry_raises_not_launched`, `::test_a_missing_cycle_command_raises_not_launched`, `::test_a_bmc_that_fails_the_preflight_never_reboots`, `::test_the_preflight_keeps_the_configured_commands_bmc_options`, `::test_an_opaque_configured_command_gets_only_the_executable_check`, `::test_the_configured_command_never_runs_under_a_live_os`, `::test_unavailable_without_systemd_or_the_hook`, `::test_installed_shutdown_hook_needs_an_executable_file`, `::test_the_escalation_is_unchanged_around_the_clean_path`, `::test_a_cycle_that_cannot_launch_retracts_holds_and_pages_once_per_episode`, `::test_a_preflight_failure_retracts_and_never_reboots`, `::test_a_fallback_left_alive_keeps_the_action_pending_and_the_ledger`, `::test_a_confirmed_cycle_counts_as_before`, `::test_a_refuted_cycle_is_counted_missed_never_late`, `::test_a_bmc_that_never_reports_a_cause_leaves_the_cycle_unconfirmed_and_counted`, `::test_a_cause_the_bmc_cannot_give_says_why_in_the_row_and_the_event`, `::test_a_cause_the_bmc_gives_carries_no_unavailable_reason`, `::test_unknown_from_a_bmc_never_seen_to_report_a_cause_is_unconfirmed`, `::test_a_boot_long_after_the_request_is_not_checked`, `::test_the_hooks_worst_case_fits_systemd_shutdowns_hook_timeout`, `::test_the_per_try_timeout_honours_the_configured_one_within_the_hook_budget`, `::test_hook_fires_the_requested_cycle_after_flushing_on_reboot`, `::test_hook_never_cycles_on_any_other_verb`, `::test_hook_does_nothing_without_a_request`, `::test_hook_ignores_a_stale_request`, `::test_hook_ignores_a_request_with_no_command`, `::test_hook_retries_a_failing_cycle_then_lets_the_reboot_continue`, `::test_the_installer_installs_the_hook_where_the_broker_looks`, `::test_hook_stops_the_fallback_and_its_children_before_any_wait`, `::test_hook_stops_the_fallback_first_and_kills_its_process_group`, `::test_a_refuted_cycle_is_retried_under_i72_and_pages_from_the_second`, `::test_refuted_cycles_count_toward_the_backstop`, `::test_restart_cause_names_the_raw_code`, `::test_rtc_wakeup_confirms_the_cycle`, `::test_an_unmapped_code_is_unconfirmed_and_stamps_nothing`, `::test_a_warm_reboot_that_healed_asks_no_further_cycle`, `::test_a_warm_reboot_still_held_asks_the_cycle_again_in_the_new_episode`, `::test_a_warm_reboot_still_held_under_a_cooldown_or_the_backstop_waits_for_the_governor`, `::test_the_missed_retry_leaves_a_cooldown_retry_of_the_same_episode`, `::test_a_bmc_with_no_restart_cause_confirms_the_cycle_from_its_sel`, `::test_no_power_off_in_the_window_leaves_the_cycle_unconfirmed_never_refuted`, `::test_a_failed_sel_read_leaves_the_cycle_unconfirmed`, `::test_the_power_off_is_found_under_later_records_in_the_whole_query_output`, `::test_the_sel_queries_keep_the_cycle_commands_bmc_options`, `::test_a_cause_the_bmc_answers_never_reads_the_sel`, `tests/test_fsm.py::test_boot_merge_names_a_refuted_cycle_a_warm_reboot`, `tests/test_power_cycle_host_rung.py::test_a_cycle_that_cannot_launch_os_first_never_reboots_and_holds` |
 | I88 the cycle says why and warns the box: one journal line (and the fallback unit's description) names the unit, the fault class, the chips with their PCI addresses, the reason and the hold start, noted from memory before the unit starts, and a failing journal never holds the cycle; a cycle sent on the hold's first pass (I27's whole-tray note through the gate, I37's class A and class C direct cycle) names its class and off-bus chips with their addresses before the gate keeps the hold's off-bus set, with no chip isolated; the pending marker reads `possible` with every field where a step that can end in a cycle starts (the ladder at the I76 bound, the last-chance ladder, a whole tray off the bus and the hold lift that sends it straight to the cycle) and `requested` when the unit starts, is not written when no cycle can follow or outside a broker, and is removed when the hold lifts; a write that fails returns false, is logged, leaves no temp file, and the cycle still runs | `tests/test_power_cycle_os_first.py::test_the_trigger_is_journaled_before_the_unit_starts_and_names_it`, `::test_a_failing_trigger_journal_still_issues_the_cycle`, `::test_the_escalation_journals_class_chips_and_hold_before_the_unit`, `::test_a_possible_cycle_is_marked_for_other_users_with_every_field`, `::test_clearing_removes_the_marker_and_a_second_clear_is_quiet`, `::test_no_possible_marker_when_no_cycle_can_follow`, `::test_the_marker_reads_requested_when_the_unit_starts`, `::test_a_marker_that_cannot_be_written_never_holds_the_cycle`, `::test_a_write_that_fails_midway_leaves_no_temp_file`, `::test_a_whole_tray_drop_marks_a_cycle_possible`, `::test_the_last_chance_ladder_marks_a_cycle_possible_before_it_runs`, `::test_the_hold_lifting_removes_the_marker`, `::test_the_escalation_marks_the_cycle_possible_then_requested`, `::test_a_whole_tray_the_gate_sends_to_the_cycle_is_marked_and_journaled_as_whole_tray`, `::test_a_drop_its_class_sends_straight_to_the_cycle_is_marked_and_journaled_with_it`, `tests/test_hold_bound.py::test_the_ladder_at_the_bound_marks_a_cycle_possible_before_it_runs` |
-| I89 a below-floor off-bus hold: the gate rescans at once and lifts only on a passing full check with fabric (a check short of the cabled links keeps the hold); SBR keeps its defaults before the bound (a gone chip only when opted in, never an enumerated chip), runs once per episode and off-bus set and waits out a tenant; at the bound every kept rung runs in order (rescan, SBR of the bridged off-bus chips, the one mesh reset, full check) then the power cycle; without the opt-in a gone chip gets no SBR try and is not queued, and a chip the rung could not fire on is un-queued, a spent mesh reset is not repeated (I87, I22), a cooldown arms the retry; below the bound I58 still climbs at once | `tests/test_below_floor_offbus_ladder.py::test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle`, `::test_the_bound_rescans_and_sbrs_before_the_cycle_after_a_failed_mesh_reset`, `::test_a_forced_run_below_the_bound_repeats_a_failed_mesh_reset_before_the_power_cycle`, `::test_sbr_that_heals_at_the_bound_lifts_on_the_full_check_with_no_mesh_reset`, `::test_an_enumerated_chip_is_never_sbrd_even_at_the_bound`, `::test_below_the_bound_a_gone_chip_waits_for_the_opt_in_and_the_host_rung_for_the_bound`, `::test_below_the_bound_a_mesh_reset_that_failed_on_the_same_chips_climbs_at_once`, `::test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the_retry`, `::test_the_gate_rescans_at_once_and_lifts_only_on_the_full_check`, `::test_the_gate_sbrs_a_gone_chip_when_opted_in_once_per_episode_and_set`, `::test_the_gate_keeps_the_sbr_defaults`, `::test_the_gate_waits_and_retries_when_a_tenant_holds_the_device`, `::test_without_the_opt_in_the_bound_tries_no_sbr_on_a_gone_chip_and_queues_nothing`, `::test_a_bridged_gone_chip_reaches_the_bridge_write_at_the_bound`, `::test_an_opted_in_gone_chip_with_no_bridge_is_unqueued`; a node-present chip whose link reads down or whose heartbeat reads all-ones is removed with the readers stopped (killed once every remove worked, left stopped after a failed one), then SBR'd, and a failed check after it keeps the hold for the power cycle; a chip whose remove fails is not reset; the climb's sweep before the power cycle SBRs every bridged off-bus chip, one whose SBR this hold already spent included (below the bound as well as at it), then repeats the failed mesh reset and its full check, lifting only on a passing full check, but none at or above the floor (all chips off included): `::test_a_dead_link_chip_with_its_node_present_is_isolated_then_sbrd_at_the_bound`, `::test_a_dead_link_chip_whose_remove_fails_is_not_reset`, `::test_the_sweep_runs_its_sbr_when_none_ran_this_hold`, `::test_the_sweep_sbr_is_below_the_floor_only`, `::test_the_sweep_sbrs_a_chip_whose_round_this_hold_already_spent`, `::test_at_the_bound_the_sweep_reruns_a_spent_sbr_and_the_failed_mesh_reset_before_the_power_cycle`; SBR defaults before the bound: `tests/test_device_safety.py::test_a_stalled_but_enumerated_chip_is_not_treated_as_gone`, `tests/test_device_safety.py::test_a_gone_chip_is_left_to_the_hold_by_default` |
+| I89 a below-floor off-bus hold: the gate runs its rungs at once; SBR keeps its defaults before the bound (a gone chip only when opted in, never an enumerated chip), runs once per episode and off-bus set and waits out a tenant; at the bound every kept rung runs in order (SBR of the bridged off-bus chips, the one mesh reset, full check) then the power cycle; without the opt-in a gone chip gets no SBR try and is not queued, and a chip the rung could not fire on is un-queued, a spent mesh reset is not repeated (I87, I22), a cooldown arms the retry; below the bound I58 still climbs at once | `tests/test_below_floor_offbus_ladder.py::test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle`, `::test_the_bound_sbrs_before_the_cycle_after_a_failed_mesh_reset`, `::test_a_forced_run_below_the_bound_repeats_a_failed_mesh_reset_before_the_power_cycle`, `::test_sbr_that_heals_at_the_bound_lifts_on_the_full_check_with_no_mesh_reset`, `::test_an_enumerated_chip_is_never_sbrd_even_at_the_bound`, `::test_below_the_bound_a_gone_chip_waits_for_the_opt_in_and_the_host_rung_for_the_bound`, `::test_below_the_bound_a_mesh_reset_that_failed_on_the_same_chips_climbs_at_once`, `::test_a_cooldown_denial_at_the_bound_still_runs_the_ladder_and_arms_the_retry`, `::test_the_gate_sbrs_a_gone_chip_when_opted_in_once_per_episode_and_set`, `::test_the_gate_keeps_the_sbr_defaults`, `::test_the_gate_waits_and_retries_when_a_tenant_holds_the_device`, `::test_without_the_opt_in_the_bound_tries_no_sbr_on_a_gone_chip_and_queues_nothing`, `::test_a_bridged_gone_chip_reaches_the_bridge_write_at_the_bound`, `::test_an_opted_in_gone_chip_with_no_bridge_is_unqueued`; a node-present chip whose link reads down or whose heartbeat reads all-ones is removed with the readers stopped (killed once every remove worked, left stopped after a failed one), then SBR'd, and a failed check after it keeps the hold for the power cycle; a chip whose remove fails is not reset; the climb's sweep before the power cycle SBRs every bridged off-bus chip, one whose SBR this hold already spent included (below the bound as well as at it), then repeats the failed mesh reset and its full check, lifting only on a passing full check, but none at or above the floor (all chips off included): `::test_a_dead_link_chip_with_its_node_present_is_isolated_then_sbrd_at_the_bound`, `::test_a_dead_link_chip_whose_remove_fails_is_not_reset`, `::test_the_sweep_runs_its_sbr_when_none_ran_this_hold`, `::test_the_sweep_sbr_is_below_the_floor_only`, `::test_the_sweep_sbrs_a_chip_whose_round_this_hold_already_spent`, `::test_at_the_bound_the_sweep_reruns_a_spent_sbr_and_the_failed_mesh_reset_before_the_power_cycle`; SBR defaults before the bound: `tests/test_device_safety.py::test_a_stalled_but_enumerated_chip_is_not_treated_as_gone`, `tests/test_device_safety.py::test_a_gone_chip_is_left_to_the_hold_by_default` |
 | I90 the bridge rung's detail starts `device reset:`; /status during it has `device_resetting` and the op row's `resetting` true, false for a non-reset op and after it | `tests/test_removed_chip_rescan.py::test_status_shows_the_bridge_rung_as_a_device_reset` |
 | I91 the guard refuses op_mode `0x0`/`0x00`/`0`/`00` (any case, decimal, octal, over lanplus), a missing or unreadable op byte, `exec` and `shell`; it passes `0x3` and read-only calls; a refused call never execs the real binary; the mounted copy refuses as ipmitool; no env/flag/config is read | `tests/test_ipmi_guard.py::test_the_guard_refuses_the_legacy_retimer_reset`, `tests/test_ipmi_guard.py::test_the_guard_passes_op_mode_3_and_read_only_calls`, `tests/test_ipmi_guard.py::test_a_refused_call_never_execs_the_real_binary`, `tests/test_ipmi_guard.py::test_the_mounted_copy_refuses_as_ipmitool`, `tests/test_ipmi_guard.py::test_nothing_switches_the_guard_off` |
 | I91 arming mounts the guard read-only over every target and fails closed (a mount that fails or does not read back, the host namespace); a wrapper that cannot arm runs no reset | `tests/test_ipmi_guard.py::test_arm_mounts_the_guard_over_every_target_read_only`, `tests/test_ipmi_guard.py::test_arm_fails_closed_when_a_target_is_not_the_guard_after_mounting`, `tests/test_ipmi_guard.py::test_arm_fails_closed_when_a_mount_fails`, `tests/test_ipmi_guard.py::test_the_wrapper_runs_no_reset_when_it_cannot_arm`, `tests/test_ipmi_guard.py::test_the_wrapper_refuses_to_mount_in_the_host_namespace` |
@@ -3955,12 +3852,11 @@ sees a silent fabric pass.
 | I121 after the power cycle the hold lifts only on a just-passed full check with fabric | `tests/test_class_c_preempt.py::test_after_the_cycle_the_hold_needs_a_passing_full_check_with_fabric` |
 | I94 a chip the bridge rung re-creates with no live ARC heartbeat (missing, ENODATA, all-ones) stays isolated, its rung counts failed; a live heartbeat within the bounded wait recovers it; the hold reaches the off-bus one-shot in one sampler tick and lifts only through the full post-reset check, fabric included | `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_on_the_bus_with_a_dead_arc_stays_isolated`, `tests/test_bridge_reset_arc_dead.py::test_an_all_ones_heartbeat_is_not_a_live_arc`, `tests/test_bridge_reset_arc_dead.py::test_a_chip_back_with_a_live_heartbeat_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_that_comes_up_within_the_wait_is_recovered`, `tests/test_bridge_reset_arc_dead.py::test_an_arc_dead_reenumeration_reaches_the_one_shot_on_its_short_clock`, `tests/test_bridge_reset_arc_dead.py::test_the_arc_wait_is_bounded`, `tests/test_bridge_reset_arc_dead.py::test_a_pci_wedged_pass_reads_no_heartbeat` |
 | I95 no source string names the global rescan file; the scoped rescan writes only the Tenstorrent root port's bus, also for an off-bus chip's remembered port and at startup with the tray already off | `tests/test_scoped_pci_rescan.py::test_no_source_string_names_the_global_rescan_file`, `::test_the_scoped_rescan_writes_only_the_tenstorrent_root_ports_bus`, `::test_an_off_bus_chips_remembered_root_port_is_still_rescanned`, `::test_at_startup_with_the_tray_already_off_the_bus_the_recorded_port_is_rescanned` |
-| I95 every rescan rung (reset path, bridge batch, bare rescan of dead chips, tray-down and below-floor), the bridge reset and the health probe write only the Tenstorrent root port; with none, each fails, writes nothing and does not latch | `tests/test_scoped_pci_rescan.py::test_every_rescan_rung_reaches_only_the_tenstorrent_root_port`, `::test_with_no_tenstorrent_root_port_every_rescan_rung_fails_without_a_global_write`, `::test_the_bridge_reset_rescans_only_the_tenstorrent_root_port`, `::test_a_bridge_reset_with_no_tenstorrent_root_port_fails_without_a_global_write`, `::test_the_health_probe_rescans_only_the_tenstorrent_root_port`, `::test_the_health_probe_with_no_tenstorrent_root_port_writes_nothing` |
+| I95 every rescan rung (reset path, bridge batch), the bridge reset and the health probe write only the Tenstorrent root port; with none, each fails, writes nothing and does not latch | `tests/test_scoped_pci_rescan.py::test_every_rescan_rung_reaches_only_the_tenstorrent_root_port`, `::test_with_no_tenstorrent_root_port_every_rescan_rung_fails_without_a_global_write`, `::test_the_bridge_reset_rescans_only_the_tenstorrent_root_port`, `::test_a_bridge_reset_with_no_tenstorrent_root_port_fails_without_a_global_write`, `::test_the_health_probe_rescans_only_the_tenstorrent_root_port`, `::test_the_health_probe_with_no_tenstorrent_root_port_writes_nothing` |
 | I95 a remembered port is trusted only while no other device sits below it: one whose slot now holds a non-Tenstorrent function is skipped and journaled, alone or beside a Tenstorrent port; one with an empty subtree or only a bridge below is still rescanned | `tests/test_scoped_pci_rescan.py::test_a_remembered_port_whose_slot_now_holds_another_device_is_not_rescanned`, `::test_a_stale_remembered_port_is_skipped_while_the_tenstorrent_port_is_rescanned`, `::test_a_remembered_port_with_no_other_device_below_it_is_still_rescanned` |
-| I95 the 10-min ladder with the real rescan: scoped, and a failed rescan still climbs to the mesh reset, the full check and the power cycle without lifting the hold | `tests/test_scoped_pci_rescan.py::test_the_10_min_ladders_rescan_is_scoped_and_a_failed_one_still_reaches_the_power_cycle` |
 | I96 a below-floor hold on an enumerated chip with an unreadable heartbeat and nothing isolated runs the off-bus one-shot on the next sampler tick, also for a hold carried across a broker restart; the chip is never isolated or SBR'd, and the hold lifts only through the full post-reset check, fabric included | `tests/test_offbus_one_shot_unisolated.py::test_an_enumerated_dead_arc_chip_arms_the_one_shot_on_its_short_clock`, `::test_a_hold_carried_across_a_restart_arms_the_one_shot_for_its_dead_arc_chip` |
 | I96 a gone chip with the SBR opt-in unset arms the one-shot and gets no SBR; its reset lifts only on a full check that passes on every cabled link (a 77, a missing verdict or a link-short fabric keeps the hold); a whole tray gone still goes to the power cycle with no reset | `tests/test_offbus_one_shot_gone_chip.py::test_a_gone_chip_arms_the_one_shot_without_an_sbr`, `::test_a_whole_gone_tray_goes_to_the_power_cycle_with_no_reset` |
-| I96 a chip back on the bus no longer arms the one-shot (the gate reads after its rescan; the forced run and the idle DOWN re-check prune it); no reset runs, the hold stays, and the 10-min bound's ladder still runs with its full check, fabric included | `tests/test_offbus_one_shot_returned.py::test_a_dead_arc_chip_back_on_the_rescan_does_not_arm_the_one_shot`, `::test_a_chip_back_while_a_tenant_waited_drops_the_one_shot`, `::test_the_down_offbus_recheck_drops_a_returned_chip_and_keeps_the_hold` |
+| I96 a chip back on the bus no longer arms the one-shot (the forced run and the idle DOWN re-check prune it); no reset runs, the hold stays, and the 10-min bound's ladder still runs with its full check, fabric included | `tests/test_offbus_one_shot_returned.py::test_a_chip_back_while_a_tenant_waited_drops_the_one_shot`, `::test_the_down_offbus_recheck_drops_a_returned_chip_and_keeps_the_hold` |
 | I97 the SBR before the power cycle has every chip back and the full check fails on ARC-not-ready chips: one mesh reset of the whole mesh, then the full check with fabric; only its pass lifts, and a failure requests the power cycle in the same pass, its reason read from the bus as it is now | `tests/test_below_floor_offbus_ladder.py::test_an_sbr_that_has_every_chip_back_on_arc_not_ready_chips_gets_one_mesh_reset_first` |
 | I97 a refused mesh reset lifts nothing and requests the power cycle in the same pass (the sweep's repeat, refused, holds instead: I100) | `tests/test_below_floor_offbus_ladder.py::test_the_i97_reset_keeps_its_deadline_and_a_refusal_power_cycles_but_the_repeat_holds` |
 | I97 the reset starts only when a give-up (300 s), or the reset, settle and the check's 180 s allowance, still ends before the 585 s hold-age deadline; an older hold gets the power cycle at once | `tests/test_below_floor_offbus_ladder.py::test_the_i97_reset_keeps_its_deadline_and_a_refusal_power_cycles_but_the_repeat_holds`, `::test_the_repeated_mesh_reset_runs_at_once_under_the_deadline_or_one_from_its_start` |
@@ -3970,8 +3866,6 @@ sees a silent fabric pass.
 | I97 once per hold episode; a new episode gets its own | `tests/test_below_floor_offbus_ladder.py::test_the_mesh_reset_before_the_host_rung_runs_once_per_hold_episode` |
 | I97 a whole tray off still goes straight to the power cycle with no reset, also with chips ARC-not-ready on the other trays | `tests/test_below_floor_offbus_ladder.py::test_a_whole_tray_off_with_arc_not_ready_chips_still_power_cycles_with_no_reset` |
 | I97 the power-cycle reason counts the chips off the bus and ARC-not-ready from a read taken now; an unreadable bus keeps the previous text | `tests/test_below_floor_offbus_ladder.py::test_the_power_cycle_reason_reads_the_bus_as_it_is_now` |
-| I97 one SBR in tt-smi's driver wait after four rescans that left a chip out: a healed chip is back by the next rescan, one still out keeps the rescans to their tries; none without the SBR capability | `tests/test_mesh_reset_readd.py::test_an_sbr_follows_the_rescans_that_left_a_chip_out_in_the_driver_wait`, `::test_no_sbr_in_the_driver_wait_without_the_capability` |
-| I97 a reset that ends while the driver-wait SBR's write is in flight lets it finish and rescans no more in the wait | `tests/test_mesh_reset_readd.py::test_a_reset_that_ends_during_the_driver_wait_sbr_takes_no_more_rescans_in_it` |
 | I97 a tt-smi that gave up at its driver wait is logged and journaled as a FAILED mesh reset, never as "no POST_RESET failure" | `tests/test_mesh_reset_readd.py::test_a_reset_whose_tt_smi_gave_up_at_its_driver_wait_is_logged_as_failed` |
 | I98 a chip the gate SBR'd that is still off the bus gets no second round from the off-bus escalation or before the sweep; the sweep itself reruns it (I87, I89), then the hold climbs to the power cycle and stays held | `tests/test_sbr_record_per_hold.py::test_a_chip_the_gate_reset_is_not_reset_again_by_the_escalation_or_the_sweep` |
 | I98 the record is keyed by the hold: a new hold gets exactly one round of its own | `tests/test_sbr_record_per_hold.py::test_the_record_starts_empty_for_each_new_hold` |
@@ -3982,7 +3876,6 @@ sees a silent fabric pass.
 | I98 with I69: a removed chip spent with no bridge write (no_bridge) withholds every rescan of a later round in the hold and gets no second try; both chips stay isolated, the rung is not recovered | `tests/test_sbr_no_bridge_rescan.py::test_probe_no_bridge_spent_chip_must_still_withhold_rescan`, `tests/test_sbr_no_bridge_rescan.py::test_a_no_bridge_spent_chip_withholds_the_rescan_and_gets_no_second_round` |
 | I98 the record keeps the no-bridge chips apart until a bridge write reaches one | `tests/test_sbr_no_bridge_rescan.py::test_a_chip_a_bridge_write_reaches_leaves_the_not_reset_set` |
 | I98 a removed chip back on the bus by an outside path leaves the record: a later drop gets a round | `tests/test_sbr_no_bridge_rescan.py::test_a_chip_back_by_an_outside_path_leaves_the_record` |
-| I98 a chip the driver-wait SBR's rescans brought back leaves the record: when it drops again it gets a round | `tests/test_sbr_record_per_hold.py::test_a_chip_the_driver_wait_sbr_healed_gets_a_round_when_it_drops_again` |
 | I98 a chip the mesh reset brought back leaves the record: when it drops again it gets a round | `tests/test_sbr_record_per_hold.py::test_a_chip_the_mesh_reset_healed_gets_a_round_when_it_drops_again` |
 | I98 a lift on a just-passed full check clears the record: a hold that carries the episode (I82) starts empty | `tests/test_sbr_record_per_hold.py::test_a_hold_carried_after_a_verified_lift_starts_with_an_empty_record` |
 | I99 the bound is clean shutdown + the host's unit timeout + margin, capped; the setting only raises it; never off | `tests/test_power_cycle_os_first.py::test_the_shutdown_bound_clears_a_unit_timeout_and_stays_finite`, `::test_the_fallback_bound_is_the_hosts_and_the_request_is_kept_for_the_next_boot` |
@@ -3993,29 +3886,28 @@ sees a silent fabric pass.
 | I100 at the 10-min bound, a chip whose SBR this hold already spent and a mesh reset that already failed on it: the sweep stops the readers, isolates the chip, writes its SBR again, repeats the mesh reset and runs the full check with fabric; only its failure requests the power cycle and the hold stays | `tests/test_below_floor_offbus_ladder.py::test_at_the_bound_the_sweep_reruns_a_spent_sbr_and_the_failed_mesh_reset_before_the_power_cycle` |
 | I100 below the bound, the sweep SBRs a chip whose round this hold already spent and repeats the failed mesh reset before the power cycle | `tests/test_below_floor_offbus_ladder.py::test_the_sweep_sbrs_a_chip_whose_round_this_hold_already_spent` |
 | I100 a forced run below the bound no longer skips a mesh reset that failed on the same chips: the sweep repeats it with its full check | `tests/test_below_floor_offbus_ladder.py::test_a_forced_run_below_the_bound_repeats_a_failed_mesh_reset_before_the_power_cycle`, `tests/test_below_floor_offbus_ladder.py::test_below_the_bound_a_mesh_reset_that_failed_on_the_same_chips_climbs_at_once` |
-| I100 the bound runs every kept rung, then the sweep repeats the SBR and the failed mesh reset and its full check before the power cycle | `tests/test_below_floor_offbus_ladder.py::test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle`, `tests/test_below_floor_offbus_ladder.py::test_the_bound_rescans_and_sbrs_before_the_cycle_after_a_failed_mesh_reset`, `tests/test_scoped_pci_rescan.py::test_the_10_min_ladders_rescan_is_scoped_and_a_failed_one_still_reaches_the_power_cycle` |
+| I100 the bound runs every kept rung, then the sweep repeats the SBR and the failed mesh reset and its full check before the power cycle | `tests/test_below_floor_offbus_ladder.py::test_the_bound_runs_every_kept_rung_in_order_then_the_power_cycle`, `tests/test_below_floor_offbus_ladder.py::test_the_bound_sbrs_before_the_cycle_after_a_failed_mesh_reset` |
 | I100 the sweep's repeat of the failed mesh reset runs at once, under the I97 deadline or, when that is too close, one from its own start; it never waits for the bound | `tests/test_below_floor_offbus_ladder.py::test_the_repeated_mesh_reset_runs_at_once_under_the_deadline_or_one_from_its_start` |
-| I100 a hold that crosses the I97 deadline during the sweep's SBR still gets the repeated mesh reset and its full check; the power cycle is requested within 315 s of the repeat's start (570 s after a give-up, I106) and nothing lifts on a failed check | `tests/test_below_floor_offbus_ladder.py::test_a_deadline_crossed_during_the_sweep_sbr_still_runs_the_repeated_mesh_reset_and_its_check` |
+| I100 a hold that crosses the I97 deadline during the sweep's SBR still gets the repeated mesh reset and its full check; the power cycle is requested within 315 s of the repeat's start (540 s after a give-up, I106) and nothing lifts on a failed check | `tests/test_below_floor_offbus_ladder.py::test_a_deadline_crossed_during_the_sweep_sbr_still_runs_the_repeated_mesh_reset_and_its_check` |
 | I100 a repeat that did not run (a tenant before it, a refused reset) holds: no power cycle, no lift, the sweep not spent | `tests/test_below_floor_offbus_ladder.py::test_a_tenant_that_arrives_before_the_repeated_mesh_reset_holds_with_no_power_cycle`, `::test_a_refused_repeated_mesh_reset_holds_with_no_power_cycle` |
 | I100 the I97 reset having run this hold does not skip the sweep's repeat; only its full check passing lifts, once | `tests/test_below_floor_offbus_ladder.py::test_the_repeated_mesh_reset_runs_after_this_holds_i97_reset_already_ran` |
 | I100 a per-host gate refusal refuses the whole sweep: nothing lifts and no power cycle is requested; the device stays held | `tests/test_below_floor_offbus_ladder.py::test_a_gate_refusal_refuses_the_sweep_and_holds` |
 | I100 the sweep never skips a chip's SBR as spent and repeats the failed mesh reset | `tests/test_sbr_record_per_hold.py::test_a_chip_the_gate_reset_is_not_reset_again_by_the_escalation_or_the_sweep` |
-| I101 a chip whose removal record was dropped and that left the bus again gets its SBR through the port its banked link names, with no rescan of its own | `tests/test_removed_chip_rescan.py::test_a_chip_whose_record_was_dropped_gets_its_sbr_through_the_banked_port` |
-| I101 a chip with no startup address, no banked link or no baseline keeps `no_bridge` and fires nothing | `tests/test_removed_chip_rescan.py::test_a_chip_with_no_saved_mapping_keeps_no_bridge`, `tests/test_mesh_reset_readd.py::test_a_chip_with_no_bridge_is_not_reported_fired` |
+| I101 a removed chip whose record names no usable bridge gets its SBR through the port its banked link names, with no rescan of its own | `tests/test_removed_chip_rescan.py::test_a_removed_chip_with_no_recorded_bridge_gets_its_sbr_through_the_banked_port` |
+| I101 a chip with no banked link or no baseline keeps `no_bridge` and fires nothing | `tests/test_removed_chip_rescan.py::test_a_chip_with_no_saved_mapping_keeps_no_bridge` |
 | I101 a banked port that is gone, renumbered, feeds an occupied bus or is malformed is refused | `tests/test_removed_chip_rescan.py::test_a_stale_banked_port_is_refused` |
 | I101 a usable removal record wins over the banked port | `tests/test_removed_chip_rescan.py::test_a_usable_record_still_wins_over_the_banked_port` |
-| I101 the driver-wait SBR hands each chip its address from the broker's live startup map; no map still tries the SBR without one | `tests/test_mesh_reset_readd.py::test_the_driver_wait_sbr_hands_each_chip_its_startup_address`, `tests/test_removed_chip_rescan.py::test_the_broker_hands_the_driver_wait_sbr_its_live_startup_map` |
 | I102 every chip back after the rescan: the readers stop, one more mesh reset runs, and only a just-passed full check with fabric lifts the hold; no power cycle | `tests/test_late_chips_after_driver_wait.py::test_both_chips_back_late_get_one_more_mesh_reset_then_the_full_check_lifts` |
 | I102 a failed full check after the second mesh reset keeps the hold and power-cycles | `tests/test_late_chips_after_driver_wait.py::test_a_failed_full_check_after_the_second_mesh_reset_keeps_the_hold_and_power_cycles` |
-| I102 a chip still missing after the rescan: no second reset and no added wait, the full check, then the power cycle | `tests/test_late_chips_after_driver_wait.py::test_one_chip_still_out_goes_to_the_check_and_the_power_cycle_with_no_wait`, `tests/test_late_chips_after_driver_wait.py::test_the_late_chip_step_alone_is_quick_when_a_chip_is_missing` |
+| I102 a chip still missing after the rescan: no second reset and no added wait, the full check, then the power cycle | `tests/test_late_chips_after_driver_wait.py::test_one_chip_still_out_goes_to_the_check_and_the_power_cycle_with_no_wait` |
 | I102 no tray re-power (`reset_did_not_run`) or a withheld rescan: no late-chip step | `tests/test_late_chips_after_driver_wait.py::test_no_late_chip_step_without_the_repower_or_when_the_rescan_was_withheld`, `tests/test_mesh_reset_readd.py::test_a_mesh_reset_that_exited_before_the_tray_repower_is_logged_as_not_run` |
 | I102 the give-up after the tray re-power is recorded for the step | `tests/test_mesh_reset_readd.py::test_a_driver_wait_give_up_after_the_tray_repower_says_the_repower_ran` |
-| I102 once per hold episode; a failed rescan ends the step | `tests/test_late_chips_after_driver_wait.py::test_the_second_mesh_reset_runs_once_per_hold`, `tests/test_late_chips_after_driver_wait.py::test_a_failed_rescan_ends_the_step` |
-| I102/I106 under an I97 deadline the rescan runs only when it, the re-init of the chips present and the check end by it, the second reset only when it and the check do; otherwise the step stops and journals the deadline; with room the wait for the second reset ends at the step's start plus 380 s | `tests/test_late_chips_after_driver_wait.py::test_under_an_i97_deadline_the_rescan_runs_when_the_reinit_and_check_fit_the_reset_when_it_does` |
-| I102/I106 with I100: a repeated mesh reset that gives up gets the rescan, the re-init of the chips present and the full check, then the power cycle within the repeat's bound plus the give-up tail | `tests/test_late_chips_after_driver_wait.py::test_on_the_i100_repeat_a_give_up_gets_the_rescan_the_reinit_and_the_check_before_the_cycle` |
-| I102/I106 class B1: the sweep's repeated mesh reset at the latest start the I97 deadline allows gives up: the rescan, the re-init of the chips present and the full check run, then the power cycle by the bound | `tests/test_late_chips_after_driver_wait.py::test_on_the_i97_path_a_give_up_gets_the_rescan_the_reinit_and_the_check_then_the_cycle_by_the_bound` |
+| I102 once per hold episode | `tests/test_late_chips_after_driver_wait.py::test_the_second_mesh_reset_runs_once_per_hold` |
+| I102/I106 under an I97 deadline the second reset runs only when it, the settle and the check end by it; otherwise the step stops and journals the deadline; with room the wait for the second reset ends at the step's start plus 350 s | `tests/test_late_chips_after_driver_wait.py::test_under_an_i97_deadline_the_second_reset_runs_only_when_it_and_the_check_fit` |
+| I102/I106 with I100: a repeated mesh reset that gives up gets the re-init of the chips present and the full check, then the power cycle within the repeat's bound plus the give-up tail | `tests/test_late_chips_after_driver_wait.py::test_on_the_i100_repeat_a_give_up_gets_the_reinit_and_the_check_before_the_cycle` |
+| I102/I106 class B1: the sweep's repeated mesh reset at the latest start the I97 deadline allows gives up: the re-init of the chips present and the full check run, then the power cycle by the bound | `tests/test_late_chips_after_driver_wait.py::test_on_the_i97_path_a_give_up_gets_the_reinit_and_the_check_then_the_cycle_by_the_bound` |
 | I102 the class A cooldown sweep takes no late-chip step | `tests/test_late_chips_after_driver_wait.py::test_the_class_a_cooldown_sweep_takes_no_late_chip_step` |
-| I102 a second give-up on the plain sweep: the full check still runs and decides, its failure power-cycles, and the wait for the second reset ends by the step's start plus 380 s | `tests/test_late_chips_after_driver_wait.py::test_a_second_give_up_on_the_plain_sweep_is_checked_and_power_cycles_within_the_step_bound` |
+| I102 a second give-up on the plain sweep: the full check still runs and decides, its failure power-cycles, and the wait for the second reset ends by the step's start plus 350 s | `tests/test_late_chips_after_driver_wait.py::test_a_second_give_up_on_the_plain_sweep_is_checked_and_power_cycles_within_the_step_bound` |
 | I102 a second reset still cycling in its scope at the step's bound: no settle, no full check and no chip read, no lift, the power cycle is requested | `tests/test_late_chips_after_driver_wait.py::test_a_second_reset_still_cycling_at_its_bound_gets_no_check_and_the_power_cycle` |
 | I102 the second reset's scope ended by the bound: the normal settle and full check run and decide | `tests/test_late_chips_after_driver_wait.py::test_with_the_scope_ended_the_normal_settle_and_full_check_run` |
 | I102 `wait_until` past the overrun line: `reset_overran`, then `reset_timeout` at the bound; rc None, nothing killed | `tests/test_reset_wait_until.py::test_a_bound_past_the_overrun_line_journals_the_overrun_then_times_out_at_the_bound`, `tests/test_reset_wait_until.py::test_a_local_reset_that_outlives_its_bound_keeps_running_and_registered[past-overrun]` |
@@ -4045,7 +3937,7 @@ sees a silent fabric pass.
 | I105 the gate resets a present ARC-not-ready mesh on its first pass, journals it and takes no below-floor hold | `tests/test_arc_not_ready_ladder.py::test_the_gate_resets_a_present_arc_not_ready_mesh_on_its_first_pass` |
 | I105 a failed full check after that reset keeps the hold, releases nothing, the router does not repeat the reset, and the I76 ladder and host rung still fire at 10 min | `tests/test_arc_not_ready_ladder.py::test_a_failed_check_after_that_reset_keeps_the_hold_and_the_bound_still_fires`, `tests/test_arc_not_ready_ladder.py::test_arc_not_ready_after_a_failed_mesh_reset_does_not_loop_the_reset` |
 | I105 a wedge with every ARC ticking (frozen or not) still holds below the floor with no reset; a chip off the bus keeps the off-bus routing; the frozen-eth hold, a live scope and the bridge rung still come first | `tests/test_arc_not_ready_ladder.py::test_a_wedge_with_every_arc_ticking_still_holds_below_the_floor`, `tests/test_arc_not_ready_ladder.py::test_the_gate_still_holds_a_fabric_wedge_with_every_arc_ticking`, `tests/test_arc_not_ready_ladder.py::test_arc_not_ready_with_a_chip_off_the_bus_keeps_the_off_bus_routing`, `tests/test_arc_not_ready_ladder.py::test_arc_not_ready_keeps_the_guards_before_it` |
-| I106 the replayed hold: the repeat gives up at a hold age of about 592 s; the rescan, the re-init of the chips present and the full check with fabric run, the check fails, nothing lifts and the power cycle is requested within the repeat's start plus 570 s | `tests/test_late_chips_after_driver_wait.py::test_the_replayed_give_up_gets_the_rescan_the_reinit_and_the_check_before_the_power_cycle` |
+| I106 the replayed hold: the repeat gives up at a hold age of about 592 s; the re-init of the chips present and the full check with fabric run, the check fails, nothing lifts and the power cycle is requested within the repeat's start plus 540 s | `tests/test_late_chips_after_driver_wait.py::test_the_replayed_give_up_gets_the_reinit_and_the_check_before_the_power_cycle` |
 | I106 the same hold with the chip back after the re-init: the full check passes and lifts the hold once, no power cycle | `tests/test_late_chips_after_driver_wait.py::test_the_replayed_give_up_lifts_with_no_power_cycle_when_the_late_chip_returns_and_the_check_passes` |
 | I106 a repeat that gives up again gets its full check before the power cycle | `tests/test_below_floor_offbus_ladder.py::test_the_power_cycle_after_the_mesh_reset_before_the_host_rung_is_requested_by_its_bound` |
 | I107 an ARC-dead chip still dead at the forced run: no early mesh reset, no ladder-end wait, the sweep runs next | `tests/test_arc_dead_skips_early_mesh_reset.py::test_arc_dead_and_still_dead_skips_the_early_mesh_reset_and_climbs_at_once`, `tests/test_arc_dead_skips_early_mesh_reset.py::test_without_an_arc_dead_record_the_early_mesh_reset_still_runs`, `tests/test_arc_dead_skips_early_mesh_reset.py::test_a_chip_seen_back_since_its_arc_dead_round_is_out_of_the_record` |
@@ -4099,13 +3991,13 @@ sees a silent fabric pass.
 | I122 a passing full check, a different chip set read once settled (the startup check then runs; a broker start keeps the record open) or the operator clear closes the record; the clear never lifts the hold | `tests/test_hardware_fault.py::test_a_passing_full_check_closes_the_record`, `tests/test_hardware_fault.py::test_a_different_chip_set_closes_the_record_and_the_next_cycle_is_normal`, `tests/test_hardware_fault.py::test_a_broker_start_on_a_booting_host_keeps_the_record_open_and_a_settled_different_chip_set_closes_it`, `tests/test_hardware_fault.py::test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold`, `tests/test_hardware_fault.py::test_the_clear_command_fails_where_the_record_cannot_be_written` |
 | I122 the record survives a broker restart and a host boot | `tests/test_hardware_fault.py::test_the_record_survives_a_broker_restart_and_a_host_boot` |
 | I123 only a tt-smi from git that has the flag gets `--glx_reset_tries 1`; the override wins | `tests/test_mesh_reset_readd.py::test_only_a_tt_smi_from_git_with_the_flag_is_told_to_try_once`, `tests/test_mesh_reset_readd.py::test_an_unreadable_tt_smi_install_is_no_error`, `tests/test_reset.py::test_reset_argv_is_machine_type_aware` |
-| I123 the recount proves the re-power and starts the rescans after a settle | `tests/test_mesh_reset_readd.py::test_the_recount_proves_the_tray_repower`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_recount_starts_the_rescans_after_a_settle` |
-| I123 a reset that ends early cuts at once, then waits out the settle before the rescan, also when cancelled; one that ran longer, or did not end, does not wait | `tests/test_mesh_reset_readd.py::test_a_pinned_reset_that_ends_early_waits_out_the_settle`, `tests/test_mesh_reset_readd.py::test_a_cancel_in_the_settle_after_an_early_end_still_runs_the_whole_cleanup`, `tests/test_mesh_reset_readd.py::test_a_cancel_in_the_rescans_after_an_early_end_fires_no_sbr` |
-| I123 a chip still missing after an early end gets the driver wait's rescans and SBR; not with the rescan withheld or a remove blocked | `tests/test_mesh_reset_readd.py::test_a_chip_missing_after_an_early_end_still_gets_the_rescans_and_the_sbr`, `tests/test_mesh_reset_readd.py::test_no_rescan_follows_an_early_end_while_a_remove_is_blocked` |
+| I123 the recount proves the re-power | `tests/test_mesh_reset_readd.py::test_the_recount_proves_the_tray_repower` |
+| I123 a reset that ends early cuts at once, then waits out the settle before the rescan, also when cancelled; one that ran longer, or did not end, does not wait | `tests/test_mesh_reset_readd.py::test_a_pinned_reset_that_ends_early_waits_out_the_settle`, `tests/test_mesh_reset_readd.py::test_a_cancel_in_the_settle_after_an_early_end_still_runs_the_whole_cleanup` |
+| I123 no rescan follows an early end while a remove is blocked | `tests/test_mesh_reset_readd.py::test_no_rescan_follows_an_early_end_while_a_remove_is_blocked` |
 | I123 exit 4 is a failed driver wait; exit 1 with only links down or only an IOMMU type that differs runs the full check, any other non-zero exit does not | `tests/test_mesh_reset_readd.py::test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_failed_driver_wait`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset`, `tests/test_device_safety.py::test_only_a_reset_with_just_links_down_or_an_iommu_type_goes_on_to_the_full_check` |
 | I123 a rescan or IOMMU type change tt-smi left blocked latches PCI-wedged until it ends, and its scope no longer counts as a running reset; one that ends in time latches nothing | `tests/test_reset.py::test_a_pci_write_tt_smi_left_blocked_does_not_defer_the_power_cycle`, `tests/test_reset.py::test_a_late_rescan_of_tt_smi_that_ends_latches_nothing` |
 | I123 `reset_done` names the tt-smi and its tries | `tests/test_mesh_reset_readd.py::test_reset_done_names_the_tt_smi_and_its_tries` |
-| I124 a failed bridge reset owes the reset though a rescan brings the chip back; a healed one or a chip never written owes nothing | `tests/test_failed_sbr_owes_mesh_reset.py::test_a_fired_bridge_reset_that_fails_owes_a_mesh_reset_though_a_rescan_brings_the_chip_back`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_chip_that_never_got_a_bridge_write_and_returns_by_rescan_owes_nothing`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_later_bridge_reset_that_heals_the_chip_removes_its_debt` |
+| I124 a chip no bridge reset brought back owes the reset however it returns, the bridge write failed or no bridge there; a healed one or one that never left the bus owes nothing | `tests/test_failed_sbr_owes_mesh_reset.py::test_a_chip_no_bridge_reset_brought_back_owes_a_mesh_reset_however_it_returns`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_below_floor_rungs_record_the_debt_only_for_a_chip_that_left_the_bus`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_later_bridge_reset_that_heals_the_chip_removes_its_debt` |
 | I124 the gate, the sweep and the bound run the mesh reset before the full check | `tests/test_failed_sbr_owes_mesh_reset.py::test_the_sweep_runs_the_mesh_reset_before_any_full_check_while_the_debt_is_open`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_gate_runs_the_owed_mesh_reset_before_the_full_check_and_the_release`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_gate_that_finds_the_chips_back_and_healthy_still_runs_the_owed_mesh_reset`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_bound_ladder_runs_the_mesh_reset_before_the_full_check`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_bound_rungs_with_the_debt_open_never_check_ahead_of_the_mesh_reset`, `tests/test_failed_sbr_owes_mesh_reset.py::test_before_the_host_rung_the_owed_mesh_reset_runs_past_the_bound_and_after_an_earlier_one`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_refused_owed_mesh_reset_leaves_the_host_rung_to_the_caller`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_sweep_that_ran_no_reset_holds_with_the_debt_open` |
-| I124 no hold lifts with the debt open; only a reset that ran to an exit clears it | `tests/test_failed_sbr_owes_mesh_reset.py::test_the_hold_does_not_lift_on_a_passing_check_while_the_debt_is_open`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_reset_that_ran_to_an_exit_clears_the_debt_and_a_timed_out_one_keeps_it`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_refused_reset_keeps_the_debt`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_forced_escalation_resets_a_healthy_present_mesh_hold_that_owes_one` |
+| I124 no hold lifts with the debt open; an earlier failed mesh reset does not spend the owed one; only a reset that ran to an exit clears it | `tests/test_failed_sbr_owes_mesh_reset.py::test_the_hold_does_not_lift_on_a_passing_check_while_the_debt_is_open`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_reset_that_ran_to_an_exit_clears_the_debt_and_a_timed_out_one_keeps_it`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_failed_mesh_reset_clears_the_debt_only_when_the_trays_were_re_powered`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_refused_reset_keeps_the_debt`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_mesh_reset_that_failed_before_the_chip_was_back_does_not_spend_the_owed_one`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_forced_escalation_resets_a_healthy_present_mesh_hold_that_owes_one` |
 | I3 an unhealthy device in the cooldown takes no job | `tests/test_failed_sbr_owes_mesh_reset.py::test_an_unhealthy_gate_in_the_cooldown_holds_a_healthy_fsm_and_the_next_job_re_verifies` |

@@ -22,7 +22,6 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from tt_device_mcp import constants, metrics
@@ -46,7 +45,6 @@ from tt_device_mcp.health.recovery.base import (
     GLX_ONLY_LINKS_DOWN,
     RESET_COOLDOWN_SEC,
     RecoveryMechanism,
-    drop_returned_isolated,
     pci_rescan,
     pci_wedged_refusal,
     reenumerate_withheld,
@@ -106,8 +104,6 @@ BRIDGE_RESET_SETTLE_SEC = 4
 # up to SBR_ENUM_POLL_TRIES polls, SBR_ENUM_POLL_SEC apart.
 SBR_ENUM_POLL_TRIES = 20
 SBR_ENUM_POLL_SEC = 0.5
-# Settle after the bare rescan of dead chips, before re-reading the bus.
-BARE_RESCAN_SETTLE_SEC = 3
 # The bridge rung's reason for a removed chip whose every recorded-bridge SBR fired and left it off
 # the bus (spec 04 I69): no SBR brings it back, the same no-window fact as no_bridge.
 NO_WINDOW_REMOVED_REASON = "removed_not_reenumerated"
@@ -611,7 +607,7 @@ class Recovery(ABC):
             isolated_chips.update(adopted)
             health_event("removed_chips_isolated", chips=adopted, context="bridge_reset")
         if not isolated_chips:
-            return True
+            return not self.mechanism.reset_owed_chips  # spec 04 I124
         spent = {str(c) for c in exclude} & {str(c) for c in isolated_chips}
         never_reset = spent & {str(c) for c in not_reset}
         for idx in spent:
@@ -648,14 +644,10 @@ class Recovery(ABC):
         # The SBR write needs root and setpci (spec 04 I17). Decided once, ahead of the loop,
         # because discovering it per chip means reading a permission failure the call site cannot
         # tell from a bad bridge — which is classified retryable, so the loop spends its whole
-        # attempt budget on a write the kernel will never allow. The rescan below still runs: it
-        # needs no setpci.
+        # attempt budget on a write the kernel will never allow.
         sbr = bridge_reset_enabled()
         if not sbr:
-            log(
-                f"per-chip bridge reset unavailable ({bridge_reset_unavailable_reason()}) — a PCI rescan follows "
-                "unless a chip the broker removed is still un-reset"
-            )
+            log(f"per-chip bridge reset unavailable ({bridge_reset_unavailable_reason()})")
         # An SBR takes its chip off the bus like any reset, so the per-host gate (spec 04 I24) holds it
         # too: the isolated chips are off the bus by definition.
         gated, why = False, ""
@@ -663,10 +655,7 @@ class Recovery(ABC):
             allowed, why = pcie_guard.host_reset_gate(len(targets))
             gated = not allowed
         if gated:
-            log(
-                f"per-chip bridge reset NOT fired: {why} — a PCI rescan follows unless a chip the broker "
-                "removed is still un-reset"
-            )
+            log(f"per-chip bridge reset NOT fired: {why}")
             health_event("host_reset_gated", context="bridge_reset", chips=targets, reason=why, host_at_risk=True)
         # Spec 04 I92: every reset journals its pre-reset holder scan. This one needs none: each target was cut out of
         # the kernel (detached), so no process can map it and closing a holder's fd makes the driver send it nothing.
@@ -864,10 +853,10 @@ class Recovery(ABC):
         # An inapplicable chip is NOT recovered — it stays isolated and forces the not-recovered
         # branch, so an all-gone mesh (every chip no_bridge) can never read as healed and release.
         still_dead = sorted(set(lost) | set(inapplicable) | set(withheld), key=int)
-        # Spec 04 I124: a bridge reset that ran and failed owes a mesh reset, however the chip comes back later.
-        owes = self.mechanism.failed_sbr_chips
+        # Spec 04 I124: a chip no bridge reset brought back owes a mesh reset, however it comes back later.
+        owes = self.mechanism.reset_owed_chips
         owes.difference_update(recovered)
-        owes.update((set(still_dead) & self.last_bridge_reset_fired) - set(arc_dead))
+        owes.update(set(still_dead) - set(arc_dead))
         health_event(
             "chip_recovery", recovered=recovered, still_dead=still_dead, inapplicable=sorted(inapplicable, key=int)
         )
@@ -882,63 +871,6 @@ class Recovery(ABC):
             len(still_dead),
         )
 
-        # Spec 04 I69: never re-enumerate a removed chip that was not reset this pass — the rescan
-        # lets the driver probe a hung chip. Every record counts, not only this pass's targets: the
-        # rescan is global. A refused host reset gate withholds it only then (the removed chips were
-        # not reset because of it); chips the broker never removed keep the bare rescan, as before.
-        unreset_dead = [
-            i for i in pci.removed_chip_ids() if i not in reset_this_pass and str(i) not in spent - never_reset
-        ]
-        withhold = ("host_reset_gated" if gated else "removed_chip_not_reset") if unreset_dead else ""
-        if wedged or PCI_WRITER.latched:
-            withhold = "pci_wedged"
-        if still_dead and withhold:
-            health_event("pci_rescan_withheld", chips=still_dead, unreset=unreset_dead, reason=withhold)
-            log(
-                f"PCI rescan withheld ({withhold}) for chip(s) {still_dead}: re-enumerating a hung chip "
-                f"that was not reset can take the host down; they stay isolated, escalating to a heavier rung"
-            )
-        if still_dead and not withhold and set(still_dead) - set(arc_dead):
-            # Cheapest rung there is, and the one that was missing: a bare PCI rescan. A chip with no
-            # parent bridge is not necessarily a departed ASIC — measured twice on this host, the
-            # endpoint was still in lspci AND still bound to the driver, and only its /dev node was
-            # gone. The gate infers "off the PCIe bus" from the sysfs node count, so that state is
-            # indistinguishable from a real drop and routed straight past every cheap remedy to a
-            # reboot or a chassis power cycle. A rescan re-enumerates it in about a second with no
-            # downtime; both times it restored 8/8. Try it before anything that costs a tenant.
-            try:
-                await pci_rescan("bare rescan of dead chips", _sysfs_rescan)
-                await asyncio.sleep(BARE_RESCAN_SETTLE_SEC)
-            except (OSError, asyncio.TimeoutError) as e:
-                log(f"PCI rescan could not run ({e}); falling through to the heavier rungs")
-            else:
-                # A rescan cannot revive a chip already on the bus with its ARC dead (I94).
-                back = [
-                    i
-                    for i in still_dead
-                    if i not in arc_dead and Path(f"{pci.SYSFS_CLASS_DIR}/tenstorrent!{i}").exists()
-                ]
-                # The rescan may bring back more than the chips this pass targeted.
-                others = isolated_chips - set(arc_dead)
-                back = sorted(set(back) | set(drop_returned_isolated(others, "PCI rescan", log)), key=int)
-                if back:
-                    for idx in back:
-                        isolated_chips.discard(idx)
-                    still_dead = [i for i in still_dead if i not in back]
-                    health_event("chip_recovery_by_rescan", recovered=back, still_dead=still_dead)
-                    log(
-                        f"chip(s) {back} came back on a PCI rescan — "
-                        + (
-                            "their bridge reset failed: the mesh owes one mesh reset before release"
-                            if owes & set(back)
-                            else "no reset, no reboot, no power cycle"
-                        )
-                    )
-                    self.deps.write_action_log(
-                        "[broker]pci-rescan", f"pci rescan recovered chip(s) {','.join(back)}", 0.0, "completed", 0
-                    )
-                if not still_dead:
-                    return not owes and not spent & set(map(str, isolated_chips))
         if still_dead:
             if inapplicable:
                 log(
@@ -960,7 +892,7 @@ class Recovery(ABC):
             return False
         log(f"chip(s) {recovered} are back on the bus and bound to the driver")
         # Spec 04 I98: a chip left out as spent this hold and still off the bus keeps the rung failed.
-        return not spent & set(map(str, isolated_chips))
+        return not owes and not spent & set(map(str, isolated_chips))
 
     async def _arc_dead_after_bridge_reset(self, chips: list, log) -> list:
         """Spec 04 I94: of the chips the bridge rung brought back on the bus, those whose ARC heartbeat
@@ -1171,7 +1103,7 @@ class Recovery(ABC):
             # untouched and the next gate fires another back-to-back galaxy reset — the repeat MMIO at
             # a dead endpoint the cooldown exists to prevent.
             self.mechanism.last_reset_monotonic = time.monotonic()
-            self.mechanism.failed_sbr_chips.clear()
+            self.mechanism.reset_owed_chips.clear()
             self.monitor.last_fabric_ok = None  # the pre-reset verdict describes a mesh that is gone
             healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             FABRIC_DEBT.note_evidence(evidence)

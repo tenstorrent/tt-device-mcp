@@ -41,11 +41,8 @@ RESET_SCOPE_PREFIX = "ttdev-reset-"
 LOCAL_RESET_NAME = "ttdev-local-reset"
 LOCAL_RESET_LOCK = "local-reset.lock"
 
-# `tt-smi -glx_reset` re-powers every tray, counts a 30 s settle, then waits up to 100 s for every chip
-# to show up in /dev/tenstorrent. Either line marks the start of that wait (spec 04 I81).
-# The pinned tt-smi (I123) prints GLX_RECOUNT instead, right after the re-power and with no settle.
+# The pinned tt-smi (spec 04 I123) prints this right after the re-power, with no settle; it then rescans by itself.
 GLX_RECOUNT = r"Recount after reset: \d+/\d+ chips present"
-GLX_DRIVER_WAIT = re.compile(rf"Waiting for all \d+ chips to show up|Waiting for (\d+) seconds: \1\b|{GLX_RECOUNT}")
 
 # Spec 04 I97: tt-smi's last line when a chip never showed up in that wait. It then exits 1 with no
 # POST_RESET and no board re-init, so every chip it did find is left ARC-not-ready: the reset FAILED.
@@ -178,20 +175,9 @@ def pci_wedged_refusal(context: str, log) -> str:
 # this long. The device stays flagged throughout, so no tenant job reaches it.
 RESET_COOLDOWN_SEC = 600
 
-# Spec 04 I78. The I81 rescan at tt-smi's driver wait repeats this often while an isolated chip is
-# still missing, at most this many rescans in all: 20 x 5 s spans tt-smi's 100 s driver wait.
-DRIVER_WAIT_RESCAN_EVERY_SEC = 5
-DRIVER_WAIT_RESCAN_TRIES = 20
-# Spec 04 I123: the pinned tt-smi counts chips right after the re-power, so the first rescan waits this long by
-# itself: the 30 s the released one settles first. That tt-smi can end sooner than this; the reset then waits out the
+# Spec 04 I123: the pinned tt-smi can end sooner than the 30 s the released one settles. The reset waits out the
 # rest, so the broker touches no chip earlier after a re-power than with the released one.
 RECOUNT_SETTLE_SEC = 30
-# Spec 04 I69: the settle after the rescan of removed chips' bridges that runs before a mesh reset.
-BRIDGE_RESCAN_SETTLE_SEC = 3
-# Spec 04 I97: once this many rescans in the driver wait have not brought an isolated chip back, its
-# bridge gets one Secondary Bus Reset (the rescans then go on): a re-powered chip whose link did not
-# retrain on its own trains after an SBR, and the wait still has most of its 100 s left.
-DRIVER_WAIT_SBR_AFTER_TRIES = 4
 
 # The escalation latch stops an episode climbing twice, but "does not repeat" must never mean
 # "never again": keyed on the episode alone, a recovery that failed left the ladder with nothing to
@@ -580,13 +566,6 @@ class RecoveryMechanism:
     ``Recovery`` instance: the telemetry sampler and the gate read/write it across calls and
     across whichever platform ``Recovery`` subclass is selected for a given pass."""
 
-    # Spec 04 I98: called with the chips a bridge write reached outside the SBR rung (the driver-wait
-    # SBR), so the Galaxy ladder's per-hold SBR record counts them. Set by GalaxyRecovery.
-    sbr_fired_hook: Optional[Callable[[list], None]] = None
-    # Spec 04 I101: the broker's startup chip-index-to-PCI-address map, so the driver-wait SBR can name the bridge of a
-    # chip with no removal record from the banked link baseline. Set by GalaxyRecovery.
-    chip_pci_map: Optional[Callable[[], dict]] = None
-
     def __init__(
         self,
         *,
@@ -671,7 +650,7 @@ class RecoveryMechanism:
         # must still be acted on — that is precisely how a host was lost.
         self._reset_in_flight = False
         # Spec 03 I83: the chips tt-smi said failed POST_RESET in the current mesh reset (cleared at
-        # every reset's start; filled by _driver_wait_rescan_hook's watch), and the cut the broker
+        # every reset's start; filled by _watch_mesh_reset), and the cut the broker
         # runs on them once tt-smi has exited (the sampler's cut_post_reset_failed; returns False when
         # a chip's remove is still blocked in the kernel). None: no cut.
         self.post_reset_failed: set = set()
@@ -685,9 +664,9 @@ class RecoveryMechanism:
         # Any reset_with_quiesce (the ladder's or a manual one) since the mesh was last released:
         # an off-bus set first seen after it is the reset's doing, never a tray-down onset (04 I19).
         self.reset_since_release = False
-        # Spec 04 I124: chips whose bridge reset ran and failed since the last mesh reset. However they come back
-        # (a bare rescan), the mesh owes one mesh reset before release.
-        self.failed_sbr_chips: set = set()
+        # Spec 04 I124: chips off the bus that no bridge reset brought back since the last mesh reset. However they come
+        # back (a rescan, a hot-plug), the mesh owes one mesh reset before release.
+        self.reset_owed_chips: set = set()
         # A mesh reset ran to an exit and left the mesh unhealthy since the mesh was last released.
         # With every chip still off the bus after it, a second one is futile (spec 04 I37): the
         # episode goes straight to the power-cycle rung.
@@ -1005,6 +984,8 @@ class RecoveryMechanism:
         drop, so the off-bus ladder runs its mesh reset. A reset that regressed the mesh (I31) stays spent, and so does
         one with no record of its sets (an operator reset): the in-memory latch decides as before."""
         now = {str(c) for c in off_now or ()}
+        if self.reset_owed_chips and not now:
+            return False  # spec 04 I124: back since that reset ran
         if now and hold_since:
             if self.reset_regressed_in(hold_since):
                 return True
@@ -1595,19 +1576,8 @@ class RecoveryMechanism:
         self.reset_in_flight = True
         self.reset_since_release = True
         self.post_reset_failed = set()
-        if mesh:
-            try:
-                refused = await self._rescan_removed_chip_bridges(log)
-            except BaseException:  # a cancel in the rescan: no reset started, so the sampler must not stay blind
-                self.reset_in_flight = False
-                raise
-            if refused:
-                self.reset_in_flight = False
-                log(f"reset refused: {refused}")
-                await self.restore_pollers(quiesced, log, ok=False, after="reset refused: PCI-wedged")
-                return None, f"reset refused: {refused}"
         LAST_ENDED.note_reset_started(" ".join(argv), time.monotonic())  # the reset starts here, not at the debt
-        stream, driver_wait = self._driver_wait_rescan_hook(argv, on_output, log)
+        stream, driver_wait = self._watch_mesh_reset(argv, on_output)
         cancelled_mid = False
         late_cancel = False
         rc = None
@@ -1620,32 +1590,15 @@ class RecoveryMechanism:
                 rc, text = await self.run_scoped(argv, log, owner, stream, **bound)
             if mesh:
                 rc = self._note_bmc_guard_output(argv, owner, rc, text, log)
-            if rc is not None:
-                self.failed_sbr_chips.clear()
+            if rc == 0 or (rc is not None and (not mesh or glx_tray_repower_ran(text))):
+                self.reset_owed_chips.clear()  # spec 04 I124: not by a mesh reset that failed before its re-power
             return rc, text
         except asyncio.CancelledError:
             cancelled_mid = True  # abandoned mid-reset; the detached backend keeps cycling the chips
             raise
         finally:
-            # Disarm the driver-wait watcher first: after a mid-reset cancel the backend's shielded
-            # output reader still feeds it, and a rescan it started now would be nobody's to cancel.
+            # Disarm the watcher first: after a mid-reset cancel the backend's output reader still feeds it.
             driver_wait["disarmed"] = True
-            if "stop" in driver_wait:
-                driver_wait["stop"].set()  # ends an I78 repeat's wait at once
-            rescan_task = driver_wait.get("task")
-            if rescan_task is not None:
-                if cancelled_mid:
-                    rescan_task.cancel()
-                else:
-                    try:
-                        # Shielded: tt-smi has exited, so a cancel that lands while the sysfs write
-                        # finishes must not cut the cleanup below short (the flag, the rescan, the
-                        # pollers). It is re-raised once that cleanup is done.
-                        await asyncio.shield(rescan_task)
-                    except asyncio.CancelledError:
-                        late_cancel = not rescan_task.cancelled()
-                    except Exception:  # noqa: BLE001 - the rescan below still runs
-                        pass
             # Clear on every exit, including a mid-reset cancel. The flag gates the dead-chip sampler
             # (it returns early while set), so leaving it set on a now-healthy box blinds the sampler to
             # a real chip drop until the next completed reset. Once clear the sampler still defers on
@@ -1675,12 +1628,16 @@ class RecoveryMechanism:
                     # removed is also kept out when the BMC re-power did not reach it.
                     withheld = mesh and self._withhold_failed_mesh_rescan(rc, text, log)
                     self.last_reset_rescan_withheld = bool(withheld)
+                    isolated = self._isolated_chips() if self._isolated_chips is not None else None
                     if rc is not None and "recount_at" in driver_wait:
-                        # After a late cancel the first rescan may still be writing: no second round then.
-                        more = rescan_ok and not withheld and not late_cancel
-                        if await self._finish_driver_wait(driver_wait, log, rescan=more):
-                            late_cancel = True
-                    if not withheld:
+                        late_cancel = await self._settle_after_recount(driver_wait["recount_at"], log)
+                    needed = True
+                    if mesh and rc is not None and not withheld:
+                        # tt-smi waits for every chip by itself (spec 04 I81): one rescan only for a chip still missing.
+                        if isolated:
+                            await asyncio.to_thread(drop_returned_isolated, isolated, "reset", log)
+                        needed = bool(isolated or pci.removed_chip_ids() or self.last_reset_driver_wait_failed)
+                    if needed and not withheld:
                         # A reset can leave endpoints un-enumerated — and any chip we isolated earlier is
                         # still out of the kernel, because `remove` is not undone by a reset. Rescan, or the
                         # device comes back short and nobody knows why. This also re-adds a chip the I83
@@ -1691,7 +1648,6 @@ class RecoveryMechanism:
                             await asyncio.sleep(3)
                         else:
                             log("PCI rescan after the reset skipped: a chip remove is still blocked in the kernel")
-                        isolated = self._isolated_chips() if self._isolated_chips is not None else None
                         if isolated:
                             await asyncio.to_thread(drop_returned_isolated, isolated, "reset", log)
                 except (OSError, asyncio.TimeoutError) as e:
@@ -1714,97 +1670,34 @@ class RecoveryMechanism:
             if late_cancel:
                 raise asyncio.CancelledError()
 
-    async def _finish_driver_wait(self, driver_wait: dict, log, *, rescan: bool) -> bool:
+    async def _settle_after_recount(self, recount_at: float, log) -> bool:
         """Spec 04 I123: the pinned tt-smi can end within seconds of the tray re-power. Wait out the rest of
-        RECOUNT_SETTLE_SEC, then (``rescan``) give a chip still isolated the rescans and the SBR of I78 and I97 that
-        tt-smi's short wait left no time for. The sampler stays off meanwhile. A cancel ends the rescans, not the
-        settle: the caller's cleanup must not read the chips earlier. Returns whether one came; never raises."""
-
-        async def finish() -> None:
-            left = driver_wait["recount_at"] + RECOUNT_SETTLE_SEC - time.monotonic()
-            if left > 0:
-                log(f"tt-smi ended early; the chips settle {left:.0f}s more after the tray re-power")
-                await asyncio.sleep(left)
-            if not rescan or "rescan" not in driver_wait or driver_wait.get("sbr_done") or driver_wait["stop"].is_set():
-                return
-            if self._isolated_chips():
-                driver_wait["disarmed"] = False
-                await driver_wait["rescan"](0)
-
+        RECOUNT_SETTLE_SEC with the sampler off. A cancel does not cut it: the caller's cleanup must not read the chips
+        earlier. Returns whether one came."""
+        left = recount_at + RECOUNT_SETTLE_SEC - time.monotonic()
+        if left <= 0:
+            return False
+        log(f"tt-smi ended early; the chips settle {left:.0f}s more after the tray re-power")
         cancelled = False
-        if rescan:
-            driver_wait["stop"].clear()
         self.reset_in_flight = True
-        task = asyncio.create_task(finish())
+        task = asyncio.create_task(asyncio.sleep(left))
         while not task.done():
             try:
                 await asyncio.wait({task})
             except asyncio.CancelledError:
                 cancelled = True
-                driver_wait["stop"].set()
-                driver_wait["disarmed"] = True  # no SBR after it either
-        driver_wait["disarmed"] = True
         self.reset_in_flight = False
-        if not task.cancelled() and task.exception():
-            log(f"the wait after the reset did not complete ({task.exception()!r})")
         return cancelled
-
-    async def _rescan_removed_chip_bridges(self, log) -> str:
-        """Spec 04 I69: before a mesh reset, rescan the bus below the recorded bridge of every chip the broker removed.
-
-        A removed chip has no node, so tt-smi's wait for every chip cannot see it until a rescan lists it again, and the
-        rescans that follow the reset are withheld when the BMC re-power did not show. Listing it first lets the reset
-        count and re-init it with the others. The write is aimed at the recorded bridge only (one that no longer proves
-        out -- gone, renumbered, bus occupied -- is skipped), waits behind the I77 fence and runs through the in-flight
-        PCI writer, so a blocked remove or a wedged writer refuses it. Whatever happens the reset still runs and the
-        rescans after it stand; the full check, fabric included, still decides the release. Returns the refusal text only
-        when the rescan wedged the PCI writer (spec 04 I76: no reset runs then), else "". Raises only CancelledError."""
-        # Lazy imports: the recovery package and its stages import this module.
-        from tt_device_mcp.health.recovery import pcie_guard
-        from tt_device_mcp.health.recovery.stages.bridge_reset import recorded_bridge
-
-        removed = pci.removed_chip_ids()
-        if not removed:
-            return ""
-        bridges = sorted({b for b in (recorded_bridge(i) for i in removed) if b})
-        if not bridges:
-            log(f"no PCI rescan before the mesh reset: removed chip(s) {removed} have no usable recorded bridge")
-            health_event("pci_rescan_before_reset_skipped", chips=removed, reason="no_usable_bridge")
-            return ""
-        if reenumerate_withheld(self, "pre-reset rescan of removed chips", log):
-            health_event("pci_rescan_before_reset_skipped", chips=removed, reason="reenumerate_fence")
-            return ""
-        try:
-            await pci_rescan("pre-reset rescan of removed chips", lambda: pcie_guard.rescan_bridge_buses(bridges))
-            await asyncio.sleep(BRIDGE_RESCAN_SETTLE_SEC)
-        except (OSError, asyncio.TimeoutError) as e:
-            e = e if str(e) else f"no answer in {PCI_SYSFS_WRITE_TIMEOUT_SEC} s"
-            health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=False, error=str(e))
-            wedged = pci_wedged_refusal("reset after the pre-reset rescan", log)
-            log(
-                f"PCI rescan of bridge(s) {bridges} before the mesh reset could not run ({e}); the reset {'is refused' if wedged else 'goes on'}"
-            )
-            return wedged
-        still = pci.removed_chip_ids()
-        isolated = self._isolated_chips() if self._isolated_chips is not None else None
-        if isolated:
-            await asyncio.to_thread(drop_returned_isolated, isolated, "pre-reset rescan", log)
-        back = [i for i in removed if i not in still]
-        log(
-            f"PCI rescan of bridge(s) {bridges} before the mesh reset: chip(s) {back or 'none'} back, {still or 'none'} still off"
-        )
-        health_event("pci_rescan_before_reset", chips=removed, bridges=bridges, ok=True, back=back, still_off=still)
-        return ""
 
     def _withhold_failed_mesh_rescan(self, rc: Optional[int], text: str, log) -> bool:
         """Spec 04 I69 on the mesh path: True when the rescan after this mesh reset must not run.
 
         A chip the broker removed is reached by a mesh reset only through the BMC tray re-power. When the output does
         not show that re-power went out on op_mode 0x3 (no settle count, a 0x0 fallback, a guard refusal, or no reset at
-        all) and tt-smi did not exit 0, a global rescan would re-enumerate the removed chip un-reset. Journals
+        all) and tt-smi did not exit 0, a rescan would re-enumerate the removed chip un-reset. Journals
         pci_rescan_withheld (mesh_reset_failed); the chips stay isolated, and the failed reset sends the hold on to its
-        next rung at once. Chips the broker never removed keep the bare rescan, and a mesh reset that exited 0 always
-        rescans: tt-smi exits 0 only after its own wait found every chip, which it reaches only past the re-power."""
+        next rung at once. Nothing is withheld with no chip removed by the broker, or when tt-smi exited 0: it does so only
+        after its own wait found every chip, which it reaches only past the re-power."""
         if rc == 0 or ipmi_guard.bmc_step_ok(text):
             return False
         removed = pci.removed_chip_ids()
@@ -1927,182 +1820,33 @@ class RecoveryMechanism:
             log(f"in-flight cut could not run ({e})")
             return True
 
-    def _driver_wait_rescan_hook(self, argv: list[str], on_output, log):
-        """Spec 04 I81: let a mesh reset bring back the chips this broker isolated, in the same reset.
+    def _watch_mesh_reset(self, argv: list[str], on_output):
+        """Watch a mesh reset's output: each chip tt-smi reports as failing POST_RESET (post_reset_failed), for the cut
+        that runs once tt-smi has exited (spec 03 I83); that it gave up waiting for a chip (spec 04 I97); and when the
+        pinned tt-smi recounted the chips (I123). It starts nothing: no rescan runs while tt-smi does (I81).
 
-        `tt-smi -glx_reset` re-powers every tray, waits 30 s, then waits up to 100 s for every chip to
-        show up in /dev/tenstorrent; when one never does it exits 1 with no POST_RESET and no re-init.
-        A chip isolated here (its endpoint `remove`d) cannot show up on its own: only a PCI rescan adds
-        it back, and the one in reset_with_quiesce runs after tt-smi has exited. So every mesh reset
-        over an isolated chip failed after about 260 s, even when the re-power had healed the chip,
-        and a second reset had to finish the job. One global rescan as that wait starts adds the
-        re-powered endpoint in time. It is the same rescan the reset already ends with, moved to the
-        point where tt-smi itself expects every chip back; a chip still dead stays off the bus, as
-        before. Releases nothing: the full health check, fabric included, still decides.
-
-        Spec 04 I78: a chip whose link trains later in that wait misses one rescan, so while an isolated
-        chip is still missing the rescan repeats every DRIVER_WAIT_RESCAN_EVERY_SEC, at most
-        DRIVER_WAIT_RESCAN_TRIES in all, and stops as soon as every chip is back or the reset ends.
-        The trigger is the settle's last count, which both backends deliver only once the settle is
-        over; the pinned tt-smi (I123) starts its count with no settle, so there the first rescan waits
-        RECOUNT_SETTLE_SEC of its own (tt-smi prints the count with end='' and \\r, so a line reader gets it at the newline and a
-        file reader sees `seconds: 30` only then): never before the re-power has had its 30 s.
-
-        Spec 03 I83: on every mesh reset the watch also records each chip tt-smi reports as failing
-        POST_RESET (post_reset_failed), for the cut reset_with_quiesce runs once tt-smi has exited.
-
-        Returns (the output callback to run the reset with, a dict that holds the rescan task once it
-        starts). Not a mesh reset: the callback is the caller's own."""
+        Returns (the output callback to run the reset with, the watch's state). Not a mesh reset: the callback is the
+        caller's own."""
         if "-glx_reset" not in argv:
             return on_output, {}
         self.last_reset_driver_wait_failed = False
         self.last_reset_tray_repower = False
         self.last_reset_rescan_withheld = False
-        isolated = self._isolated_chips() if self._isolated_chips is not None else None
-        chips = sorted(isolated, key=int) if isolated else []
-        state: dict = {"tail": "", "ptail": "", "task": None, "stop": asyncio.Event()}
-
-        async def rescan(settle: float) -> None:
-            if settle:
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(state["stop"].wait(), timeout=settle)
-                    return
-            for attempt in range(1, DRIVER_WAIT_RESCAN_TRIES + 1):
-                try:
-                    await pci_rescan()
-                except (OSError, asyncio.TimeoutError) as e:
-                    e = e if str(e) else f"no answer in {PCI_SYSFS_WRITE_TIMEOUT_SEC} s"
-                    log(
-                        f"PCI rescan at tt-smi's driver wait could not run ({e}); the rescan after the reset still runs"
-                    )
-                    if attempt == 1:
-                        health_event("reset_driver_wait_rescan", chips=chips, ok=False, error=str(e))
-                    return
-                if attempt == 1:
-                    log(f"tt-smi is waiting for every chip: PCI rescan to add back isolated chip(s) {chips}")
-                    health_event("reset_driver_wait_rescan", chips=chips, ok=True)
-                if state.get("disarmed"):
-                    return  # the reset ended: the rescan after it takes over
-                still = self._isolated_chips()
-                if still:
-                    await asyncio.to_thread(drop_returned_isolated, still, "mesh reset driver wait", log)
-                if not still:
-                    return
-                if attempt == DRIVER_WAIT_SBR_AFTER_TRIES and await self._driver_wait_sbr(still, state, log):
-                    if state.get("disarmed"):
-                        return  # the reset ended: the rescan after it takes over
-                    continue  # the SBR's retrain settle stands in for this period's wait
-                if attempt == DRIVER_WAIT_RESCAN_TRIES:
-                    log(
-                        f"chip(s) {sorted(still, key=int)} still missing after {attempt} rescans in tt-smi's driver wait"
-                    )
-                    health_event("reset_driver_wait_rescan_spent", tries=attempt, still_isolated=sorted(still, key=int))
-                    return
-                try:
-                    await asyncio.wait_for(state["stop"].wait(), timeout=DRIVER_WAIT_RESCAN_EVERY_SEC)
-                    return
-                except asyncio.TimeoutError:
-                    pass
+        state: dict = {"tail": ""}
 
         def watch(chunk: str) -> None:
             if not state.get("disarmed"):
-                text = state["ptail"] + chunk
+                text = state["tail"] + chunk
                 self.post_reset_failed.update(m.group(1) for m in GLX_POST_RESET_FAILED.finditer(text))
                 if GLX_DRIVER_WAIT_GAVE_UP.search(text):
                     self.last_reset_driver_wait_failed = True
-                state["ptail"] = text[-200:]  # a line split across two reads still matches
-            if not state.get("seen") and not state.get("disarmed"):
-                seen = state["tail"] + chunk
-                # Spec 04 I69 on the mesh path: the rescan re-adds removed chips, so it runs only once
-                # the output shows the BMC re-power went out on op_mode 0x3. A 0x0 fallback, a guard
-                # refusal or an unarmed guard before the wait withholds it for this reset.
-                if ipmi_guard.scan_reset_output(seen) is not None:
-                    state["bmc_failed"] = True
-                started = GLX_DRIVER_WAIT.search(seen)
-                if started:
-                    state["seen"] = True
-                    if started.group().startswith("Recount"):
-                        state["recount_at"] = time.monotonic()
-                    if chips and state.get("bmc_failed"):
-                        state["withheld"] = True
-                        removed = pci.removed_chip_ids()
-                        log(
-                            f"PCI rescan at tt-smi's driver wait withheld (mesh_reset_failed) for isolated chip(s) "
-                            f"{chips}: the output does not show the BMC re-power went out on op_mode 0x3"
-                        )
-                        health_event(
-                            "pci_rescan_withheld",
-                            chips=chips,
-                            unreset=removed,
-                            reason="mesh_reset_failed",
-                            at="driver_wait",
-                        )
-                    elif chips:
-                        state["rescan"] = rescan
-                        state["task"] = asyncio.get_running_loop().create_task(
-                            rescan(RECOUNT_SETTLE_SEC if "recount_at" in state else 0)
-                        )
-                else:
-                    state["tail"] = seen[-200:]  # a marker split across two reads still matches
+                if "recount_at" not in state and re.search(GLX_RECOUNT, text):
+                    state["recount_at"] = time.monotonic()
+                state["tail"] = text[-200:]  # a line split across two reads still matches
             if on_output is not None:
                 on_output(chunk)
 
         return watch, state
-
-    async def _driver_wait_sbr(self, still, state: dict, log) -> bool:
-        """Spec 04 I97: DRIVER_WAIT_SBR_AFTER_TRIES rescans in tt-smi's driver wait have not brought isolated chip(s)
-        ``still`` back. Fire one Secondary Bus Reset through each one's recorded bridge, or for a chip with no usable
-        record the bridge the banked link baseline names for its startup address (I101). No rescan: the next rescan of
-        the loop adds them (I69). Then wait for the link to retrain. Once per reset. Nothing fires without the SBR
-        capability, after the reset ended, or for a chip with no usable bridge. True when at least one SBR fired. Never
-        raises: the rescans and the full check still decide."""
-        if state.get("sbr_done") or state.get("disarmed"):
-            return False
-        state["sbr_done"] = True
-        # Lazy imports: the recovery package and its stages import this module.
-        from tt_device_mcp.health.recovery import bridge_reset_call_timeout
-        from tt_device_mcp.health.recovery.stages.bridge_reset import (
-            SBR_RETRAIN_SETTLE_SEC,
-            bridge_reset_enabled,
-            reset_removed_chip,
-        )
-
-        chips = sorted(still, key=int)
-        if not bridge_reset_enabled():
-            log(f"chip(s) {chips} still missing in tt-smi's driver wait; no SBR capability here")
-            return False
-        try:
-            pci_map = (self.chip_pci_map() if self.chip_pci_map is not None else None) or {}
-        except Exception:  # noqa: BLE001 - no map only loses the I101 fallback; the record path still runs
-            pci_map = {}
-        log(
-            f"chip(s) {chips} still missing after {DRIVER_WAIT_SBR_AFTER_TRIES} rescans in tt-smi's driver wait: SBR of each one's bridge"
-        )
-        fired: list = []
-        for idx in chips:
-            if state.get("disarmed"):
-                break
-            FABRIC_DEBT.note_reset(f"bridge reset of chip {idx}")
-            try:
-                ok = await PCI_WRITER.write(
-                    f"bridge reset of isolated chip {idx} in the driver wait",
-                    reset_removed_chip,
-                    idx,
-                    pci_map.get(str(idx)),
-                    timeout=bridge_reset_call_timeout(),
-                )
-            except (PciWedged, OSError, asyncio.TimeoutError) as e:
-                log(f"SBR of chip {idx} in tt-smi's driver wait could not run ({e})")
-                health_event("reset_driver_wait_sbr", chip=idx, ok=False, error=str(e))
-                break
-            health_event("reset_driver_wait_sbr", chip=idx, ok=bool(ok))
-            if ok:
-                fired.append(idx)
-        if fired:
-            if self.sbr_fired_hook is not None:
-                self.sbr_fired_hook(fired)
-            await asyncio.sleep(SBR_RETRAIN_SETTLE_SEC)
-        return bool(fired)
 
     def read_auto_recovery_ledger(self) -> Optional[list[dict]]:
         """Every auto-recovery escalation this host has taken, oldest first — the rate limiter's

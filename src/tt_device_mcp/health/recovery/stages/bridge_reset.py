@@ -105,21 +105,19 @@ def reset_chip_via_bridge(idx: str, bdf: str) -> Optional[bool]:
         return False
 
 
-def reset_removed_chip(idx: str, bdf: Optional[str] = None) -> Optional[bool]:
+def reset_removed_chip(idx: str) -> Optional[bool]:
     """Fire the Secondary Bus Reset of a chip the broker removed, through its recorded bridge, and do NOT rescan: the
     caller resets every removed chip of the pass first, waits SBR_RETRAIN_SETTLE_SEC once and rescans once, so no rescan
     re-enumerates a removed chip that is still hung (spec 04 I69). ``True`` the reset fired, ``False`` a setpci write
     failed, ``None`` no usable bridge or no setpci.
 
-    ``bdf``, the chip's address from the broker's startup map, lets a chip with no usable record (it came back after an
-    earlier reset and left the bus again, so its record was dropped) reach its bridge through the banked link baseline
-    instead (spec 04 I101, saved_topology_bridge)."""
+    A record with no usable bridge reaches it through the banked link baseline (spec 04 I101, saved_topology_bridge)."""
     bridge = recorded_bridge(idx)
     rec = pci.removed_chip(idx) or {}
-    if not bridge and (rec.get("bdf") or bdf):
-        bridge = saved_topology_bridge(idx, rec.get("bdf") or bdf)
+    if not bridge and rec.get("bdf"):
+        bridge = saved_topology_bridge(idx, rec["bdf"])
     if not bridge:
-        health_event("bridge_reset_failed", chip=idx, bdf=rec.get("bdf") or bdf, reason="no_bridge")
+        health_event("bridge_reset_failed", chip=idx, bdf=rec.get("bdf"), reason="no_bridge")
         return None
     return secondary_bus_reset(idx, bridge)
 

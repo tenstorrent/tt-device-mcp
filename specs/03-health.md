@@ -1029,8 +1029,8 @@ cooldown (spec 04 I65) holds longer.
   debt open pays the one present-mesh reset at once, in the same gate, on the path above (the latch,
   the cooldown and the pre-reset holder scan apply, and no chip may be off the bus or frozen),
   journaled as `kill_mesh_reset` with why `full check failed after a per-chip recovery: ...`; the full
-  check then runs again. It does not wait for the 10-min bound. The below-floor rescan and bridge
-  reset (spec 04 I89) count as a bridge reset here. A chip still off the bus gets no mesh reset from the
+  check then runs again. It does not wait for the 10-min bound. The below-floor bridge
+  reset (spec 04 I89) counts as a bridge reset here. A chip still off the bus gets no mesh reset from the
   debt, and a pass that could not run (a 77) holds fabric-unverified as before: only a later passing
   full check releases it. Only the full post-reset check (fabric
   traffic included, spec 04 I32) releases the device; a failed one keeps it held
@@ -1549,9 +1549,8 @@ cooldown (spec 04 I65) holds longer.
   the closing rescan, which would queue behind it. (4) Only when every confirmed chip was removed
   are the pollers stopped (and owed, I66) and the readers that are the broker's own (a job or exec
   scope; spec 05 I15) sent SIGTERM, then SIGKILL `PRE_RESET_TERM_GRACE_SEC` (10 s) later (`reset_inflight_readers_cut`), awaited
-  at most 30 s; any other reader is logged and left alone, and is reported among the survivors. The reset's closing rescan (and spec 04
-  I81's driver-wait rescan) rescan only the Tenstorrent root ports (spec 04 I95) with a 30 s bound through the same
-  one in-flight PCI writer (spec 04 I76): while a remove is still blocked, they are refused at once
+  at most 30 s; any other reader is logged and left alone, and is reported among the survivors. The reset's closing rescan
+  (spec 04 I81) reaches only the Tenstorrent root ports (spec 04 I95) with a 30 s bound through the same one in-flight PCI writer (spec 04 I76): while a remove is still blocked, they are refused at once
   and PCI-wedged latches.
   A removed chip is in `isolated_chips`, so the closing rescan re-adds it if it answers now; one
   still dead stays out for the hold. The cut never lifts a hold or releases the device: no hold
@@ -1571,7 +1570,7 @@ cooldown (spec 04 I65) holds longer.
   until the cycle; the latch is lost on a broker restart (one more timeout and thread at most). A cancel
   during the cut still restores the pollers, or owes them to the next healthy close when the reset
   failed (I66).
-  The cut runs after the driver wait, so it removes no chip I81's rescan still waits for.
+  The cut runs once tt-smi has exited, so it removes no chip tt-smi still waits for.
 - **I84 — The out-of-reset dead-chip valve detaches a chip before it kills anyone; a failed
   detach kills nobody.** The driver's fd-close path sends the chip a power-state message unless
   the device is marked detached, and only the PCI remove marks it; a stopped poller closes its fd
@@ -2634,8 +2633,7 @@ subsystem through the root:
   the count the rungs use), `arc_not_ready` (on the bus, heartbeat ENODATA on a bound endpoint
   with a live link and config vendor 0x1e52, 04 I24), `config_unreadable` (heartbeat ENODATA and
   config space unreadable: held, counted off the bus, 04 I24) and `expected_chips`. A chip that is back on the bus leaves `isolated_chips` right after the
-  reset, external tray re-power or PCI rescan that brought it back (the reset mechanism's rescan,
-  the tray-down prelude rescan, the isolated-chip rescan), whatever the verify after it
+  reset or external tray re-power that brought it back, whatever the verify after it
   says. Dropping it never releases the device or clears a hold: only the full gate does (I52).
   The chip-state fields (I66): `reset_in_flight` (this broker's reset op is running),
   `recovering` (a reset step owns the chips: nothing is read and `off_bus`/`arc_not_ready` are the
@@ -2907,7 +2905,7 @@ flowchart TB
   R2 -->|BELOW_FLOOR| BFH
   R3 -->|BELOW_FLOOR| BFH["below-floor hold (no tray rung, 04 I23):<br>whole-tray power cycle,<br>or the ladder at the 10-min bound"]
   R2 -->|"SMI_RESET / DEFER"| RS
-  R3 -->|"SMI_RESET / DEFER"| RS["_reset_and_verify_device:<br>adopt foreign PID-1 scope, or quiesce pollers →<br>systemd-run scoped reset → PCI rescan → restore"]
+  R3 -->|"SMI_RESET / DEFER"| RS["_reset_and_verify_device:<br>adopt foreign PID-1 scope, or quiesce pollers →<br>systemd-run scoped reset → PCI rescan if a chip is missing → restore"]
   RS --> VER["verify + post-reset fabric-77 retries<br>(persistent 77 = NOT recovered)"]
   VER -->|healthy| REL
   VER -->|not| R4{{"re-route with off_bus_before,<br>reset_exit_nonzero"}}
@@ -3145,7 +3143,7 @@ refuses.
 | I22 | `tests/test_device_safety.py::test_fabric_relift_is_off_by_default`, `tests/test_device_safety.py::test_idle_relift_lifts_a_fabric_unverified_hold_when_fabric_reverifies`, `tests/test_device_safety.py::test_idle_relift_holds_a_fabric_unverified_hold_when_the_check_still_cannot_run`, `tests/test_device_safety.py::test_idle_relift_holds_a_fabric_unverified_hold_when_fabric_now_fails`, `tests/test_device_safety.py::test_idle_relift_escalates_a_fabric_unverified_hold_when_relift_is_off` |
 | I23 | `tests/test_device_safety.py::test_a_hold_that_outlives_the_deadline_is_flagged_to_the_durable_timeline`, `tests/test_device_safety.py::test_a_hold_within_the_deadline_is_not_flagged_stuck`, `tests/test_device_safety.py::test_the_stuck_hold_watchdog_re_alerts_each_window_and_re_arms_per_episode`, `tests/test_device_safety.py::test_an_offbus_hold_escalates_long_before_the_general_ceiling`, `tests/test_device_safety.py::test_a_present_mesh_hold_still_waits_the_full_ceiling`, `tests/test_device_safety.py::test_a_closed_episode_re_arms_the_forced_escalation_windows`, `tests/test_device_safety.py::test_idle_relift_escalates_a_generic_arms_neither_hold`, `tests/test_device_safety.py::test_a_one_shot_past_the_ceiling_claims_that_window`, `tests/test_device_safety.py::test_a_tenant_deferred_ceiling_window_runs_on_the_next_idle_tick`, `tests/test_post_reset_gate.py::test_a_tenant_deferred_off_bus_one_shot_runs_on_the_next_idle_tick`, `tests/test_post_reset_gate.py::test_a_given_back_one_shot_gives_back_the_ceiling_window_it_claimed` |
 | I23 (off-bus one-shot: one sampler interval on a tenant-free box, the tenant wait once a tenant is found, suppressed by a pending host action; a failed early run keeps the hold and the ceiling window still climbs to the power cycle; release only through the full post-reset check, fabric included) | `tests/test_offbus_one_shot_idle.py::test_an_idle_below_floor_offbus_hold_escalates_within_two_sampler_ticks`, `tests/test_offbus_one_shot_idle.py::test_a_live_tenant_keeps_the_offbus_tenant_wait`, `tests/test_offbus_one_shot_idle.py::test_a_pending_power_cycle_request_still_suppresses_the_early_one_shot`, `tests/test_offbus_one_shot_idle.py::test_a_failed_early_one_shot_keeps_the_hold_and_reaches_the_power_cycle_at_the_ceiling`, `tests/test_dispatch_failure_reset.py::test_floor_message_promises_escalation_only_when_armed` |
-| I23 (off-bus one-shot armed by any chip the gate counted off the bus and still off: an unisolated dead-ARC chip, a gone chip without the SBR opt-in; a chip back on the bus drops it with no reset and the hold stays for the 10-min bound; spec 04 I96) | `tests/test_offbus_one_shot_unisolated.py::test_an_enumerated_dead_arc_chip_arms_the_one_shot_on_its_short_clock`, `tests/test_offbus_one_shot_gone_chip.py::test_a_gone_chip_arms_the_one_shot_without_an_sbr`, `tests/test_offbus_one_shot_returned.py::test_a_dead_arc_chip_back_on_the_rescan_does_not_arm_the_one_shot`, `tests/test_offbus_one_shot_returned.py::test_a_chip_back_while_a_tenant_waited_drops_the_one_shot` |
+| I23 (off-bus one-shot armed by any chip the gate counted off the bus and still off: an unisolated dead-ARC chip, a gone chip without the SBR opt-in; a chip back on the bus drops it with no reset and the hold stays for the 10-min bound; spec 04 I96) | `tests/test_offbus_one_shot_unisolated.py::test_an_enumerated_dead_arc_chip_arms_the_one_shot_on_its_short_clock`, `tests/test_offbus_one_shot_gone_chip.py::test_a_gone_chip_arms_the_one_shot_without_an_sbr`, `tests/test_offbus_one_shot_returned.py::test_a_chip_back_while_a_tenant_waited_drops_the_one_shot` |
 | I23 (episode clock: restored only while held since broker start, in the same boot, from a device-fault hold; cleared by the first fit verdict) | `tests/test_device_safety.py::test_the_hold_clock_survives_a_broker_restart`, `tests/test_device_safety.py::test_a_healthy_startup_gate_clears_a_dead_brokers_hold_clock`, `tests/test_device_safety.py::test_a_hold_after_the_device_was_seen_fit_never_inherits_the_clock`, `tests/test_device_safety.py::test_closing_an_orphaned_hold_leaves_the_clock_for_the_startup_verdict`, `tests/test_device_safety.py::test_a_hold_clock_from_an_earlier_boot_is_not_restored`, `tests/test_device_safety.py::test_a_tenant_holds_clock_is_not_restored_after_a_restart`, `tests/test_device_safety.py::test_a_tenant_hold_that_turns_into_a_fault_starts_carrying_its_clock`, `tests/test_device_safety.py::test_a_bare_timestamp_clock_carries_only_within_this_boot`, `tests/test_device_safety.py::test_the_hold_clock_file_stays_a_bare_timestamp_for_an_older_broker`, `tests/test_device_safety.py::test_an_unreadable_boot_id_falls_back_to_btime`, `tests/test_device_safety.py::test_an_unparseable_hold_clock_is_never_restored`, `tests/test_device_safety.py::test_a_corrupt_or_foreign_sidecar_falls_back_to_btime`, `tests/test_device_safety.py::test_a_sidecar_left_after_an_older_broker_cleared_the_clock_restores_nothing`, `tests/test_device_safety.py::test_a_fault_hold_a_foreign_holder_later_joins_still_carries`, `tests/test_device_safety.py::test_an_orphaned_pre_boot_hold_does_not_drive_the_deadline_escalation`, `tests/test_device_safety.py::test_a_hold_clock_with_an_earlier_boot_id_is_ignored_by_the_deadline`, `tests/test_device_safety.py::test_a_fresh_post_boot_hold_still_escalates_at_its_deadline` |
 | I24 | `tests/test_health_surface.py::test_imports_only_the_facade[src/tt_device_mcp/server.py]`, `tests/test_health_surface.py::test_imports_only_the_facade[src/tt_device_mcp/fsm.py]`, `tests/test_health_surface.py::test_imports_only_the_facade[src/tt_device_mcp/telemetry.py]` |
 | I25 | `tests/test_device_safety.py::test_switched_off_verification_does_not_brick_the_host`, `tests/test_device_safety.py::test_a_non_root_daemon_without_tt_smi_degrades_to_a_serializer`, `tests/test_device_safety.py::test_the_same_host_as_root_still_refuses_to_serve` |

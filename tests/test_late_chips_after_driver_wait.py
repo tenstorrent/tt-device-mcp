@@ -5,13 +5,12 @@
 
 tt-smi's ``-glx_reset`` re-powers the trays, then waits 100 s for every chip. When one link trains
 later, tt-smi gives up: no POST_RESET and no board re-init, and the chips it found stay ARC-not-ready.
-After such a give-up, when the tray re-power ran, the sweep rescans the Tenstorrent root ports once (the
-PCI writer's bound, no settle). Every expected chip back on the bus: the broker's readers stop and one
-more mesh reset runs, then the caller's full check with fabric decides. A chip still missing: the full
-check, then the power cycle, with no wait added. A reset that did not run (no re-power) gets none of it.
+After such a give-up, when the tray re-power ran, the reset ends with one rescan for the missing chips.
+Every expected chip back on the bus: the broker's readers stop and one more mesh reset runs, then the
+caller's full check with fabric decides. A chip still missing: the full check, then the power cycle, with
+no wait added. A reset that did not run (no re-power) gets none of it.
 The step is bounded from its own start (LATE_CHIP_STEP_SEC until the wait for its reset ends). Under an
-I97 deadline the rescan runs only when it, the re-init of the chips present and the full check end by
-that deadline, the second reset only when it, the settle and the check do; otherwise it adds no time.
+I97 deadline the second reset runs only when it, the settle and the check end by that deadline.
 On the I100 repeat a reset that gave up gets GAVE_UP_TAIL_SEC more (I106). Only a just-passed full
 check lifts the hold. No test reaches a real reset, rescan or power cycle."""
 
@@ -57,7 +56,7 @@ def _late(
     if not i97:
         monkeypatch.setattr(srv.galaxy_recovery, "_repeat_runs_under_deadline", lambda expected: False)
     clock = _clock(monkeypatch) if gives_up_sec else None
-    bus = {"beats": {c: v for c, v in ALL.items() if c != GONE}, "after_give_up": False}
+    bus = {"beats": {c: v for c, v in ALL.items() if c != GONE}}
     monkeypatch.setattr(srv, "read_heartbeats", lambda: dict(bus["beats"]))
     monkeypatch.setattr(pcie_guard, "chips_off_bus", lambda expected: expected - len(bus["beats"]))
     monkeypatch.setattr(
@@ -65,7 +64,7 @@ def _late(
     )
     mech = srv.recovery_mechanism
     meshes = []
-    counters["waits"], counters["rescanned_at"], counters["reinit_waits"] = [], [], []
+    counters["waits"], counters["ended_at"], counters["reinit_waits"] = [], [], []
     monkeypatch.setattr(galaxy.present_reinit, "present_ids", lambda: sorted(int(c) for c in bus["beats"]))
 
     async def mesh(argv, log, *a, **k):
@@ -85,23 +84,17 @@ def _late(
         mech.last_reset_tray_repower = gave_up and repower
         mech.last_reset_rescan_withheld = sweep_first and withheld
         if sweep_first:
-            bus["beats"], bus["after_give_up"] = dict(BOTH_OUT), True
+            bus["beats"] = {**BOTH_OUT, **{c: 100 for c in (LATE, GONE)[:back]}}  # after the reset's closing rescan
             if clock is not None:
                 clock.shift += gives_up_sec
+        counters["ended_at"].append(time.monotonic())
         return mech.last_reset_rc, ""
-
-    def rescan():
-        order.append("rescan")
-        counters["rescanned_at"].append(time.monotonic())
-        if bus["after_give_up"]:
-            bus["beats"] = {**BOTH_OUT, **{c: 100 for c in (LATE, GONE)[:back]}}
 
     async def stop_readers(reason, grace):
         order.append("readers stopped")
         return []
 
     monkeypatch.setattr(mech, "reset_with_quiesce", mesh)
-    monkeypatch.setattr(galaxy, "_pci_rescan", rescan)
     monkeypatch.setattr(srv.galaxy_recovery.monitor, "stop_check_readers", stop_readers)
     events = []
     patch_health_event(monkeypatch, lambda name, *a, **k: events.append((name, k)))
@@ -121,11 +114,11 @@ def _step(events) -> list:
 async def test_both_chips_back_late_get_one_more_mesh_reset_then_the_full_check_lifts(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """The two-chip replay: both chips come back after tt-smi gave up. One rescan, the readers stop, one more mesh reset
-    (its POST_RESET and re-init), then the full check with fabric passes and lifts the hold. No power cycle."""
+    """The two-chip replay: both chips are back after tt-smi gave up. The readers stop, one more mesh reset (its
+    POST_RESET and re-init), then the full check with fabric passes and lifts the hold. No power cycle."""
     order, events, counters = _late(monkeypatch, tmp_path, back=2, verdicts=[False, True])
     await _bound_ladder()
-    assert _after_sweep_mesh(order) == ["mesh reset", "rescan", "readers stopped", "mesh reset", "full check"]
+    assert _after_sweep_mesh(order) == ["mesh reset", "readers stopped", "mesh reset", "full check"]
     assert "power cycle" not in order
     step = _step(events)
     assert len(step) == 1 and step[0]["fired"] is True and step[0]["on_bus"] == 32
@@ -141,7 +134,7 @@ async def test_a_failed_full_check_after_the_second_mesh_reset_keeps_the_hold_an
     with fabric fails (a short fabric reads as a fail): nothing lifts and the power cycle follows."""
     order, events, counters = _late(monkeypatch, tmp_path, back=2, verdicts=[False, False])
     assert await _bound_ladder() == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "mesh reset", "full check", "power cycle"]
+    tail = ["mesh reset", "readers stopped", "mesh reset", "full check", "power cycle"]
     assert _after_sweep_mesh(order) == tail
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
 
@@ -150,7 +143,7 @@ async def test_a_failed_full_check_after_the_second_mesh_reset_keeps_the_hold_an
 async def test_one_chip_still_out_goes_to_the_check_and_the_power_cycle_with_no_wait(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """Only chip 30 is back after the rescan: no second mesh reset and no settle of the step's own."""
+    """Only chip 30 is back after the reset: no second mesh reset and no settle of the step's own."""
     order, events, counters = _late(monkeypatch, tmp_path, back=1)
     sleeps = []
     settles = []
@@ -167,9 +160,9 @@ async def test_one_chip_still_out_goes_to_the_check_and_the_power_cycle_with_no_
     monkeypatch.setattr(galaxy, "_settle_before_host_rung_sec", lambda: 7)  # the suite sets 0: no settle at all
     monkeypatch.setattr(galaxy.GalaxyRecovery, "_settle_until_chips_answer", settle)
     assert await _bound_ladder() == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "present reinit", "full check", "power cycle"]
+    tail = ["mesh reset", "readers stopped", "present reinit", "full check", "power cycle"]
     assert _after_sweep_mesh(order) == tail
-    reinit_at = len(order) - len(tail) + 4  # order's length once the re-init ran
+    reinit_at = len(order) - len(tail) + 3  # order's length once the re-init ran
     assert [sec for at, sec in settles if at == reinit_at] == [
         galaxy._settle_before_host_rung_sec()
     ], "the sweep's own settle once"
@@ -180,25 +173,12 @@ async def test_one_chip_still_out_goes_to_the_check_and_the_power_cycle_with_no_
 
 
 @pytest.mark.asyncio
-async def test_the_late_chip_step_alone_is_quick_when_a_chip_is_missing(monkeypatch, tmp_path, clear_job_state):
-    """The step's whole cost with a chip still out is its one rescan write: no settle, no reset."""
-    order, events, _counters = _late(monkeypatch, tmp_path, back=1)
-    mech = srv.recovery_mechanism
-    await mech.reset_with_quiesce(["tt-smi", "-glx_reset"], lambda m: None)
-    start = time.monotonic()
-    await srv.galaxy_recovery._late_chips_mesh_reset(["tt-smi", "-glx_reset"], 32, lambda m: None, None)
-    assert time.monotonic() - start < 1.0
-    assert order == ["mesh reset", "rescan"]
-    assert galaxy.LATE_CHIP_RESCAN_SEC == 30, "the stated bound: the PCI writer's timeout"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("repower, withheld", [(False, False), (True, True)], ids=["no-repower", "rescan-withheld"])
 async def test_no_late_chip_step_without_the_repower_or_when_the_rescan_was_withheld(
     monkeypatch, tmp_path, clear_job_state, repower, withheld
 ):
     """A glx_reset that gave up with no tray re-power did not run (reset_did_not_run, unchanged), and a reset whose
-    rescan I69 withheld keeps its chips out: neither gets the rescan or a second mesh reset."""
+    rescan I69 withheld keeps its chips out: neither gets a second mesh reset."""
     order, events, counters = _late(monkeypatch, tmp_path, back=2, repower=repower, withheld=withheld)
     assert await _bound_ladder() == OUTCOME_TERMINAL
     assert _after_sweep_mesh(order) == ["mesh reset", "full check", "power cycle"]
@@ -224,50 +204,41 @@ async def test_the_second_mesh_reset_runs_once_per_hold(monkeypatch, tmp_path, c
 
 
 @pytest.mark.asyncio
-async def test_under_an_i97_deadline_the_rescan_runs_when_the_reinit_and_check_fit_the_reset_when_it_does(
+async def test_under_an_i97_deadline_the_second_reset_runs_only_when_it_and_the_check_fit(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """The step's bound: the rescan, the readers' grace, the BMC preflight, the wait for a dying holder and a reset that
-    gives up (380 s), then the settle and the full check's allowance (570 s in all). I106 splits the gate."""
-    assert galaxy.LATE_CHIP_STEP_SEC == 30 + 10 + 10 + 30 + 300 == 380
-    assert galaxy.GAVE_UP_TAIL_SEC == 30 + 30 + 5 + 10 + 180 == 255
+    """The step's bound: the readers' grace, the BMC preflight, the wait for a dying holder and a reset that gives up
+    (350 s), then the settle and the full check's allowance (540 s in all)."""
+    assert galaxy.LATE_CHIP_STEP_SEC == 10 + 10 + 30 + 300 == 350
+    assert galaxy.GAVE_UP_TAIL_SEC == 30 + 5 + 10 + 180 == 225
     order, events, counters = _late(monkeypatch, tmp_path, back=2)
     needs = galaxy._late_chips_needs_sec()  # the rig sets the settle to 0
-    assert needs == 380 + galaxy.MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC + 180
+    assert needs == 350 + galaxy.MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC + 180
     gr, mech, log = srv.galaxy_recovery, srv.recovery_mechanism, lambda m: None
     await mech.reset_with_quiesce(["tt-smi", "-glx_reset"], log)
     age = galaxy._hold_age_sec(srv.device_hold_episode_since)
-    short = age + galaxy.GAVE_UP_TAIL_SEC - 5
+    short = age + needs - 5
     await gr._late_chips_mesh_reset(["tt-smi", "-glx_reset"], 32, log, short)
-    assert order == ["mesh reset"], "no rescan, no reader stop, no reset"
+    assert order == ["mesh reset"], "no reader stop, no second reset"
     assert _step(events) == [
         {
             "fired": False,
-            "reason": f"it and the full check after it could not end by the {round(short)}s deadline",
+            "reason": f"every chip is back, but a second mesh reset and the full check after it could not end by "
+            f"the {round(short)}s deadline; the re-init of the chips present runs instead",
             "deadline_sec": pytest.approx(short, abs=0.1),
+            "on_bus": 32,
+            "expected": 32,
         }
     ]
-    rescan_only = age + needs - galaxy.LATE_CHIP_RESCAN_SEC - 5
-    assert age + galaxy.GAVE_UP_TAIL_SEC < rescan_only
-    await gr._late_chips_mesh_reset(["tt-smi", "-glx_reset"], 32, log, rescan_only)
-    assert order == ["mesh reset", "rescan"], "the rescan, then no reader stop and no second reset"
-    assert _step(events)[1] == {
-        "fired": False,
-        "reason": f"every chip is back, but a second mesh reset and the full check after it could not end by "
-        f"the {round(rescan_only)}s deadline; the re-init of the chips present runs instead",
-        "deadline_sec": pytest.approx(rescan_only, abs=0.1),
-        "on_bus": 32,
-        "expected": 32,
-    }
+    started = time.monotonic()
     await gr._late_chips_mesh_reset(["tt-smi", "-glx_reset"], 32, log, age + needs + 60)
-    assert order == ["mesh reset", "rescan", "rescan", "readers stopped", "mesh reset"]
-    assert _step(events)[2]["fired"] is True
-    started, wait_until = counters["rescanned_at"][1], counters["waits"][1]
-    assert started < wait_until <= started + galaxy.LATE_CHIP_STEP_SEC
+    assert order == ["mesh reset", "readers stopped", "mesh reset"]
+    assert _step(events)[1]["fired"] is True
+    assert started < counters["waits"][1] <= started + galaxy.LATE_CHIP_STEP_SEC + 1
 
 
 @pytest.mark.asyncio
-async def test_on_the_i100_repeat_a_give_up_gets_the_rescan_the_reinit_and_the_check_before_the_cycle(
+async def test_on_the_i100_repeat_a_give_up_gets_the_reinit_and_the_check_before_the_cycle(
     monkeypatch, tmp_path, clear_job_state
 ):
     """The sweep's repeated mesh reset runs as the I97 one (I100) under a deadline of its start plus 300 s. Its tt-smi
@@ -281,7 +252,7 @@ async def test_on_the_i100_repeat_a_give_up_gets_the_rescan_the_reinit_and_the_c
 
     monkeypatch.setattr(srv, "_auto_power_cycle_host", power_cycle)
     assert await _bound_ladder() == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "present reinit", "full check", "power cycle"]
+    tail = ["mesh reset", "readers stopped", "present reinit", "full check", "power cycle"]
     assert _after_sweep_mesh(order) == tail
     fired = _i97(events)
     assert [(k["fired"], k["repeat"]) for k in fired] == [(True, True)]
@@ -302,7 +273,7 @@ async def test_on_the_i100_repeat_a_give_up_gets_the_rescan_the_reinit_and_the_c
 
 
 @pytest.mark.asyncio
-async def test_on_the_i97_path_a_give_up_gets_the_rescan_the_reinit_and_the_check_then_the_cycle_by_the_bound(
+async def test_on_the_i97_path_a_give_up_gets_the_reinit_and_the_check_then_the_cycle_by_the_bound(
     monkeypatch, tmp_path, clear_job_state
 ):
     """Class B1: the SBR has every chip back, the check fails on ARC-not-ready chips, and the sweep's repeated mesh
@@ -336,7 +307,7 @@ async def test_on_the_i97_path_a_give_up_gets_the_rescan_the_reinit_and_the_chec
     monkeypatch.setattr(mech, "reset_with_quiesce", mesh)
     monkeypatch.setattr(srv, "_auto_power_cycle_host", power_cycle)
     await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
-    assert order[order.index("mesh reset") :] == ["mesh reset", "rescan", "present reinit", "full check", "power cycle"]
+    assert order[order.index("mesh reset") :] == ["mesh reset", "present reinit", "full check", "power cycle"]
     fired = _i97(events)
     assert [(k["fired"], k["repeat"]) for k in fired] == [(True, True)]
     step = _step(events)
@@ -351,7 +322,7 @@ async def test_on_the_i97_path_a_give_up_gets_the_rescan_the_reinit_and_the_chec
 @pytest.mark.asyncio
 async def test_the_class_a_cooldown_sweep_takes_no_late_chip_step(monkeypatch, tmp_path, clear_job_state):
     """A whole tray off with the power cycle in cooldown: the 10-min sweep's mesh reset gives up at its driver wait
-    after the re-power, yet no rescan and no second mesh reset follow (late_chips=False)."""
+    after the re-power, yet no second mesh reset follows (late_chips=False)."""
     order, events, counters = _late(monkeypatch, tmp_path, back=2)
     gr = srv.galaxy_recovery
     monkeypatch.setattr(gr.mechanism, "class_a_ladder_due", lambda *a, **k: True)
@@ -360,7 +331,7 @@ async def test_the_class_a_cooldown_sweep_takes_no_late_chip_step(monkeypatch, t
     monkeypatch.setattr(galaxy, "_settle_before_host_rung_sec", lambda: 0)
     out = await gr._class_a_cooldown_sweep({str(i) for i in range(24, 32)}, 32, lambda m: None)
     assert out == OUTCOME_TERMINAL
-    assert order.count("mesh reset") == 1 and "rescan" not in order and "readers stopped" not in order
+    assert order.count("mesh reset") == 1 and "readers stopped" not in order
     assert order[-1] == "full check" and "power cycle" not in order, "the cycle waits for the cooldown"
     assert _step(events) == [] and counters["dirty_cleared"] == 0
 
@@ -373,29 +344,13 @@ async def test_a_second_give_up_on_the_plain_sweep_is_checked_and_power_cycles_w
     (it decides) after the I104 re-init of the chips present, fails, nothing lifts and the power cycle is requested."""
     order, events, counters = _late(monkeypatch, tmp_path, back=2, second_gives_up=True)
     assert await _bound_ladder() == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "mesh reset", "readers stopped", "present reinit"]
+    tail = ["mesh reset", "readers stopped", "mesh reset", "readers stopped", "present reinit"]
     tail += ["full check", "power cycle"]
     assert _after_sweep_mesh(order) == tail
     assert ("late_chips_mesh_reset_done", {"rc": 1, "driver_wait_gave_up": True}) in events
-    waits, started = counters["waits"], counters["rescanned_at"][-1]  # the step's rescan, not the ladder's
-    assert waits[0] is None and started < waits[1] <= started + galaxy.LATE_CHIP_STEP_SEC
+    waits, started = counters["waits"], counters["ended_at"][0]
+    assert waits[0] is None and started < waits[1] <= started + galaxy.LATE_CHIP_STEP_SEC + 1
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
-
-
-@pytest.mark.asyncio
-async def test_a_failed_rescan_ends_the_step(monkeypatch, tmp_path, clear_job_state):
-    """A rescan the PCI writer refuses or times out on: no second mesh reset; the power cycle decides."""
-    order, events, _counters = _late(monkeypatch, tmp_path, back=2)
-
-    def wedged():
-        order.append("rescan")
-        raise OSError("write failed")
-
-    monkeypatch.setattr(galaxy, "_pci_rescan", wedged)
-    await srv.recovery_mechanism.reset_with_quiesce(["tt-smi", "-glx_reset"], lambda m: None)
-    await srv.galaxy_recovery._late_chips_mesh_reset(["tt-smi", "-glx_reset"], 32, lambda m: None, None)
-    assert order == ["mesh reset", "rescan"]
-    assert _step(events)[0]["fired"] is False and "did not complete" in _step(events)[0]["reason"]
 
 
 def _second_reset_outlives_its_wait(monkeypatch, order, scope="tt-device-reset-2.scope"):
@@ -435,7 +390,7 @@ async def test_a_second_reset_still_cycling_at_its_bound_gets_no_check_and_the_p
     order, events, counters = _late(monkeypatch, tmp_path, back=2, verdicts=[False, True])
     _second_reset_outlives_its_wait(monkeypatch, order)
     assert await _bound_ladder() == OUTCOME_TERMINAL
-    assert _after_sweep_mesh(order) == ["mesh reset", "rescan", "readers stopped", "mesh reset", "power cycle"]
+    assert _after_sweep_mesh(order) == ["mesh reset", "readers stopped", "mesh reset", "power cycle"]
     skipped = [k for n, k in events if n == "sweep_verify_skipped"]
     assert len(skipped) == 1 and skipped[0]["reason"] == "reset_scope_active"
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0, "nothing lifts"
@@ -562,7 +517,7 @@ async def test_a_job_holder_still_refuses_the_late_chip_second_reset_and_the_hol
     )
     assert await _bound_ladder() == OUTCOME_TERMINAL
     assert counters["scans"][-1][0] is True and f"pid {late.pid}" in counters["scans"][-1][1]
-    assert _after_sweep_mesh(order)[:4] == ["mesh reset", "rescan", "readers stopped", "mesh reset refused"]
+    assert _after_sweep_mesh(order)[:3] == ["mesh reset", "readers stopped", "mesh reset refused"]
     assert [k["fired"] for k in _step(events)] == [True]
     assert [k["fired"] for k in _i97(events)] == ([True] if i97 else [])
     assert order[-1] == "power cycle"
@@ -573,7 +528,7 @@ async def test_a_job_holder_still_refuses_the_late_chip_second_reset_and_the_hol
 def _replay(monkeypatch, tmp_path, **kw):
     """The replayed Galaxy hold: chip 31 off the bus, the climb's sweep repeats the failed mesh reset at a hold age of
     about 459 s (under a deadline of its start plus 300 s, the I97 one being too close), and its tt-smi gives up at the
-    driver wait after 133 s with chip 30 back on the rescan and chip 31 still out."""
+    driver wait after 133 s with chip 30 back and chip 31 still out."""
     order, events, counters = _late(monkeypatch, tmp_path, back=1, i97=True, gives_up_sec=133, held_sec=459, **kw)
     cycled_at = []
 
@@ -586,14 +541,14 @@ def _replay(monkeypatch, tmp_path, **kw):
 
 
 @pytest.mark.asyncio
-async def test_the_replayed_give_up_gets_the_rescan_the_reinit_and_the_check_before_the_power_cycle(
+async def test_the_replayed_give_up_gets_the_reinit_and_the_check_before_the_power_cycle(
     monkeypatch, tmp_path, clear_job_state
 ):
-    """I106 on the replayed hold: after the repeated mesh reset gives up, the late-chip rescan, the POST_RESET and
+    """I106 on the replayed hold: after the repeated mesh reset gives up, the POST_RESET and
     re-init of the 31 chips present and the full check with fabric run, in that order."""
     order, events, counters, cycled_at = _replay(monkeypatch, tmp_path)
     assert await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None) == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "present reinit", "full check", "power cycle"]
+    tail = ["mesh reset", "readers stopped", "present reinit", "full check", "power cycle"]
     assert _after_sweep_mesh(order) == tail
     fired = _i97(events)
     assert [(k["fired"], k["repeat"]) for k in fired] == [(True, True)]
@@ -615,6 +570,6 @@ async def test_the_replayed_give_up_lifts_with_no_power_cycle_when_the_late_chip
     present: the full check with fabric passes and lifts the hold, once. No power cycle."""
     order, events, counters, cycled_at = _replay(monkeypatch, tmp_path, reinit_back=True, verdicts=[False, True])
     await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
-    assert _after_sweep_mesh(order) == ["mesh reset", "rescan", "readers stopped", "present reinit", "full check"]
+    assert _after_sweep_mesh(order) == ["mesh reset", "readers stopped", "present reinit", "full check"]
     assert "power cycle" not in order and cycled_at == []
     assert counters["dirty_cleared"] == 1, "lifted once, on the just-passed full check with fabric"
