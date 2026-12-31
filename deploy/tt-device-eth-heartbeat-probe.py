@@ -338,7 +338,10 @@ def main() -> int:
         else:
             print(f"eth-heartbeat-probe: dev {device.id}: unsupported arch, skipping")
             continue
-        _say(f"eth-heartbeat-probe: phase eth {chip_label(device)}")
+        # Each stopped core costs a whole window, so a mesh full of them outlasts the caller's bound: the last phase line
+        # the caller keeps then says how many were found, and does not read as one chip that hung.
+        stopped = f" (heartbeat stopped on {len(frozen)} of {measured} core(s) read before it)" if frozen else ""
+        _say(f"eth-heartbeat-probe: phase eth {chip_label(device)}{stopped}")
         for loc in device.active_eth_block_locations:
             gone: list = []
             try:

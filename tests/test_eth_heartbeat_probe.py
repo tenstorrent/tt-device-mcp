@@ -391,3 +391,20 @@ def test_the_frozen_line_names_chip_address_and_core(monkeypatch, capsys):
     monkeypatch.setattr(probe, "heartbeat_verdict", lambda *_a: "frozen")
     assert probe.main() == probe.EXIT_FROZEN
     assert "active-eth core(s): dev3@0000:46:00.0:0-25\n" in capsys.readouterr().out
+
+
+def test_the_phase_line_counts_the_cores_already_found_stopped(monkeypatch, capsys):
+    # A read that ran out of time keeps only its last phase line: it must say that cores before it had stopped, or the
+    # chip it names reads as the one that hung.
+    ctx = types.SimpleNamespace(devices={n: _FakeDevice(n, f"0000:0{n}:00.0") for n in (1, 2, 3)})
+    verdicts = iter(["advancing", "frozen", "advancing"])
+    monkeypatch.setattr(probe, "init_ttexalens", lambda: ctx)
+    monkeypatch.setattr(probe, "core_is_measurable", lambda *_a: True)
+    monkeypatch.setattr(probe, "heartbeat_verdict", lambda *_a: next(verdicts))
+    assert probe.main() == probe.EXIT_FROZEN
+    phases = [line for line in capsys.readouterr().out.splitlines() if ": phase eth " in line]
+    assert phases == [
+        "eth-heartbeat-probe: phase eth dev1@0000:01:00.0",
+        "eth-heartbeat-probe: phase eth dev2@0000:02:00.0",
+        "eth-heartbeat-probe: phase eth dev3@0000:03:00.0 (heartbeat stopped on 1 of 2 core(s) read before it)",
+    ]
