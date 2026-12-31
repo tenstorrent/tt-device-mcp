@@ -41,10 +41,9 @@ from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.health.recovery import base as _base
 from tt_device_mcp.health.recovery import pcie_guard
 from tt_device_mcp.health.recovery.base import (
-    GLX_ONLY_IOMMU_TYPE,
-    GLX_ONLY_LINKS_DOWN,
     RESET_COOLDOWN_SEC,
     RecoveryMechanism,
+    glx_only_links_or_iommu,
     pci_rescan,
     pci_wedged_refusal,
     reenumerate_withheld,
@@ -1058,8 +1057,9 @@ class Recovery(ABC):
         it may fire on? All of: a Galaxy ``-glx_reset`` on a multi-chip mesh; every expected chip on the
         bus (none missing, none reading all-ones); at least one chip ARC-not-ready, still so after
         ``ARC_NOT_READY_RETRY_SETTLE_SEC``; no running broker job and a complete holder scan with no
-        tenant. A chip still off the bus is the dead-endpoint case the no-repeat rule is for: never."""
-        if expected <= 1 or "-glx_reset" not in argv:
+        tenant. A chip still off the bus is the dead-endpoint case the no-repeat rule is for: never. Nor when
+        tt-smi already reset more than once by itself (I123)."""
+        if expected <= 1 or "-glx_reset" not in argv or self.mechanism.last_reset_repeated:
             return False
 
         def bus_back_arc_not_ready() -> list:
@@ -1160,9 +1160,7 @@ class Recovery(ABC):
             # resolve to the galaxy ladder rather than repeating the `-r` tt-smi just disowned.
             self.mechanism.cpld_forces_galaxy = True
 
-        last_try = (out or "").rsplit("Resetting again", 1)[-1]
-        links_down = rc == 1 and GLX_ONLY_LINKS_DOWN.search(last_try)
-        iommu_type = rc == 1 and GLX_ONLY_IOMMU_TYPE.search(last_try)
+        links_down, iommu_type = glx_only_links_or_iommu(out) if rc == 1 else (False, False)
         if links_down:
             # Spec 04 I123: a completed reset with a link missing. The full check below measures the links.
             log("tt-smi: every chip is back, but Ethernet links inside the box are down; running the full health check")

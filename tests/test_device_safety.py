@@ -2877,9 +2877,12 @@ async def test_a_reset_that_exits_nonzero_still_arms_the_cooldown(monkeypatch):
 
 _LINKS_DOWN = "Error: chip 0000:07:00.0 (tray 1) has Ethernet port(s) [3, 11] down after reset.\n"
 _IOMMU_TYPE = (
-    " Error: chip 0000:07:00.0 does not have the IOMMU type DMA-FQ of the others: workloads can fail."
-    " Reboot the host. \n"
+    "\033[91m Error: chip 0000:07:00.0 (tray 1) has another IOMMU type than the others (DMA-FQ) after reset. \033[0m\n"
 )
+_CHIP_MISSING = " Error: chip 0000:81:00.0 (tray 3) did not come back after reset. \n"
+_SILENT_ARC = " Error: chip 0000:81:00.0 (tray 3) has an ARC that does not answer after reset. \n"
+_POST_RESET_FAILED = " Error: POST_RESET failed for device /dev/tenstorrent/5. \n"
+_AGAIN = " Resetting again... \n"
 
 
 @pytest.mark.asyncio
@@ -2888,30 +2891,36 @@ _IOMMU_TYPE = (
     [
         (1, _LINKS_DOWN, True, True),
         (1, _LINKS_DOWN, False, True),
-        (1, _LINKS_DOWN.replace("down", "down (or their firmware stands still)"), True, True),
-        (1, "Error: chip 0000:07:00.0 (tray 1) ARC does not answer after reset.\n", True, False),
+        (1, _SILENT_ARC, True, False),
         (1, "Error: chip 0000:07:00.0 (tray 1) stopped answering after reset.\n", True, False),
-        (1, "Error: chip 0000:07:00.0 (tray 1) has a slow PCIe link (2.5 GT/s x8) after reset.\n", True, False),
-        (1, _LINKS_DOWN + "Resetting again (try 2 of 3)...\nError: chip x ARC does not answer.\n", True, False),
-        (4, "Only 31/32 chips back.\n", True, False),
+        (1, "Error: chip 0000:07:00.0 (tray 1) cannot be used (GDDR training failed) after reset.\n", True, False),
+        (1, _LINKS_DOWN + _AGAIN + _SILENT_ARC, True, False),
+        (1, _SILENT_ARC + _AGAIN + _POST_RESET_FAILED + _AGAIN + _LINKS_DOWN, True, True),
+        (1, _LINKS_DOWN + _AGAIN + "Error in resetting galaxy 6u trays!\n", True, False),
+        (1, _POST_RESET_FAILED + _LINKS_DOWN, True, False),
+        (1, _CHIP_MISSING, True, False),
         (1, _IOMMU_TYPE, True, True),
         (1, _IOMMU_TYPE, False, True),
-        (1, " Warning: IOMMU type change not done: process 7 has the chip open. Continuing...\n", True, False),
-        (4, "Only 31/32 chips back.\n" + _IOMMU_TYPE, True, False),
+        (1, " Warning: could not write /sys/bus/pci/drivers/tenstorrent/bind (is sudo tee allowed?)\n", True, False),
+        (1, _IOMMU_TYPE + _CHIP_MISSING, True, False),
+        (1, _IOMMU_TYPE + _SILENT_ARC, True, False),
     ],
     ids=[
         "links-down-check-passes",
         "links-down-check-fails",
-        "links-down-with-a-note",
         "silent-arc",
         "chip-stopped-answering",
-        "slow-pcie-link",
-        "links-down-in-an-earlier-try",
+        "chip-cannot-be-used",
+        "links-down-in-an-earlier-lap",
+        "only-links-down-in-the-last-lap",
+        "links-down-then-the-re-power-failed",
+        "links-down-and-post-reset-failed",
         "chip-missing",
         "iommu-type-check-passes",
         "iommu-type-check-fails",
-        "iommu-warning-alone",
+        "pci-write-warning-alone",
         "chip-missing-and-iommu-type",
+        "silent-arc-and-iommu-type",
     ],
 )
 async def test_only_a_reset_with_just_links_down_or_an_iommu_type_goes_on_to_the_full_check(

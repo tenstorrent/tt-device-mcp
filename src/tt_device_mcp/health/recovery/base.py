@@ -44,20 +44,40 @@ LOCAL_RESET_LOCK = "local-reset.lock"
 # The pinned tt-smi (spec 04 I123) prints this right after the re-power, with no settle; it then rescans by itself.
 GLX_RECOUNT = r"Recount after reset: \d+/\d+ chips present"
 
+# Spec 04 I123: on a Blackhole Galaxy the pinned tt-smi resets up to three times in one call and prints this before
+# each new lap. Only the last lap's output says how the reset ended.
+GLX_AGAIN = "Resetting again"
+
 # Spec 04 I97: tt-smi's last line when a chip never showed up in that wait. It then exits 1 with no
 # POST_RESET and no board re-init, so every chip it did find is left ARC-not-ready: the reset FAILED.
-# The pinned tt-smi (I123) says GLX_CHIPS_MISSING there and exits 4: it ran POST_RESET on the chips that are back,
-# but no board re-init.
-GLX_CHIPS_MISSING = r"Only \d+/\d+ chips back\."
-GLX_DRIVER_WAIT_GAVE_UP = re.compile(rf"Didn't find all \d+ chips\b[^\n]*giving up|{GLX_CHIPS_MISSING}")
+# The pinned tt-smi (I123) says GLX_CHIP_MISSING there: it ran POST_RESET on the chips that are back, but no board
+# re-init.
+GLX_CHIP_MISSING = r"Error: chip \S+ \(tray \S+\) did not come back after reset\."
+GLX_DRIVER_WAIT_GAVE_UP = re.compile(rf"Didn't find all \d+ chips\b[^\n]*giving up|{GLX_CHIP_MISSING}")
 
-# Spec 04 I123: the pinned tt-smi exits 1 with this when every chip is back, took POST_RESET and has its ARC running,
-# and only Ethernet links inside the box are down (it looks at the links in no other case).
-GLX_ONLY_LINKS_DOWN = re.compile(
-    r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down\b.* after reset\."
-)
-# The same for a chip left with another IOMMU type than the others: it prints this only when all else passed.
-GLX_ONLY_IOMMU_TYPE = re.compile(r"Error: chip \S+ does not have the IOMMU type \S+ of the others\b")
+# Spec 04 I123: the only two faults of the pinned tt-smi that leave a completed reset. It names every fault it found
+# in a line of its own.
+GLX_LINKS_DOWN = re.compile(r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down after reset\.")
+GLX_IOMMU_TYPE = re.compile(r"Error: chip \S+ \(tray \S+\) has another IOMMU type than the others\b")
+
+
+# How long to read on once a reset's process has ended while something it left behind keeps its output open.
+RESET_OUTPUT_DRAIN_SEC = 2
+
+
+def glx_last_lap(text: str) -> str:
+    """Spec 04 I123: a `tt-smi -glx_reset`'s output from the start of its last lap."""
+    return str(text or "").rsplit(GLX_AGAIN, 1)[-1]
+
+
+def glx_only_links_or_iommu(text: str) -> tuple[bool, bool]:
+    """Spec 04 I123: (Ethernet links are down, an IOMMU type differs) when the last lap names no other fault, else
+    (False, False)."""
+    faults = re.findall(r"Error: [^\n]*", glx_last_lap(text))
+    links = [bool(GLX_LINKS_DOWN.match(f)) for f in faults]
+    types = [bool(GLX_IOMMU_TYPE.match(f)) for f in faults]
+    return (any(links), any(types)) if all(a or b for a, b in zip(links, types)) else (False, False)
+
 
 # Spec 04 I97 (c): tt-smi's tray re-power, the IPMI UBB reset it runs before the 30 s settle (tt-smi's only
 # raw IPMI call in a mesh reset; the bytes are not spelled out here, spec 04 I23), or the settle or driver
@@ -82,31 +102,26 @@ def glx_tray_repower_ran(text: str) -> bool:
     return bool(GLX_TRAY_REPOWER.search(text)) and not GLX_TRAY_REPOWER_FAILED.search(text)
 
 
-def tt_smi_installed() -> tuple[str, bool]:
-    """Spec 04 I123: the tt-smi in the broker's venv, read from disk on each call (an update may swap it), as
-    (its version, plus ``+g<commit>`` for one installed from git, whether that git one has ``--glx_reset_tries``).
-    A release carries no commit and never gets the flag. ("", False) when it cannot be read. Never raises."""
+def tt_smi_installed() -> str:
+    """Spec 04 I123: the version of the tt-smi in the broker's venv, plus ``+g<commit>`` for one installed from git, read
+    from disk on each call (an update may swap it). "" when it cannot be read. Never raises."""
     try:
         dist = importlib.metadata.distribution("tt-smi")
         origin = json.loads(dist.read_text("direct_url.json") or "{}")
         commit = (origin.get("vcs_info") or {}).get("commit_id")
-        if not commit:
-            return dist.version, False
-        main = Path(str(dist.locate_file("tt_smi/tt_smi.py"))).read_text(encoding="utf-8")
-        return f"{dist.version}+g{commit}", '"--glx_reset_tries"' in main
+        return f"{dist.version}+g{commit}" if commit else dist.version
     except Exception:  # noqa: BLE001 - a reset never waits on its label
-        return "", False
+        return ""
 
 
 def _reset_facts(argv: list, text: str) -> dict:
     """What ``reset_done`` says about the tool and the reset: which tt-smi ran and, for a mesh reset, whether the tray
-    re-power ran (spec 04 I97 (c)) and, when tt-smi printed it, how many tries it took (I123)."""
-    facts: dict = {"tt_smi": tt_smi_installed()[0]}
+    re-power ran (spec 04 I97 (c)) and, for the pinned tt-smi, how many times it reset (I123)."""
+    facts: dict = {"tt_smi": tt_smi_installed()}
     if "-glx_reset" in argv:
         facts["tray_repower"] = glx_tray_repower_ran(text)
-        again = re.findall(r"Resetting again \(try (\d+) of \d+\)", text)
-        if again or re.search(GLX_RECOUNT, text):
-            facts["tries"] = int(again[-1]) if again else 1
+        if re.search(GLX_RECOUNT, text):
+            facts["tries"] = text.count(GLX_AGAIN) + 1
     return facts
 
 
@@ -115,9 +130,9 @@ def _reset_facts(argv: list, text: str) -> dict:
 # needs_hw_init, so from here every read of that chip is a real bus read again.
 GLX_POST_RESET_FAILED = re.compile(r"POST_RESET failed for device /dev/tenstorrent/(\d+)\.")
 
-# Spec 04 I123: the pinned tt-smi gave up on a PCI write of its own (its rescan, or a chip's unbind, IOMMU type or
-# bind) and left that process blocked in the kernel.
-GLX_PCI_WRITE_STUCK = re.compile(r"Warning: (?:PCI rescan|IOMMU type change)[^\n]* not done after \d+ s")
+# Spec 04 I123: a PCI write of the pinned tt-smi (its rescan, or a chip's unbind, IOMMU type or bind) was refused, or did
+# not return in 10 s and was left blocked in the kernel. The line is the same; only the second keeps the scope alive.
+GLX_PCI_WRITE_FAILED = re.compile(r"Warning: could not write /sys/bus/pci/")
 
 # A PCI rescan write or a chip's `remove` waits on the kernel's PCI rescan/remove lock and
 # on the device it walks; behind a hung endpoint it can block for good. Every such write goes through
@@ -660,6 +675,8 @@ class RecoveryMechanism:
         # was withheld (I69). The late-chip retry reads both.
         self.last_reset_tray_repower: bool = False
         self.last_reset_rescan_withheld: bool = False
+        # Spec 04 I123: the last mesh reset's tt-smi reset more than once by itself, so no repeat of ours follows (I11, I102).
+        self.last_reset_repeated: bool = False
         self.post_reset_cut: Optional[Callable[[list], Awaitable[bool]]] = None
         # Any reset_with_quiesce (the ladder's or a manual one) since the mesh was last released:
         # an off-bus set first seen after it is the reset's doing, never a tray-down onset (04 I19).
@@ -946,6 +963,8 @@ class RecoveryMechanism:
         }
         if present_after is not None:
             entry["present_after"] = bool(present_after)
+        if rung == "mesh_reset" and self.last_reset_repeated and self.last_reset_driver_wait_failed:
+            entry["laps_spent"] = True  # tt-smi reset more than once and a chip still did not come back (I123)
         rec["failed"].append(entry)
         del rec["failed"][:-RESET_RECORD_MAX]
         self._save_reset_record(rec)
@@ -967,6 +986,15 @@ class RecoveryMechanism:
                 continue
             return entry
         return None
+
+    def tt_smi_laps_spent(self, hold_since: str, off_now) -> bool:
+        """True when tt-smi reset the mesh several times in one call of this hold and every chip off the bus now is one
+        that call left off: no mesh reset runs again for them (spec 04 I123)."""
+        now = set(map(str, off_now or ()))
+        return bool(now and hold_since) and any(
+            e.get("laps_spent") and e.get("episode") == hold_since and now <= set(e.get("off_after") or ())
+            for e in self._reset_record()["failed"]
+        )
 
     def mark_mesh_reset_failed(self) -> None:
         """A mesh reset ran and left the mesh unhealthy in the open hold episode (spec 04 I37, I87)."""
@@ -1344,14 +1372,27 @@ class RecoveryMechanism:
 
             async def collect_output() -> tuple[bytes, None]:
                 chunks = []
-                async for raw in proc.stdout:
-                    chunks.append(raw)
-                    if on_output is not None:
-                        try:
-                            on_output(raw.decode("utf-8", "replace"))
-                        except Exception:
-                            pass
-                await proc.wait()
+
+                async def read() -> None:
+                    async for raw in proc.stdout:
+                        chunks.append(raw)
+                        if on_output is not None:
+                            try:
+                                on_output(raw.decode("utf-8", "replace"))
+                            except Exception:
+                                pass
+                    await proc.wait()
+
+                # The reset ends with its process, not with its output: a PCI write that tt-smi left blocked in the
+                # kernel keeps the pipe open (spec 04 I123).
+                reader = asyncio.create_task(read())
+                while not reader.done() and proc.returncode is None:
+                    await asyncio.wait({reader}, timeout=0.5)
+                await asyncio.wait({reader}, timeout=RESET_OUTPUT_DRAIN_SEC)
+                if reader.done():
+                    reader.result()
+                else:
+                    reader.cancel()
                 return b"".join(chunks), None
 
             output_task = asyncio.create_task(collect_output()) if on_output is not None else None
@@ -1415,12 +1456,12 @@ class RecoveryMechanism:
             **_reset_facts(argv, text),
         )
         self._write_action_log(owner, " ".join(argv), dt, "completed" if rc == 0 else "failed", rc)
-        if GLX_PCI_WRITE_STUCK.search(text):
+        if GLX_PCI_WRITE_FAILED.search(text):
             await self._adopt_stuck_pci_write(unit, log)
         return rc, text
 
     async def _adopt_stuck_pci_write(self, unit: str, log) -> None:
-        """Spec 04 I123: tt-smi has ended but the PCI write it left in scope ``unit`` may still hold a kernel lock. Treat
+        """Spec 04 I123: tt-smi has ended but a PCI write it left in scope ``unit`` may still hold a kernel lock. Treat
         it as the broker's own PCI write in flight, so it latches PCI-wedged on the same bound and no hold lifts over it.
         The scope is no reset any more: it must not defer the power cycle, which alone frees that lock."""
         self.ended_scopes.add(unit)
@@ -1590,7 +1631,7 @@ class RecoveryMechanism:
                 rc, text = await self.run_scoped(argv, log, owner, stream, **bound)
             if mesh:
                 rc = self._note_bmc_guard_output(argv, owner, rc, text, log)
-            if rc == 0 or (rc is not None and (not mesh or glx_tray_repower_ran(text))):
+            if rc == 0 or (rc is not None and (not mesh or glx_tray_repower_ran(glx_last_lap(text)))):
                 self.reset_owed_chips.clear()  # spec 04 I124: not by a mesh reset that failed before its re-power
             return rc, text
         except asyncio.CancelledError:
@@ -1778,17 +1819,18 @@ class RecoveryMechanism:
         if "-glx_reset" not in argv:
             return True
         failed = sorted(self.post_reset_failed, key=int)
-        gave_up = GLX_DRIVER_WAIT_GAVE_UP.search(str(text or "")) or (
+        last_lap = glx_last_lap(text)
+        gave_up = GLX_DRIVER_WAIT_GAVE_UP.search(last_lap) or (
             rc not in (None, 0) and self.last_reset_driver_wait_failed
         )
-        repowered = glx_tray_repower_ran(text)
+        repowered = glx_tray_repower_ran(last_lap)
         if gave_up:
             self.last_reset_driver_wait_failed = True
             self.last_reset_tray_repower = repowered
             ran = "the tray re-power ran, but" if repowered else "no tray re-power in tt-smi's output, and"
             left = (
                 "POST_RESET ran on the chips that are back, no board re-init"
-                if re.search(GLX_CHIPS_MISSING, str(text or ""))
+                if re.search(GLX_CHIP_MISSING, last_lap)
                 else "so no POST_RESET and no board re-init ran; the chips it found are left ARC-not-ready"
             )
             log(
@@ -1800,7 +1842,8 @@ class RecoveryMechanism:
                 return True
             # The pinned tt-smi (spec 04 I123) ran POST_RESET on the chips that are back: a failed one is cut below.
         if not failed and rc not in (None, 0) and not repowered:
-            ipmi_failed = bool(GLX_TRAY_REPOWER_FAILED.search(str(text or "")))
+            self.last_reset_repeated = False  # its last lap reset nothing: the broker's own repeat is still due (I123)
+            ipmi_failed = bool(GLX_TRAY_REPOWER_FAILED.search(last_lap))
             why = "tt-smi's IPMI tray re-power failed" if ipmi_failed else "tt-smi exited before the tray re-power"
             log(f"mesh reset FAILED (rc {rc}): reset did not run — {why}")
             health_event("reset_did_not_run", rc=rc, **({"ipmi_failed": True} if ipmi_failed else {}))
@@ -1823,7 +1866,7 @@ class RecoveryMechanism:
     def _watch_mesh_reset(self, argv: list[str], on_output):
         """Watch a mesh reset's output: each chip tt-smi reports as failing POST_RESET (post_reset_failed), for the cut
         that runs once tt-smi has exited (spec 03 I83); that it gave up waiting for a chip (spec 04 I97); and when the
-        pinned tt-smi recounted the chips (I123). It starts nothing: no rescan runs while tt-smi does (I81).
+        pinned tt-smi first recounted the chips after its last re-power (I123). It starts nothing: no rescan runs while tt-smi does (I81).
 
         Returns (the output callback to run the reset with, the watch's state). Not a mesh reset: the callback is the
         caller's own."""
@@ -1832,16 +1875,23 @@ class RecoveryMechanism:
         self.last_reset_driver_wait_failed = False
         self.last_reset_tray_repower = False
         self.last_reset_rescan_withheld = False
-        state: dict = {"tail": ""}
+        self.last_reset_repeated = False
+        state: dict = {"tail": "", "recounted": False}
 
         def watch(chunk: str) -> None:
             if not state.get("disarmed"):
                 text = state["tail"] + chunk
+                if GLX_AGAIN in text:  # a new lap resets every chip: what the ones before it said is void (I123)
+                    text = glx_last_lap(text)
+                    self.last_reset_repeated = True
+                    self.last_reset_driver_wait_failed = False
+                    self.post_reset_failed.clear()
+                    state["recounted"] = False
                 self.post_reset_failed.update(m.group(1) for m in GLX_POST_RESET_FAILED.finditer(text))
                 if GLX_DRIVER_WAIT_GAVE_UP.search(text):
                     self.last_reset_driver_wait_failed = True
-                if "recount_at" not in state and re.search(GLX_RECOUNT, text):
-                    state["recount_at"] = time.monotonic()
+                if not state["recounted"] and re.search(GLX_RECOUNT, text):
+                    state.update(recounted=True, recount_at=time.monotonic())
                 state["tail"] = text[-200:]  # a line split across two reads still matches
             if on_output is not None:
                 on_output(chunk)

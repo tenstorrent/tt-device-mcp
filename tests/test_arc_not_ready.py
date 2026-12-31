@@ -419,6 +419,18 @@ async def test_a_glx_reset_leaving_arc_not_ready_gets_one_more_reset_then_the_fu
 
 
 @pytest.mark.asyncio
+async def test_no_retry_after_tt_smi_repeated_the_reset_by_itself(monkeypatch, tmp_path, clear_job_state):
+    """Spec 04 I123: the pinned tt-smi already reset the mesh up to three times in that one call."""
+    g, resets, verifies, events = _mesh_reset_rig(monkeypatch, tmp_path, [(1, ALL_BUT_0), (0, ())])
+    monkeypatch.setattr(g.mechanism, "last_reset_repeated", True)
+
+    assert await g._reset_and_verify_device([str(i) for i in range(EXPECTED)], lambda m: None) is False
+
+    assert len(resets) == 1 and verifies == []
+    assert "reset_arc_not_ready_retry" not in events
+
+
+@pytest.mark.asyncio
 async def test_the_retry_is_bounded_to_one_and_a_second_failure_keeps_the_hold(monkeypatch, tmp_path, clear_job_state):
     """Still ARC-not-ready after the retry: no third reset, no verify, a failed reset for the ladder."""
     g, resets, verifies, events = _mesh_reset_rig(monkeypatch, tmp_path, [(1, ALL_BUT_0), (1, ALL_BUT_0)])

@@ -1097,12 +1097,18 @@ async def test_the_gates_i58_skip_reaches_the_power_cycle_only_through_the_sweep
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reset_sec, gives_up, checked",
-    [(35, False, True), (150, False, False), (315, False, False), (GAVE_UP, True, True)],
-    ids=["in-budget", "runs-long", "runs-past-the-deadline", "gives-up-again"],
+    "reset_sec, gives_up, laps, checked",
+    [
+        (35, False, 1, True),
+        (150, False, 1, False),
+        (180, False, 3, True),
+        (315, False, 1, False),
+        (GAVE_UP, True, 1, True),
+    ],
+    ids=["in-budget", "runs-long", "tt-smi-repeated-it", "runs-past-the-deadline", "gives-up-again"],
 )
 async def test_the_power_cycle_after_the_mesh_reset_before_the_host_rung_is_requested_by_its_bound(
-    monkeypatch, tmp_path, clear_job_state, reset_sec, gives_up, checked
+    monkeypatch, tmp_path, clear_job_state, reset_sec, gives_up, laps, checked
 ):
     """The reset starts at the latest hold age the deadline allows. In its budget, the full check runs and its failure
     requests the power cycle."""
@@ -1118,6 +1124,11 @@ async def test_the_power_cycle_after_the_mesh_reset_before_the_host_rung_is_requ
         order.append("mesh reset")
         clock.shift += reset_sec
         monkeypatch.setattr(mech, "last_reset_driver_wait_failed", gives_up)
+        monkeypatch.setattr(mech, "last_reset_repeated", laps > 1)
+        if laps > 1:  # an age at which (age + 190) - age rounds to less than 190: the check still runs
+            age = galaxy._hold_age_sec(srv.device_hold_episode_since)
+            age = next(a for a in (age + i / 1000 for i in range(1000)) if (a + 190) - a < 190)
+            monkeypatch.setattr(galaxy, "_hold_age_sec", lambda since: age)
         monkeypatch.setattr(mech, "last_reset_rc", 1 if gives_up else 0)
         return mech.last_reset_rc, ""
 
@@ -1137,6 +1148,8 @@ async def test_the_power_cycle_after_the_mesh_reset_before_the_host_rung_is_requ
         bound = NEEDS + galaxy.GAVE_UP_TAIL_SEC
         bound += galaxy.MESH_RESET_BEFORE_HOST_RUNG_TERM_GRACE_SEC + galaxy.MESH_RESET_BEFORE_HOST_RUNG_REAP_SEC
         ceiling = _i97(events)[0]["hold_age_sec"] + bound
+    if laps > 1:  # spec 04 I123: the settle and the check's allowance from the reset's end
+        ceiling = _i97(events)[0]["hold_age_sec"] + reset_sec + 190 + 15
     assert len(cycled_at) == 1 and cycled_at[0] <= ceiling, f"power cycle requested at {cycled_at[0]:.0f}s"
     assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
     if not checked:
@@ -1320,3 +1333,58 @@ async def test_the_power_cycle_reason_reads_the_bus_as_it_is_now(monkeypatch, cl
 
     monkeypatch.setattr(srv, "read_heartbeats", unreadable)
     assert await srv.galaxy_recovery._host_rung_cause_now(32, "idle escalation", "fallback") == "fallback"
+
+
+def _laps_left_off(monkeypatch, before, after):
+    """This hold's mesh reset: tt-smi reset more than once in the call and ``after`` did not come back."""
+    mech = srv.recovery_mechanism
+    monkeypatch.setattr(mech, "last_reset_repeated", True)
+    monkeypatch.setattr(mech, "last_reset_driver_wait_failed", True)
+    mech.note_rung_failed(srv.device_hold_episode_since, "mesh_reset", before, after, rc=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True], ids=["below-the-bound", "at-the-bound"])
+@pytest.mark.parametrize(
+    "before, after, repeats",
+    [({GONE}, {GONE}, False), ({"30", GONE}, {GONE}, False), ({"30"}, {"30"}, True)],
+    ids=["same-chip", "one-of-two-came-back", "another-chip"],
+)
+async def test_chips_tt_smis_own_laps_left_off_go_to_the_power_cycle_with_no_further_mesh_reset(
+    monkeypatch, tmp_path, clear_job_state, bound, before, after, repeats
+):
+    order, events, counters = _rig(monkeypatch, tmp_path, held_min=10 if bound else 3)
+    _laps_left_off(monkeypatch, before, after)
+    monkeypatch.setattr(srv.recovery_mechanism, "last_reset_driver_wait_failed", repeats is False)
+    await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None, bound=bound)
+    if repeats:
+        assert order[0] == "mesh reset" and "power cycle" in order
+        return
+    assert order == ["power cycle"]
+    assert "reset_rung_skipped_tt_smi_laps" in events
+    assert counters["dirty_cleared"] == 0 and counters["fault_cleared"] == 0
+
+
+@pytest.mark.asyncio
+async def test_after_tt_smis_laps_a_whole_bus_still_gets_the_mesh_reset(monkeypatch, tmp_path, clear_job_state):
+    """The sweep's bridge reset brought the chip back, but the full check failed."""
+    order, _events, _counters, _reasons = _b1_sweep(monkeypatch, tmp_path, verdicts=[False, False])
+    _laps_left_off(monkeypatch, {GONE}, {GONE})
+    await srv.galaxy_recovery.escalate("offbus-forced", [GONE], 32, lambda m: None)
+    sbr = f"sbr ['{GONE}']"
+    assert order[order.index(sbr) :][:3] == [sbr, "full check", "mesh reset"] and order[-1] == "power cycle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True], ids=["ran", "refused"])
+async def test_the_bounds_rerun_is_recorded_only_when_it_ran(monkeypatch, tmp_path, clear_job_state, refused):
+    """The reset before it left its exit code and its laps behind: neither may be recorded for a rerun that never ran."""
+    order, _events, _counters = _rig(monkeypatch, tmp_path, held_min=10)
+    mech, since = srv.recovery_mechanism, srv.device_hold_episode_since
+    monkeypatch.setattr(mech, "last_reset_rc", 1 if refused else None)  # None: the broker restarted since
+    monkeypatch.setattr(mech, "last_reset_repeated", True)
+    monkeypatch.setattr(mech, "last_reset_driver_wait_failed", True)
+    monkeypatch.setattr(pcie_guard, "host_reset_gate", lambda off_bus: (not refused, "refused" if refused else ""))
+    assert not await srv.galaxy_recovery._bound_rerun_spent_mesh_reset(32, {GONE}, since, lambda m: None)
+    assert ("mesh reset" in order) is not refused
+    assert mech.tt_smi_laps_spent(since, {GONE}) is not refused

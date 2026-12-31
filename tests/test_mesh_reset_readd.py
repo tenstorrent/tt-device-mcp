@@ -10,6 +10,7 @@ it, one PCI rescan runs only when a chip is still missing. Device-free: fake bac
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -217,10 +218,15 @@ async def test_a_mesh_reset_that_exited_before_the_tray_repower_is_logged_as_not
 
 # --- spec 04 I123: the pinned tt-smi, which counts the chips right after the re-power and waits for them itself ------
 RECOUNT = "Recount after reset: 30/32 chips present\n"
-CHIPS_MISSING = "Only 30/32 chips back. Missing: 0000:07:00.0 (tray 1), 0000:81:00.0 (tray 3)\n"
+CHIPS_MISSING = (
+    "\033[91m Error: chip 0000:07:00.0 (tray 1) did not come back after reset. \033[0m\n"
+    "\033[91m Error: chip 0000:81:00.0 (tray 3) did not come back after reset. \033[0m\n"
+)
+POST_RESET_FAILED = "\033[91m Error: POST_RESET failed for device /dev/tenstorrent/5. \033[0m\n"
+AGAIN = "\033[93m Resetting again... \033[0m\n"
 
 
-def _early_end(mechanism, rc: int = 4):
+def _early_end(mechanism, rc: int = 1):
     async def run_scoped(argv, log, owner, on_output=None):
         on_output(RECOUNT)
         await _settle()
@@ -238,7 +244,7 @@ async def test_no_rescan_runs_while_tt_smi_does_and_one_after_it_only_for_a_miss
     """Spec 04 I81."""
     isolated, sysfs, seen = {"6"}, FakeSysfs(back_after=0 if removed_back else 1), []
     mechanism = _mechanism(monkeypatch, isolated, sysfs, [])
-    rc = 0 if removed_back else 4
+    rc = 0 if removed_back else 1
 
     async def run_scoped(argv, log, owner, on_output=None):
         for chunk in (output[:16], output[16:]):
@@ -306,7 +312,7 @@ async def test_a_cancel_in_the_settle_after_an_early_end_still_runs_the_whole_cl
     "rc, out, took, waits",
     [
         (0, RECOUNT, 0, [30]),
-        (4, RECOUNT + CHIPS_MISSING, 0, [30, 3]),
+        (1, RECOUNT + CHIPS_MISSING, 0, [30, 3]),
         (0, RECOUNT, 0.2, []),
         (None, RECOUNT, 0, [3]),
         (0, "", 0, []),
@@ -349,14 +355,14 @@ async def test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset(monke
 
     async def run_scoped(argv, log, owner, on_output=None):
         on_output(RECOUNT + CHIPS_MISSING)
-        return 4, RECOUNT + CHIPS_MISSING
+        return 1, RECOUNT + CHIPS_MISSING
 
     mechanism.run_scoped = run_scoped
     rc, _ = await mechanism.reset_with_quiesce(MESH_RESET, logs.append)
 
-    assert rc == 4 and mechanism.last_reset_driver_wait_failed is True
-    assert ("reset_driver_wait_gave_up", {"rc": 4, "tray_repower": True}) in events
-    (failed,) = [m for m in logs if m.startswith("mesh reset FAILED (rc 4): the tray re-power ran")]
+    assert rc == 1 and mechanism.last_reset_driver_wait_failed is True
+    assert ("reset_driver_wait_gave_up", {"rc": 1, "tray_repower": True}) in events
+    (failed,) = [m for m in logs if m.startswith("mesh reset FAILED (rc 1): the tray re-power ran")]
     assert "POST_RESET ran on the chips that are back" in failed
 
 
@@ -372,7 +378,7 @@ async def test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_faile
 
     mechanism.post_reset_cut = post_reset_cut
     mechanism.post_reset_failed = {"5"}
-    assert await mechanism._post_reset_cut(MESH_RESET, lambda _m: None, rc=4, text=RECOUNT + CHIPS_MISSING)
+    assert await mechanism._post_reset_cut(MESH_RESET, lambda _m: None, rc=1, text=RECOUNT + CHIPS_MISSING)
     assert mechanism.last_reset_driver_wait_failed and mechanism.last_reset_tray_repower
     assert cut == [["5"]] and "reset_driver_wait_gave_up" in [n for n, _ in events]
 
@@ -382,46 +388,97 @@ def test_the_recount_proves_the_tray_repower():
     assert recovery_base.ipmi_guard.TT_SMI_REPOWERED.search(RECOUNT)
 
 
-class _FakeDist:
-    version = "6.8.2"
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_misses", [False, True], ids=["healed-by-the-last-lap", "missing-in-the-last-lap"])
+@pytest.mark.parametrize("step", [7, 10_000], ids=["split-chunks", "one-chunk"])
+async def test_only_the_last_lap_of_tt_smi_decides(monkeypatch, last_misses, step):
+    """Spec 04 I123: chip 5 failed POST_RESET and two chips were missing in the first lap only."""
+    events, logs, cut, isolated = [], [], [], set()
+    mechanism = _mechanism(monkeypatch, isolated, sysfs := FakeSysfs(), events)
+    bad, good = RECOUNT + POST_RESET_FAILED + CHIPS_MISSING, RECOUNT
+    laps = [good, bad] if last_misses else [bad, good]
+    out, rc = AGAIN.join(laps), int(last_misses)
 
-    def __init__(self, root, commit, flag):
-        self.root, self.commit = root, commit
-        (root / "tt_smi").mkdir()
-        (root / "tt_smi" / "tt_smi.py").write_text('add_argument("--glx_reset_tries")\n' if flag else "pass\n")
+    async def post_reset_cut(chips):
+        cut.append(chips)
+        return True
 
-    def read_text(self, _name):
-        return f'{{"url": "u", "vcs_info": {{"vcs": "git", "commit_id": "{self.commit}"}}}}' if self.commit else None
+    async def run_scoped(argv, log, owner, on_output=None):
+        for i in range(0, len(out), step):
+            on_output(out[i : i + step])
+        return rc, out
 
-    def locate_file(self, rel):
-        return self.root / rel
+    mechanism.post_reset_cut = post_reset_cut
+    mechanism.run_scoped = run_scoped
+    assert (await mechanism.reset_with_quiesce(MESH_RESET, logs.append))[0] == rc
+
+    assert mechanism.last_reset_repeated is True
+    assert mechanism.last_reset_driver_wait_failed is last_misses
+    assert cut == ([["5"]] if last_misses else [])
+    assert ("reset_driver_wait_gave_up" in [n for n, _ in events]) is last_misses
+    assert sysfs.rescans == int(last_misses)
 
 
-@pytest.mark.parametrize(
-    "commit, flag, want",
-    [
-        (None, False, ("6.8.2", False)),
-        (None, True, ("6.8.2", False)),  # a release never gets the flag
-        ("abc123", True, ("6.8.2+gabc123", True)),
-        ("abc123", False, ("6.8.2+gabc123", False)),
-    ],
-)
-def test_only_a_tt_smi_from_git_with_the_flag_is_told_to_try_once(monkeypatch, tmp_path, commit, flag, want):
-    dist = _FakeDist(tmp_path, commit, flag)
+@pytest.mark.asyncio
+async def test_a_last_lap_that_failed_before_its_re_power_is_a_reset_that_did_not_run(monkeypatch):
+    """Spec 04 I123: the first lap re-powered the trays, the IPMI call of the second failed."""
+    events, logs = [], []
+    mechanism = _mechanism(monkeypatch, set(), FakeSysfs(), events)
+    mechanism.reset_owed_chips.add("5")
+    out = RECOUNT + POST_RESET_FAILED + AGAIN + REPOWER + IPMI_FAILED + IPMI_GAVE_UP
+
+    async def run_scoped(argv, log, owner, on_output=None):
+        on_output(out)
+        return 1, out
+
+    mechanism.run_scoped = run_scoped
+    assert (await mechanism.reset_with_quiesce(MESH_RESET, logs.append))[0] == 1
+
+    assert ("reset_did_not_run", {"rc": 1, "ipmi_failed": True}) in events
+    assert mechanism.last_reset_repeated is False, "the broker's own repeat is still due"
+    assert set(mechanism.reset_owed_chips) == {"5"}
+
+
+@pytest.mark.asyncio
+async def test_the_settle_counts_from_the_last_laps_re_power(monkeypatch):
+    mechanism, settles = _mechanism(monkeypatch, set(), FakeSysfs(), []), []
+    clock = [1000.0]
+    monkeypatch.setattr(recovery_base.time, "monotonic", lambda: clock[0])
+
+    async def run_scoped(argv, log, owner, on_output=None):
+        for chunk in (RECOUNT, AGAIN, RECOUNT, RECOUNT):  # a lap can recount more than once
+            on_output(chunk)
+            clock[0] += 10
+        return 0, ""
+
+    async def settle(recount_at, _log):
+        settles.append(recount_at)
+        return False
+
+    mechanism.run_scoped = run_scoped
+    monkeypatch.setattr(mechanism, "_settle_after_recount", settle)
+    await mechanism.reset_with_quiesce(MESH_RESET, lambda _m: None)
+
+    assert settles == [1020.0]
+
+
+@pytest.mark.parametrize("commit, want", [(None, "6.8.2"), ("abc123", "6.8.2+gabc123")])
+def test_the_tt_smi_version_names_its_commit(monkeypatch, commit, want):
+    origin = f'{{"url": "u", "vcs_info": {{"vcs": "git", "commit_id": "{commit}"}}}}' if commit else None
+    dist = SimpleNamespace(version="6.8.2", read_text=lambda _name: origin)
     monkeypatch.setattr(recovery_base.importlib.metadata, "distribution", lambda _n: dist)
     assert recovery_base.tt_smi_installed() == want
 
 
 def test_an_unreadable_tt_smi_install_is_no_error(monkeypatch):
     monkeypatch.setattr(recovery_base.importlib.metadata, "distribution", lambda _n: 1 / 0)
-    assert recovery_base.tt_smi_installed() == ("", False)
+    assert recovery_base.tt_smi_installed() == ""
 
 
 def test_reset_done_names_the_tt_smi_and_its_tries(monkeypatch):
-    monkeypatch.setattr(recovery_base, "tt_smi_installed", lambda: ("6.8.2+gabc", True))
+    monkeypatch.setattr(recovery_base, "tt_smi_installed", lambda: "6.8.2+gabc")
     facts = recovery_base._reset_facts
     assert facts(["tt-smi", "-r"], "") == {"tt_smi": "6.8.2+gabc"}
     assert facts(MESH_RESET, SETTLE) == {"tt_smi": "6.8.2+gabc", "tray_repower": True}
-    assert facts(MESH_RESET, RECOUNT)["tries"] == 1
-    again = RECOUNT + "Resetting again (try 2 of 3)...\n" + RECOUNT + "Resetting again (try 3 of 3)...\n" + RECOUNT
-    assert facts(MESH_RESET, again)["tries"] == 3
+    assert facts(MESH_RESET, RECOUNT + RECOUNT)["tries"] == 1
+    assert facts(MESH_RESET, AGAIN.join([RECOUNT] * 3))["tries"] == 3

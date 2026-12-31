@@ -127,6 +127,18 @@ async def test_both_chips_back_late_get_one_more_mesh_reset_then_the_full_check_
 
 
 @pytest.mark.asyncio
+async def test_no_second_mesh_reset_after_tt_smi_repeated_it_by_itself(monkeypatch, tmp_path, clear_job_state):
+    """Spec 04 I123: both chips are back after the closing rescan, but the pinned tt-smi reset the mesh up to three times
+    in that call. The re-init of the chips present gives them POST_RESET, then the full check decides."""
+    order, events, counters = _late(monkeypatch, tmp_path, back=2, verdicts=[False, True])
+    monkeypatch.setattr(srv.recovery_mechanism, "last_reset_repeated", True)
+    await _bound_ladder()
+    assert _after_sweep_mesh(order) == ["mesh reset", "readers stopped", "present reinit", "full check"]
+    assert [k["fired"] for k in _step(events)] == [False]
+    assert counters["dirty_cleared"] == 1
+
+
+@pytest.mark.asyncio
 async def test_a_failed_full_check_after_the_second_mesh_reset_keeps_the_hold_and_power_cycles(
     monkeypatch, tmp_path, clear_job_state
 ):
@@ -334,6 +346,22 @@ async def test_the_class_a_cooldown_sweep_takes_no_late_chip_step(monkeypatch, t
     assert order.count("mesh reset") == 1 and "readers stopped" not in order
     assert order[-1] == "full check" and "power cycle" not in order, "the cycle waits for the cooldown"
     assert _step(events) == [] and counters["dirty_cleared"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_class_a_cooldown_sweep_takes_no_mesh_reset_after_tt_smis_own_laps(
+    monkeypatch, tmp_path, clear_job_state
+):
+    """tt-smi's own repeated resets in this hold already left the tray off: SBR and the full check, no mesh reset."""
+    order, _events, counters = _late(monkeypatch, tmp_path, back=2)
+    gr, tray = srv.galaxy_recovery, {str(i) for i in range(24, 32)}
+    monkeypatch.setattr(gr.mechanism, "class_a_ladder_due", lambda *a, **k: True)
+    monkeypatch.setattr(gr.mechanism, "scope_active", lambda: None)
+    monkeypatch.setattr(gr.mechanism, "tt_smi_laps_spent", lambda *a: True)
+    monkeypatch.setattr(srv, "enumerate_device_holders", lambda: HolderScan(holders=[], complete=True))
+    monkeypatch.setattr(galaxy, "_settle_before_host_rung_sec", lambda: 0)
+    assert await gr._class_a_cooldown_sweep(tray, 32, lambda m: None) == OUTCOME_TERMINAL
+    assert "mesh reset" not in order and order[-1] == "full check" and counters["dirty_cleared"] == 0
 
 
 @pytest.mark.asyncio

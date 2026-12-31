@@ -72,7 +72,6 @@ from tt_device_mcp.health.recovery.base import (
     HOLD_ESCALATION_REARM_SEC,
     drop_returned_isolated,
     reenumerate_withheld,
-    tt_smi_installed,
 )
 from tt_device_mcp.health.recovery.power_cycle_reason import PowerCycleReason, build_chips
 from tt_device_mcp.health.recovery.stages.bridge_reset import gone_chip_bridge_reset_enabled
@@ -1111,9 +1110,7 @@ class GalaxyRecovery(Recovery):
     def _platform_reset_argv(self, indices: list) -> list:
         # All ASICs, no targets: a 6U Galaxy needs -glx_reset — per-PCIe-target -r does not
         # recover it (the other trays never take part in a per-target reset).
-        argv = ["tt-smi", "-glx_reset"]
-        # The pinned tt-smi (spec 04 I123) would reset up to three times by itself; the ladder decides that.
-        return argv + ["--glx_reset_tries", "1"] if tt_smi_installed()[1] else argv
+        return ["tt-smi", "-glx_reset"]
 
     # ---- idle/forced hold-escalation ladder --------------------------------------------------
     #
@@ -2373,6 +2370,7 @@ class GalaxyRecovery(Recovery):
             finally:
                 if aer_mask is not None:
                     await asyncio.to_thread(aer_mask.restore)
+            self.mechanism.last_reset_rc = result[0] if isinstance(result, tuple) else None  # None: it did not run
             out = result[1] if isinstance(result, tuple) and result[0] is None else ""
             if str(out).startswith("reset refused:"):
                 # Spec 04 I92: no reset ran. The caller's verify still decides, and a failed one climbs
@@ -2412,6 +2410,8 @@ class GalaxyRecovery(Recovery):
 
         if self._late_chips_reset_spent == hold_since:
             return skip("already ran in this hold")
+        if mech.last_reset_repeated:
+            return skip("tt-smi already reset more than once by itself; the re-init of the chips present runs instead")
         if mech.last_reset_rescan_withheld:
             return skip("the rescan after the reset was withheld (I69)")
         started = time.monotonic()
@@ -2644,7 +2644,8 @@ class GalaxyRecovery(Recovery):
         # changed since the failed reset, never gets a check bounded only by its probes' timeouts (I65). The sweep the
         # bound's own ladder climbs to at the 10-min mark is that sweep too.
         at_bound = at_bound or (self._bound and sweep_phase is not None and sweep_phase[1])
-        bounded = (repeat_failed or at_bound) and self._repeat_runs_under_deadline(expected)
+        laps_spent = self.mechanism.tt_smi_laps_spent(self.deps.device_hold_episode_since() or "", offbus_chips)
+        bounded = (repeat_failed or at_bound or laps_spent) and self._repeat_runs_under_deadline(expected)
         trays = _affected_trays(offbus_chips, expected, tray_map) or []
         placement = _offbus_placement(offbus_chips, self._chip_buses_now(), tray_map)
         swept = False
@@ -2980,7 +2981,10 @@ class GalaxyRecovery(Recovery):
         )
         health_event("class_a_cooldown_ladder", off_bus=sorted(offbus, key=int), expected=expected, trays=trays)
         self._td_reset_seen = True  # an onset first sighted after a reset is not an onset (I19)
-        complete = await self._issue_all_resets_back_to_back(trays, expected, log, late_chips=False)
+        mesh_reset = not await self._tt_smi_laps_spent(expected, log)
+        complete = await self._issue_all_resets_back_to_back(
+            trays, expected, log, late_chips=False, mesh_reset=mesh_reset
+        )
         if not complete:
             log("class A 10-min sweep refused (reset gate) — holding; the cycle follows at the cooldown's end")
             return OUTCOME_WAITING
@@ -3824,6 +3828,8 @@ class GalaxyRecovery(Recovery):
             return skip("a reset is cycling in its own scope")
         if self._tenant_active(await asyncio.to_thread(self.deps.enumerate_device_holders), foreign_yields=True):
             return skip("a broker job holds the device")
+        if repeat and await self._tt_smi_laps_spent(expected, log):
+            return False
         self._whole_mesh_reset_spent = hold_since
         if repeat:
             log(
@@ -3858,9 +3864,15 @@ class GalaxyRecovery(Recovery):
             return False
         if self._mesh_reset_gave_up:
             deadline = tail_deadline
-        left = deadline - (_hold_age_sec(hold_since) or age)
+        now = _hold_age_sec(hold_since) or age
+        left = deadline - now
+        check_needs = MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC + MESH_RESET_BEFORE_HOST_RUNG_CHECK_SEC
+        if self.mechanism.last_reset_repeated and not self.mechanism.last_reset_driver_wait_failed:
+            # I123: tt-smi's own repeats took the check's time, and the last one has every chip back
+            left = max(left, check_needs)
+            deadline = now + left
         no_check = ""
-        if left < MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC + MESH_RESET_BEFORE_HOST_RUNG_CHECK_SEC:
+        if left < check_needs:
             no_check = f"the full check could not end by the {deadline:.0f}s deadline"
             if self.mechanism.last_reset_driver_wait_failed:
                 no_check = f"tt-smi gave up at its driver wait again and {no_check}"
@@ -3900,6 +3912,20 @@ class GalaxyRecovery(Recovery):
         health_event("gate", phase=phase, healthy=True, recovered_via="whole-mesh reset", evidence=evidence)
         return True
 
+    async def _tt_smi_laps_spent(self, expected: int, log) -> bool:
+        """Spec 04 I123: only chips that tt-smi's own repeated resets in this hold did not bring back are off the bus.
+        Another mesh reset is not run for them; the power cycle is next."""
+        off = await self._offbus_ids_now(expected)
+        hold_since = self.deps.device_hold_episode_since() or ""
+        if not self.mechanism.tt_smi_laps_spent(hold_since, off):
+            return False
+        log(
+            f"chip(s) {sorted(off, key=int)} did not come back in tt-smi's own repeated resets — no further mesh reset, "
+            "the power cycle is next"
+        )
+        health_event("reset_rung_skipped_tt_smi_laps", rung="mesh_reset", held_since=hold_since, off_bus=len(off))
+        return True
+
     async def _cut_check_at_deadline(self, check: asyncio.Future, deadline: float, log, phase: str) -> None:
         """Spec 04 I97: the full check after the mesh reset is still running at the deadline. It counts
         as failed and the hold stays: its readers get SIGTERM, SIGKILL after the grace, the check task is
@@ -3927,10 +3953,14 @@ class GalaxyRecovery(Recovery):
     ) -> bool:
         """Spec 04 I89, I100: the 10-min bound's rerun of this hold's spent mesh reset, with its settle and its full
         check with fabric, runs as the I100 repeat, under the I97 deadline or one from its own start (at most 315 s,
-        540 s after a give-up), whatever the off-bus set. A check still running at that deadline is cut and failed. True
+        540 s after a give-up or several laps of tt-smi, I123), whatever the off-bus set, but not for chips that
+        tt-smi's own laps did not bring back (I123). A check still running at that deadline is cut and failed. True
         when the hold is handled (the check passed); False sends the caller on to the bound's sweep and power cycle. A
         rerun that did not run (refused, a reset cycling in its scope, a tenant) goes on the same way: the sweep checks
         for a tenant itself."""
+        if await self._tt_smi_laps_spent(expected, log):
+            return False
+        self.mechanism.last_reset_rc = None  # a rerun that does not run is not recorded with the last reset's outcome
         rerun = await self._whole_mesh_reset_before_host_rung(expected, log, "idle-escalation", None, repeat=True)
         if rerun:
             return True
