@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.conftest import patch_health_event
 from tests.test_below_floor_offbus_ladder import ALL, GONE, SHORT, _bound_ladder, _real_bridge_rung, _rig
 from tests.test_classac_power_cycle_direct import _gate_in_cooldown, rig  # noqa: F401
 from tests.test_sweep_reprobe import _arm, _sweep
@@ -98,6 +99,72 @@ async def test_the_below_floor_rungs_record_the_debt_only_for_a_chip_that_left_t
 
     assert got == galaxy.OUTCOME_WAITING and order == []
     assert _debt() == ({GONE} if left_bus else set())
+
+
+def _gone_node(monkeypatch):
+    """Chip 31's PCI node is gone and no reset runs."""
+    monkeypatch.setattr(srv, "device_pci_map", {"30": "0000:30:00.0", GONE: "0000:41:00.0"})
+    monkeypatch.setattr(srv, "chip_node_present", lambda bdf: bdf != "0000:41:00.0")
+    monkeypatch.setattr(srv, "read_heartbeats", lambda: dict(SHORT))
+    monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: None)
+    srv.isolated_chips = set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", [31, 0], ids=["one-gone", "all-gone"])
+async def test_a_chip_the_sampler_saw_off_the_bus_owes_the_reset(monkeypatch, clear_job_state, left):
+    """Recorded as the hold opens, so a chip back before any rung looked still owes it."""
+    _gone_node(monkeypatch)
+    monkeypatch.setenv("TT_DEVICE_MCP_EXPECTED_CHIPS", "32")
+    monkeypatch.setattr(srv.sampler, "short_count_strikes", 0)
+    monkeypatch.setattr(srv.sampler, "all_chips_gone_strikes", 0)
+    patch_health_event(monkeypatch, lambda kind, **f: None)
+
+    await srv.sampler.check_for_dead_chips({str(i): [1000 + i] for i in range(left)})
+    assert _debt() == set()  # one short sample is a blip
+    await srv.sampler.check_for_dead_chips({str(i): [2000 + i] for i in range(left)})
+
+    assert srv.fsm.record.dirty and _debt() == {GONE}
+
+
+@pytest.mark.parametrize("excuse", ["in-flight", "scope", "isolated", "renumbered"])
+def test_a_reset_an_isolated_or_a_renumbered_chip_records_no_debt(monkeypatch, clear_job_state, excuse):
+    _gone_node(monkeypatch)
+    if excuse == "in-flight":
+        monkeypatch.setattr(srv.recovery_mechanism, "reset_in_flight", True)
+    elif excuse == "scope":
+        monkeypatch.setattr(srv.recovery_mechanism, "scope_active", lambda: "reset.scope")
+    elif excuse == "isolated":
+        srv.isolated_chips = {GONE}
+    else:  # alive at another PCI address than the broker's start-up map says
+        monkeypatch.setattr(srv, "read_heartbeats", lambda: dict(ALL))
+
+    srv._note_gone_chips()
+
+    assert _debt() == set()
+
+
+@pytest.mark.asyncio
+async def test_the_gate_records_a_gone_chip_before_any_rung(monkeypatch, tmp_path, clear_job_state):
+    """The chip is back right after the gate saw it off: the mesh reset still runs before the release."""
+    order, _events, _counters = _rig(monkeypatch, tmp_path, verdicts=[False, True], held_min=0)
+    bus = {"beats": dict(SHORT)}
+    _clearing_mesh_resets(monkeypatch)
+    _gate_setup(monkeypatch, tmp_path, order)
+    _gone_node(monkeypatch)
+    monkeypatch.setattr(srv, "read_heartbeats", lambda: dict(bus["beats"]))
+    monkeypatch.setattr(pcie_guard, "chips_off_bus", lambda expected: expected - len(bus["beats"]))
+    note = srv._note_gone_chips
+
+    def note_then_back():
+        note()
+        bus["beats"] = dict(ALL)
+
+    monkeypatch.setattr(srv, "_note_gone_chips", note_then_back)
+
+    await srv._device_health_gate(None, phase="post-job", run_fabric=False)
+
+    assert "mesh reset" in order and "release" in order[order.index("mesh reset") :], order
 
 
 def test_a_mesh_reset_that_failed_before_the_chip_was_back_does_not_spend_the_owed_one(monkeypatch, clear_job_state):

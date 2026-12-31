@@ -377,7 +377,7 @@ cat > /etc/profile.d/tt-device-mcp-client.sh <<CLIENT
 CLIENT
 chmod 0644 /etc/profile.d/tt-device-mcp-client.sh
 
-# Idle-time health probe (spec 08 I17): PCI rescan and telemetry re-arm while the broker is idle.
+# Idle-time health probe (spec 08 I17): telemetry re-arm and alerts while the broker is idle.
 # The service runs the broker's own venv, rendered like the broker unit's ExecStart. It is installed
 # and armed only when that venv can import the probe module: a build without it would leave a timer
 # that fails every 2 minutes and probes nothing. find_spec imports the package the same way the
@@ -416,7 +416,7 @@ arm_health_probe() {
     fi
     if ! systemctl enable --now tt-device-health-probe.timer >/dev/null 2>&1 \
             || ! systemctl is-active --quiet tt-device-health-probe.timer; then
-        echo "apply-host-config: warn: tt-device-health-probe.timer did not arm; idle-time PCI rescan and telemetry re-arm are off (an unmanaged tt-health-probe.timer, if any, is left running)" >&2
+        echo "apply-host-config: warn: tt-device-health-probe.timer did not arm; idle-time telemetry re-arm and alerts are off (an unmanaged tt-health-probe.timer, if any, is left running)" >&2
         return 0
     fi
     [ -e "$unitdir/tt-health-probe.timer" ] || return 0

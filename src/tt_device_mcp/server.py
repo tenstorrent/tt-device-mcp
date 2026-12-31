@@ -1374,6 +1374,7 @@ _recovery_deps = RecoveryDeps(
     cut_inflight_readers=lambda reason: _cut_inflight_readers(reason),
     note_kill_refused=lambda reason, chips: _note_dead_kill_refused(reason, chips),
     mark_device_dirty=lambda reason, **kw: _mark_device_dirty(reason, **kw),
+    note_gone_chips=lambda: _note_gone_chips(),
     all_chips_blackout=lambda chips, expected: _on_all_chips_blackout(chips, expected),
     hold_device_fabric_unverified=lambda why: _hold_device_fabric_unverified(why),
     note_fabric_77_reset_passes=lambda n: _note_fabric_77_reset_passes(n),
@@ -4155,6 +4156,17 @@ def _on_pci_wedged(reason: str) -> None:
         asyncio.get_running_loop().call_soon(_check_hold_deadline)
     except RuntimeError:
         pass  # no loop here: the sampler's next tick asks
+
+
+def _note_gone_chips() -> None:
+    """Spec 04 I124: a chip whose PCI node is gone while no reset runs owes one mesh reset, also when it is back before
+    any rung looks at it. A chip the broker removed itself stays isolated until its bridge reset. Blocking."""
+    if recovery_mechanism.reset_in_flight or recovery_mechanism.scope_active():
+        return
+    beats = read_heartbeats()
+    alive = set(beats) - set(dead_chips(beats))  # a chip back at a new PCI address is not gone
+    gone = {c for c, bdf in device_pci_map.items() if c not in alive and not chip_node_present(bdf)}
+    recovery_mechanism.reset_owed_chips.update(gone - isolated_chips)
 
 
 def _mark_device_dirty(reason: str, job: "Job | None" = None, *, why: str = "job_killed") -> None:
@@ -9172,6 +9184,7 @@ async def device_health_gate(
             # Say what actually brought us here. Every check passed; the runtime disagreed.
             reasons.append(f"runtime reported: {device_fault_reported}")
 
+        await asyncio.to_thread(_note_gone_chips)
         # A chip that LEFT THE BUS ENTIRELY — gone from sysfs, not merely reading all-ones —
         # never entered isolated_chips (_isolate_dead_chips tracks only all-ones chips), so the
         # surgical rung below skips it and it strands at the below-floor hold until a human reset.
@@ -9340,7 +9353,7 @@ async def device_health_gate(
             rung_began = datetime.now()
             if await _fire(BELOW_FLOOR):
                 return
-            if ev.off_bus > 0:
+            if ev.off_bus > 0 or recovery_mechanism.reset_owed_chips:
                 after, fresh = await _after_chip_rung(rung_began)
                 # Spec 04 I96: these chips arm the off-bus one-shot even when none is isolated (an
                 # enumerated chip with an unreadable heartbeat, or any chip after a broker restart).

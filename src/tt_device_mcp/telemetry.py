@@ -986,6 +986,7 @@ class TelemetrySampler:
             # next gate owes it a real reset.
             if self.all_chips_gone_strikes < 2 or not self._lasted("gone") or self._deps.episode_dirty():
                 return
+            await asyncio.to_thread(self._deps.note_gone_chips)
             self._deps.health_event("all_chips_off_bus", present=0, expected=expected, host_at_risk=True)
             self._deps.mark_device_dirty(
                 "no chips exposed in sysfs — every chip off the PCIe bus or the driver wedged", why="heartbeat"
@@ -1156,6 +1157,7 @@ class TelemetrySampler:
         self._mark_bad("short")
         if self.short_count_strikes < 2 or not self._lasted("short") or self._deps.episode_open():
             return
+        await asyncio.to_thread(self._deps.note_gone_chips)
         self._deps.health_event("chips_missing", present=present, expected=expected)
         self._deps.mark_device_dirty(
             f"{present} of {expected} chips in sysfs — chips dropped off the PCIe bus", why="heartbeat"

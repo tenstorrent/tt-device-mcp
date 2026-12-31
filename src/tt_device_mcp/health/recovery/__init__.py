@@ -383,6 +383,8 @@ class RecoveryDeps:
     # I84), so the 10-min bound sends them to the host rung instead of reading them as tenants.
     note_kill_refused: Optional[Callable[[str, list], list]] = None
     mark_device_dirty: Optional[Callable[..., None]] = None
+    # Records the chips now off the bus with no reset running (server._note_gone_chips, spec 04 I124). Blocking.
+    note_gone_chips: Optional[Callable[[], None]] = None
     # Called by the sampler with the chips and the expected count when it confirms a blackout of every chip
     # (server._on_all_chips_blackout, spec 04 I121): a running job is ended and the class C power cycle requested.
     all_chips_blackout: Optional[Callable[[set, int], None]] = None

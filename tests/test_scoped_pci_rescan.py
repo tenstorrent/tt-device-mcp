@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pytest
 
-from tt_device_mcp import health_probe as hp
 from tt_device_mcp.health.monitors import pci
 from tt_device_mcp.health.pci_writer import PCI_WRITER
 from tt_device_mcp.health.recovery import (
@@ -258,19 +257,4 @@ async def test_a_bridge_reset_with_no_tenstorrent_root_port_fails_without_a_glob
         "bridge reset of chip 0", bridge.reset_chip_via_bridge, "0", TT_EP, timeout=bridge_reset_call_timeout()
     )
     assert result is False, "the SBR fired but nothing was rescanned: the rung failed"
-    assert no_tt_sysfs.writes() == {}
-
-
-def test_the_health_probe_rescans_only_the_tenstorrent_root_port(sysfs, monkeypatch, tmp_path):
-    monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", str(tmp_path / "device-op.lock"))
-    monkeypatch.delenv("TT_DEVICE_MCP_DEVICE_OP_FLOCK", raising=False)
-    assert hp.Probe(sysfs.root).rescan() is True
-    assert sysfs.writes() == SCOPED
-
-
-def test_the_health_probe_with_no_tenstorrent_root_port_writes_nothing(no_tt_sysfs, monkeypatch, tmp_path):
-    monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", str(tmp_path / "device-op.lock"))
-    monkeypatch.delenv("TT_DEVICE_MCP_DEVICE_OP_FLOCK", raising=False)
-    with pytest.raises(OSError):
-        hp.Probe(no_tt_sysfs.root).rescan()
     assert no_tt_sysfs.writes() == {}

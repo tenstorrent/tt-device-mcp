@@ -815,6 +815,8 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(srv, "device_fault_reported", "", raising=False)
     # Many tests assign srv.isolated_chips directly; a leaked chip makes a later hold not 77-only.
     monkeypatch.setattr(srv, "isolated_chips", set())
+    # Likewise: a leaked chip address reads as a chip off the bus, which owes a mesh reset.
+    monkeypatch.setattr(srv, "device_pci_map", {})
     monkeypatch.setattr(srv, "_offbus_hold_chips", set())
     # Spec 03 I66: the lost/recovering registry is process-wide; each test starts with none, and
     # publishes into its own tmp file, never /run.

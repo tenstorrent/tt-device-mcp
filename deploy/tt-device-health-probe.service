@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 [Unit]
-Description=Idle-time Tenstorrent device-health probe (PCI rescan, telemetry re-arm, alerts)
+Description=Idle-time Tenstorrent device-health probe (telemetry re-arm, alerts)
 After=tt-device-broker.service
 
 [Service]

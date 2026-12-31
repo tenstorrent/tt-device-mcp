@@ -5,16 +5,15 @@
 
 The broker's gate runs at job boundaries, so an idle box that drops a chip off PCIe or loses its
 telemetry exporter sits degraded until a job lands on it. This probe closes that window with
-non-destructive steps only: a PCI bus rescan when fewer chips are present than the host should
-have, and a restart of a stopped telemetry exporter. A wedge that needs a reset is the broker's.
+non-destructive steps only: a restart of a stopped telemetry exporter. A missing chip is
+reported and left to the broker's recovery; this probe never rescans the bus.
 
 It stands back unless the broker says the device is idle: no job running or queued in its table,
 no hold, FSM healthy, no device op in flight (its ``/health``, restart-inhibit file and flock), and no
 tenant process holding a device node (a Slurm step, or a hung job's leftovers, that the job table
 does not show). The broker stops the pollers (tt-telemetry) around a reset, and a probe that
 restarted them would fight it, so it asks again right before each action, and after starting a
-poller it asks once more and stops it again if the broker began a device op meanwhile. The rescan
-write itself is made under the broker's device-op flock (spec 06 I8), taken non-blocking. That leaves
+poller it asks once more and stops it again if the broker began a device op meanwhile. That leaves
 a window of the settle time in which a poller it started can run beside a reset the broker began:
 the flock may not be held across a subprocess such as ``systemctl start``, so it is only tested
 before the start, and the window can be narrowed, not closed. A
@@ -60,10 +59,7 @@ INHERITED_ENV = (
     "TT_DEVICE_MCP_DEVICE_OP_LOCK",
     "TT_DEVICE_MCP_DEVICE_OP_FLOCK",
 )
-RESCAN_SETTLE_SEC = 3.0
 TELEMETRY_SETTLE_SEC = 5.0
-# A chip a rescan could not bring back has a link down: rescanning it every lap only adds noise.
-RESCAN_MIN_GAP_SEC = 1800.0
 # AER counters only grow until reboot; a storm across many laps is one page an hour, not one a lap.
 AER_ALERT_MIN_GAP_SEC = 3600.0
 # A poller episode closes only after this many laps in a row found it active, so a crash-looping
@@ -155,18 +151,6 @@ class Probe:
         except (OSError, subprocess.TimeoutExpired):
             return ""
         return r.stdout.strip()
-
-    def rescan(self) -> bool:
-        """One rescan of the Tenstorrent root ports' buses (never /sys/bus/pci/rescan) under the broker's
-        device-op flock (spec 06 I8 external-tool contract). False, nothing written, while a broker
-        device op holds it. Raises OSError when no Tenstorrent root port could be rescanned."""
-        from tt_device_mcp.health.recovery import pcie_guard
-
-        with device_op_flock() as free:
-            if not free:
-                return False
-            pcie_guard.rescan_tt_root_ports()
-        return True
 
     def present(self) -> int:
         try:
@@ -311,8 +295,7 @@ class Probe:
     def _lap(self, hdir: Path) -> None:
         present = self.present()
         expected = expected_chips(present, hdir)
-        if not self._check_pci(present, expected):
-            return
+        self._check_pci(present, expected)
         pollers = []
         for unit in poller_units():
             st = self._check_poller(unit)
@@ -323,38 +306,15 @@ class Probe:
         if not self.state["open"]:
             log(f"ok {self.present()}/{expected} chips {' '.join(pollers)} aer={aer}")
 
-    def _check_pci(self, present: int, expected: int) -> bool:
-        """Rescan the bus when chips are missing. False when the broker stopped being idle."""
+    def _check_pci(self, present: int, expected: int) -> None:
+        """Report missing chips; recovery, including any rescan, belongs to the broker."""
         if present >= expected:
             self._clear("health_probe_chips_missing")
-            self.state.pop("last_rescan", None)
-            return True
-        last = float(self.state.get("last_rescan", 0) or 0)
-        if self.now() - last < RESCAN_MIN_GAP_SEC:
-            log(f"still: {present}/{expected} chips; next rescan in {int(RESCAN_MIN_GAP_SEC - (self.now() - last))}s")
-            return True
-        if not self._still_idle():
-            return False
-        log(f"{present}/{expected} chips present, rescanning the PCI bus")
-        try:
-            if self.rescan() is False:
-                log("rescan skipped: a broker device op holds the device-op flock")
-                return False
-        except OSError as e:
-            log(f"rescan failed: {e}")
-        self.state["last_rescan"] = self.now()
-        self.sleep(RESCAN_SETTLE_SEC)
-        now = self.present()
-        if now >= expected:
-            log(f"rescan recovered {now}/{expected} chips")
-            self._clear("health_probe_chips_missing")
-            self.state.pop("last_rescan", None)
         else:
             self._alert_once(
                 "health_probe_chips_missing",
-                f"rescan left {now}/{expected} chips: a link is down, needs a reset",
+                f"{present}/{expected} chips present; left to the broker's recovery",
             )
-        return True
 
     def _check_poller(self, unit: str) -> Optional[str]:
         """Restart a stopped, enabled poller. Its state, 'absent' when it is not installed, or None when the broker
