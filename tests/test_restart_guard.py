@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_eth_timeout_retry import ADVANCING, FROZEN, mesh  # noqa: F401 (fixture)
-from tests.test_startup_check_skip import BOOT, NOW, PASS_AT, PID, STAMP, _rows
+from tests.test_startup_check_skip import BOOT, NOT_GREEN, NOW, PASS_AT, PID, STAMP, _rows
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import FsmRecord, ServerState
 from tt_device_mcp.health import restart_guard
@@ -227,15 +227,6 @@ def _log(lines):
     return lines.append
 
 
-def test_the_broker_guards_a_start_after_its_own_update_restart(broker, monkeypatch):
-    """A green record before the update and nothing since: the start is guarded and marked an update restart."""
-    _journal(monkeypatch, _rows({"kind": "broker_start", "pid": PID}))
-    monkeypatch.setattr(srv.os, "getpid", lambda: PID)
-    monkeypatch.setattr(srv.time, "time", lambda: NOW)
-    g = srv._decide_restart_guard()
-    assert g.active and g.update, g.reason
-
-
 def _at_start(monkeypatch):
     _journal(monkeypatch, _rows({"kind": "broker_start", "pid": PID}))
     monkeypatch.setattr(srv.os, "getpid", lambda: PID)
@@ -248,9 +239,12 @@ def _crash_start(broker):
     (broker.root / "last-apply").write_text(f"{int(NOW) - 1000}\n")
 
 
-def test_an_update_restart_is_guarded_with_or_without_the_row_the_old_build_could_not_write(broker, monkeypatch):
+@pytest.mark.parametrize("row", [True, False], ids=["with-row", "without-row"])
+def test_an_update_restart_is_guarded_with_or_without_the_row_the_old_build_could_not_write(broker, monkeypatch, row):
+    """A green record before the update and nothing since: guarded and marked an update restart, with or without the row."""
     _at_start(monkeypatch)
-    (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
+    if not row:
+        (broker.root / restart_guard.CLEAN_STOP_FILE).unlink()
     guard = srv._decide_restart_guard()
     assert guard.active and guard.update, guard.reason
 
@@ -346,14 +340,7 @@ async def test_the_guard_holds_while_every_chip_is_on_the_bus(broker, monkeypatc
     assert srv._restart_guard is not None
 
 
-@pytest.mark.parametrize(
-    "pci,beat",
-    [
-        ((False, "link down", {}), (Verdict.HEALTHY, "", {})),
-        ((None, "none on the bus", {}), (Verdict.HEALTHY, "", {})),
-        ((True, "ok", {}), (Verdict.UNHEALTHY, "ARC frozen on chip 3", {})),
-    ],
-)
+@pytest.mark.parametrize("pci,beat", NOT_GREEN)
 async def test_a_chip_off_the_bus_or_a_stopped_heartbeat_ends_the_guard(broker, monkeypatch, pci, beat):
     """The off-bus case: normal recovery (the ladder, then the power cycle) is back at once and for good."""
     monkeypatch.setattr(srv, "_restart_guard", restart_guard.Guard(True, "r", update=True))
@@ -510,27 +497,23 @@ def _paged_and_asked_for_rollback(broker):
     assert marker["build"] == BUILD and marker["rollback"] is True
 
 
-async def test_a_failed_fabric_check_on_a_guarded_start_resets_nothing(guarded_mesh, broker, armed_power_cycle):
-    """Every chip on the bus, every heartbeat advancing, the fabric pass fails: no reset, no ladder, no power cycle,
-    the device stays held, the page names the check and the build, and the updater is asked for the rollback."""
-    guarded_mesh["fabric_bad"] = True
-    guarded_mesh["reset_heals"] = False
-    await _startup_gate()
-    assert guarded_mesh["resets"] == [] and armed_power_cycle == []
-    assert srv.fsm.state is not ServerState.HEALTHY
-    _paged_and_asked_for_rollback(broker)
-    page = next(kw for k, kw in broker.events if k == "restart_guard_hold")
-    assert page["severity"] == "high" and "link 3-4" in page["check"] and page["build"] == BUILD
-
-
-async def test_a_fabric_pass_with_no_verdict_on_a_guarded_start_pages_and_holds(
-    guarded_mesh, broker, armed_power_cycle
+@pytest.mark.parametrize(
+    "flags,check",
+    [({"fabric_bad": True, "reset_heals": False}, "link 3-4"), ({"fabric_77": True}, None)],
+    ids=["fabric_bad", "fabric_77"],
+)
+async def test_a_failed_or_unanswered_fabric_pass_on_a_guarded_start_resets_nothing(
+    guarded_mesh, broker, armed_power_cycle, flags, check
 ):
-    guarded_mesh["fabric_77"] = True
+    """A failed or unverifiable fabric pass on a guarded start resets nothing, holds the device and asks for rollback."""
+    guarded_mesh.update(flags)
     await _startup_gate()
     assert guarded_mesh["resets"] == [] and armed_power_cycle == []
     assert srv.fsm.state is not ServerState.HEALTHY
     _paged_and_asked_for_rollback(broker)
+    if check:
+        page = next(kw for k, kw in broker.events if k == "restart_guard_hold")
+        assert page["severity"] == "high" and check in page["check"] and page["build"] == BUILD
 
 
 async def test_a_frozen_eth_core_on_a_guarded_start_pages_and_holds(guarded_mesh, broker, armed_power_cycle):

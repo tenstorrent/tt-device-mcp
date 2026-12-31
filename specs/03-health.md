@@ -107,9 +107,7 @@ cooldown (spec 04 I65) holds longer.
   still fails. That field is read from the port's own config space, never the chip's (I101: the
   port answers it itself, so the quiet window does not gate it); a reserved value, a capability
   without Link Control 2, a port that reads all-ones or an unreadable file is no evidence and
-  leaves the other caps. It is part of a mark's link, so a changed cap replaces the mark. A link
-  below its capped speed still fails: Gen3 under a Gen4 cap is degraded, and a Gen4 link under an
-  uncapped port is too. With the 16 GT/s floor, a deliberate Gen3 (8 GT/s) cap would be judged a
+  leaves the other caps. With the 16 GT/s floor, a deliberate Gen3 (8 GT/s) cap would be judged a
   degraded link and held; no box uses one today. A link narrower or slower than expected is
   UNHEALTHY, and so is one below the best that same link showed on an earlier passing check,
   banked per BDF in `pcie_link_baseline.json` (a high-water mark, like the chip baseline). A mark
@@ -166,7 +164,7 @@ cooldown (spec 04 I65) holds longer.
   job and the hold waits for the 10-min bound (spec 04 I76). While a reset backoff stands for the
   hold (the hold's mesh reset exited 0 and failed its own full check, `RESET_COOLDOWN_SEC`), that failed verdict stands too:
   the pre-job gate runs no full check, journals `prejob_full_check_skipped_backoff`, and the job keeps
-  waiting; the fabric pass gains no new place to run. A HEALTHY mesh, a clean hold, a dirty
+  waiting. A HEALTHY mesh, a clean hold, a dirty
   hold with a fresh pass and a host with no fabric check keep the fast pre-job path. It runs post-job on a failed job
   (forced, unless I36 drops it after a clean software exit), at startup (forced), inside the recovery ladder, after an operator's reset of a mesh
   (spec 04 I13 — the operator's clock, not a submitter's), on a `run_fabric` caller only when
@@ -190,8 +188,7 @@ cooldown (spec 04 I65) holds longer.
   stays, so no log line claims a clear the hold did not have.
 - **I16 — The gate holds a frozen active-eth-core verdict and never resets it itself**, dirty or not: the freeze is a
   single-chip wedge with every chip on the bus, and the gate's galaxy reset is the measured all-chip drop for a chip that is off
-  the bus. The idle relift resets a present-mesh freeze once its own read confirms it frozen (I56); it did not heal by waiting in
-  any of 23 holds on one box in 30 days. Falling through to the gate's reset needs both kill switches off: the hold's
+  the bus. The idle relift resets a present-mesh freeze once its own read confirms it frozen (I56). Falling through to the gate's reset needs both kill switches off: the hold's
   (`TT_DEVICE_MCP_ETH_FREEZE_HOLD=0`) AND the mass-drop floor's
   (`TT_DEVICE_MCP_RESET_MIN_DEAD_FRAC=0`, spec 04).
   A read that hangs past the caller's bound is frozen-core evidence (False), not a skip.
@@ -314,8 +311,7 @@ cooldown (spec 04 I65) holds longer.
   gate, the gates' full passes, every post-reset verify and the idle relift of an `eth_frozen`
   hold), under the device-op lock its caller already holds, so a reset or a gate re-arms the rung
   before it reads the mesh rather than leaving it off for the broker's life. It is unpaced inside a
-  fault episode and for the first full pass after any self-test run that left a reader's rung off
-  (so a missed startup or idle-retry budget is retried once at the next full pass, before it reads);
+  fault episode and for the first full pass after any self-test run that left a reader's rung off;
   every other full pass keeps the `ETH_CHECK_REARM_INTERVAL_SEC` pace, so a second hang keeps the rung off
   and journals `RUNG OFF eth-heartbeat` again. During an open fault
   episode (the device held or dirty for a fault; the `startup_unverified` hold every broker start
@@ -595,8 +591,7 @@ cooldown (spec 04 I65) holds longer.
   takes the present-mesh reset and then the full check (I123), as does a core read that came back unknown (it could not
   tell) unless the job was a clean self-yield (I123), and a read with no verdict runs the full pass in the same gate, a
   link-count-drop skip included (the interval that rate-limits that skip after a clean exit does
-  not apply here). So a failed job whose own code ended it and whose post-job reads all come back clean is
-  released with no reset and no full check (I116). Any condition
+  not apply here). Any condition
   missing, the failed job pays the full pass as before. Only the
   in-broker job runner names a clean software exit: a Slurm `post-step`, a re-adopted job and a
   job the runner ended on its own error, before or after the spawn, still force the pass,
@@ -1009,7 +1004,7 @@ cooldown (spec 04 I65) holds longer.
   unrecoverable`; never a generic word). A hit owes the same debt, with the reason `job log: <marker>`
   in the `kill_reset_owed` row and the gate's hold reason, and the gate runs as for a failed job:
   the full check, fabric included, never the I36 shortcut. A marker only in
-  older output or only in the log header (the command line), a clean log, a clean exit-0 job with no marker, and a job with a non-zero exit (whose
+  older output or only in the log header (the command line), a clean exit-0 job with no marker, and a job with a non-zero exit (whose
   path is as above) are unchanged. Time to recover (the runtime-init class): one reset, then one full check, as below
   (~3-5 min on a Galaxy).
   The runner records the debt when the job ends, and `_monitor_readopted_scope` records it for a
@@ -1033,10 +1028,9 @@ cooldown (spec 04 I65) holds longer.
   debt open pays the one present-mesh reset at once, in the same gate, on the path above (the latch,
   the cooldown and the pre-reset holder scan apply, and no chip may be off the bus or frozen),
   journaled as `kill_mesh_reset` with why `full check failed after a per-chip recovery: ...`; the full
-  check then runs again. It does not wait for the 10-min bound. The below-floor bridge
+  check then runs again. The below-floor bridge
   reset (spec 04 I89) counts as a bridge reset here. A chip still off the bus gets no mesh reset from the
-  debt, and a pass that could not run (a 77) holds fabric-unverified as before: only a later passing
-  full check releases it. Only the full post-reset check (fabric
+  debt, and a pass that could not run (a 77) holds fabric-unverified. Only the full post-reset check (fabric
   traffic included, spec 04 I32) releases the device; a failed one keeps it held
   and climbs the bounded ladder, never a release. One case checks before it resets (I89,
   multi-tray mesh only): a job that ended PREEMPTED, or KILLED by a requested kill, whose broker
@@ -1126,8 +1120,8 @@ cooldown (spec 04 I65) holds longer.
   chip is read. The probe pass then routes the episode as before: a mesh read whole pays the debt
   with the present-mesh reset (`mesh_reset`); a chip still unreadable is an off-bus fault and
   takes its own rung, bridge reset and rescan first (`sbr`), and the whole-mesh reset follows only if
-  every chip came back and the full check after the bridge reset failed on the fabric (I69), never
-  while a chip is still off; a whole
+  every chip came back and the full check after the bridge reset failed on the fabric (I69);
+  a whole
   tray or every chip off goes to the broker's own power-cycle path (`power_cycle`). The full
   check, fabric over every cabled link included, must pass before release, and a failed one keeps
   the hold (I69). The wait and the settle count inside the hold's 10-min ladder bound (spec 04
@@ -1417,8 +1411,7 @@ cooldown (spec 04 I65) holds longer.
 
 - **I78 — A fabric hold on a missing or broken link lifts only on a passing full fabric check.** No
   path lifts or clears an open hold, whatever its class or latch, or gives the device back to the
-  queue, unless the full health check, fabric included, has just passed (one episode excepted: a preempted job's own cut, once
-  its quick after-cut check has passed, spec 01 I76; only while the open record is that job's own `job_killed` episode). One test enforces it for
+  queue, unless the full health check, fabric included, has just passed (exemptions below). One test enforces it for
   every caller, in the release funnel (`_clear_device_dirty(verified=True)`) and in the ladder's
   outcome fold: the gate, the idle relift and its self-heal, foreign-holder (I43) and off-bus (I52)
   lifts, the operator reset's verify (spec 04 I13), the verification job, the I40 bound and the
@@ -2100,9 +2093,7 @@ cooldown (spec 04 I65) holds longer.
   on a chip, anywhere in the check, kills the open and exits 1 naming the chip and root port; the broker then holds
   and recovers. Routine link-noise rows and fewer corrected records on a chip never stop it: the script leaves those
   to the guard's pause and resume, so a box with steady corrected noise below these counts passes. The script mirrors
-  `AER_STOP_COUNT` and a test pins the two equal. Two cases are deliberately stricter than the guard: one uncorrectable
-  record on a chip stops the check at once, and the counts accumulate over the whole check, not over
-  `AER_STOP_WINDOW_SEC`. It is never a pass on a chip that fell.
+  `AER_STOP_COUNT` and a test pins the two equal. It is never a pass on a chip that fell.
   The latch never outlives its check: it clears when the check stops or the burst's window empties.
   Every fabric check logs one `fabric_check_aer` health event — per-chip AER deltas (endpoint and
   root port, `pcie_aer.delta`), the check phase (an interrupted check records against its own
@@ -2155,7 +2146,7 @@ cooldown (spec 04 I65) holds longer.
   the open's start and end and runs the tool line-buffered (`stdbuf -oL -eL`, where installed) into `open.out` under
   the check's output directory (a temp file where it is not writable), so a check killed mid-run shows its last step
   and leaves what the tool had printed; the broker's killed-pass detail (`FABRIC-CHECK KILLED ...`) names the last
-  step it saw. The check has one open, so there are no gaps between stages or trays. No other line of the wrapper's output changes, and no
+  step it saw. No other line of the wrapper's output changes, and no
   verdict: the full check with fabric still runs before every lift (I78), and the mesh reset, the ladder and the power
   cycle are untouched.
 
@@ -2170,9 +2161,7 @@ cooldown (spec 04 I65) holds longer.
   to 60000 is ignored. Every chip still gets the same ARC message and the same wait for its clock, and the patch
   decides no verdict. Each chip's step is logged on stderr when its clock is up, in the wrapper's own style
   (`fabric-check: step <UTC time to the millisecond> chip <id> BUSY (tray <bus group>, <n> of <total>, gap <ms> ms)`), so the open's output (`open.out`, and a failing check's `fabric-fail-<stamp>.log`) shows when each chip went BUSY. The added time is the gap times
-  (chips - 1) per open: 0.775 s for the 32-chip open. The patch sits in the pinned build, so any binary of it that
-  opens the chips pays the same
-  per-open cost and prints the same lines. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
+  (chips - 1) per open: 0.775 s for the 32-chip open. The knob is read from the broker's environment, which the check inherits; it is for measurement and tuning, not a
   recovery switch, and nothing in the broker sets it.
 
 - **I122 — The post-job gate reuses a full check that just passed after the job ended.** A hold's escalation check
@@ -2274,8 +2263,7 @@ cooldown (spec 04 I65) holds longer.
   excused the verdict is `error`, not `ok`. A remote (`dev<id>`) chip's cores
   always count, and so do cores on a chip the job opened. If chips are excused and none is left the verdict is
   `ok` and the gate logs one INFO line with the number of chips excused instead of a hit (the evidence keeps
-  `excused_chips`); no extra device pass runs. A job whose opened set is unknown, or any job since the last passing
-  check whose set was, excuses nothing.
+  `excused_chips`); no extra device pass runs.
   Added cost per job: one read of every core inside the existing eth attach, one chip after another (measured per chip
   0.2-1.2 s on a flat layout, so about 0.4 s on 1 chip, 3 s on 8 and 12.4 s on 32, never more than the 20 s deadline;
   the 72-word ring block per core is not yet measured on hardware), plus the 1 s wait and re-read only when some core
@@ -2347,11 +2335,7 @@ cooldown (spec 04 I65) holds longer.
   <why>; last full pass at <t> (<n>s ago)`, and a skip writes a `startup_check_skipped` row; a
   start that ran the check for a doubt writes `startup_check_ran` with the reason. The decision is the pure
   function `health/start_skip.decide`; it reads rows every build already writes, so the install that ships it can
-  skip. The previous process's clean exit is not on record in any build before this one: the evidence that it
-  stopped between jobs is the fresh unspent stamp (only the updater's path writes it), no in-flight check mark, a healthy clean
-  record and no re-adopted job. A host whose last pass is a startup gate older than 24 h, or whose journal shows
-  resets or failed jobs since, or any journal row without a readable time, runs the full check; a busy test host mostly does. No
-  setting turns it on or off, and it adds no place where a fabric check runs.
+  skip. No setting turns it on or off, and it adds no place where a fabric check runs.
 - **I128 — The fabric check is one device open.** The full check's only device open is one FABRIC_1D open of the whole
   mesh (4x8 on a 32-chip galaxy), a synchronize and a close: the pinned build's `fabric_open_probe` tool
   (`deploy/fabric-validator-tray-open.patch`, 08 I30) gets the device count, sets the fabric config FABRIC_1D, opens the
@@ -2417,7 +2401,7 @@ cooldown (spec 04 I65) holds longer.
   keeps it, through a marker (`restart-guard.json`, valid for the boot that wrote it).
   The guard ends for good, and normal recovery is back at once, when a read finds a chip off the bus or a heartbeat
   stopped (or short of the expected count, or a read that cannot run), when the hold closes on a passing full check, and
-  on a boot, a power cycle or a start whose record is missing or not green. Every other start keeps today's behaviour.
+  on a boot, a power cycle or a start whose record is missing or not green.
   No setting turns it on or off.
 - **I130 — With the host opted in, a job that is neither yield-at-once nor a verification job starts only after a leftover AICLK cap below stock is lifted, and one line in the job record says so.**
   A cap on the chip clock that nothing cleared (it lives in firmware RAM until a chip reset) makes every later timing a
@@ -3205,7 +3189,7 @@ refuses.
 | I32 | `tests/test_device_safety.py::test_a_stale_verdict_runs_the_heartbeat_once_before_dispatch`, `tests/test_device_safety.py::test_a_fresh_verdict_runs_no_recheck`, `tests/test_device_safety.py::test_a_failing_recheck_holds_the_job_at_the_door`, `tests/test_device_safety.py::test_the_dispatch_recheck_never_runs_the_fabric_pass`, `tests/test_device_safety.py::test_a_frozen_eth_read_at_the_recheck_holds_not_resets`, `tests/test_device_safety.py::test_the_dispatch_recheck_off_switch_tenant_and_errors`, `tests/test_device_safety.py::test_the_dispatch_recheck_skips_the_eth_read_beside_a_scoped_holder` |
 | I33 | `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_reports_a_short_pool_behind_identity_or_no_iommu`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_is_none_when_nothing_says_the_pool_is_short`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_counts_pci_functions_not_chips`, `tests/test_startup_fabric_hugepages.py::test_hugepages_shortfall_needs_a_page_only_per_identity_mapped_function`, `tests/test_startup_fabric_hugepages.py::test_the_broker_waits_only_when_the_expected_chip_count_is_set`, `tests/test_startup_fabric_hugepages.py::test_startup_fabric_pass_waits_for_hugepages_then_runs`, `tests/test_startup_fabric_hugepages.py::test_a_startup_hold_with_the_pool_ready_reaches_the_full_check_within_10s`, `tests/test_startup_fabric_hugepages.py::test_startup_records_cannot_check_when_hugepages_stay_short`, `tests/test_startup_fabric_hugepages.py::test_a_dirty_carried_episode_still_runs_the_startup_gate`, `tests/test_fabric_check_reason.py::test_wrapper_77s_on_a_short_hugepage_pool_without_running_the_validator`, `tests/test_fabric_check_reason.py::test_wrapper_runs_the_validator_when_no_hugepage_is_owed`, `tests/test_fabric_check_reason.py::test_wrapper_77s_on_a_short_hugepage_pool_without_running_the_validator`, `tests/test_fabric_check_reason.py::test_wrapper_saves_the_whole_tool_output_in_last_run_log`, `tests/test_fabric_check_reason.py::test_wrapper_last_run_log_keeps_both_ends_past_its_cap`, `tests/test_fabric_check_reason.py::test_a_malformed_last_run_cap_falls_back_to_the_default`, `tests/test_boot_hugepage_race.py::test_a_broker_that_sees_the_pool_waits_for_it_before_the_startup_pass`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_ready_after_wait_is_recorded_and_released`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_short_is_recorded_and_still_held`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_no_wait_is_recorded`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_opt_out_is_recorded_and_never_waits`, `tests/test_reset_full_check_goal8.py::test_startup_hugepages_short_with_a_dirty_episode_is_recorded_and_runs_the_gate` |
 | I34 | `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_arms_the_fabric_relift_not_the_generic_escalation`, `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_has_an_off_switch`, `tests/test_startup_fabric_hugepages.py::test_a_fabric_hold_after_a_measured_fail_is_not_77_only`, `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_reruns_the_fabric_pass_and_never_resets`, `tests/test_startup_fabric_hugepages.py::test_the_77_only_relift_waits_for_hugepages`, `tests/test_startup_fabric_hugepages.py::test_the_hold_deadline_still_escalates_a_measured_fabric_fault`, `tests/test_startup_fabric_hugepages.py::test_the_forced_escalation_bails_on_a_77_only_hold`, `tests/test_device_safety.py::test_a_startup_gate_77_leaves_a_77_only_hold_that_no_path_resets`, `tests/test_validator_not_built.py::test_the_10_min_bound_still_forces_a_not_built_hold` |
-| I36 | `tests/test_device_safety.py::test_a_clean_software_exit_skips_the_forced_fabric_pass_and_journals_it`, `tests/test_device_safety.py::test_a_failed_job_still_forces_the_fabric_pass_unless_every_skip_condition_holds`, `tests/test_device_safety.py::test_a_failed_quick_check_after_a_clean_software_exit_ends_as_a_forced_pass_does`, `tests/test_device_safety.py::test_clean_software_exit_code`, `tests/test_device_safety.py::test_the_runner_tells_the_post_job_gate_when_a_failed_job_ended_in_a_clean_software_exit`, `tests/test_device_safety.py::test_a_runner_error_still_forces_the_post_job_fabric_pass`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check`, `tests/test_job_kill_reset.py::test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_guest_job_with_no_known_layout_keeps_the_reset`, `tests/test_job_kill_reset.py::test_a_failed_job_never_gets_the_full_check_without_the_reset_first`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_that_left_a_core_running_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_a_reset_debt_and_an_unknown_core_read_resets`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_whose_eth_read_timed_out_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_plain_nonzero_exit_with_an_unknown_core_read_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_an_exit_75_after_a_broker_kill_or_a_signal_death_is_no_clean_self_yield`, `tests/test_job_kill_reset.py::test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job` |
+| I36 | `tests/test_device_safety.py::test_a_clean_software_exit_skips_the_forced_fabric_pass_and_journals_it`, `tests/test_device_safety.py::test_a_failed_job_still_forces_the_fabric_pass_unless_every_skip_condition_holds`, `tests/test_device_safety.py::test_a_failed_quick_check_after_a_clean_software_exit_ends_as_a_forced_pass_does`, `tests/test_device_safety.py::test_clean_software_exit_code`, `tests/test_device_safety.py::test_the_runner_tells_the_post_job_gate_when_a_failed_job_ended_in_a_clean_software_exit`, `tests/test_device_safety.py::test_a_runner_error_still_forces_the_post_job_fabric_pass`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check`, `tests/test_job_kill_reset.py::test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_job_never_gets_the_full_check_without_the_reset_first`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_that_left_a_core_running_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_a_reset_debt_and_an_unknown_core_read_resets`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_whose_eth_read_timed_out_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_plain_nonzero_exit_with_an_unknown_core_read_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_an_exit_75_after_a_broker_kill_or_a_signal_death_is_no_clean_self_yield`, `tests/test_job_kill_reset.py::test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job` |
 | I39 | `tests/test_startup_fabric_hugepages.py::test_validator_missing_names_what_is_not_installed`, `tests/test_startup_fabric_hugepages.py::test_validator_missing_is_none_once_the_install_lands`, `tests/test_startup_fabric_hugepages.py::test_a_startup_77_without_the_validator_starts_the_watch`, `tests/test_startup_fabric_hugepages.py::test_a_startup_77_with_the_validator_present_starts_no_watch`, `tests/test_startup_fabric_hugepages.py::test_a_startup_hugepages_timeout_starts_the_watch`, `tests/test_startup_fabric_hugepages.py::test_the_watch_owes_the_pass_once_the_validator_lands`, `tests/test_startup_fabric_hugepages.py::test_the_watch_also_waits_for_the_hugepages`, `tests/test_startup_fabric_hugepages.py::test_the_watch_stops_once_the_hold_is_settled_elsewhere`, `tests/test_startup_fabric_hugepages.py::test_the_watch_gives_up_after_its_bound`, `tests/test_startup_fabric_hugepages.py::test_the_owed_pass_runs_once_with_the_relift_off_and_lifts_on_healthy`, `tests/test_startup_fabric_hugepages.py::test_the_owed_pass_is_owed_once`, `tests/test_startup_fabric_hugepages.py::test_an_owed_pass_does_not_carry_to_another_episode` |
 | I40 | `tests/test_startup_fabric_hugepages.py::test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released`, `tests/test_startup_fabric_hugepages.py::test_a_77_only_hold_under_its_bound_still_just_holds`, `tests/test_device_safety.py::test_a_reset_that_leaves_the_fabric_unverified_is_unknown`, `tests/test_device_safety.py::test_an_idle_reset_whose_fabric_stays_77_does_not_climb_to_a_host_rung`, `tests/test_fabric_probe.py::test_fabric_classification``tests/test_startup_fabric_hugepages.py::test_the_77_age_bound_counts_from_the_fsm_stamp`, `tests/test_startup_fabric_hugepages.py::test_an_unparseable_stamp_falls_back_to_the_retry_count`, `tests/test_post_reset_gate.py::test_the_77_fallback_never_releases_a_reset_with_no_passing_fabric_pass` |
 | Fabric action-log row keeps the whole output (head and tail past its ceiling) | `tests/test_startup_fabric_hugepages.py::test_a_skipped_fabric_run_keeps_its_output_in_the_action_log`, `tests/test_startup_fabric_hugepages.py::test_a_failed_fabric_run_keeps_its_full_output_in_the_action_log`, `tests/test_startup_fabric_hugepages.py::test_only_output_past_the_ceiling_is_cut_and_both_ends_kept` |
@@ -3337,7 +3321,7 @@ refuses.
 | I101 | `tests/test_pcie_quiet.py` (all), `tests/test_health_hold_report.py::test_health_during_a_device_op_reads_no_chip_link_whoever_calls` |
 | I101 the host-PCI stage of a check right after a reset step reads the links live (a link that retrained degraded fails it) while another task's reader is still served the cache | `tests/test_pcie_quiet.py::test_the_post_reset_check_reads_the_links_live_inside_the_settle_window`, `tests/test_pcie_quiet.py::test_a_check_pass_owns_the_window_from_its_start_host_pci_stage_included` |
 | I114 | `tests/test_fabric_nonroot_scratch.py::test_nonroot_writes_only_under_its_own_state_dir`, `tests/test_fabric_nonroot_scratch.py::test_nonroot_unwritable_state_fails_closed_without_starting`, `tests/test_fabric_nonroot_scratch.py::test_root_path_unchanged`, `tests/test_fabric_nonroot_scratch.py::test_host_side_throw_is_unavailable_not_a_device_fault`, `tests/test_fabric_nonroot_scratch.py::test_host_side_words_never_mask_a_device_fault`, `tests/test_fabric_nonroot_scratch.py::test_check_child_gets_no_core_dump`, `tests/test_fabric_check_tenant_runtime.py::test_a_tenant_run_writes_under_a_private_tree_removed_at_exit`, `tests/test_fabric_check_tenant_runtime.py::test_the_private_tree_links_every_pinned_entry_but_generated`, `tests/test_fabric_check_tenant_runtime.py::test_a_failing_tool_still_removes_the_private_tree`, `tests/test_fabric_check_tenant_runtime.py::test_a_terminated_run_removes_the_private_tree`, `tests/test_fabric_check_tenant_runtime.py::test_an_unwritable_kernel_cache_moves_into_the_private_tree`, `tests/test_fabric_check_tenant_runtime.py::test_no_private_tree_is_cannot_check_before_the_tool_starts`, `tests/test_fabric_check_tenant_runtime.py::test_a_root_run_that_cannot_write_its_tree_gets_a_private_one`, `tests/test_fabric_check_tenant_runtime.py::test_a_root_run_with_a_writable_tree_uses_it_as_it_is`, `tests/test_fabric_check_tenant_runtime.py::test_a_tenants_failed_run_keeps_its_log_beside_the_configured_cache` |
-| I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped`, `tests/test_job_kill_reset.py::test_a_plain_exit_resets_for_job_aer_unless_every_row_is_correctable`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check`, `tests/test_job_kill_reset.py::test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_guest_job_with_no_known_layout_keeps_the_reset`, `tests/test_job_kill_reset.py::test_a_failed_job_never_gets_the_full_check_without_the_reset_first`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_that_left_a_core_running_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_a_reset_debt_and_an_unknown_core_read_resets`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_whose_eth_read_timed_out_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_plain_nonzero_exit_with_an_unknown_core_read_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_an_exit_75_after_a_broker_kill_or_a_signal_death_is_no_clean_self_yield`, `tests/test_job_kill_reset.py::test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job` |
+| I116 | `tests/test_job_kill_reset.py::test_the_runner_owes_the_reset_for_every_job_end_without_exit_0`, `tests/test_job_kill_reset.py::test_a_failed_job_resets_before_the_full_pass_and_logs_it`, `tests/test_job_kill_reset.py::test_a_failed_check_after_the_pre_pass_reset_stays_held`, `tests/test_job_kill_reset.py::test_a_plain_exit_reset_says_so_and_a_kill_reset_says_kill`, `tests/test_job_kill_reset.py::test_a_plain_exit_debt_paid_outside_the_shortcut_says_plain_exit`, `tests/test_job_kill_reset.py::test_a_kill_reset_keeps_its_kill_text_and_cause`, `tests/test_job_kill_reset.py::test_a_plain_exit_that_takes_the_clean_exit_shortcut_runs_no_reset`, `tests/test_job_kill_reset.py::test_a_plain_exit_whose_eth_read_has_no_verdict_resets_before_the_full_pass`, `tests/test_job_kill_reset.py::test_a_broker_stop_debt_is_never_given_up_for_the_shortcut`, `tests/test_job_kill_reset.py::test_a_plain_exit_keeps_a_broker_stop_debt_still_open`, `tests/test_job_kill_reset.py::test_an_exit_0_gate_runs_no_reset_and_logs_skipped`, `tests/test_job_kill_reset.py::test_a_plain_exit_resets_for_job_aer_unless_every_row_is_correctable`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_post_job_reads_are_clean_is_released_with_no_reset_and_no_check`, `tests/test_job_kill_reset.py::test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check`, `tests/test_job_kill_reset.py::test_a_failed_job_never_gets_the_full_check_without_the_reset_first`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_an_unknown_core_read_and_a_clean_eth_read_owes_no_reset`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_that_left_a_core_running_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_with_a_reset_debt_and_an_unknown_core_read_resets`, `tests/test_job_kill_reset.py::test_a_clean_self_yield_whose_eth_read_timed_out_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_a_plain_nonzero_exit_with_an_unknown_core_read_still_resets_then_runs_the_full_check`, `tests/test_job_kill_reset.py::test_an_exit_75_after_a_broker_kill_or_a_signal_death_is_no_clean_self_yield`, `tests/test_job_kill_reset.py::test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job` |
 | I118 | `tests/test_aer_ramp_pause.py` (all), `tests/test_fabric_open_tool.py::test_the_wrappers_aer_stop_count_is_the_brokers` |
 | I119 | `tests/test_auto_fabric_setting.py` (all but the installer and job-refusal tests: the setting is off only for `0`; the monitor skips the pass and the eth read for every ask and logs the skip line; the default is unchanged; the router, debt and release; the startup check and its grep-able line; the startup check waits for the hugepage pool, then releases through the quick check; a pool that stays short keeps the hold, and the relift releases it once the pool is met; the operator-reset verify; `/health`) |
 | I121 | `tests/test_fabric_open_stagger_patch.py` (all) |

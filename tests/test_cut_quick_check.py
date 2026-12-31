@@ -259,10 +259,12 @@ async def test_a_device_that_was_already_held_or_dirty_keeps_the_reset(cut, epis
 
 
 @pytest.mark.asyncio
-async def test_with_the_operators_own_eth_command_the_cut_takes_todays_path(cut, monkeypatch):
+@pytest.mark.parametrize("in_reset", [False, True], ids=["clean-cut", "cut-in-chip-reset"])
+async def test_with_the_operators_own_eth_command_the_cut_takes_todays_path(cut, monkeypatch, in_reset):
+    """With the core-state check off, a cut takes today's deferral, whether or not a chip reset was running."""
     monkeypatch.setenv("TT_DEVICE_MCP_ETH_HEARTBEAT_CMD", "/opt/x/eth-heartbeat")
     assert srv.health_monitor.core_state_enabled() is False
-    _cut_job(cut)
+    _cut_job(cut, in_reset=in_reset)
     await _gate()
     assert not _named(cut["rows"], "cut_quick_check_passed") and "cut_quick_check_failed" not in cut["events"]
     assert len(_named(cut["rows"], "kill_reset_deferred")) == 1, "today's deferral: full check first"
@@ -277,15 +279,6 @@ async def test_with_no_core_state_read_asked_for_the_cut_takes_todays_path(cut):
     await _gate(core_job=False)
     assert not _named(cut["rows"], "cut_quick_check_passed") and "cut_quick_check_failed" not in cut["events"]
     assert cut["fabric"] == [0], "today's deferral ran its full check"
-
-
-@pytest.mark.asyncio
-async def test_a_cut_in_a_chip_reset_keeps_todays_deferral_where_the_check_is_off(cut, monkeypatch):
-    monkeypatch.setenv("TT_DEVICE_MCP_ETH_HEARTBEAT_CMD", "/opt/x/eth-heartbeat")
-    assert srv.health_monitor.core_state_enabled() is False
-    _cut_job(cut, in_reset=True)
-    await _gate()
-    assert len(_named(cut["rows"], "kill_reset_deferred")) == 1, "check off: nothing changes, the full check goes first"
 
 
 @pytest.mark.asyncio
@@ -336,34 +329,28 @@ def test_the_cut_exemption_lifts_no_episode_but_the_cut_jobs_own(cut, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_the_runner_marks_an_unwitnessed_sigterm_cut_as_a_quick_check_candidate(monkeypatch, clear_job_state):
+@pytest.mark.parametrize(
+    "setup, job_id, cut_quick",
+    [("", "961", True), ("debt", "962", False), ("episode", "963", False)],
+    ids=["no-open-state", "open-debt", "open-episode"],
+)
+async def test_a_cut_candidate_needs_nothing_open_before_it(monkeypatch, clear_job_state, setup, job_id, cut_quick):
+    """A cut is a quick-check candidate only with no debt or hold episode open before it."""
     notes = _recording_notes(monkeypatch)
     _witness(monkeypatch, clean=True, ok=False, why="cannot subscribe to process events")
-    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "961", "sleep 60", kill_grace=5)
+    kw = {}
+    if setup == "debt":
+        srv._owe_kill_reset("job 1 timeout")  # a debt open before this job's cut
+    elif setup == "episode":
+        fsm_healthy(srv)  # the pre-job gate would clear an episode from before the job: it opens while the job runs
+
+        def episode():
+            fsm_dirty(srv, "job 1 ended killed", job={"id": "1"})
+
+        kw["while_running"] = episode
+    job, sent, gate, dirty, owed = await _preempt(monkeypatch, job_id, "sleep 60", kill_grace=5, **kw)
     assert sent and signal.SIGKILL not in sent, sent
-    assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("961", True)]
-
-
-@pytest.mark.asyncio
-async def test_the_runner_marks_a_cut_after_an_open_debt_as_no_candidate(monkeypatch, clear_job_state):
-    notes = _recording_notes(monkeypatch)
-    _witness(monkeypatch, clean=True, ok=False, why="cannot subscribe to process events")
-    srv._owe_kill_reset("job 1 timeout")  # a debt open before this job's cut
-    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "962", "sleep 60", kill_grace=5)
-    assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("962", False)]
-
-
-@pytest.mark.asyncio
-async def test_the_runner_marks_a_cut_after_an_open_episode_as_no_candidate(monkeypatch, clear_job_state):
-    notes = _recording_notes(monkeypatch)
-    _witness(monkeypatch, clean=True, ok=False, why="cannot subscribe to process events")
-    fsm_healthy(srv)  # the pre-job gate would clear an episode from before the job: it opens while the job runs
-
-    def episode():
-        fsm_dirty(srv, "job 1 ended killed", job={"id": "1"})
-
-    job, sent, gate, dirty, owed = await _preempt(monkeypatch, "963", "sleep 60", kill_grace=5, while_running=episode)
-    assert [(n["job_id"], n["cut_quick"]) for n in notes] == [("963", False)]
+    assert [(n["job_id"], n["cut_quick"]) for n in notes] == [(job_id, cut_quick)]
 
 
 async def _cut_by_the_runner(cut, monkeypatch, job_id, *, command="sleep 60", kill_grace=5, **witness):  # noqa: F811

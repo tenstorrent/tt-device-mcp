@@ -261,18 +261,21 @@ def test_queued_specs_with_a_dead_or_stale_job_end_mark_still_defer(tmp_path):
     _deferred(junk, done, trace, hold)
 
 
-def test_a_running_job_still_defers_under_a_live_job_end_mark(tmp_path):
-    """The mark excuses queued specs only: a running job (a child or a scope) still defers the lap."""
-    done, trace, hold = _gate(tmp_path, kid=True, queued=1, mark=(os.getpid(), 5))
+@pytest.mark.parametrize(
+    "kw,expects",
+    [
+        ({"kid": True, "queued": 1}, ("children=1",)),
+        ({"scopes": "ttdev-job-428.scope loaded active running", "queued": 1}, ("scopes=1",)),
+        ({"lap": True, "kid": True}, ("children=1",)),
+        ({"lap": True, "scopes": "ttdev-job-428.scope loaded active running"}, ("children=0", "scopes=1")),
+    ],
+    ids=["running-job-child", "running-job-scope", "lap-beside-child", "lap-beside-scope"],
+)
+def test_a_running_job_or_a_job_beside_the_lap_still_defers_under_a_live_job_end_mark(tmp_path, kw, expects):
+    """The live mark excuses queued specs and the lap itself only: a running job still defers the lap."""
+    done, trace, hold = _gate(tmp_path, mark=(os.getpid(), 5), **kw)
     _deferred(tmp_path, done, trace, hold)
-    assert "children=1" in done.stderr, done.stderr
-    scoped = tmp_path / "scoped"
-    scoped.mkdir()
-    done, trace, hold = _gate(
-        scoped, scopes="ttdev-job-428.scope loaded active running", queued=1, mark=(os.getpid(), 5)
-    )
-    _deferred(scoped, done, trace, hold)
-    assert "scopes=1" in done.stderr, done.stderr
+    assert all(e in done.stderr for e in expects), done.stderr
 
 
 def test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark(tmp_path):
@@ -281,20 +284,6 @@ def test_the_broker_s_own_update_lap_is_no_running_job_under_a_live_mark(tmp_pat
     done, trace, hold = _gate(tmp_path, lap=True, mark=(os.getpid(), 5))
     assert done.returncode == 0 and "applying" in done.stdout, (done.stdout, done.stderr)
     assert not any("decision=deferred" in line for line in _log(tmp_path)), _log(tmp_path)
-
-
-def test_only_the_lap_is_excused_under_a_live_mark(tmp_path):
-    """A job's child or scope beside the lap still defers; the lap itself is not counted."""
-    done, trace, hold = _gate(tmp_path, lap=True, kid=True, mark=(os.getpid(), 5))
-    _deferred(tmp_path, done, trace, hold)
-    assert "children=1" in done.stderr, done.stderr
-    scoped = tmp_path / "scoped"
-    scoped.mkdir()
-    done, trace, hold = _gate(
-        scoped, lap=True, scopes="ttdev-job-428.scope loaded active running", mark=(os.getpid(), 5)
-    )
-    _deferred(scoped, done, trace, hold)
-    assert "children=0" in done.stderr and "scopes=1" in done.stderr, done.stderr
 
 
 def test_the_lap_child_is_counted_without_a_live_mark(tmp_path):
@@ -426,31 +415,23 @@ def _ready(tmp_path):
     return tmp_path / "root" / "update-ready"
 
 
-def test_window_only_an_idle_box_outside_the_window_defers_with_no_hold_and_no_marker(tmp_path):
-    """Idle is no reason to install outside the window: no hold, and a marker an earlier lap left is removed, so the
-    broker has no pending sha to hold a job end for."""
-    done, trace, hold, runs = _only(tmp_path, window=False, idle_cmd="true", stand_ins=_STALE_MARKER)
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"idle_cmd": "true", "stand_ins": _STALE_MARKER},
+        {"queued": 1, "stand_ins": _STALE_MARKER},
+        {"kid": True},
+    ],
+    ids=["idle-box", "job-end-lap", "running-job"],
+)
+def test_window_only_a_lap_outside_the_window_defers_with_no_hold_and_no_marker(tmp_path, kw):
+    """Outside the owner's update window every lap defers with no hold, no marker and no idle-command run."""
+    done, trace, hold, runs = _only(tmp_path, window=False, **kw)
     _deferred(tmp_path, done, trace, hold)
     assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
     assert "outside the owner's update window" in done.stderr, done.stderr
     assert not _ready(tmp_path).exists(), "a lap outside the window left update-ready for the broker's job-end hold"
     assert runs == 0, "the idle command ran with the window closed"
-
-
-def test_window_only_a_job_end_lap_outside_the_window_installs_nothing_and_holds_nothing(tmp_path):
-    """The lap the broker starts at a natural job end (spec 01 I74) is a lap like any other: a worker that resubmitted
-    at once leaves a queued job, and the window still decides, with no hold and no marker."""
-    done, trace, hold, runs = _only(tmp_path, window=False, queued=1, stand_ins=_STALE_MARKER)
-    _deferred(tmp_path, done, trace, hold)
-    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
-    assert not _ready(tmp_path).exists()
-
-
-def test_window_only_a_running_job_outside_the_window_defers_and_leaves_no_marker(tmp_path):
-    done, trace, hold, runs = _only(tmp_path, window=False, kid=True)
-    _deferred(tmp_path, done, trace, hold)
-    assert "outside the owner's update window" in _log(tmp_path)[0], _log(tmp_path)
-    assert not _ready(tmp_path).exists()
 
 
 def test_window_only_an_idle_box_inside_the_window_applies_under_the_hold(tmp_path):

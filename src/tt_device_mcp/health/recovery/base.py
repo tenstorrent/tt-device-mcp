@@ -44,35 +44,30 @@ LOCAL_RESET_LOCK = "local-reset.lock"
 # The pinned tt-smi (spec 04 I123) prints this right after the re-power, with no settle; it then rescans by itself.
 GLX_RECOUNT = r"Recount after reset: \d+/\d+ chips present"
 
-# Spec 04 I123: on a Blackhole Galaxy the pinned tt-smi resets up to three times in one call and prints this before
-# each new lap. Only the last lap's output says how the reset ended.
+# Spec 04 I123: on a Blackhole Galaxy the pinned tt-smi resets up to three times per call and prints this before each
+# repeat; only the last lap's output counts.
 GLX_AGAIN = "Resetting again"
 
 # Spec 04 I97: tt-smi's last line when a chip never showed up in that wait. It then exits 1 with no
 # POST_RESET and no board re-init, so every chip it did find is left ARC-not-ready: the reset FAILED.
-# The pinned tt-smi (I123) says GLX_CHIP_MISSING there: it ran POST_RESET on the chips that are back, but no board
-# re-init.
+# The pinned tt-smi (I123) says GLX_CHIP_MISSING there: POST_RESET ran on chips that are back, but no board re-init.
 GLX_CHIP_MISSING = r"Error: chip \S+ \(tray \S+\) did not come back after reset\."
 GLX_DRIVER_WAIT_GAVE_UP = re.compile(rf"Didn't find all \d+ chips\b[^\n]*giving up|{GLX_CHIP_MISSING}")
 
-# Spec 04 I123: the only two faults of the pinned tt-smi that leave a completed reset. It names every fault it found
-# in a line of its own.
+# Spec 04 I123: the only two pinned tt-smi faults that leave a completed reset; each fault has its own Error line.
 GLX_LINKS_DOWN = re.compile(r"Error: chip \S+ \(tray \S+\) has Ethernet port\(s\) \[[\d, ]+\] down after reset\.")
 GLX_IOMMU_TYPE = re.compile(r"Error: chip \S+ \(tray \S+\) has another IOMMU type than the others\b")
 
 
-# How long to read on once a reset's process has ended while something it left behind keeps its output open.
 RESET_OUTPUT_DRAIN_SEC = 2
 
 
 def glx_last_lap(text: str) -> str:
-    """Spec 04 I123: a `tt-smi -glx_reset`'s output from the start of its last lap."""
     return str(text or "").rsplit(GLX_AGAIN, 1)[-1]
 
 
 def glx_only_links_or_iommu(text: str) -> tuple[bool, bool]:
-    """Spec 04 I123: (Ethernet links are down, an IOMMU type differs) when the last lap names no other fault, else
-    (False, False)."""
+    """Spec 04 I123: (links down, IOMMU type differs) if the last lap names no other fault, else (False, False)."""
     faults = re.findall(r"Error: [^\n]*", glx_last_lap(text))
     links = [bool(GLX_LINKS_DOWN.match(f)) for f in faults]
     types = [bool(GLX_IOMMU_TYPE.match(f)) for f in faults]
@@ -103,8 +98,7 @@ def glx_tray_repower_ran(text: str) -> bool:
 
 
 def tt_smi_installed() -> str:
-    """Spec 04 I123: the version of the tt-smi in the broker's venv, plus ``+g<commit>`` for one installed from git, read
-    from disk on each call (an update may swap it). "" when it cannot be read. Never raises."""
+    """Spec 04 I123: venv tt-smi version (``+g<commit>`` for git), read per call; "" if unreadable, never raises."""
     try:
         dist = importlib.metadata.distribution("tt-smi")
         origin = json.loads(dist.read_text("direct_url.json") or "{}")
@@ -115,8 +109,7 @@ def tt_smi_installed() -> str:
 
 
 def _reset_facts(argv: list, text: str) -> dict:
-    """What ``reset_done`` says about the tool and the reset: which tt-smi ran and, for a mesh reset, whether the tray
-    re-power ran (spec 04 I97 (c)) and, for the pinned tt-smi, how many times it reset (I123)."""
+    """What ``reset_done`` adds: tt-smi version; for mesh resets, tray re-power (spec 04 I97 (c)) and tries (I123)."""
     facts: dict = {"tt_smi": tt_smi_installed()}
     if "-glx_reset" in argv:
         facts["tray_repower"] = glx_tray_repower_ran(text)
@@ -130,8 +123,7 @@ def _reset_facts(argv: list, text: str) -> dict:
 # needs_hw_init, so from here every read of that chip is a real bus read again.
 GLX_POST_RESET_FAILED = re.compile(r"POST_RESET failed for device /dev/tenstorrent/(\d+)\.")
 
-# Spec 04 I123: a PCI write of the pinned tt-smi (its rescan, or a chip's unbind, IOMMU type or bind) was refused, or did
-# not return in 10 s and was left blocked in the kernel. The line is the same; only the second keeps the scope alive.
+# Spec 04 I123: a pinned tt-smi PCI write refused, or left blocked >10 s; only a blocked one keeps the scope alive.
 GLX_PCI_WRITE_FAILED = re.compile(r"Warning: could not write /sys/bus/pci/")
 
 # A PCI rescan write or a chip's `remove` waits on the kernel's PCI rescan/remove lock and
@@ -190,8 +182,7 @@ def pci_wedged_refusal(context: str, log) -> str:
 # this long. The device stays flagged throughout, so no tenant job reaches it.
 RESET_COOLDOWN_SEC = 600
 
-# Spec 04 I123: the pinned tt-smi can end sooner than the 30 s the released one settles. The reset waits out the
-# rest, so the broker touches no chip earlier after a re-power than with the released one.
+# Spec 04 I123: the pinned tt-smi can end before 30 s; the reset waits out the settle so no chip is touched early.
 RECOUNT_SETTLE_SEC = 30
 
 # The escalation latch stops an episode climbing twice, but "does not repeat" must never mean
@@ -629,8 +620,7 @@ class RecoveryMechanism:
         # Spec 04 I103: names the device holders outside every broker scope with each power-cycle request,
         # whatever road requests it. Bounded by its owner, never raises, never holds the cycle.
         self.power_cycle_journal: Optional[Callable[[str], Awaitable[None]]] = None
-        # Spec 04 I122: the fault signature each power-cycle record carries; the broker sets it. Bounded by its owner,
-        # never raises; None (no read) leaves the record unsigned, which never counts toward the hardware-fault rule.
+        # Spec 04 I122: the fault signature a power-cycle record carries (None: unsigned, never counts toward the rule).
         self.fault_signature: Optional[Callable[[], Awaitable[Optional[str]]]] = None
         # Owes the pollers a step left stopped to the broker's next close to HEALTHY (spec 03 I66,
         # 04 I12); the broker sets it. Called with what the step was.
@@ -740,11 +730,9 @@ class RecoveryMechanism:
         # The episode whose unforced escalation already climbed past its spent mesh reset (I87).
         self.spent_climb_since: Optional[str] = None
         # The last Galaxy mesh reset this process launched: {"episode", "started", "ended"} (monotonic
-        # seconds), plus ``aer_killed``: its post-reset check was killed by an AER burst that lost no chip, so the
-        # sweep does not space from it (spec 04 I119). The last-chance sweep spaces the episode's second from it
-        # (spec 04 I93); None until one ran.
+        # seconds), plus ``aer_killed``: its post-reset check was killed by an AER burst that lost no chip, so the sweep
+        # does not space from it (I119); the last-chance sweep spaces its second from it (I93); None until one ran.
         self.last_mesh_reset_run: Optional[dict] = None
-        # Whether the last post-reset verify ended as a fabric check the AER stop killed with no chip lost (I119).
         self.verify_aer_killed: bool = False
         # The ``last_reset_monotonic`` of the last reset whose own post-reset check read every expected
         # chip present (enum+ARC passed); None until one did. A chip off the bus after that check dropped
@@ -988,8 +976,7 @@ class RecoveryMechanism:
         return None
 
     def tt_smi_laps_spent(self, hold_since: str, off_now) -> bool:
-        """True when tt-smi reset the mesh several times in one call of this hold and every chip off the bus now is one
-        that call left off: no mesh reset runs again for them (spec 04 I123)."""
+        """True when tt-smi reset repeatedly this hold and left off all chips still off: no mesh reset reruns (I123)."""
         now = set(map(str, off_now or ()))
         return bool(now and hold_since) and any(
             e.get("laps_spent") and e.get("episode") == hold_since and now <= set(e.get("off_after") or ())
@@ -1112,7 +1099,6 @@ class RecoveryMechanism:
 
     @staticmethod
     def _listed_reset_scopes() -> Optional[list[str]]:
-        """The reset scopes systemd lists as running, or None when it did not answer."""
         try:
             out = subprocess.run(
                 [
@@ -1383,8 +1369,7 @@ class RecoveryMechanism:
                                 pass
                     await proc.wait()
 
-                # The reset ends with its process, not with its output: a PCI write that tt-smi left blocked in the
-                # kernel keeps the pipe open (spec 04 I123).
+                # The reset ends with its process, not its output: a blocked PCI write keeps the pipe open (I123).
                 reader = asyncio.create_task(read())
                 while not reader.done() and proc.returncode is None:
                     await asyncio.wait({reader}, timeout=0.5)
@@ -1461,9 +1446,8 @@ class RecoveryMechanism:
         return rc, text
 
     async def _adopt_stuck_pci_write(self, unit: str, log) -> None:
-        """Spec 04 I123: tt-smi has ended but a PCI write it left in scope ``unit`` may still hold a kernel lock. Treat
-        it as the broker's own PCI write in flight, so it latches PCI-wedged on the same bound and no hold lifts over it.
-        The scope is no reset any more: it must not defer the power cycle, which alone frees that lock."""
+        """Spec 04 I123: tt-smi ended; a PCI write left in scope ``unit`` may hold a kernel lock. Treat it as our own
+        write in flight (same PCI-wedged bound, no hold lifts over it); not a reset, so never defer the power cycle."""
         self.ended_scopes.add(unit)
 
         def wait_gone() -> None:
@@ -1712,9 +1696,8 @@ class RecoveryMechanism:
                 raise asyncio.CancelledError()
 
     async def _settle_after_recount(self, recount_at: float, log) -> bool:
-        """Spec 04 I123: the pinned tt-smi can end within seconds of the tray re-power. Wait out the rest of
-        RECOUNT_SETTLE_SEC with the sampler off. A cancel does not cut it: the caller's cleanup must not read the chips
-        earlier. Returns whether one came."""
+        """Spec 04 I123: the pinned tt-smi can end soon after the tray re-power; wait out the rest of RECOUNT_SETTLE_SEC
+        with the sampler off. A cancel does not cut it (cleanup must not read chips early). Returns whether one came."""
         left = recount_at + RECOUNT_SETTLE_SEC - time.monotonic()
         if left <= 0:
             return False
@@ -1737,8 +1720,7 @@ class RecoveryMechanism:
         not show that re-power went out on op_mode 0x3 (no settle count, a 0x0 fallback, a guard refusal, or no reset at
         all) and tt-smi did not exit 0, a rescan would re-enumerate the removed chip un-reset. Journals
         pci_rescan_withheld (mesh_reset_failed); the chips stay isolated, and the failed reset sends the hold on to its
-        next rung at once. Nothing is withheld with no chip removed by the broker, or when tt-smi exited 0: it does so only
-        after its own wait found every chip, which it reaches only past the re-power."""
+        next rung at once. Nothing is withheld with no chip removed, or when it exited 0 (only past the re-power)."""
         if rc == 0 or ipmi_guard.bmc_step_ok(text):
             return False
         removed = pci.removed_chip_ids()
@@ -1864,12 +1846,9 @@ class RecoveryMechanism:
             return True
 
     def _watch_mesh_reset(self, argv: list[str], on_output):
-        """Watch a mesh reset's output: each chip tt-smi reports as failing POST_RESET (post_reset_failed), for the cut
-        that runs once tt-smi has exited (spec 03 I83); that it gave up waiting for a chip (spec 04 I97); and when the
-        pinned tt-smi first recounted the chips after its last re-power (I123). It starts nothing: no rescan runs while tt-smi does (I81).
+        """Watch a mesh reset's output: POST_RESET failures (spec 03 I83), give-up (spec 04 I97), recount (I123).
 
-        Returns (the output callback to run the reset with, the watch's state). Not a mesh reset: the callback is the
-        caller's own."""
+        Starts nothing: no rescan while tt-smi runs (I81). Returns (callback, state); not a mesh reset: caller's own."""
         if "-glx_reset" not in argv:
             return on_output, {}
         self.last_reset_driver_wait_failed = False
@@ -2779,10 +2758,9 @@ class RecoveryMechanism:
             return 0.0
         return _past_epoch(at, now_epoch) or 0.0
 
-    def hardware_fault_cycles(self, now_epoch: Optional[float] = None) -> list[dict]:
-        """The broker power cycles that ran in the current streak, oldest first (spec 04 I122): after the last
-        verified release (the I65 streak) and after the last operator clear or repair, missed requests left out."""
-        now_epoch = time.time() if now_epoch is None else now_epoch
+    def hardware_fault_cycles(self) -> list[dict]:
+        """Power cycles in the current streak (spec 04 I122, I65), oldest first; missed requests left out."""
+        now_epoch = time.time()
         start = max(self._streak_start(now_epoch), hardware_fault.cleared_at(health_dir() / hardware_fault.RECORD_FILE))
         return [
             r
@@ -2790,11 +2768,10 @@ class RecoveryMechanism:
             if r.get("action") == "power-cycle" and _epoch_after(r.get("at_epoch"), start, now_epoch)
         ]
 
-    def hardware_fault_candidate(self, now_epoch: Optional[float] = None) -> Optional[str]:
+    def hardware_fault_candidate(self) -> Optional[str]:
         """The signature a hardware-fault record could open for, else None: the streak ends in at least
-        ``HARDWARE_FAULT_CYCLES`` cycles with one signature, and the host has booted since the last of them (a read
-        taken before that boot says nothing about whether the cycle healed). Reads the ledger only."""
-        cycles = self.hardware_fault_cycles(now_epoch)
+        ``HARDWARE_FAULT_CYCLES`` cycles with one signature, and a boot since the last. Reads the ledger only."""
+        cycles = self.hardware_fault_cycles()
         sig, n = hardware_fault.trailing_run([c.get("fault_signature") for c in cycles])
         boot = self._current_boot_id()
         if sig is None or n < hardware_fault.HARDWARE_FAULT_CYCLES or not boot or cycles[-1].get("boot_id") == boot:

@@ -110,10 +110,9 @@ def _is_galaxy(board_types: Optional[list], glx_board_types: tuple) -> Optional[
 def _reboot_min_dead_chips(expected: int) -> int:
     """Fewest dead chips that justifies the destructive power-cycle rung (the only host rung).
 
-    Below this the wedge is a single/few-chip fault the galaxy reset cures (a frozen active eth core is one: the idle
-    relift's reset clears it) while the holder-kill covers the dead-BAR-read MCE path — so a power cycle there kills
-    every in-flight tenant/agent for a fault a reset heals. At or above it the mesh is
-    mostly gone, which a reset alone does not recover. Floored at 2 so one dead chip never power-cycles the host;
+    Below this the galaxy reset cures the fault (a frozen eth core is one) and the holder-kill covers the dead-BAR-read
+    MCE path — a power cycle kills every tenant/agent for a fault a reset heals. At or above it the mesh is mostly gone,
+    which a reset alone does not recover. Floored at 2 so one dead chip never power-cycles the host;
     the fraction is per-host tunable and a malformed value falls back rather than crashing start."""
     try:
         frac = float(os.environ.get("TT_DEVICE_MCP_REBOOT_MIN_DEAD_FRAC", "0.5"))
@@ -130,10 +129,9 @@ def _galaxy_reset_min_dead_chips(expected: int) -> Optional[int]:
     reset-any-unhealthy behavior.
 
     The galaxy reset is the measured all-chip drop: run against a single/few-chip off-bus wedge it takes the mesh with
-    it — one chip off the bus, one -glx_reset, and the other 31 go to 0xFFFFFFFF until a power cycle. Only a mass
-    drop is worth the reset. So a below-floor off-bus drop HOLDS (no tenant runs on the held mesh) and only a mass drop
-    resets. A chip that is PRESENT with a frozen eth core is a different fault: it is not subject to this floor and
-    takes the idle relift's present-mesh reset (spec 03 I56). This floor gates the reset itself.
+    it — one chip off the bus, one -glx_reset, and the other 31 go to 0xFFFFFFFF until a power cycle. Only a mass drop
+    is worth the reset: a below-floor off-bus drop HOLDS (no tenant runs on the held mesh). A PRESENT chip with a
+    frozen eth core instead takes the idle relift's present-mesh reset (spec 03 I56). This floor gates the reset itself.
 
     Default-safe: unset -> the mass-drop floor (frac 0.5), because a single galaxy reset on a single-chip wedge is the
     measured way the whole mesh is lost, and the idle relift now lifts a below-floor hold on its own so holding costs no
@@ -171,9 +169,8 @@ def _galaxy_reset_min_dead_chips(expected: int) -> Optional[int]:
 def _eth_freeze_holds() -> bool:
     """Whether a frozen active-eth-core heartbeat routes the gate to HOLD rather than a reset.
     ON by default: enum + ARC + snapshot have all passed by the time a frozen verdict exists, so
-    it is a single-chip eth-firmware freeze, and the galaxy reset the unhealthy path would run
-    instead is the measured drop that takes all 32 chips to 0xFFFFFFFF; the idle relift resets a
-    confirmed freeze later (03 I56). The
+    it is a single-chip eth-firmware freeze; the galaxy reset the unhealthy path would run instead is the measured drop
+    that takes all 32 chips to 0xFFFFFFFF; the idle relift resets a confirmed freeze later (03 I56). The
     kill switch (TT_DEVICE_MCP_ETH_FREEZE_HOLD=0) restores that reset for an operator who needs it."""
     return os.environ.get("TT_DEVICE_MCP_ETH_FREEZE_HOLD", "1").strip() != "0"
 
@@ -389,10 +386,8 @@ def _stuck_hold_reset_due(
     keeps holding to the ceiling. Age is read off the idle-latched episode clock; a missing or unparseable stamp fails
     closed (not due). The caller applies the arm switch, retry-spacing, no-tenant and reset-scope guards on top.
 
-    ``measured_fault`` (spec 03 I56): the fault is already proven on this present mesh — the hold's last fabric pass
-    MEASURED a failure (not a 77 skip), or the relift's own heartbeat read confirmed an eth core frozen — so the grace
-    has nothing left to wait out and the reset is due at once. Both are classes the galaxy reset cures, and waiting the
-    grace first only stretches the time-to-recover."""
+    ``measured_fault`` (spec 03 I56): the fault is already proven on this present mesh — a MEASURED fabric failure (not
+    a 77 skip) or a frozen eth core confirmed by the relift's read — so the reset is due at once, with no grace."""
     if off_bus != 0:
         return False
     if not hold_since:
@@ -539,9 +534,8 @@ def _route(
     * ``sbr_candidates > 0`` (and a bridge reset did not JUST fail) -> ``STAGE_BRIDGE_RESET``: chips
       eligible for a per-chip bridge reset (all-ones-isolated, or a below-floor gone chip when
       opted in) get that surgical rung first.
-    * ``kill_reset_due`` with every chip present and none frozen -> ``STAGE_SMI_RESET``: a job the
-      broker stopped mid-run, by its timeout or a requested kill (spec 03 I69); the caller grants
-      this once per hold episode, and the full check, fabric included, decides the release.
+    * ``kill_reset_due`` with every chip present and none frozen -> ``STAGE_SMI_RESET``: a job the broker stopped
+      mid-run, by its timeout or a requested kill (spec 03 I69); granted once per episode; the fabric check decides.
     * ``arc_not_ready > 0`` with nothing off the bus -> ``STAGE_SMI_RESET`` (spec 04 I105): every
       chip is on the bus and at least one reads ENODATA on a bound, link-up endpoint (I24), so the
       driver is waiting for the post-reset init only the mesh reset (POST_RESET, board re-init)
@@ -581,8 +575,7 @@ def _route(
             return _HOST_ESCALATION_STAGE.get(host_escalation, host_escalation)
         return WAIT
     if healthy and not fault_reported:
-        # Spec 03 I119: with the automatic pass off, a missing fabric verdict is no 77 and holds nothing. A recorded one
-        # still does: the quick check records it only when the chips' IOMMU modes differ (I134).
+        # Spec 03 I119: auto pass off: a missing verdict is no 77 and holds nothing; a recorded one still holds (I134).
         if (
             (fabric_auto or fabric_ran)
             and fabric_ok is None
@@ -786,8 +779,7 @@ def _placement_text(placement: list) -> str:
 
 
 # Issue #26 (spec 04 I19): a tray with this many chips off the bus at the FIRST sighting is a tray that has lost power,
-# not a chip that dropped. Such an onset gets a read-only capture of the BMC/PCIe state in front of the ladder;
-# the ladder itself, and the power cycle only when the ladder fails, are unchanged.
+# not a chip that dropped. Such an onset gets a read-only BMC/PCIe capture before the unchanged ladder.
 TRAY_DOWN_MIN_CHIPS = 4
 
 # Spec 04 I97: the budget for one Galaxy mesh reset of a whole mesh (about 35 s seen) and the settle
@@ -1166,8 +1158,7 @@ class GalaxyRecovery(Recovery):
         verdict instead and never TERMINAL — see :meth:`_fire_gate_rung`.
 
         Every caller passes here first, so this is where a tray-down onset (spec 04 I19) is latched and, before its
-        first rung, given the read-only capture. Then the ladder runs exactly as it would have, with the caller's own
-        evidence and stage.
+        first rung, given the read-only capture; the ladder then runs unchanged with the caller's evidence and stage.
 
         ``measured_fault`` reaches the present ladder only: the hold stands on a MEASURED fabric failure, so its reset
         is due without the grace (spec 03 I56; see ``_stuck_hold_reset_due``).
@@ -1221,7 +1212,7 @@ class GalaxyRecovery(Recovery):
             return OUTCOME_WAITING  # spec 03 I129: no rung, sweep or power cycle; the hold stays
         rung, _, gate_phase = phase.partition("/")
         if await self._tray_down_latch(expected, beats) == TRAY_DOWN_ONSET and not self._td["captured"]:
-            await self._tray_down_prelude(expected, log)
+            await self._tray_down_prelude(expected)
         direct = await self._power_cycle_direct_from_escalate(rung, gate_phase, stage, expected, beats, log)
         if direct is not None:
             return direct
@@ -1605,8 +1596,7 @@ class GalaxyRecovery(Recovery):
                 # runs no reset and holds the device; the post-boot startup gate re-proves the mesh.
                 await self._offbus_gated_power_cycle(len(offbus_set), expected, hold_since, log)
             elif offbus_set and (ev is None or ev.last_action != STAGE_BRIDGE_RESET):
-                # Spec 04 I89: a generic below-floor drop gets its kept rungs now (SBR of
-                # the chips the defaults allow), not at the 10-min bound. A broker restart empties
+                # Spec 04 I89: a below-floor drop gets kept rungs now, not at the 10-min bound. A broker restart empties
                 # isolated_chips, so without this a chip off the bus at startup waited for the bound.
                 return await self._below_floor_gate_rungs(offbus_set, expected, log, gate_phase, hold_since)
             return OUTCOME_WAITING
@@ -1651,8 +1641,7 @@ class GalaxyRecovery(Recovery):
                     self.mechanism.mark_mesh_reset_failed()
                     metrics.stage_fired("smi_reset", "blocked")
                     return OUTCOME_WAITING
-            # Spec 04 I32: a job boundary's reset is fired inside the gate, after the gate's own settle was decided,
-            # so its verify settles from the reset's end before the full check (the other phases keep their time).
+            # Spec 04 I32: a job boundary's reset fires inside the gate, so its verify settles from the reset's end.
             self.settle_next_verify = gate_phase in ("post-job", "post-step")
             try:
                 recovered = await self._reset_and_verify_device(indices, log)
@@ -1708,8 +1697,7 @@ class GalaxyRecovery(Recovery):
     _td_reset_seen: bool = False
 
     def tray_down_episode_end(self) -> None:
-        """The episode closed (the gate released the mesh): the next off-bus sighting is a fresh onset, and a reset
-        before this point no longer counts."""
+        """The episode closed (the gate released the mesh): a reset before this point no longer counts."""
         self._td = None
         self._td_reset_seen = False
         self.mechanism.reset_since_release = False
@@ -1779,9 +1767,8 @@ class GalaxyRecovery(Recovery):
             bundle, onset, trays=trays, all_trays=sorted(tray_map), pci_targets=targets
         )
 
-    async def _tray_down_prelude(self, expected: int, log) -> None:
-        """A tray-down onset, before the ladder's first rung: the read-only capture, once per episode. It never waits
-        for a tenant; the caller then runs the ladder exactly as it would have."""
+    async def _tray_down_prelude(self, expected: int) -> None:
+        """A tray-down onset, before the ladder's first rung: the read-only capture, once per episode."""
         td = self._td
         td["captured"] = True
         onset = {"off_per_tray": td["onset"], "off": td["off"], "expected": expected, "epoch": td["epoch"]}
@@ -1862,8 +1849,7 @@ class GalaxyRecovery(Recovery):
                 return frozenset()
             if rec[2] >= start - SBR_RECORD_ADOPT_SEC:
                 chips = rec[1]
-        # A chip seen back on the bus since its round (the rung, a rescan, the mesh reset)
-        # is out of the record: a later drop is a new one and gets its own round.
+        # A chip back on the bus since its round is out of the record: a later drop gets its own round.
         seqs = rec[3] if len(rec) > 3 else {}
         return frozenset(c for c in chips if seqs.get(c, chip_back_seq(c)) == chip_back_seq(c))
 
@@ -2249,8 +2235,7 @@ class GalaxyRecovery(Recovery):
         one chip; the hold clock known; this hold phase's sweep not spent; not a fabric link-short hold
         (I79/I83: those go to the power cycle at once); every expected chip on the bus, none isolated or
         removed (classes A, B and C keep their own paths); no BMC guard finding (I91); and the first
-        mesh reset ran in this episode and its check did not end as an AER-killed pass that lost no chip
-        (I119). The wait holds the device (the hold stands, no job runs); the
+        mesh reset ran in this episode with no AER-killed check that lost no chip (I119). The wait holds the device; the
         sweep's own guards (tenant, a reset cycling in its scope, the I87 phase) are read after it."""
         argv = self.reset_argv(list(range(expected)))
         if expected <= 1 or "-glx_reset" not in argv or not ipmi_guard.is_mesh_reset(argv):
@@ -2270,8 +2255,7 @@ class GalaxyRecovery(Recovery):
         if run["episode"] != hold_since and run["ended"] < now - age:
             return False
         if run.get("aer_killed"):
-            # Spec 04 I119: that reset's check was cut short by an AER burst with no chip lost. It measured no
-            # settling mesh, so there is no failed attempt to space from; the sweep and its full check run now.
+            # Spec 04 I119: an AER-killed check with no chip lost measured no settling mesh, so the sweep runs now.
             return False
         wait = mesh_repeat.gap_wait(
             since_first_end_sec=now - run["ended"], hold_age_sec=age, bound_sec=_stuck_hold_ceiling_sec()

@@ -11,8 +11,8 @@
 #   TTDEV_VENV=/path/to/broker/venv    # venv we pip-install into
 #   TTDEV_MIN_APPLY_INTERVAL_SEC=1800  # optional: min seconds between applies (default 1800; 0 = off)
 #   TTDEV_UPDATE_IDLE_CMD='<command>'  # optional: exit 0 = the preemptable job's holder is idle (see Idle-only)
-#   TTDEV_UPDATE_WINDOW_FILE=/path     # optional: while this file exists, an update may end a warm worker (see Idle-only)
-#   TTDEV_UPDATE_WINDOW_ONLY=1         # optional, needs the window file: install only while it is fresh and root's (see Idle-only)
+#   TTDEV_UPDATE_WINDOW_FILE=/path     # optional: window for ending a warm worker (see Idle-only)
+#   TTDEV_UPDATE_WINDOW_ONLY=1         # optional, needs the window file: install only inside it (see Idle-only)
 #
 # A new sha also waits for its branch to go quiet (600 s) or for the oldest unapplied sha to
 # have waited 3600 s, whichever comes first (spec 08 I21, burst coalescing). Code defaults.
@@ -35,8 +35,7 @@
 #
 # Idle-only: an update applies at an idle moment and never otherwise. It never interrupts an
 # in-flight device op, and it never takes the dispatch hold, drains, preempts or restarts the broker
-# while a non-preemptable job runs (a child, a job scope or a device holder), any job is queued (but
-# for a job the broker itself holds back at a job end, below), or
+# while a non-preemptable job runs (child, job scope or device holder), any job is queued (but one held at job end), or
 # a running preemptable job's holder does not say it is idle (spec 08 I24). The holder says so through
 # an optional command, TTDEV_UPDATE_IDLE_CMD in /etc/default/tt-device-broker: run as root through
 # bash with a 15 s limit, exit 0 = no work in flight and nothing holds the box; any other exit, a
@@ -44,21 +43,17 @@
 # said so, and does nothing else, so a live job never feels the updater; the next lap looks again,
 # and no time bound forces an apply on a busy box. A running job is handed over only inside a window
 # its owner gives (TTDEV_UPDATE_WINDOW_FILE), and the idle command still gates it (spec 08 I24).
-# With TTDEV_UPDATE_WINDOW_ONLY=1 the window counts only while its file is a regular file owned by root and
-# under 60 minutes old, and it gates every install: an idle box, a job-end lap, a retry, a broken broker's
-# early apply and a rollback too. Outside the window the lap defers (`outside the owner's update window`), takes no hold and
-# removes $ROOT/update-ready, so the broker starts no job-end hold either; inside it the idle command,
-# when set, is asked on an idle box as well. Unset, the rules are as before. Only
-# on an idle box does the lap hold dispatch
+# With TTDEV_UPDATE_WINDOW_ONLY=1 the window is open only while its file is regular, root-owned and under
+# 60 minutes old, and it gates every install: outside it the lap defers, takes no hold and removes
+# $ROOT/update-ready so no job-end hold starts; inside it the idle command, when set, is asked on an idle
+# box too. Only on an idle box does the lap hold dispatch
 # (spec 08 I18: the broker starts no queued job while the hold names a live pid, so a job queued
-# behind the restart waits, persisted, for the new broker), and it counts again under that hold (with the
-# window-only setting it checks the window and asks the idle command again too): a job that appeared in
-# between, or a window that closed, releases the hold at once and defers. A preemptable job that is idle is then handed over by the broker's own preempt.
-# A box whose worker resubmits seconds after every job end is never idle at a timer lap, so the broker
-# starts this lap itself at a natural job end while an update is ready (a busy deferral writes
-# $ROOT/update-ready), and holds dispatch for a bounded time (spec 01 I74), marking that in $HOLD's
-# directory as update-job-end-hold. A job queued under a live mark is not busy: it stays queued,
-# persisted, and the new broker runs it (spec 08 I33).
+# behind the restart waits, persisted, for the new broker), and it counts again under that hold (with
+# window-only, window and idle command too): a job that appeared or a window that closed releases the hold and defers.
+# A box whose worker resubmits seconds after every job end is never idle at a timer lap, so while an update
+# is ready (a busy deferral writes $ROOT/update-ready) the broker starts this lap at a job end and holds
+# dispatch for a bounded time (spec 01 I74), marked update-job-end-hold in $HOLD's directory; jobs queued
+# under a live mark stay queued and the new broker runs them (spec 08 I33).
 set -u
 
 [ -r /etc/default/tt-device-broker ] && . /etc/default/tt-device-broker
@@ -76,9 +71,8 @@ BR="${TTDEV_BRANCH:-}"; VENV="${TTDEV_VENV:-}"; ROOT="${TTDEV_ROOT:-}"
 # unprivileged user could write to it would be a way to choose what root installs.
 CLONE="$ROOT/src"
 STATE="$ROOT/installed.sha"
-# The sha that has passed every gate and waits only for an idle moment (spec 08 I33). Written by a
-# busy deferral, so the broker holds dispatch at a job end only for an update a lap could install; gone
-# when a gate defers again, when the sha is installed and when it is current.
+# The sha that passed every gate and waits for an idle moment (spec 08 I33), written by a busy
+# deferral; removed when a gate defers, when the sha is installed and when it is current.
 READY="$ROOT/update-ready"
 # Pinned to the version validated on hardware (40 active-eth cores, 0.5s read).
 ETH_EXALENS_VERSION="0.3.20"
@@ -90,8 +84,7 @@ exec 9>"$ROOT/.autoupdate.lock"
 flock -n 9 || { echo "autoupdate: another run holds the lock; skipping" >&2; exit 0; }
 
 # The serving owner's window (spec 08 I24): open while TTDEV_UPDATE_WINDOW_FILE exists. Opt-in with
-# TTDEV_UPDATE_WINDOW_ONLY=1: nothing installs outside the window, and the file must also be fresh (below).
-# With the setting on and no window file named, the window is always closed.
+# TTDEV_UPDATE_WINDOW_ONLY=1: nothing installs outside it, and with no file named it is always closed.
 WINDOW_FILE="${TTDEV_UPDATE_WINDOW_FILE:-}"
 WINDOW_ONLY="${TTDEV_UPDATE_WINDOW_ONLY:-0}"
 if [ "$WINDOW_ONLY" = "1" ] && [ -z "$WINDOW_FILE" ]; then
@@ -106,28 +99,22 @@ window_file_fresh() {  # <file> [<max age, s>]
     printf -v now '%(%s)T' -1
     [ "$mtime" -le "$now" ] && [ $(( now - mtime )) -lt "${2:-3600}" ]
 }
-# Until the install starts, the last 10 minutes do not count: a window that ran out between the install and the
-# restart would leave the old broker on the new code. From the install on, the full 60 minutes do.
+# Before the install the last 10 minutes do not count so a window cannot lapse before the restart; after, all 60.
 WINDOW_MAX_AGE=3000
 window_open() {
     [ -n "$WINDOW_FILE" ] || return 1
     if [ "$WINDOW_ONLY" = "1" ]; then window_file_fresh "$WINDOW_FILE" "$WINDOW_MAX_AGE"; else [ -e "$WINDOW_FILE" ]; fi
 }
-# True when the setting is on and the window is closed: the lap may not install now.
 outside_window() { [ "$WINDOW_ONLY" = "1" ] && ! window_open; }
-# Outside a window-only window nothing is ready to install: drop a marker an earlier lap left, so the
-# broker holds no job end for it (spec 08 I33).
+# Outside a window-only window nothing is ready, so drop any READY marker an earlier lap left (spec 08 I33).
 if outside_window && [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null || true; fi
 # The dispatch hold's path, set here because the idle command's scratch file sits beside it.
 HOLD=/run/tt-device-broker/dispatch-hold
-# The optional TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash, with a 15 s limit, once a
-# preemptable job runs (with the window-only setting also on an idle box and before the install's last
-# look). Exit 0 says its holder has no work in flight and nothing holds the box. Any other exit, a
-# timeout, or no command set, says busy: the safe default.
+# TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash with a 15 s limit, once a preemptable job
+# runs (with window-only also on an idle box and before the restart). Exit 0 = idle, anything else = busy.
 IDLE_CMD="${TTDEV_UPDATE_IDLE_CMD:-}"
 IDLE_CMD_TIMEOUT=15
-# The first line of the command's stdout, printable characters only and at most 200, is kept in
-# $idle_verdict and logged with the lap's decision, so the log says why the holder said busy or idle.
+# The first line of its stdout (printable, max 200 chars) is kept in $idle_verdict and logged with the decision.
 idle_verdict=""
 idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
     local rc=0 out="${HOLD}.idle.$$"
@@ -272,14 +259,11 @@ fi
 installed_sha=""; { IFS= read -r -d '' installed_sha < "$STATE"; } 2>/dev/null
 while [ "${installed_sha%$'\n'}" != "$installed_sha" ]; do installed_sha="${installed_sha%$'\n'}"; done
 
-# Rollback of a build whose start check failed (spec 08 I34). The broker, after an update restart onto a
-# device that was healthy with every chip on the bus, holds the device and writes the failing sha to
-# rollback-request instead of resetting anything (spec 03 I129). This lap then reinstalls the build that ran
-# before (previous.sha, written by every restarting apply) and restarts onto it: that build's own start check
-# decides the release (spec 03 I4/I11). The failing head is remembered in bad-head, so the branch's own tip
-# is not applied again until the branch moves past it. The coalescing, the rate limit, the recovery deferral,
-# and the queued-job bar do not wait for this lap: the device is held and nothing runs on it. The device-op
-# bar, a running job, a window-only box's window (spec 08 I24) and the last look before the restart still do.
+# Rollback of a build whose start check failed (spec 08 I34): the broker holds the device and writes the failing
+# sha to rollback-request instead of resetting (spec 03 I129). This lap reinstalls the build that ran before
+# (previous.sha) and restarts onto it; its start check decides the release (spec 03 I4/I11). bad-head bars the
+# failed tip until the branch moves past it. Coalescing, rate limit, recovery deferral and the queued-job bar do
+# not apply (device held); the device-op bar, a running job, the window (spec 08 I24) and the last look still do.
 ROLLBACK_REQUEST="$ROOT/rollback-request"
 PREVIOUS_SHA="$ROOT/previous.sha"
 BAD_HEAD="$ROOT/bad-head"
@@ -306,9 +290,8 @@ if [ -e "$ROLLBACK_REQUEST" ]; then
         echo "autoupdate: rolling back ${rb_bad:0:9} -> ${prev_sha:0:9}: the broker's start check failed on a healthy device" >&2
     fi
 fi
-# Whether the venv has another tt-smi than the box's TTDEV_TT_SMI_PINNED asks for (spec 08 I36): then a lap at the
-# installed sha is not current, and it applies through every gate below like an update. TT_SMI_PENDING: an install
-# that swapped the tt-smi has not reached its restart.
+# Whether the venv has another tt-smi than TTDEV_TT_SMI_PINNED asks for (spec 08 I36): then a lap at the
+# installed sha applies through every gate like an update. TT_SMI_PENDING: swapped, not yet restarted.
 TT_SMI_PENDING="$ROOT/tt-smi.pending"
 tt_smi_differs() {
     [ -e "$TT_SMI_PENDING" ] && return 0
@@ -324,8 +307,7 @@ elif [ "$rollback" = 0 ] && [ -n "$bad_sha" ]; then
     echo "autoupdate: head ${remote_sha:0:9} failed its start check and was rolled back; waiting for the branch to move past it" >&2
     exit 0
 fi
-# A recorded validator wait that no lap will finish (spec 08 I35): its build is stopped, the validator timer that
-# the build start stopped runs again, and the record goes.
+# A recorded validator wait no lap will finish (spec 08 I35): stop its build, restart the timer, drop the record.
 validator_abandon() {
     local k=""
     read -r k _ < "$ROOT/validator.defer" 2>/dev/null || true
@@ -578,7 +560,6 @@ if [ -z "$why_restart" ] && outside_window; then
     exit 0
 fi
 if [ -z "$why_restart" ] && [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && ! idle_cmd_says_idle; then
-    # The window is open but its holder is back at work: the no-restart apply waits for the idle command too.
     au_log deferred "$idle_why; no hold, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 fi
@@ -721,17 +702,14 @@ au_exit() {
         || au_log failed "apply stopped before the restart (exit $rc); installed.sha unchanged, the next lap retries"
 }
 
-# A pin change (spec 08 I35): the new broker's startup check runs the tool under validator/current, and the
-# build of the new key takes a long while. Restarting before it has landed leaves the check on the previous
-# pin's tool, or on none (exit 77, the device held for the whole build). So the build starts first, from the
-# pulled tree and with its own installer, without moving `current` (the broker still running keeps its tool),
-# and the lap that starts it installs nothing: it records the wait and ends. The install and the restart come
-# in one pass on the first lap that finds the key built in either slot, and `current` moves inside that pass,
-# right before the restart. Nothing is drained or preempted, and past VALIDATOR_WAIT_SEC the lap installs and
-# restarts anyway.
+# A pin change (spec 08 I35): the new broker's startup check runs the tool under validator/current, whose
+# build takes long; restarting before it lands leaves the check on the old tool or none (exit 77, device
+# held for the whole build). So the build starts first from the pulled tree with its own installer, `current`
+# unmoved, and the starting lap records the wait and ends. Install and restart come in one pass on the first
+# lap that finds the key built in either slot, `current` moving right before the restart. Nothing is drained
+# or preempted; past VALIDATOR_WAIT_SEC the lap installs and restarts anyway.
 pin_key() {  # <sha>: the pin key of that commit's deploy tree, nothing if unreadable
-    # The commit's own installer names its key, so the key waited for is the key it builds; the staged one
-    # only where the commit's lacks `--key` (an older one would run as an install).
+    # The commit's own installer names its key; the staged one only where the commit's lacks `--key`.
     local d key="" inst
     d="$(mktemp -d)" || return 0
     if git -C "${clone:-}" archive "$1" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
@@ -748,7 +726,7 @@ validator_ready() {  # <key>, the new pin's: `current` is in either build slot o
     if [ -n "$cur" ] && { [ "$cur" = "$(readlink -f "$vroot/$1")" ] || [ "$cur" = "$(readlink -f "$vroot/$1.build")" ]; }; then
         return 0
     fi
-    # The build leaves `current` alone (--no-flip); the pulled tree's installer, which knows it, says if the slot is done.
+    # The build leaves `current` alone (--no-flip); the pulled tree's installer, if it knows it, says if the slot is done.
     d="$(mktemp -d)" || return 1
     if git -C "${clone:-}" archive "${remote_sha:-}" deploy 2>/dev/null | tar -x -C "$d" 2>/dev/null; then
         inst="$d/deploy/install-fabric-validator.sh"
@@ -778,9 +756,8 @@ validator_defer() {  # <why>: the lap ends here, installing and restarting nothi
     exit 0
 }
 validator_unit() { printf 'tt-device-fabric-validator-%s' "$new_key"; }
-# Once a lap has recorded the wait, a later one waits before the busy gates, so it takes no dispatch hold and
-# preempts nothing. It waits only while that key's build runs: a build that ended without landing falls
-# through to the gates, and validator_start restarts it on an idle or handover lap.
+# Once a lap has recorded the wait, a later one waits before the busy gates, taking no dispatch hold and
+# preempting nothing. It waits only while that key's build runs; otherwise validator_start restarts it.
 validator_wait() {
     local v_waited
     validator_unbuilt || return 0
@@ -791,14 +768,12 @@ validator_wait() {
 }
 [ ! -e "$VALIDATOR_PENDING" ] || validator_wait
 
-# The build's start, run on an idle lap, or on a handover lap before it hands over (below), and in either case before the install. The pulled tree's
-# deploy files are extracted beside the build, which outlives the lap (the pin finds its patches next to
-# itself), and its own installer runs the build: the staged one belongs to the installed commit and may not
-# read the new pin. It builds in its own slot and leaves `current` on the old key (`--no-flip`), as the old
-# broker and the fabric check still use it. The unit runs at the priority of
-# tt-device-fabric-validator.service and is bounded by its timeout. The old pin's hourly timer is stopped
-# meanwhile, so no second run of the installer competes for the build lock. The install's apply-host-config
-# enables it again.
+# The build's start, run on an idle lap or on a handover lap before it hands over, always before the install.
+# The pulled tree's deploy files are extracted beside the build (which outlives the lap, the pin finding its
+# patches next to itself), and its own installer runs it (the staged one belongs to the installed commit and
+# may not read the new pin), in its own slot leaving `current` on the old key (`--no-flip`). It runs at the
+# priority and timeout of tt-device-fabric-validator.service, the old timer stopped so no second installer
+# competes for the build lock; apply-host-config enables it again.
 VALIDATOR_PIN_DIR="$ROOT/validator-pin"
 validator_build() {  # <unit>: a build of $remote_sha's pin is running or started; fails if it could not start
     systemctl is-active --quiet "$1.service" && return 0
@@ -870,9 +845,8 @@ hold_write() {
 }
 [ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" "$HOLD.idle.$$" 2>/dev/null || true' EXIT
 
-# The broker's job-end mark (spec 01 I74, 08 I33): "<broker pid> <epoch>". Live while the pid is alive
-# and the mark is no older than the broker's own bound on any dispatch hold (900 s); a dead, stale or
-# unreadable mark is none. Read-only here: the broker writes and removes it.
+# The broker's job-end mark (spec 01 I74, 08 I33): "<broker pid> <epoch>", live while the pid is alive and
+# the mark is at most 900 s old (the broker's dispatch-hold bound). Read-only here; the broker writes it.
 JOBEND_MARK="${HOLD%/*}/update-job-end-hold"
 jobend_mark_live() {
     local m="" mp="" me="" now
@@ -902,9 +876,8 @@ count_busy() {
     # A stopped broker reads MainPID 0, and `pgrep -P 0` lists init and kthreadd: count no kids.
     kids=0
     if [ "${mp:-0}" -gt 0 ] 2>/dev/null; then
-        # One "<pid> <command line>" a line. Under a live job-end mark the broker's own update lap (the
-        # command it starts at the job end, spec 01 I74) is the very lap asking: it is no running job.
-        # Matched on its whole command line; any other child counts.
+        # One "<pid> <command line>" a line. Under a live job-end mark the broker's own update lap (spec 01 I74)
+        # is this very lap, not a running job; matched whole, and any other child counts.
         au_cap out pgrep -P "$mp" -a 2>/dev/null
         while IFS= read -r l; do
             [ -n "$l" ] || continue
@@ -968,14 +941,13 @@ read_preempt() {
 # A busy box defers: no drain, preempt or restart, and a hold taken is released (spec 08 I20, I24).
 defer_busy() {  # <where> <which test said busy>
     rm -f "$HOLD" 2>/dev/null || true
-    # Outside a window-only window nothing is ready to install: no marker, so the broker holds no job end.
     if outside_window; then rm -f "$READY" 2>/dev/null || true; else echo "$remote_sha" > "$READY" 2>/dev/null || true; fi
     echo "autoupdate: $1: busy ($2; children=$kids holders=$holders scopes=${scopes:-0} queued=$queued${queued_held:+ queued_held=$queued_held}); nothing drained or restarted, any hold released, the next lap retries" >&2
     au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0} queued=$queued${queued_held:+ queued_held=$queued_held}) $1: $2; no drain, preempt or restart, any hold released, the next lap retries${idle_verdict:+; idle_verdict=$idle_verdict}"
     exit 0
 }
 # The busy test, on the counts count_busy just made. Idle: returns with handover=0. A running job the
-# broker may preempt, with the update window open and the idle command passing: handover=1 (the broker's own preempt hands it
+# broker may preempt, with the update window open and idle command passing: handover=1 (the broker's preempt hands it
 # over, below). Anything else defers, without a drain or a preempt.
 busy_gate() {  # <where>
     local running=$(( kids + holders + ${scopes:-0} ))
@@ -983,8 +955,7 @@ busy_gate() {  # <where>
     if outside_window; then defer_busy "$1" "outside the owner's update window"; fi
     if [ "$queued" -gt 0 ] && [ "${rollback:-0}" = 0 ]; then defer_busy "$1" "a job is queued"; fi
     if [ "$running" -eq 0 ]; then
-        # Idle. With the window-only setting the idle command still has to pass, except for a rollback: the
-        # device is held, so no holder is at work on it.
+        # Idle: with window-only the idle command still has to pass, except for a rollback (device is held).
         if [ "$WINDOW_ONLY" = "1" ] && [ -n "$IDLE_CMD" ] && [ "${rollback:-0}" = 0 ]; then
             idle_cmd_says_idle || defer_busy "$1" "$idle_why"
         fi
@@ -1001,8 +972,8 @@ busy_gate() {  # <where>
 }
 # The wait for a preemptable job to end under the hold: the broker preempts it for the hold (the job
 # gets PREEMPT_GRACE_SEC to end itself, then SIGTERM, PREEMPT_KILL_GRACE_SEC later SIGKILL). Until the
-# preempt starts, the window and the idle command are asked again every poll: a window that closed, a
-# job that became busy, or a queued job, releases the hold and defers with no preempt. Counted in polls, about POLL_SEC apart.
+# preempt starts, the window and the idle command are asked again every poll: a closed window, a job now
+# busy or a queued job releases the hold and defers without preempt. Counted in polls, about POLL_SEC apart.
 # The job is gone when no job scope or device holder is left, not when no broker child is: the broker
 # then runs its post-job gate (probe children, a device op under the device-op lock) and, after a
 # SIGKILL, a kill reset. Before the gate takes the device-op lock the broker, with no child and no
@@ -1067,9 +1038,8 @@ hold_write
 sleep "${TTDEV_HOLD_SETTLE_SEC:-2}"
 count_busy
 busy_gate "under the dispatch hold"
-# A handover preempts a job, and a pin change whose validator is not ready would then wait behind it. The window is
-# open and the holder's idle command says idle, so this lap decides the wait as an idle lap does (spec 08 I35): it
-# records the wait and starts the build, or, past the bound, goes on to the handover.
+# A pin change whose validator is not ready would wait behind a handover, so this lap decides the wait as an
+# idle lap does (spec 08 I35): it records the wait and starts the build, or past the bound goes on to hand over.
 if [ "$handover" -ne 0 ]; then validator_start; fi
 [ "$handover" -eq 0 ] || await_handover
 
@@ -1077,8 +1047,8 @@ if [ "$handover" -ne 0 ]; then validator_start; fi
 # its own meanwhile. Nothing is installed yet. From the install on, pip and apply-host-config change
 # the broker's venv, units and timer, and a lap that stopped after them would leave the old broker
 # running on the new code (it imports some modules lazily, at a fault's onset) until a later lap.
-# So a lap defers for recovery here or not at all (the validator wait below ends before the install too), and one that defers drops the dispatch hold and leaves the
-# tree and installed.sha alone.
+# So a lap defers for recovery here or not at all (the validator wait below ends before the install too); one
+# that defers drops the hold and leaves the tree and installed.sha alone.
 if recovery_gate; then
     rm -f "$HOLD" 2>/dev/null || true
     echo "autoupdate: broker recovery began before the install ($recovery_why); deferring" >&2
@@ -1089,11 +1059,9 @@ fi
 
 # The window once more, right before the install: the handover above can take minutes.
 if outside_window; then defer_busy "right before the install" "outside the owner's update window"; fi
-# A pin change whose validator is not built starts its build and ends the lap here, before the install (spec 08 I35).
 validator_start
 WINDOW_MAX_AGE=3600
-# From here the lap installs: the install's own flipping build owns the slot, so this key's --no-flip build ends first
-# (a lap that deferred above kept it and its record).
+# From here the lap installs: the install's own flipping build owns the slot, so this key's --no-flip build ends first.
 [ "$VALIDATOR_STOP" = 0 ] || validator_abandon
 
 echo "autoupdate: applying ${remote_sha:0:9}" >&2
@@ -1206,8 +1174,7 @@ if [ $(( kids + holders + ${scopes:-0} )) -ne 0 ] || op_in_flight; then
     au_log deferred "busy (children=$kids holders=$holders scopes=${scopes:-0}) at the restart point; no drain, preempt or restart, the next lap retries"
     exit 0
 fi
-# Window-only: the install can take minutes, so the window and the idle command are asked once more.
-# The idle command's 15 s bound keeps "nothing slow between the last look and the restart" true.
+# Window-only: the install can take minutes, so window and idle command (15 s bound) are asked once more.
 if outside_window; then
     rm -f "$HOLD" "$READY" 2>/dev/null || true
     echo "autoupdate: not restarting, not marking current (outside the owner's update window)" >&2
@@ -1238,11 +1205,9 @@ fi
 echo "$remote_sha" > "$STATE"
 rm -f "$ROOT/pending-head" "$READY" "${TT_SMI_PENDING:-}" 2>/dev/null || true   # I21 coalescing: the next sha starts its own bound
 
-# A pin change moves `current` to the key the build left beside it (spec 08 I35): the old broker kept the old tool
-# through the wait, and the one that starts next finds the new one. Nothing is built, and only an installer that
-# knows `--flip` is run (an older one would build inline); a key that is not built (the wait ran out) leaves
-# `current` on the old tool, as before. The install's apply-host-config re-arms the validator timer, whose run
-# finds the key built and may flip first, a few seconds earlier in this same pass.
+# A pin change moves `current` to the key the build left beside it (spec 08 I35): the old broker kept the old
+# tool through the wait; only an installer knowing `--flip` runs (an older one builds inline), and an unbuilt
+# key (wait ran out) leaves `current` on the old tool. apply-host-config re-arms the timer, which may flip first.
 if [ "${rollback:-0}" = 0 ] && [ -n "${new_key:-}" ] && [ -n "${old_key:-}" ] && [ "$new_key" != "$old_key" ]; then
     { grep -q -e '--flip' "$ROOT/install-fabric-validator.sh" \
         && command bash "$ROOT/install-fabric-validator.sh" "$ROOT/fabric-validator.pin" --flip 2>/dev/null; } \

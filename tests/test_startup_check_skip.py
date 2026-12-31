@@ -23,6 +23,11 @@ START = STAMP + 4.0
 PASS_AT = 1_040_000.0
 NOW = START
 PID = 4242
+NOT_GREEN = [
+    ((False, "link down", {}), (Verdict.HEALTHY, "", {})),
+    ((None, "none on the bus", {}), (Verdict.HEALTHY, "", {})),
+    ((True, "ok", {}), (Verdict.UNHEALTHY, "ARC frozen on chip 3", {})),
+]
 
 
 def _gate_pass(at=PASS_AT, **extra):
@@ -324,34 +329,29 @@ async def test_the_skip_lifts_through_the_verified_clear_and_journals_the_row(br
     assert [k for k, _ in broker] == ["post_reset_fabric_settled", "startup_check_skipped"]
 
 
-async def test_a_fault_hold_opened_after_the_decision_is_not_lifted_on_the_carried_pass(broker, monkeypatch):
+@pytest.mark.parametrize("opener", ["fault_hold", "dirty_mark"])
+async def test_a_fault_hold_or_dirty_mark_opened_after_the_decision_is_not_lifted_on_the_carried_pass(
+    broker, monkeypatch, opener
+):
     """Spec 03 I127/I78: the carried pass vouches for the start's own hold only."""
     cleared = []
     monkeypatch.setattr(srv, "_clear_device_dirty", lambda **k: cleared.append(k) or True)
     monkeypatch.setattr(
-        srv.fsm, "_record", FsmRecord(state=ServerState.RECOVERING, why="startup_unverified", since="x")
-    )
-    srv.fsm.on_fault("eth_frozen", detail="AER fault after the decision", dirty=False)  # opened by this process
-    why = await srv._release_startup_on_cheap_reads(start_skip.Decision(True, "ok", PASS_AT, 10.0))
-    assert "eth_frozen" in why and cleared == []
-    assert srv.fsm.state is ServerState.RECOVERING and srv.fsm.record.why == "eth_frozen"
-    assert srv.FABRIC_DEBT.owed == "broker start" and srv.FABRIC_DEBT.pass_monotonic == 0.0
-    assert broker == []  # no startup_check_skipped, no settle row
-
-
-async def test_a_dirty_mark_on_the_startup_hold_is_not_lifted_on_the_carried_pass(broker, monkeypatch):
-    """Spec 03 I127/I78: a dirty mark keeps the startup_unverified reason, so the reason alone cannot tell."""
-    cleared = []
-    monkeypatch.setattr(srv, "_clear_device_dirty", lambda **k: cleared.append(k) or True)
-    monkeypatch.setattr(srv, "chip_snapshot_event", lambda *a, **k: None)
-    monkeypatch.setattr(
         srv.fsm, "_record", FsmRecord(state=ServerState.RECOVERING, why="startup_unverified", since="x", dirty=False)
     )
-    srv._mark_device_dirty("broker start: ARC heartbeat stalled", why="heartbeat")  # made by this process
-    assert srv.fsm.record.dirty
+    if opener == "fault_hold":
+        srv.fsm.on_fault("eth_frozen", detail="AER fault after the decision", dirty=False)  # opened by this process
+    else:
+        monkeypatch.setattr(srv, "chip_snapshot_event", lambda *a, **k: None)
+        srv._mark_device_dirty("broker start: ARC heartbeat stalled", why="heartbeat")  # made by this process
+        assert srv.fsm.record.dirty
     why = await srv._release_startup_on_cheap_reads(start_skip.Decision(True, "ok", PASS_AT, 10.0))
     assert why and cleared == []
-    assert srv.fsm.state is ServerState.RECOVERING and srv.fsm.record.dirty
+    assert srv.fsm.state is ServerState.RECOVERING
+    if opener == "fault_hold":
+        assert "eth_frozen" in why and srv.fsm.record.why == "eth_frozen"
+    else:
+        assert srv.fsm.record.dirty
     assert srv.FABRIC_DEBT.owed == "broker start" and srv.FABRIC_DEBT.pass_monotonic == 0.0
     assert broker == []  # no startup_check_skipped, no settle row
 
@@ -373,14 +373,7 @@ def test_an_episode_the_last_broker_left_open_runs_the_full_check(monkeypatch, t
     assert not srv._decide_startup_skip().skip
 
 
-@pytest.mark.parametrize(
-    "pci,beat",
-    [
-        ((False, "link down", {}), (Verdict.HEALTHY, "", {})),
-        ((None, "none on the bus", {}), (Verdict.HEALTHY, "", {})),
-        ((True, "ok", {}), (Verdict.UNHEALTHY, "ARC frozen on chip 3", {})),
-    ],
-)
+@pytest.mark.parametrize("pci,beat", NOT_GREEN)
 async def test_a_quick_read_not_green_runs_the_full_check(broker, monkeypatch, pci, beat):
     monkeypatch.setattr(srv, "host_pci_verdict", lambda: pci)
     monkeypatch.setattr(srv, "heartbeat_verdict", lambda expected: beat)

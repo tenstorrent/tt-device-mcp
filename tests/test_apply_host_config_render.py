@@ -225,7 +225,7 @@ def test_guest_idle_command_survives_an_update_without_the_caller_env(tmp_path):
 
 def test_prejob_clock_lift_set_reaches_the_unit(tmp_path):
     # TTDEV_PREJOB_CLOCK_LIFT=1 in /etc/default is the only on switch for the pre-job AICLK step (spec 03 I130):
-    # it must reach the unit before ExecStart, under the name _prejob_clock_lift_enabled() reads.
+    # it must reach the unit before ExecStart, under the name the pre-job clock step reads.
     unit = _render(tmp_path, dict(_GALAXY, TTDEV_PREJOB_CLOCK_LIFT="1"))
     line = "Environment=TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1"
     assert line in unit

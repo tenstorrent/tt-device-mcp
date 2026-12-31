@@ -857,12 +857,16 @@ async def test_an_error_is_paid_like_a_hit_never_released_as_it_stands(core_read
 
 
 @pytest.mark.asyncio
-async def test_an_error_with_the_reset_unavailable_is_not_healthy(core_read, monkeypatch):
+@pytest.mark.parametrize("state", ["hit", "error"])
+async def test_a_hit_or_an_error_with_the_reset_unavailable_is_not_healthy(core_read, monkeypatch, state):
+    """A hit or an error with the reset latch spent is not healthy and gets no reset."""
     monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
-    core_read["core"] = {"state": "error", "chips": 32, "cores": 0, "not_done": 0, "ms": 9}
+    if state == "error":
+        core_read["core"] = {"state": "error", "chips": 32, "cores": 0, "not_done": 0, "ms": 9}
     core_read["reset_heals"] = False
     await _gate()
     assert "core_state_unhealthy" in core_read["events"]
+    assert "kill_mesh_reset" not in core_read["events"]
     assert srv.fsm.state is not ServerState.HEALTHY
 
 
@@ -886,18 +890,6 @@ async def test_no_hit_runs_no_reset_and_releases(core_read, state):
     assert core_read["resets"] == [] and core_read["fabric"] == []
     assert srv.fsm.state is ServerState.HEALTHY
     assert "kill_mesh_reset" not in core_read["events"]
-
-
-@pytest.mark.asyncio
-async def test_a_hit_with_the_reset_unavailable_is_not_healthy_and_not_released_unchecked(core_read, monkeypatch):
-    """With the reset latch already spent the gate has no present-mesh reset to give: the device is not healthy and
-    the failed-check ladder decides; nothing releases it on the hit's own pass."""
-    monkeypatch.setattr(srv, "_dispatch_reset_spent", True)
-    core_read["reset_heals"] = False
-    await _gate()
-    assert "core_state_unhealthy" in core_read["events"]
-    assert "kill_mesh_reset" not in core_read["events"]
-    assert srv.fsm.state is not ServerState.HEALTHY
 
 
 @pytest.mark.asyncio

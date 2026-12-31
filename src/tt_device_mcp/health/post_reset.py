@@ -226,13 +226,12 @@ class DeviceCloseClock:
     def spend(self) -> None:
         self.armed = False
 
-    def startup_wait_left(self, gap_sec: float, now: Optional[float] = None) -> float:
+    def startup_wait_left(self, gap_sec: float) -> float:
         """Seconds still to wait before the first fabric pass: ``gap_sec`` since the last close, 0 when disarmed, when
         nothing closed yet, or when the box has been idle that long."""
         if not self.armed or self.last_close <= 0.0 or gap_sec <= 0.0:
             return 0.0
-        now = time.monotonic() if now is None else now
-        return max(0.0, gap_sec - (now - self.last_close))
+        return max(0.0, gap_sec - (time.monotonic() - self.last_close))
 
 
 DEVICE_CLOSE_CLOCK = DeviceCloseClock()

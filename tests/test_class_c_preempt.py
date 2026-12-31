@@ -168,11 +168,16 @@ async def test_the_preemption_fires_once_per_job(rig):
 
 
 @pytest.mark.asyncio
-async def test_no_power_cycle_opted_in_leaves_the_job_alone(rig, monkeypatch):
-    """I121: a host that never opted in to the power cycle keeps the old path: there is nothing to
-    request, so the job is not cut short."""
+@pytest.mark.parametrize("guard", ["power-cycle-off", "power-cycle-pending", "reset-already-killing"])
+async def test_each_preemption_guard_leaves_the_job_running_and_sends_nothing(rig, monkeypatch, guard):
+    """A host with the power cycle off, a pending host action, or a job already marked for reset is not preempted."""
     proc, job, cycle, sent, marks, cleared, events = rig
-    monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: False)
+    if guard == "power-cycle-off":
+        monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: False)
+    elif guard == "power-cycle-pending":
+        monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", ("power-cycle", time.monotonic()))
+    else:
+        srv.reset_killed_job_ids.add(job.id)
     await _two_samples(_blackout())
     assert sent == [] and cycle.calls == []
     assert job.status is srv.JobStatus.RUNNING
@@ -188,25 +193,6 @@ async def test_after_the_cycle_the_hold_needs_a_passing_full_check_with_fabric(r
     assert len(cycle.calls) == 1
     assert cleared == [], "the preemption never clears the dirty mark"
     assert len(marks) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_power_cycle_already_requested_is_not_asked_again(rig, monkeypatch):
-    """I121: while a requested host power cycle is pending, the job is left to it: no second kill, no second request."""
-    proc, job, cycle, sent, marks, cleared, events = rig
-    monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", ("power-cycle", time.monotonic()))
-    await _two_samples(_blackout())
-    assert sent == [] and cycle.calls == []
-    assert job.status is srv.JobStatus.RUNNING
-
-
-@pytest.mark.asyncio
-async def test_a_job_a_reset_is_already_killing_is_not_preempted_again(rig):
-    """I121: a job recovery already marked killed is not the live job: it is not picked, signalled or latched."""
-    proc, job, cycle, sent, marks, cleared, events = rig
-    srv.reset_killed_job_ids.add(job.id)
-    await _two_samples(_blackout())
-    assert sent == [] and cycle.calls == []
 
 
 @pytest.mark.asyncio

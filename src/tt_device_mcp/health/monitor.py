@@ -196,11 +196,9 @@ _PROBE_PHASE = re.compile(r"^(?:eth-heartbeat|core-state)-probe: phase (.+?)\s*$
 
 
 def eth_read_progress(text: str) -> tuple[str, bool]:
-    """``(last phase line, futile)`` from what a timed-out built-in eth read printed before it was killed.
-
-    The phase line names where it stopped (``attach``, ``eth <chip>`` or ``cores <chip>``). ``futile`` is whether
-    a second read of the same mesh would learn nothing new (spec 03 I61): it stopped inside the core sweep, where any
-    core it had found not done was printed. A read that stopped before the sweep (in attach or the eth reads) is not."""
+    """``(last phase line, futile)`` from a timed-out built-in eth read's output; ``futile`` means it stopped inside
+    the core sweep, where any core found not done was printed, so a second read would learn nothing new (spec 03
+    I61). The phase line (``attach``, ``eth <chip>`` or ``cores <chip>``) names where it stopped."""
     lines = reversed((text or "").splitlines())
     phase = next((m.group(0).strip() for line in lines if (m := _PROBE_PHASE.match(line))), "")
     return phase[:200], phase.startswith("core-state-probe:")
@@ -225,14 +223,12 @@ def _normalized_board(raw) -> str:
 # it off its own evidence to keep the off-bus hold dirty rather than hold it as a plain 77.
 FABRIC_KILLED_BY_ISOLATION = "fabric check KILLED by dead-chip isolation"
 SNAPSHOT_KILLED_BY_ISOLATION = "tt-smi snapshot STOPPED by dead-chip isolation"
-# The two reasons the AER stop gives a check it ends (spec 03 I92, telemetry.CheckAerWatch). A killed pass whose
-# reason starts with one was cut short by an AER counter burst on a chip's path; whether a chip was also lost is read
-# from the chip state (spec 04 I119), never from the text.
+# The two reasons the AER stop gives a check it ends (spec 03 I92, telemetry.CheckAerWatch); a killed pass whose
+# reason starts with one was cut short by an AER burst; a lost chip is read from the chip state (spec 04 I119).
 AER_BURST_REASON = "AER burst on chip(s)"
 AER_RISE_REASON = "AER rise on the root port of chip(s)"
 # The chip ids a dead-chip reason names ("chip(s) 13,14 left the PCIe bus", "AER burst on chip(s) 13, 14 ...").
 _REASON_CHIPS_RE = re.compile(r"chip\(s\) (\d+(?:, ?\d+)*)")
-# One chip's part of what ``_dropped_chips_where`` appends: '; chip 13 0000:88:00.0 (pci0000:80) at 34s'.
 _LOSS_WHERE_RE = re.compile(r"; chip (\d+) (\S+) \(([^)\s]+)\)(?: at (\d+)s)?")
 
 
@@ -324,23 +320,19 @@ class HealthMonitor:
         self.last_fabric_skipped: bool = False
         self.fabric_known_fault: str = ""
         self._fabric_known_fault_at: float = 0.0
-        # Set while the last fabric pass that reached an exit stopped on chips with mixed firmware bundles (spec
-        # 03 I133): the detail naming both versions. No automatic reset, ladder or power cycle runs while it is set.
+        # The last pass's mixed firmware bundles (spec 03 I133), else "". While set, no automatic
+        # reset, ladder or power cycle runs.
         self.fabric_version_mismatch: str = ""
         # The last measured eth link count's drop below the high-water mark ("" when it met the mark).
         # A 77 on a mesh with links measured down is a fault a reset can fix, not a missing verdict.
         self.last_eth_link_drop: str = ""
         self._eth_drop_measured: bool = False
-        # The core-state line the last built-in eth read printed (spec 03 I123): a dict with state/chips/cores/
-        # not_done/ms, or None when that read printed none. Cleared at the start of every read.
+        # The last built-in eth read's core-state dict (spec 03 I123), or None; cleared at the start of every read.
         self.last_core_state: Optional[dict] = None
-        # The last phase line and the no-retry call of the last built-in eth read that timed out
-        # (``eth_read_progress``, spec 03 I61); None for any other read. Cleared at the start of every read.
+        # The timed-out built-in eth read's ``eth_read_progress`` result (spec 03 I61); cleared before every read.
         self.last_eth_timeout_progress: Optional[tuple[str, bool]] = None
-        # The PCI addresses of every chip a job opened since the last healthy fabric pass, or None when that is not
-        # known (no pass yet, a job whose open set is unknown, or a post-job core read that found every core done).
-        # While it is a set, the broker's own pass was the last code to run on the chips outside it, so cores it left
-        # running there are not a job's (spec 03 I123).
+        # PCI addresses of chips a job opened since the last healthy fabric pass, or None when unknown; while a set,
+        # cores the broker's own pass left running on chips outside it are not a job's (spec 03 I123).
         self._opened_since_fabric: Optional[set[str]] = None
         self._cable_fault_alerted: set[str] = set()
         self._fabric_route_fault_streak: int = 0
@@ -351,8 +343,7 @@ class HealthMonitor:
         # Why the broker's dead-chip isolation killed the in-flight fabric pass ("" when it did not):
         # that run's exit is no verdict (spec 03 I82). Set by note_fabric_check_killed, read once.
         self._fabric_killed: str = ""
-        # When the in-flight fabric check started (monotonic; 0.0 before the first): a loss line
-        # names the seconds into the check.
+        # When the in-flight fabric check started (monotonic; 0.0 before the first), for loss-line seconds.
         self._fabric_started: float = 0.0
         # The in-flight full check's tt-smi snapshot, in its own session so a dead chip can stop and
         # kill its group like the fabric pass's (spec 03 I86); and why the isolation did ("" if not).
@@ -361,8 +352,7 @@ class HealthMonitor:
 
         # The last pass's readings blackboard. None until update() runs once.
         self._readings: Optional[HealthState] = None
-        # The phase label ("startup", "pre-job", "post-job", ...) of the pass now running, so a
-        # check started inside it can label its per-check records (spec 03 I118).
+        # Phase label ("startup", "pre-job", "post-job", ...) of the running pass (spec 03 I118).
         self.check_phase: Optional[str] = None
         # The chip count the running pass expects, for the context its fabric checks log (spec 03 I126).
         self._check_expected: Optional[int] = None
@@ -547,8 +537,7 @@ class HealthMonitor:
         _record("pci", ok, detail)
         repair_only = reset_due = False
         if not fabric.auto_enabled() and (run_fabric or force_fabric or run_eth):
-            # Spec 03 I119: the automatic pass is off by setting. No eth read and no traffic pass runs, and no
-            # `fabric` observation is recorded: a skip is no 77, so nothing reads it as a pass that could not run.
+            # Spec 03 I119: auto pass off by setting: no eth read, traffic pass or `fabric` observation (not a 77).
             if log:
                 log(fabric.AUTO_FABRIC_SKIP_LINE)
             repair_only = run_fabric or force_fabric
@@ -572,15 +561,13 @@ class HealthMonitor:
             if log:
                 log(f"eth-heartbeat: {'SKIPPED' if eok is None else ('OK' if eok else 'FROZEN')} — {edetail}")
             _record("eth_heartbeat", eok, edetail)
-            # Spec 03 I123: the post-job read's core-state line. A hit, an error (cores that could not be read) or, after
-            # a failed job (a clean self-yield aside), an unknown read is recorded as no verdict (never UNHEALTHY): the gate owes the mesh its
-            # present-mesh reset and the full check after it decides, so the device is not failed here and not released either.
+            # Spec 03 I123: a core hit, an error or (after a failed job) an unknown read is recorded as no verdict,
+            # never UNHEALTHY: the gate owes the mesh its reset and full check, so it is neither failed nor released.
             core = None if fabric_asked else self.last_core_state
             core_hit = core is not None and eth.core_owes_reset(core, core_job)
             if core is not None:
                 cdetail = f"{core['cores']} Tensix core(s) on {core['chips']} chip(s), {core['not_done']} not done"
                 if log:
-                    # An unknown read names why the job's layout was not known (log text only).
                     why = core_job.layout_why if core["state"] == "unknown" and core_job is not None else ""
                     tail = f" — {why}" if why else ""
                     log(f"core-state: {core['state'].upper()} — {cdetail} ({core['ms']} ms){tail}")
@@ -677,11 +664,9 @@ class HealthMonitor:
 
         A read that timed out with no verdict while host-pci is OK is tried once more after
         ``ETH_POST_JOB_RETRY_SETTLE_SEC``, unless it stopped inside the core sweep (``eth_read_progress``): the timeouts
-        cluster on the first job after a mesh reset, on a mesh the later read finds healthy. The retry's verdict,
-        measured or not, stands; an unmeasured one runs the fabric pass. Any other first result, and a read whose
-        host-pci is not OK, is returned as it came.
-        ``core_job`` asks the built-in probe to read every Tensix core's go_msg run signal in the same attach, at the
-        address the finished job's tt-metal layout puts it (spec 03 I123); the verdict is ``last_core_state``.
+        cluster on the first job after a mesh reset, on a mesh the later read finds healthy. The retry's verdict stands;
+        an unmeasured one runs the fabric pass. ``core_job`` reads each Tensix core's run signal in the same attach
+        (spec 03 I123); the verdict is ``last_core_state``.
         The readers are restored on every exit."""
         quiesce = getattr(self._deps, "quiesce_readers", None)
         scope = (
@@ -694,8 +679,7 @@ class HealthMonitor:
             if eok is None and eth_read_timed_out(edetail) and hp_ok is True:
                 progress = self.last_eth_timeout_progress
                 if progress and progress[1]:
-                    # The first read stopped inside the core sweep: a second read of that mesh costs about 32 s and
-                    # learns nothing, so the fabric pass decides now (spec 03 I61).
+                    # Another read costs ~32 s and learns nothing; the fabric pass decides now (spec 03 I61).
                     if log:
                         log(f"eth-heartbeat read timed out in the core sweep ({edetail}) — not read again")
                     return eok, edetail
@@ -803,9 +787,8 @@ class HealthMonitor:
         return os.environ.get("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "").strip()
 
     def core_state_enabled(self) -> bool:
-        """Whether the post-job read also runs the core-state check (TTDEV_CORE_STATE_CHECK=1 in the probe's env, spec 03
-        I123): the built-in probe does, an operator's own heartbeat command (TT_DEVICE_MCP_ETH_HEARTBEAT_CMD) does not.
-        """
+        """Whether the post-job read also runs the core-state check (spec 03 I123): the built-in probe does,
+        an operator's own heartbeat command (TT_DEVICE_MCP_ETH_HEARTBEAT_CMD) does not."""
         return not self._eth_heartbeat_cmd()
 
     def _eth_heartbeat_cmd(self) -> str:
@@ -1092,13 +1075,12 @@ class HealthMonitor:
 
     async def verify_fabric_health(self, timeout_sec: float = FABRIC_CHECK_TIMEOUT_SEC) -> tuple[Optional[bool], str]:
         """Run the fabric check (see ``health.monitors.fabric``): one open of the whole mesh's fabric,
-        synchronize, close. The open fails when a cabled link is down or untrained. This is the only
-        check that proves the FABRIC initialises — the tt-smi snapshot only proves chips enumerate +
-        ARC is alive. It moves no data and runs no program on the chips.
+        synchronize, close; it fails when a cabled link is down or untrained. This is the only check that
+        proves the FABRIC initialises; it moves no data and runs no program on the chips.
 
         Returns ``(ok, detail)``:
           * ``None`` => SKIPPED (not configured, no built-in validator installed, the command
-            isn't runnable, the chips' IOMMU modes differ, or the check ran but reached no verdict) — the caller must NOT
+            isn't runnable, chips' IOMMU modes differ, or the check ran but reached no verdict) — the caller must NOT
             reset on a skip.
           * ``True``  => fabric healthy.
           * ``False`` => fabric unhealthy, including a broker-side timeout — the caller should
@@ -1139,8 +1121,7 @@ class HealthMonitor:
         return quiesce(what, self._readers_log) if quiesce is not None else contextlib.nullcontext()
 
     def _off_bus_refusal(self) -> str:
-        """The failed-check detail when a chip's config vendor ID reads all-ones (off the bus), else "": the pass is
-        not run over a dead endpoint, so the hold stays and recovery takes it."""
+        """Detail when a chip's vendor ID reads all-ones (off the bus), else ""; no pass over a dead endpoint."""
         try:
             off = pci.chips_off_bus()
         except Exception:  # noqa: BLE001 - an unreadable config space never stops the check
@@ -1155,10 +1136,9 @@ class HealthMonitor:
         return f"fabric check FAILED: {detail}"
 
     async def _restore_iommu_mode(self) -> str:
-        """Spec 03 I134: before the fabric check, a chip whose IOMMU mode differs from the others' (it was re-added to
-        the bus) gets that mode back. Runs with the readers stopped. Returns the failed-check detail when the check must
-        not run (a chip is off the bus or has no driver, or the kernel did not return), else "": any other failure is
-        logged, and ``_iommu_modes_differ`` then stops the check."""
+        """Spec 03 I134: before the fabric check, a chip whose IOMMU mode differs from the others' (re-added to the
+        bus) gets that mode back, with the readers stopped. Returns the failed-check detail when the check must not
+        run (chip off the bus or no driver, or the kernel did not return), else ""; other failures are logged."""
         if not fabric_check_configured():
             return ""
         odd, hung = await iommu_mode.restore(self._readers_log)
@@ -1205,12 +1185,9 @@ class HealthMonitor:
         return why
 
     async def _fabric_start_settle(self) -> float:
-        """Spec 03 I120: the broker's first fabric pass after a start waits until the start-up device reads (the eth
-        self-test, the snapshot, the heartbeat read) closed the chips ``fabric_start_settle_sec`` ago, with the readers
-        stopped so nothing reopens them. It runs only where a pass is about to spawn (a host with no validator and no
-        override skips instead), and is spent by it: a pass after a job or a reset waits only for its own reset settle.
-        Returns the seconds waited.
-        """
+        """Spec 03 I120: the broker's first fabric pass after a start waits until the start-up device reads closed the
+        chips ``fabric_start_settle_sec`` ago, with the readers stopped so nothing reopens them. It runs only where a
+        pass is about to spawn, and is spent by it: a pass after a job or a reset waits only for its reset settle."""
         if not DEVICE_CLOSE_CLOCK.armed or not fabric_check_configured():
             return 0.0
         settle = getattr(self._deps, "fabric_start_settle", None)
@@ -1227,9 +1204,8 @@ class HealthMonitor:
     async def _verify_fabric_health_timed(self, timeout_sec: float) -> tuple[Optional[bool], str]:
         _t0 = time.monotonic()
         _fabric_inflight_begin(self._fabric_check_cmd() or "built-in")
-        # Spec 03 I118: this check starts with no baseline; the body sets its own once its run
-        # actually starts. Reading it here, after the body, keeps the record against this run's
-        # snapshot even when the body raised or skipped the traffic pass.
+        # Spec 03 I118: this check starts with no baseline; the body sets its own once its run starts, and reading
+        # it after the body keeps the record against this run's snapshot even when the body raised or skipped.
         self._aer_before_check = None
         self._temps_start = None
         check_id, _wall0 = uuid.uuid4().hex[:8], datetime.now()
@@ -1243,7 +1219,7 @@ class HealthMonitor:
                 {"ts": time.time() - (time.monotonic() - _t0), "pid": os.getpid(), "boot_id": _read_boot_id()},
                 "shutdown" if isinstance(e, CheckInterruptedByShutdown) else "cancelled",
             )
-            await self._fabric_check_aer_record(self._aer_before_check, None, interrupted=True)
+            await self._fabric_check_aer_record(self._aer_before_check, interrupted=True)
             self._fabric_check_outcome(check_id, "cancelled", "", time.monotonic() - _t0, _wall0)
             raise
         except Exception:
@@ -1253,17 +1229,15 @@ class HealthMonitor:
             _fabric_inflight_end()
         # Spec 03 I118: the per-chip AER delta record for this check, after the verdict
         # events that verdict owns.
-        await self._fabric_check_aer_record(self._aer_before_check, None)
+        await self._fabric_check_aer_record(self._aer_before_check)
         metrics.probe_observed("fabric", _verdict_label(ok), time.monotonic() - _t0)
         self._note_fabric_verdict(ok, detail)
         self._fabric_check_outcome(check_id, self._fabric_outcome[1], detail, time.monotonic() - _t0, _wall0)
         return ok, detail
 
     def _fabric_check_context(self, check_id: str) -> None:
-        """Spec 03 I126: at the start of every fabric check, one log line and one ``fabric_check_context`` event: the
-        phase, what ended last before it (the last job with its chip count, the last reset, or the broker start), the
-        seconds since each ended and since the chips were last closed (None where unknown), and the chips expected.
-        Logging only: nothing reads it back, and it never fails the check."""
+        """Spec 03 I126: at the start of every fabric check, one log line and one ``fabric_check_context`` event:
+        phase, what ended last, seconds since, and chips expected. Logging only; it never fails the check."""
         try:
             ctx = {
                 **LAST_ENDED.snapshot(),
@@ -1299,10 +1273,8 @@ class HealthMonitor:
     def _fabric_check_outcome(
         self, check_id: str, outcome: str, detail: str, seconds: float, started: datetime
     ) -> None:
-        """Spec 03 I126: the end of the check ``_fabric_check_context`` opened, under the same ``check`` id: how it ended
-        (pass, fail, killed, skipped, cancelled) and, where the wrapper printed a step or a chip loss was named, the
-        stage and tray and each lost chip with its PCI address, root complex and seconds into the check. Read from the
-        wrapper's own step lines and the loss text ``_dropped_chips_where`` builds, never a second source."""
+        """Spec 03 I126: the end of the check ``_fabric_check_context`` opened, under the same ``check`` id: how it
+        ended, stage and each lost chip's location, read from the wrapper's steps and loss text only."""
         try:
             ran = self.last_fabric_output_at is not None and self.last_fabric_output_at >= started
             step = fabric.last_step(self.last_fabric_output) if ran else ""
@@ -1357,20 +1329,15 @@ class HealthMonitor:
         return outcome if outcome and at >= since else ""
 
     def _asic_temps(self) -> dict:
-        """Each chip's asic_temp_c from its hwmon temp file alone (spec 03 I118): one sysfs read per chip, none for a
-        read-blocked chip. Blocking: callers run it off the event loop."""
+        """Each chip's asic_temp_c from its hwmon temp file alone (spec 03 I118); blocking, so read off the loop."""
         try:
             return pci.asic_temps()
         except Exception:  # noqa: BLE001 - telemetry must never fail the check
             return {}
 
-    async def _fabric_check_aer_record(
-        self, before: Optional[dict], phase: Optional[str], *, interrupted: bool = False
-    ) -> None:
-        """Spec 03 I118: one ``fabric_check_aer`` event per fabric check, whatever its outcome —
-        the per-chip AER delta across the run (endpoint AER included) and each chip's
-        ``asic_temp_c`` at the start and the end (or abort) of the check. Read-only sysfs telemetry."""
-        # Imported lazily: pcie_aer pulls in recovery.pcie_guard, which imports this module.
+    async def _fabric_check_aer_record(self, before: Optional[dict], *, interrupted: bool = False) -> None:
+        """Spec 03 I118: one ``fabric_check_aer`` event per fabric check, whatever its outcome: the per-chip AER
+        delta across the run (endpoint AER included) and each chip's ``asic_temp_c`` at start and end (or abort)."""
         from tt_device_mcp.health.monitors import pcie_aer
 
         try:
@@ -1379,7 +1346,7 @@ class HealthMonitor:
             rows = pcie_aer.delta(before, after) if before is not None else []
             health_event(
                 "fabric_check_aer",
-                phase=phase if phase is not None else (self.check_phase or "unknown"),
+                phase=self.check_phase or "unknown",
                 interrupted=interrupted,
                 chips=rows,
                 temps_start=self._temps_start,
@@ -1407,9 +1374,8 @@ class HealthMonitor:
         FABRIC_DEBT.note_fabric_killed(f"fabric check killed ({self._fabric_killed})", journal)
 
     def _dropped_chips_where(self, reason: str) -> str:
-        """Per chip the reason names, its PCI address, root complex and the seconds into the fabric
-        check, so a loss can be tied to a step and a tray: '; chip 13 0000:88:00.0 (pci0000:80) at 34s'.
-        Appended after the reason, so a reason's own prefix (AER_BURST_REASON, ...) stays first."""
+        """Per chip the reason names: its PCI address, root complex and seconds into the fabric check, e.g.
+        '; chip 13 0000:88:00.0 (pci0000:80) at 34s'. Appended after the reason, so its prefix stays first."""
         m = _REASON_CHIPS_RE.search(reason or "")
         if not m:
             return ""
@@ -1462,13 +1428,10 @@ class HealthMonitor:
         # set at the start does not: a pass then is what may clear it.
         latched_at = PCI_WRITER.latched_at
         wedged = {"why": ""}
-        # Spec 03 I118: the AER pause guard on the open check. The watch thread (telemetry.CheckAerWatch)
-        # latches ramp_pause on a chip endpoint's corrected-AER rise or a root port's link-noise
-        # rise, below the I92 stop threshold, while this check runs. The abort closure below polls
-        # that latch: the first hit SIGSTOPs the open's process group (the pause), AER_RAMP_PAUSE_QUIET_SEC
-        # after the last rise resumes it, a new burst while paused or a pause past
-        # AER_RAMP_PAUSE_MAX_SEC kills the open's process group and FAILS the check (never a pass, the hold
-        # stays and bounded recovery owns the device).
+        # Spec 03 I118: the AER pause guard. The watch thread (telemetry.CheckAerWatch) latches ramp_pause
+        # on a chip endpoint's corrected-AER rise or a root port's link-noise rise, below the I92 stop
+        # threshold. The abort closure polls it: the first hit SIGSTOPs the open's process group; a new
+        # burst while paused or a pause past AER_RAMP_PAUSE_MAX_SEC kills it and FAILS the check, never a pass.
         ramp = {"paused": False, "at": 0.0, "why": "", "paused_at": 0.0, "last_hit": 0.0, "abort": ""}
         # telemetry.py imports this package, so it is loaded where it is used.
         from tt_device_mcp import telemetry
@@ -1503,8 +1466,7 @@ class HealthMonitor:
             at = float(hit.get("at", 0.0) or 0.0)
             if hit:
                 ramp["last_hit"] = now
-            # A pause past the budget, or a new latch (its "at" moved) while paused, aborts: the
-            # process group is killed (SIGKILL reaches a stopped group) and the check FAILS.
+            # A pause past the budget or new latch while paused aborts: SIGKILL reaches the stopped group, check FAILS.
             if ramp["paused"]:
                 if now - ramp["paused_at"] > RAMP_MAX_SEC:
                     ramp["abort"] = f"the fabric open stayed paused past {RAMP_MAX_SEC:g}s: {ramp['why']}"
@@ -1514,17 +1476,15 @@ class HealthMonitor:
                     _signal_group(signal.SIGKILL)
                     return ramp["abort"]
             if hit:
-                # First hit: SIGSTOP the open's process group for the pause; the next polls watch for quiet.
-                # Nothing to stop: no pause state to leave behind.
+                # First hit: SIGSTOP the open's process group for the pause; nothing to stop leaves no pause state.
                 if not ramp["paused"] and _signal_group(signal.SIGSTOP):
                     ramp["paused"], ramp["at"], ramp["why"] = True, at, why
                     ramp["paused_at"] = now
                     health_event("fabric_ramp_paused", reason=why[:400])
                 return ""
             if ramp["paused"]:
-                # Spec 03 I118: the pause holds while the watch keeps counting the same burst
-                # inside its window; only AER_RAMP_PAUSE_QUIET_SEC after the last poll that saw
-                # the rise resumes it.
+                # Spec 03 I118: the pause holds while the watch keeps counting the same burst inside its
+                # window; only AER_RAMP_PAUSE_QUIET_SEC after the last poll that saw the rise resumes it.
                 quiet = now - ramp["last_hit"]
                 if quiet >= RAMP_QUIET_SEC:
                     _signal_group(signal.SIGCONT)
@@ -1562,8 +1522,7 @@ class HealthMonitor:
             if proc is not None:
                 self._fabric_started = time.monotonic()
 
-        # Spec 03 I118: per-chip AER deltas and phase for this fabric check: one snapshot
-        # before the run (the record, taken by the wrapper, diffs it against one after).
+        # Spec 03 I118: one AER snapshot before the run (the wrapper's record diffs it against one after).
         from tt_device_mcp.health.monitors import (
             pcie_aer,  # lazy: it imports recovery.pcie_guard, which imports this module
         )
@@ -1706,9 +1665,8 @@ class HealthMonitor:
         return None, detail
 
     def _fabric_ramp_aborted(self, cmd: str, rc: Optional[int], text: str, dt: float, why: str) -> tuple[bool, str]:
-        """A check the AER pause guard aborted (spec 03 I118): the open's process group was killed, and the check FAILED —
-        never a pass on the links it had seen, and no lift: the hold stays and the bounded recovery runs.
-        Its own cause in the journal, not the PCI-wedged one."""
+        """A check the AER pause guard aborted (spec 03 I118): the process group was killed and the check FAILED,
+        never a pass and no lift; the hold stays and bounded recovery runs. Its own cause, not the PCI-wedged one."""
         self._write_action_log("[broker]fabric-check", cmd, dt, "failed", rc, output=_action_log_output(text))
         self.last_fabric_ok = False
         self.last_fabric_skipped = False
@@ -1749,8 +1707,7 @@ class HealthMonitor:
         self.fabric_known_fault, self._fabric_route_fault_streak = "", 0
 
     def note_job_opened(self, opened: Optional[Iterable[str]]) -> None:
-        """Fold in the chips a finished job held open (``None``: not known). Every job's set counts, a job with no core
-        read included, and an unknown one ends the excuse until the next healthy fabric pass."""
+        """Add the chips a job held open (``None``: unknown, clearing the excuse until the next healthy fabric pass)."""
         if opened is None:
             self._opened_since_fabric = None
         elif self._opened_since_fabric is not None:
@@ -1778,12 +1735,9 @@ class HealthMonitor:
         return False, f"fabric check FAILED ({dt:.0f}s): {unseen[:400]}"
 
     def links_unseen_by_traffic(self) -> str:
-        """The eth link drop a passing fabric open could not have seen, or "" (spec 03 I28).
-
-        The open builds its mesh from the links it discovers, so a link that went down after the
-        last eth read's high-water mark may simply be left out. The last eth read's count against
-        that mark is then the measurement of the loss, so a pass cannot vouch for the fabric: it
-        fails the check rather than release a mesh short a link."""
+        """The eth link drop a passing fabric open could not have seen, or "" (spec 03 I28). The open builds
+        its mesh from discovered links, so a link down since the last eth read's high-water mark may be left out;
+        that read's count is the measurement of the loss, so the pass fails rather than release a mesh short a link."""
         if not self.last_eth_link_drop:
             return ""
         return f"{FABRIC_LINKS_UNSEEN}: {self.last_eth_link_drop}"
@@ -1865,8 +1819,7 @@ class HealthMonitor:
         HealthMonitor.update() already uses for this Observation (see ``_record`` calls below).
 
         With ``core_job`` (the post-job read) the built-in probe also reads each Tensix core's run signal in the
-        same attach, at the address that job's layout class names (none: no core is read) and leaves its line in
-        ``last_core_state`` (spec 03 I123); it changes none of the verdict above."""
+        same attach, at that job layout's address (spec 03 I123), and leaves its line in ``last_core_state``."""
         _t0 = time.monotonic()
         self.last_core_state = None
         self.last_eth_timeout_progress = None
@@ -1997,14 +1950,12 @@ class HealthMonitor:
             if core_job:
                 self.last_core_state = eth.parse_core_state(text)
                 if self.last_core_state is None and ok is not False:
-                    # The probe was killed on its own bound or crashed before it printed the line: the cores were not
-                    # read, which is an error, never "no core information".
+                    # Killed on its own bound or crashed before the line printed: an error, never "no core information".
                     self.last_core_state = {"state": "error", "chips": 0, "cores": 0, "not_done": 0, "ms": 0}
                 if self.last_core_state is not None:
                     if self._opened_since_fabric is not None:
-                        # Cores the broker's own fabric pass left running on chips no job opened since are not a
-                        # job's (spec 03 I123); cores on a chip any of them opened, or a count it cannot place, still
-                        # count.
+                        # Cores the broker's own fabric pass left running on chips no job opened since are not a job's
+                        # (spec 03 I123); cores on a chip any job opened, or a count it cannot place, still count.
                         opened = None if core_job.opened is None else self._opened_since_fabric | core_job.opened
                         core, excused = eth.excuse_unopened_chips(
                             self.last_core_state, dataclasses.replace(core_job, opened=opened)

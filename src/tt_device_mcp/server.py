@@ -319,8 +319,7 @@ DEFAULT_TIMEOUT_SEC = 600
 # that do not need silicon off the device, or split the work. This is not negotiable, so the
 # tool does not offer a knob that pretends otherwise.
 MAX_TIMEOUT_SEC = 1500  # 25 minutes
-# A yield-at-once job is the one exception: it gives the device back as soon as anyone else wants it
-# (spec 01 I73), so its longer limit takes the device from no one.
+# A yield-at-once job gives the device back as soon as anyone wants it (spec 01 I73), so its longer limit costs no one.
 YIELD_MAX_TIMEOUT_SEC = 14400  # 4 hours
 
 
@@ -924,8 +923,7 @@ class JobStatus(Enum):
     HUNG = "hung"
     KILLED = "killed"
     PREEMPTED = "preempted"  # a preemptable job stopped because another job was waiting
-    # A preemptable job that, under contention, ended itself with EX_TEMPFAIL inside the minute (spec 01 I20).
-    # Its health handling is exactly a failed job's; only the label differs.
+    # Preemptable job ended by its own EX_TEMPFAIL under contention in the minute (spec 01 I20); handled as failed.
     HANDED_BACK = "handed_back"
     EXPIRED = "expired"  # a persisted queued job whose client went down with the host; never ran (spec 01 I6)
 
@@ -1011,8 +1009,7 @@ current_job_id: str | None = None  # job_id of current_process, so a kill can sc
 # job_id -> the 1 s device-activity sampler of that running job (spec 03 I54). Started at spawn,
 # stopped at the top of the runner's finally; never on the between-jobs path.
 _job_activity: dict[str, device_activity.DeviceActivitySampler] = {}
-# job_id -> the chip indices the finished job held open (its sampler's record, None when unknown), kept from the sampler's
-# stop until the post-job core read takes it (spec 03 I123).
+# job_id -> chip indices the finished job held open (None if unknown), kept for the post-job core read (spec 03 I123).
 _job_opened_chips: dict[str, Optional[frozenset]] = {}
 # job_id -> the go_messages layout class of the tt-metal tree the job's own processes ran from; kept the same way.
 _job_ran_layout: dict[str, Optional[str]] = {}
@@ -1179,8 +1176,7 @@ device_hold_logged: bool = False
 # has an end and a duration.
 device_hold_episode_since: str = ""
 device_hold_episode_reason: str = ""
-# Spec 03 I69: the per-episode reset latch. Set once a kill or debt reset actually starts; cleared
-# when the hold episode ends; in-process, so a broker restart grants one more.
+# Spec 03 I69: per-episode reset latch, set when a kill or debt reset starts and cleared when the hold episode ends.
 _dispatch_reset_spent: bool = False
 # The idle escalation's ran-at-all marker lives as a named latch on ``fsm`` (see RecoveryDeps
 # below): ``fsm.latch("escalated")`` (visibility for the deadline watchdog — the present-mesh
@@ -2344,8 +2340,7 @@ def dispatch_hold() -> Path:
 
 
 def _dispatch_hold_holder() -> str:
-    """Who holds dispatch, or '' when nobody does: the auto-updater's file hold, or the broker's own
-    job-end update hold. A dead, malformed or overdue file hold is removed."""
+    """Who holds dispatch, or '' if none: the updater's file hold or the broker's job-end hold; stale holds removed."""
     live = _dispatch_hold_live()
     if live is not None:
         return f"pid {live[0]}, held {int(time.time() - live[1])}s"
@@ -2422,14 +2417,12 @@ async def _wait_out_dispatch_hold(job: "Job", job_log_file: Optional[Path]) -> b
     return True
 
 
-# Spec 01 I74: a worker that resubmits seconds after each job end leaves a timer-driven update lap
-# no idle moment, so at a natural job end with an update pending the broker starts the lap itself and
-# holds the next dispatch while it runs, for at most this long.
+# Spec 01 I74: a worker resubmitting after each job end leaves the update lap no idle moment, so at a natural job end
+# with an update pending the broker starts the lap itself and holds the next dispatch while it runs, at most this long.
 UPDATE_JOB_END_HOLD_ENV = "TTDEV_UPDATE_JOB_END_HOLD_SEC"
 UPDATE_JOB_END_HOLD_DEFAULT_SEC = 90.0
 UPDATE_JOB_END_HOLD_NAME = "update-job-end-hold"
-# The lap the reconcile timer runs (reconcile.sh, then autoupdate.sh). `start` on the oneshot blocks
-# until the lap ends. A seam: tests replace `_run_update_lap`.
+# The reconcile lap (reconcile.sh, then autoupdate.sh); `start` blocks until it ends. Tests replace `_run_update_lap`.
 UPDATE_LAP_ARGV = ("systemctl", "start", "tt-device-reconcile.service")
 # Spec 08 I34: the broker's request that the updater put the previous build back (the file holds the bad sha).
 ROLLBACK_REQUEST_FILE = "rollback-request"
@@ -2463,9 +2456,8 @@ def _installed_sha() -> str:
 
 
 def _update_pending_sha() -> str:
-    """The sha the updater found past every gate and deferred only for a busy box (update-ready, spec 08
-    I33), or '' when none is or it is the installed one. A sha still in its quiet period or rate limit is
-    not ready: a lap would only defer it again."""
+    """The sha the updater found past every gate, deferred for a busy box (update-ready, spec 08 I33), or '' when none
+    is or it is installed. A sha in its quiet period or rate limit is not ready: a lap would only defer it again."""
     sha = _read_broker_root_file("update-ready").strip()
     return "" if sha == _installed_sha() else sha
 
@@ -2492,7 +2484,6 @@ def _remove_job_end_mark() -> None:
 
 
 async def _run_update_lap() -> int:
-    """Run the update lap to its end; its exit status."""
     proc = await asyncio.create_subprocess_exec(
         *UPDATE_LAP_ARGV,
         stdin=asyncio.subprocess.DEVNULL,
@@ -2531,8 +2522,7 @@ async def _job_end_update_hold(pending: str, bound: float) -> None:
             else:
                 reason, extra = "lap_failed", {"rc": rc}
     finally:
-        # The mark goes first: the updater reads it again under its own hold, and must never see a
-        # live mark once dispatch is free to take a job.
+        # The mark goes first: the updater must never see a live mark once dispatch is free to take a job.
         _remove_job_end_mark()
         _job_end_hold_since = None
         held = round(time.monotonic() - started, 1)
@@ -2542,8 +2532,7 @@ async def _job_end_update_hold(pending: str, bound: float) -> None:
 
 
 def _start_job_end_update_hold(job_id: str, natural_end: bool) -> None:
-    """At a job end: with an update pending and the job over on its own, hold dispatch and start the
-    lap (spec 01 I74). Call it once the post-job gate is done. Never raises."""
+    """At a natural job end with an update pending, post-gate: hold dispatch and run the lap (I74). Never raises."""
     global _job_end_hold_since, _job_end_hold_task
     try:
         bound = _update_job_end_hold_sec()
@@ -2992,8 +2981,7 @@ def _valid_job_class(value) -> str:
 
 
 def _job_rank(job_id) -> int:
-    """A queued or running job's place in the class order (spec 01 I75): its index in JOB_CLASSES, and below all of
-    them (-1) for a yield-at-once job (I73)."""
+    """A job's class order (spec 01 I75): its JOB_CLASSES index, or -1 for a yield-at-once job (I73)."""
     job = jobs.get(job_id)
     if getattr(job, "yield_at_once", False):
         return -1
@@ -3001,8 +2989,7 @@ def _job_rank(job_id) -> int:
 
 
 class JobQueue(asyncio.Queue):
-    """The job queue: FIFO within a job class, a higher class ahead of a lower one (spec 01 I75), and an operator
-    verification job at the head, ahead of every tenant job and FIFO among its own kind (spec 01 I21).
+    """FIFO per class, higher class ahead (spec 01 I75); verification jobs at the head, ahead of every tenant job (I21).
 
     A held queue is where that matters: a fabric_unverified hold can only be lifted by a fabric
     pass, and the operator's own run of that pass sat behind the tenant jobs the hold was holding.
@@ -3032,9 +3019,8 @@ class JobQueue(asyncio.Queue):
         if item in self._head:
             self._queue.insert(n, item)
             return
-        # Ahead of every queued job of a lower class (a handed-back job also of its own), a yield-at-once job last of
-        # all: an ordinary job that ends a running yield-at-once job is not made to wait behind more of them (spec 01
-        # I73, I75).
+        # Ahead of every queued job of a lower class (handed-back: also its own); a yield-at-once job last of all, so an
+        # ordinary job that ends one is not made to wait behind more of them (spec 01 I73, I75).
         rank = _job_rank(item)
         if back and rank < 0:
             self._queue.insert(n, item)  # a handed-back yield-at-once job stays first among the tenant jobs (I21)
@@ -3055,15 +3041,13 @@ class JobQueue(asyncio.Queue):
         return bool(self._queue) and self._queue[0] in self._head
 
     def queued_in_order(self) -> list:
-        """Every QUEUED Job in dispatch order, so a reported position is the real one (spec 01 I75): the job the runner
-        has taken off the queue and still holds back (cooldown, gate, hold) first, then the queue's own order."""
+        """Every QUEUED Job in dispatch order (spec 01 I75): the job the runner holds back first, then the queue."""
         listed = set(self._queue)
         held = [j for i, j in jobs.items() if j.status == JobStatus.QUEUED and i not in listed]
         return held + [jobs[i] for i in self._queue if i in jobs and jobs[i].status == JobStatus.QUEUED]
 
 
 def _queue_position(job_id) -> int:
-    """1-based place of queued ``job_id`` in dispatch order, 0 when it is not queued."""
     return next((i + 1 for i, j in enumerate(get_job_queue().queued_in_order()) if j.id == job_id), 0)
 
 
@@ -3076,7 +3060,6 @@ def get_job_queue() -> "JobQueue":
 
 
 async def _enqueue_job(job: "Job") -> None:
-    """Put a job on the queue: a verification job at the head, every other job by class (JobQueue._put)."""
     queue = get_job_queue()
     if job.verification and isinstance(queue, JobQueue):
         queue.put_head_nowait(job.id)
@@ -3981,9 +3964,8 @@ _DEVICE_FAULT_SIGNATURES = (
 
 
 def _read_job_log_tail(job_log_file: Optional[Path], tail_bytes: int = 262144) -> Optional[str]:
-    """The last ``tail_bytes`` of a job's log, lowercased, from the end of the runner's header on (the command
-    line and environment are not the job's output: a command that only mentions a signature must not match);
-    None when there is no log or it cannot be read. Never raises."""
+    """The last ``tail_bytes`` of a job's log, lowercased, from the end of the runner's header on (a command line that
+    only mentions a signature must not match); None when there is no log or it cannot be read. Never raises."""
     if not job_log_file:
         return None
     try:
@@ -4036,10 +4018,9 @@ def _scan_output_for_runtime_init_fault(job_log_file: Optional[Path], *, tail_by
     return None
 
 
-# A job that exits 0 can still carry a fatal device error in its own log: the runtime printed it and the test
-# went on, or a wrapper swallowed the failure. Exact strings only, never a generic word, matched against the lowercased
-# tail of the log the broker already keeps (no device read). A hit makes the job count as failed at the post-job
-# gate (03 I69). Case kept here for the reason text; the match ignores it.
+# A job that exits 0 may carry a fatal device error in its log (the runtime printed it and the test went on, or
+# a wrapper swallowed it). Exact strings only, never a generic word, against the lowercased tail of the broker's log (no
+# device read); a hit fails the job at the post-job gate (03 I69). Case kept here for the reason text; match ignores it.
 _JOB_LOG_FATAL_MARKERS = (
     "failed to initialize FW",
     "potential hang detected, the device is unrecoverable",
@@ -4048,8 +4029,7 @@ _JOB_LOG_FATAL_TAIL_BYTES = 65536
 
 
 def _scan_job_log_for_fatal_marker(job_log_file: Optional[Path]) -> Optional[str]:
-    """The reason ``job log: <marker>`` if the last ``_JOB_LOG_FATAL_TAIL_BYTES`` of a finished job's log hold one of
-    ``_JOB_LOG_FATAL_MARKERS``, else None. Read-only, bounded, never raises."""
+    """``job log: <marker>`` if a fatal marker is in the log tail, else None. Read-only, bounded, never raises."""
     blob = _read_job_log_tail(job_log_file, _JOB_LOG_FATAL_TAIL_BYTES)
     if blob is None:
         return None
@@ -4505,8 +4485,7 @@ async def _post_reset_settle(expected: int, recovery, log) -> float:
 
 
 async def _settle_sleep(left: float, chips_gone, on_gone, sleep=None) -> float:
-    """Sleep ``left`` seconds in slices (with ``sleep``, default ``asyncio.sleep``); a slice that finds chips gone
-    (``chips_gone()``) calls ``on_gone(waited, gone)`` and ends the wait. Returns the seconds waited."""
+    """Sleep ``left`` seconds in slices; chips gone calls ``on_gone(waited, gone)`` and ends it. Returns seconds."""
     sleep = sleep or asyncio.sleep
     waited = 0.0
     while waited < left:
@@ -4521,11 +4500,9 @@ async def _settle_sleep(left: float, chips_gone, on_gone, sleep=None) -> float:
 
 
 async def _fabric_start_settle(log) -> float:
-    """Spec 03 I120: the broker's first fabric pass waits until the start-up device reads closed the chips
-    FABRIC_START_SETTLE_SEC ago (the time since the last close counts; a start already idle that long waits for nothing).
-    Never past the open hold's 10-min bound (04 I76). The device stays held and its readers stopped throughout; a chip
-    that leaves the bus ends the wait within one slice, so the gate routes the drop at once. Returns the seconds waited.
-    """
+    """Spec 03 I120: the first fabric pass waits until the chips were closed FABRIC_START_SETTLE_SEC ago (none if idle
+    that long), never past the 10-min hold bound (04 I76). Held, readers stopped; a chip leaving the bus ends the wait
+    within one slice. Returns the seconds waited."""
     gap = fabric_start_settle_sec()
     left = _settle_within_hold_bound(DEVICE_CLOSE_CLOCK.startup_wait_left(gap))
     if left <= 0.0:
@@ -4571,9 +4548,8 @@ HOLD_LIFT_PASS_FRESH_SEC = 300.0
 
 
 def _fresh_full_pass_unproven(not_before: float = 0.0) -> str:
-    """Why the newest full check with fabric is no proof the device is fit now, or "" when it is (spec 03 I78, I122): a
-    healthy fabric verdict no older than ``HOLD_LIFT_PASS_FRESH_SEC``, newer than the hold's latest fault and newer than ``not_before``
-    (monotonic; 0.0 for no bound). The one freshness rule the hold lift and the post-job gate's reuse share."""
+    """Why the newest fabric check is no proof it is fit now, or "" when it is (spec 03 I78, I122): a healthy fabric
+    verdict no older than ``HOLD_LIFT_PASS_FRESH_SEC``, newer than the hold's fault and ``not_before`` (0.0 = none)."""
     at = FABRIC_DEBT.pass_monotonic
     if not at:
         return "no fabric pass has passed on the full cabling"
@@ -4591,9 +4567,8 @@ _cut_episode_release = ""  # the job whose cut's own episode is being released a
 
 
 def _only_cut_episode_open(job_id: str) -> bool:
-    """Spec 01 I76: nothing is open but the episode ``job_id``'s own end marked (``job_killed`` naming that job), or
-    nothing at all. Anything else (an older episode, another job's, any hold) is a doubt the quick check does not cover.
-    """
+    """Spec 01 I76: nothing is open but the episode ``job_id``'s end marked (``job_killed`` naming that job), or nothing
+    at all; anything else (an older episode, another job's, any hold) is a doubt the quick check does not cover."""
     rec = fsm.record
     return fsm.state is ServerState.HEALTHY or (
         rec.dirty and rec.why == "job_killed" and (rec.job or {}).get("id") == job_id
@@ -4601,11 +4576,9 @@ def _only_cut_episode_open(job_id: str) -> bool:
 
 
 def _hold_lift_unproven() -> str:
-    """Why the open hold may not lift now, or "" when it may (spec 03 I78): the one test every lift passes, whatever the
-    hold's class or latch. A hold lifts only when the full health check, fabric included, has just passed
-    (``_fresh_full_pass_unproven``); the one episode that lifts without it is a cut's own, after its quick check
-    (``_release_cut_episode``, spec 01 I76). Nothing to lift (HEALTHY) and a host where no fabric pass can run (a single chip,
-    no fabric check configured) leave it to the caller's own verified check."""
+    """Why the open hold may not lift, or "" when it may (spec 03 I78): every lift, whatever class or latch, needs the
+    full check with fabric just passed (``_fresh_full_pass_unproven``). Only a cut's own episode lifts after its quick
+    check (``_release_cut_episode``, spec 01 I76); HEALTHY and hosts with no fabric pass defer to the caller."""
     if fsm.state is ServerState.HEALTHY or health_monitor is None:
         return ""
     if _cut_episode_release and _only_cut_episode_open(_cut_episode_release):
@@ -4630,7 +4603,7 @@ def _clear_device_dirty(*, verified: bool = False, why: str = "unrecorded") -> b
     Every verified release funnels through here, so this is where no reset may release a mesh no fabric pass has passed
     on since (spec 04 I32): with that debt open, the device is held fabric-unverified instead, and the fabric relift or
     the bounded escalation settles it. Nor does any hold lift here unless the full check, fabric included, has just
-    passed (spec 03 I78, except a cut's own episode after its passing quick check, 01 I76): the hold stays exactly as it is, its episode and clock untouched, for a path that runs the
+    passed (spec 03 I78; cut's episode after its quick check excepted, 01 I76): hold stays, for a path that runs the
     full check or the bounded ladder (spec 04 I76). Returns whether the device was released (always True for an
     unverified clear)."""
     if verified:
@@ -4898,9 +4871,8 @@ _last_eth_rearm_monotonic: float = 0.0
 # Shown in /health (eth_heartbeat_rung), so a rung that armed late is readable without the journal.
 eth_check_armed_late: Optional[dict] = None
 _eth_selftest_runs: int = 0
-# A self-test run left a reader's rung off and no full health pass has retried it since: the next full pass retries it
-# at once, whatever ETH_CHECK_REARM_INTERVAL_SEC says (spec 03 I28). The retry that pass runs spends it, so a second
-# hang keeps the rung off on the usual pace.
+# A self-test left a reader's rung off and no full pass retried it since: the next full pass retries at once, whatever
+# ETH_CHECK_REARM_INTERVAL_SEC says (spec 03 I28). That retry spends it; a second hang keeps the usual pace.
 _eth_full_check_retry_owed: bool = False
 # run_startup_tasks left the eth self-test to _verify_fabric_on_start: a re-adopted job still held the chips.
 _eth_selftest_deferred: bool = False
@@ -5092,7 +5064,6 @@ async def selftest_eth_heartbeat() -> str:
 
 
 async def _startup_eth_selftest() -> None:
-    """The broker start's one eth self-test. A failure never blocks startup."""
     try:
         await selftest_eth_heartbeat()
     except Exception as e:  # noqa: BLE001 - a self-test must never block startup
@@ -5618,8 +5589,7 @@ def _post_kill_blocking_holders(scan) -> list:
 
 
 def _non_telemetry_holders(holders: list) -> list:
-    """Spec 01 I76: the post-kill holders that are not the telemetry reader (``tt_telemetry_server``, which reads the
-    chips and runs no cores)."""
+    """Spec 01 I76: post-kill holders that are not the telemetry reader (``tt_telemetry_server``, reads chips only)."""
     return [h for h in holders if not h.get("telemetry")]
 
 
@@ -5636,17 +5606,17 @@ async def _post_kill_quiesce(expected: int, log, ignore_telemetry: bool = False)
     broker holds a device node, then let the mesh settle POST_KILL_SETTLE_SEC and read every chip.
 
     A job process still alive at the bound gets SIGKILL and is logged with its pid and cmdline. A live
-    holder that is not the job's is never signalled here: the settle is skipped (but for the telemetry reader, when
-    ``ignore_telemetry``) and the reset's own
-    pre-reset holder scan (04 I92) rules on it, so the hold stays and the bounded ladder decides. Both
-    waits count inside that ladder's 10-min bound. Returns what the ``post_kill_settle`` event logs."""
+    holder that is not the job's is never signalled: the settle is skipped (not for the telemetry reader when
+    ``ignore_telemetry``) and the reset's own pre-reset holder scan (04 I92) rules on it, so the hold stays and the
+    bounded ladder decides. Both waits count inside that ladder's 10-min bound. Returns what the
+    ``post_kill_settle`` event logs.
+    """
     loop = asyncio.get_running_loop()
     start = loop.time()
     job = dict(_kill_reset_job)
     last_exit = job.get("exited_at") or time.monotonic()
     killed: list = []
-    # A cut that takes the quick after-cut check (01 I76) waits for no telemetry reader; every other path waits on all
-    # holders, and ``holders`` below keeps all of them for the route and the deferral.
+    # The quick after-cut check (01 I76) skips the telemetry reader; ``holders`` keeps all for the route and deferral.
     waits_on = _non_telemetry_holders if ignore_telemetry else list
     while True:
         left = await asyncio.to_thread(_post_kill_job_left, job)
@@ -5752,10 +5722,8 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
     """Spec 03 I69: whether the open debt may run the full check before its reset, and why. Only a preempted or
     cancelled job (never a timeout, a hang or a runtime-init fault) whose stop ladder saw the whole tree gone before any
     SIGKILL, and whose post-kill wait (I89) then found no process of it left, none killed at the bound, no outside
-    holder and every chip readable after the settle. Where the core-state check runs, a preempted job whose chip reset
-    was still running when it was cut, or that met a debt or hold before its end (01 I76), keeps the reset first,
-    whatever the check says. Anything else keeps the reset first.
-    """
+    holder and every chip readable after the settle. Where core-state check runs, a preempted job whose chip reset was
+    still running at its cut, or that met a debt or hold before its end (01 I76), keeps the reset first."""
     job = _kill_reset_job
     if q is None or not job.get("stop_requested"):
         return None
@@ -5775,8 +5743,7 @@ def _kill_reset_deferral(q: Optional[dict]) -> Optional[dict]:
 
 
 def _cut_quick_open_doubt(job_id: str) -> str:
-    """Spec 01 I76: why the quick after-cut check does not cover the open state now, or "": a chip reset still owes a
-    fabric pass, or something is open besides the episode ``job_id``'s own end."""
+    """Spec 01 I76: why the quick after-cut check does not cover the open state now, or "" when it does."""
     if _post_reset_debt():
         return "a chip reset still owes a fabric pass"
     if not _only_cut_episode_open(job_id):
@@ -5835,8 +5802,7 @@ _CUT_FABRIC_ROW = "a fabric pass ran"
 
 
 def _cut_quick_failed(state, expected: int) -> str:
-    """Spec 01 I76: the first condition of the quick after-cut check this pass did not prove, or "". Each must be a
-    positive reading: a skipped probe or a read with no verdict is no pass, and the fabric pass never runs here."""
+    """Spec 01 I76: first condition the quick check did not prove, or "". Each must read positive; no fabric pass."""
     for monitor, what in (
         ("heartbeat", "chip heartbeats advancing"),
         ("pci", f"all {expected} chip(s) present with ARC healthy"),
@@ -5892,17 +5858,13 @@ def _fabric_no_reset_hold() -> str:
     return ""
 
 
-# Spec 04 I83: the no-reset cause that is a fabric link-short hold: every chip on the bus, but the
-# full check reports a known cable fault.
-_FABRIC_LINK_SHORT_CAUSES = ("known fabric fault",)
-
-
 def _fabric_link_short_hold() -> str:
     """The open hold's fabric link-short cause (spec 04 I83), or "". An off-bus chip is another class."""
     if isolated_chips:
         return ""
     cause = _fabric_no_reset_hold()
-    return cause if cause in _FABRIC_LINK_SHORT_CAUSES else ""
+    # Spec 04 I83: every chip is on the bus and the full check reports a known cable fault: no reset can help.
+    return cause if cause == "known fabric fault" else ""
 
 
 def _link_short_relift_reset_owned() -> bool:
@@ -5981,27 +5943,24 @@ _fabric_77_recheck_since: Optional[str] = None
 _fabric_77_rechecks: int = 0
 _fabric_77_recheck_monotonic: float = 0.0
 FABRIC_77_BACKOFF_SEC = [120, 300, 600, 1200]
-# Spec 04 I119: a check the AER stop killed with no chip lost measured no fault, so its re-check is due at the next relift
-# tick, not on the backoff. At most FABRIC_AER_KILL_RETRIES such immediate re-checks run per hold episode; the kill after
-# them takes the 77 bound's climb (I40) rather than idling toward the hold ceiling.
+# Spec 04 I119: a check the AER stop killed with no chip lost found no fault, so its re-check is due at the next relift
+# tick, not on the backoff; at most FABRIC_AER_KILL_RETRIES per hold episode, then the 77 bound's climb (I40).
 FABRIC_AER_KILL_RETRIES = 2
 _fabric_aer_kills: int = 0
 # A 77 whose cause is the 1G hugepage pool not being filled yet (the wrapper's "hugepage pool not
 # ready", or UMD's own "Failed to pin pages for hugepage") re-checks every 30 s instead: boot fills the
 # pool seconds to a minute after the broker starts, and nothing about the device is in doubt meanwhile.
 FABRIC_77_HUGEPAGES_RECHECK_SEC = 30
-# So does one whose cause is a chip in another IOMMU mode than the rest (spec 03 I134): each re-check tries the repair
-# first, and what stops that (a process that holds the chip, a chip still starting) ends on its own.
-_AWAITED_77_RE = re.compile(
-    rf"hugepage pool not ready|Failed to pin pages for hugepage|^{re.escape(iommu_mode.DIFFER)}"
-)
 
 
+# A chip in another IOMMU mode (spec 03 I134) is re-checked as often: each re-check tries the repair first.
 def _last_77_awaited() -> bool:
-    """Whether the last fabric pass got no verdict because the 1G hugepage pool was not ready, or the chips' IOMMU modes
-    differed."""
+    """Whether the last fabric pass got no verdict: 1G hugepages were not ready, or the chips' IOMMU modes differ."""
     return bool(health_monitor.last_fabric_skipped) and bool(
-        _AWAITED_77_RE.search(health_monitor.last_fabric_output or "")
+        re.search(
+            rf"hugepage pool not ready|Failed to pin pages for hugepage|^{re.escape(iommu_mode.DIFFER)}",
+            health_monitor.last_fabric_output or "",
+        )
     )
 
 
@@ -6262,8 +6221,7 @@ async def _attempt_idle_relift() -> None:
                 if _startup_fabric_owed():
                     _startup_fabric_owed_since = None
                     _log("running the startup fabric pass a missing prerequisite deferred")
-            # Spec 03 I119: with the automatic pass off a hold that only lacks a verdict (no fault measured or reported) is
-            # lifted by the quick check; any other fabric-unverified hold still needs a passing pass.
+            # Spec 03 I119: with the pass off the quick check lifts a verdict-less hold; other fabric holds need a pass.
             quick_lifts = fabric and not _auto_fabric_on() and _fabric_77_only_hold() and not _known_fabric_fault_hold()
             healthy, evidence = await fsm.observe(
                 expected, _log, run_fabric=fabric, phase="hold-lift", recovery=galaxy_recovery
@@ -6321,7 +6279,7 @@ async def _attempt_idle_relift() -> None:
                     and health_monitor.last_fabric_ok is False
                     and await _escalate("present", measured_fault=True)
                 ):
-                    # The relift's own pass MEASURED the fabric bad: the fault is proven, so the present-mesh rung runs now and its
+                    # The relift's pass MEASURED the fabric bad: fault proven, so the present-mesh rung runs now and its
                     # full post-reset check decides, as on an eth_frozen hold (I56).
                     return
                 if fabric_ok is not True:
@@ -6333,12 +6291,10 @@ async def _attempt_idle_relift() -> None:
             elif not fabric:
                 eok, edetail = await _eth_read_rearmed()
                 if fsm.record.why == "eth_frozen":
-                    # The fault is proven when the hold's last fabric pass MEASURED a failure (a post-job
-                    # gate's rc 1, not a 77 skip), or when this relift's own heartbeat read confirms the
-                    # core frozen (`False`): the present-mesh reset runs on this relift, not after the
-                    # grace (I56). A frozen core has not healed by waiting (every one in the field ended
-                    # in this reset), and the reset itself waits for the episode's CPLD dump. Only an
-                    # unknown read (`None`) without a measured fabric failure keeps the grace.
+                    # Proven when the hold's last fabric pass MEASURED a failure (a post-job gate's rc 1, not a 77
+                    # skip), or this relift's heartbeat read confirms the core frozen (`False`): the present-mesh reset
+                    # runs now, not after grace (I56), since a frozen core never heals by waiting and the reset awaits
+                    # the episode's CPLD dump. An unknown read (`None`) with no measured failure keeps the grace.
                     measured = health_monitor.last_fabric_ok is False or eok is False
                     # Held for a frozen eth core, which enum+ARC cannot see. Lift ONLY on a positively-
                     # advancing heartbeat. `None` is "could not tell" (reader unconfigured, or a read a
@@ -6468,9 +6424,9 @@ async def _full_check_gate(
     """The full health check, fabric included, that an idle hold lift runs first (spec 03 I78): a mesh whose dropped
     chips are back (I52), an eth_frozen hold, a foreign holder that left (I43). ``(True, evidence)`` only when enum+ARC
     pass AND the fabric pass returns an explicit healthy verdict: a 77 (``ok`` None) or a failure holds.
-    A pass before the 1G hugepages exist can only 77, so it waits for the count first and holds without running (``(False, {})``). A host where no fabric pass can run (a single chip, no
-    fabric check configured, a per-user daemon) has nothing more to prove: ``(True, {})``, and the caller's own verify
-    stands."""
+    A pass before the 1G hugepages exist can only 77: ``(False, {})`` without running it. A host where no fabric
+    pass can run (a single chip, no fabric check configured, a per-user daemon) has nothing more to prove:
+    ``(True, {})``, and the caller's own verify stands."""
     if not FABRIC_DEBT.runs_here(expected):
         return True, {}
     short = await asyncio.to_thread(_hugepages_shortfall)
@@ -7055,8 +7011,7 @@ def _signal_device_holders(reason: str, stopped: tuple = (), journal: Optional[C
     """SIGKILL every process holding the device, the broker's own readers, the job and ``stopped``
     (:func:`_stop_device_users`'s groups and pids, spec 03 I96). Blocking (/proc reads), no event loop: the watch thread
     calls it directly, :func:`_kill_device_holders` from a worker thread. ``journal`` replaces the synchronous append of
-    a killed check's owed pass and of the infrastructure record (the watch passes the detached writer). Returns
-    ``(killed, survivors)``. Never raises."""
+    a killed check's owed pass and the infrastructure record. Returns ``(killed, survivors)``. Never raises."""
     killed = []
     survivors = []
     infra_left = []
@@ -7995,9 +7950,8 @@ async def _auto_power_cycle_host(log, reason: PowerCycleReason) -> bool:
     left out (the chips with their tray and root port, the hold's start and the rungs it ran) is filled in here from the
     broker's memory."""
     PowerCycleReason.require(reason)
-    # spec 03 I129: the backstop for every caller: no power cycle while the restart guard holds (False: the device
-    # stays held and the caller asks again on its next pass; the guard re-reads the chips each time). Spec 04 I122: so
-    # does an open hardware-fault record for the fault now on the box.
+    # spec 03 I129: backstop for callers: no power cycle while the restart guard holds (False: device held, caller asks
+    # again next pass), nor while a hardware-fault record is open for the fault now on the box (spec 04 I122).
     if await _hold_blocks(log, context="power cycle"):
         return False
     try:
@@ -8093,21 +8047,13 @@ async def _journal_power_cycle_foreign_holders(reason: str) -> None:
         health_event("power_cycle_foreign_holders", holders=rows, reason=reason)
 
 
-# Spec 03 I130: the pre-job clock step. A chip reading an AICLK_ARB_MAX below this stock Blackhole ceiling carries a cap.
+# Spec 03 I130: the pre-job clock step. A chip with AICLK_ARB_MAX below this stock Blackhole ceiling carries a cap.
 STOCK_AICLK_MHZ = 1350
 CLOCK_LIFT_TIMEOUT_SEC = 120
 
 
-def _prejob_clock_lift_enabled() -> bool:
-    """Whether a job that is neither yield-at-once nor a verification job starts with a leftover AICLK cap lifted first (spec 03 I130). OFF unless
-    ``TT_DEVICE_MCP_PREJOB_CLOCK_LIFT=1`` (set from ``TTDEV_PREJOB_CLOCK_LIFT`` in /etc/default/tt-device-broker)."""
-    return os.environ.get("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", "0").strip() == "1"
-
-
 async def _aiclk_helper(*args: str) -> Optional[dict]:
-    """Run ``python -I -m tt_device_mcp.aiclk_cap <args>`` with the broker's interpreter, bounded, and return the
-    AICLK_ARB_MAX it printed per chip index (``None`` for an unread chip); ``None`` when it could not run, timed out or
-    failed (the helper's last stderr line goes to the broker log). Never raises but for a cancel, which kills it."""
+    """Run ``python -I -m tt_device_mcp.aiclk_cap <args>``; per-chip AICLK_ARB_MAX or None on failure; cancel kills."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -8146,15 +8092,8 @@ async def _aiclk_helper(*args: str) -> Optional[dict]:
     return per or None
 
 
-def _capped_chips(per: Optional[dict]) -> dict:
-    """The chips of a read that carry a cap: index -> MHz, for every chip reading below the stock clock."""
-    return {i: v for i, v in (per or {}).items() if v is not None and v < STOCK_AICLK_MHZ}
-
-
 def _still_capped(targets: dict, per: Optional[dict]) -> dict:
-    """Which of the ``targets`` (index -> MHz found) a read after the restore leaves capped. A chip that reads below stock
-    is capped at that value; a chip (or a whole read) that is not read is not shown lifted, so it stays capped at the
-    value found."""
+    """Capped chips in ``targets`` after restore: below stock stays capped; unread is not lifted and stays as found."""
     out = {}
     for i, was in targets.items():
         now = (per or {}).get(i)
@@ -8166,7 +8105,6 @@ def _still_capped(targets: dict, per: Optional[dict]) -> dict:
 
 
 def _mhz_text(caps: dict) -> str:
-    """'1200 MHz', or '1000/1200 MHz' when the chips carry different caps."""
     return "/".join(str(v) for v in sorted(set(caps.values()))) + " MHz"
 
 
@@ -8175,17 +8113,13 @@ def _chips_text(n: int) -> str:
 
 
 async def _prejob_clock_lift(job_log_file: Optional[Path], *, skip: bool) -> None:
-    """Pre-job step (spec 03 I130): before a job starts, lift a leftover AICLK cap. ``skip`` is set for a yield-at-once or
-    verification job: no read, no write.
-
-    Reads each chip's AICLK_ARB_MAX. A chip below the stock clock carries a cap that a stage which set one did not clear,
-    and a timing taken under it is a wrong number nobody notices. The cap is lifted the way that stage lifts its own: the
-    stock-clock ARC message to every chip, read back, and one retry. One line goes in the job record. A read that shows
-    every chip at stock writes no line; a chip whose clock cannot be read is named in the line, never taken for stock.
-
-    Never sets a cap and sends no message but the stock-clock one; adds no fabric check, reset or power action, and
-    touches no other clock, power-limit, PCIe or Vmin setting. Off unless the host opts in. Never raises."""
-    if skip or not _prejob_clock_lift_enabled():
+    """Pre-job step (spec 03 I130): lift a leftover AICLK cap before a job starts; ``skip`` (yield-at-once or
+    verification job) does no read or write. Reads each chip's AICLK_ARB_MAX; a cap below stock gives a silently wrong
+    timing, so it sends the stock-clock ARC message to every chip, reads back, and retries once. One job-record line
+    names any unread chip (never taken for stock) or the lifted caps; none if all at stock. Never sets a cap, adds no
+    fabric check, reset or power action, touches no other clock, power-limit, PCIe or Vmin setting; off by default."""
+    # OFF unless TTDEV_PREJOB_CLOCK_LIFT=1 in /etc/default/tt-device-broker.
+    if skip or os.environ.get("TT_DEVICE_MCP_PREJOB_CLOCK_LIFT", "0").strip() != "1":
         return
 
     def note(text: str) -> None:
@@ -8203,7 +8137,7 @@ async def _prejob_clock_lift(job_log_file: Optional[Path], *, skip: bool) -> Non
         if per is None:
             note("AICLK clock state not read; any cap is not lifted")
             return
-        found = _capped_chips(per)
+        found = {i: v for i, v in (per or {}).items() if v is not None and v < STOCK_AICLK_MHZ}
         unread = f"; clock not read on {_chips_text(n)}" if (n := sum(v is None for v in per.values())) else ""
         if not found:
             if unread:
@@ -8445,8 +8379,7 @@ async def device_health_gate(
         plain_exit_debt = kill_reset and _kill_reset_plain
         # Spec 03 I89: on a multi-tray mesh the reset waits until the stopped job is gone and the mesh
         # has settled; the chips read after the settle route it (observe below reads them again).
-        # Spec 01 I76: where the core-state check runs, a preempt cut that may take the quick after-cut check (it
-        # decides below, from the post-kill read) is not held by the telemetry reader.
+        # Spec 01 I76: with the core-state check armed, a cut that may take the quick check is not held by telemetry.
         if not (with_recover and eth_check_armed and core_job is not None):
             cut_quick_unarmed = "the core-state check is not armed on this pass"
         elif health_monitor is None or not health_monitor.core_state_enabled():
@@ -8464,9 +8397,8 @@ async def device_health_gate(
         )
         # Spec 03 I69: a clean stop of a preempted or cancelled job runs the full check first; the reset follows only
         # if that check fails. A timeout, a hang, a SIGKILL anywhere in the stop and the startup gate keep reset-first.
-        # Spec 01 I76: where the core-state check runs, a preempt cut that ended at SIGTERM takes a quick check (chips,
-        # ARC, heartbeats, eth heartbeats, cores idle; no fabric pass) instead of the reset. It comes before the
-        # deferral and, on any failure, falls to the reset-first path below.
+        # Spec 01 I76: where the core-state check runs, a preempt cut that ended at SIGTERM takes a quick check
+        # (chips, ARC, heartbeats, cores idle; no fabric pass) instead of the reset; failure falls to reset-first below.
         cut_quick, cut_declined = (None, cut_quick_unarmed) if not cut_quick_armed else _cut_quick_decision(post_kill)
         if cut_quick is None and kill_reset and phase == "post-job" and _kill_reset_job.get("end") == "preempted":
             _log(f"CLEAN-GATE job {_kill_reset_job.get('job_id')} cut: no after-cut check ({cut_declined})")
@@ -8488,8 +8420,7 @@ async def device_health_gate(
         # pass on record, the funnel would refuse this gate's release on every job, and nothing else runs a fabric pass
         # on a dirty hold with jobs queued until the 10-min bound (04 I76). So a held, dirty device with no fresh pass
         # runs the full check here (~45-100 s), once the 1G hugepages exist (a pass before them can only 77), and not
-        # inside the backoff of the hold's own failed mesh reset (below). A HEALTHY mesh, a clean hold and a host with
-        # no fabric check never get here: the fast pre-job check stays fast.
+        # inside the backoff of the hold's own failed mesh reset (below). Healthy, clean or no-fabric hosts skip it.
         held_unproven = prejob and with_recover and dirty and bool(_hold_lift_unproven())
         failed_verdict_reused = False
         if held_unproven:
@@ -8503,9 +8434,8 @@ async def device_health_gate(
             and not recovery_mechanism.last_reset_exit_nonzero
             and recovery_mechanism.mesh_reset_spent(device_hold_episode_since)
         ):
-            # This hold's mesh reset exited 0 and failed its own full check, which opened a backoff. That failed
-            # verdict stands for it: a waiting job does not pay another fabric pass to re-measure it, and the pass
-            # never runs from this gate.
+            # This hold's mesh reset exited 0 and failed its own full check (backoff open). That verdict stands: a
+            # job does not pay another fabric pass to re-measure it, and the pass never runs from this gate.
             _log(
                 "full check waits: this hold's reset failed its own full check and its backoff still stands — "
                 "reusing that failed verdict, the job keeps waiting"
@@ -8525,8 +8455,8 @@ async def device_health_gate(
         )
         full = other_full or owed_full
         # Spec 03 I122: a post-job gate that would start a full check right after one passed (a hold's escalation check
-        # that ran while this job was stopped) reuses that pass when it meets the rule a hold lift does, and is newer
-        # than this job's end. A debt the broker owes for a stopped job, a reset since and an idle gate keep the check.
+        # while this job stopped) reuses that pass if it is newer than the job's end and meets the hold-lift rule. A
+        # debt owed for a stopped job, a reset since, or an idle gate still runs the check.
         reuse_fabric = False
         if (
             full
@@ -8642,8 +8572,7 @@ async def device_health_gate(
         # A deferred debt is paid by its full check passing, fabric included with a verdict; a failed one with every
         # chip present and ARC healthy gets the reset, then the full check again; any other fault takes its own rung.
         kill_check_passed = deferral is not None and healthy and fabric_ok is True
-        # Spec 01 I76: the quick after-cut check. Every condition a positive reading; the first one not proven names why
-        # the reset-first path below runs.
+        # Spec 01 I76: after-cut quick check: all conditions positive; the first unproven names why reset-first runs.
         cut_failed = _cut_quick_failed(state, expected) if cut_quick is not None else ""
         cut_passed = cut_quick is not None and healthy and not owed_reset and not cut_failed
         # Spec 03 I123: the post-job read found a Tensix core whose run signal was not done on two reads (a hit), or
@@ -8674,8 +8603,8 @@ async def device_health_gate(
             and not (owed_reset or core_hit)
             and (deferral is not None or cut_failed == _CUT_FABRIC_ROW)
         ):
-            # Spec 03 I134: the check that may spare this reset has no answer yet. The gate holds the device; the re-check
-            # repairs the modes and runs the full check, and its failure brings the reset.
+            # Spec 03 I134: the check that may spare this reset is pending; the gate holds for the repair
+            # re-check, and if that fails the reset follows.
             kill_reset_due = False
         if (
             recovery_mechanism.reset_owed_chips
@@ -8976,8 +8905,7 @@ async def device_health_gate(
         )
         stage = galaxy_recovery.next_stage(ev)
         if failed_verdict_reused and stage in (HOLD_FABRIC_UNVERIFIED, RELEASE):
-            # No fabric pass ran, so enum+ARC alone cannot read as a verdict: the hold stays the dirty hold its failed
-            # reset left, waiting out the backoff, never a fabric-unverified hold with its own relift.
+            # No fabric pass ran: enum+ARC is not a verdict, so the hold stays dirty (backoff), never fabric-unverified.
             stage = WAIT
 
         if stage == RELEASE and offbus_hold and fabric_ok is not True and fabric.auto_enabled():
@@ -9055,8 +8983,8 @@ async def device_health_gate(
             # core reads "verified healthy" in the timeline and the next tenant finds out.
             # Mark it fabric-unverified so the opt-in fabric relift can re-run the pass while
             # idle — a transient 77 otherwise strands the mesh here until a broker restart.
-            detail = str((evidence.get("fabric") or {}).get("detail") or "")
-            named = f": {detail}" if detail.startswith(iommu_mode.DIFFER) else ""
+            differ = _iommu_modes_differ(evidence)
+            named = f": {differ}" if differ else ""
             _hold_device_fabric_unverified(f"gate/{phase}: enum+ARC healthy, fabric unverified{named}")
             if phase == "startup":
                 _reopen_boot_carried_fabric_hold()
@@ -9071,15 +8999,9 @@ async def device_health_gate(
             # hold's flavour — what a later read-only relift must see before it may lift it — so
             # the gate reads that off its own evidence rather than the single WAIT.
             if eth_frozen:
-                # A frozen active-eth-core heartbeat is the wedge itself — the GATE holds it and does not
-                # reset. A frozen verdict can only exist once enum + ARC + the tt-smi snapshot have all
-                # passed (the probe pass returns before the eth read otherwise), so every chip is on the
-                # bus and this is not a mass drop; the gate's own galaxy reset is the measured drop that
-                # takes chips off the bus, and the passive heartbeat read exists so the gate does not push
-                # it harder. The core does not heal by waiting, though: the idle relift's own read confirms
-                # it and runs the present-mesh reset after the CPLD dump, without the grace (spec 03 I56).
-                # This sits inert until the reader is wired (verify_eth_heartbeat returns None while
-                # unconfigured).
+                # A frozen eth-core heartbeat is the wedge: the gate holds, no reset. Frozen verdict means enum+ARC and
+                # snapshot passed, so every chip is on the bus, not a mass drop. The core stays wedged; idle relift
+                # confirms and runs present-mesh reset after CPLD dump, without grace (spec 03 I56); inert until wired.
                 _log(
                     "active-eth-core heartbeat frozen — every chip on the bus; the gate does not reset. "
                     "Holding the door: no tenant runs on the frozen mesh until the full check passes. "
@@ -9476,11 +9398,9 @@ async def device_health_gate(
         # own all-ones. The sampler and the galaxy-reset floor guard this same signal the same way.
         reset_cycling = bool(await asyncio.to_thread(recovery_mechanism.scope_active))
         off_bus_before = ev.off_bus
-        # A mesh reset that ran this pass and exited 0, left every expected chip on the bus with ARC ready and
-        # failed its own full check on the fabric (a fabric pass measured after the reset began) is the failed reset
-        # the router's second strike stands for. Another pass cannot change that verdict, so the backoff is not
-        # waited out; the ladder's last-chance sweep and the power cycle follow now, as the idle escalation does
-        # for the same hold (spec 04 I87, I79). Anything else keeps the two-strike rule and the backoff.
+        # A mesh reset this pass exited 0 with every chip on the bus and ARC ready, then failed its own full check on
+        # the fabric (pass after it began): the failed reset the router's second strike stands for, so no backoff
+        # is waited; last-chance sweep and power cycle follow (spec 04 I87, I79). Otherwise two strikes and backoff.
         present_reset_failed = (
             stage == STAGE_SMI_RESET
             and expected > 1
@@ -10298,7 +10218,6 @@ def _hold_report(now: Optional[datetime] = None) -> dict:
         if live is not None and live != fault["signature"]:
             fault = None  # another fault is on the box: the record holds nothing and normal recovery shows
     if fault is not None:
-        # Spec 04 I122: three broker power cycles did not heal this fault; nothing is armed for it.
         hold_class = hold_report.CLASS_HARDWARE_FAULT
     out["hold_class"] = hold_class
     out["hardware_fault"] = (
@@ -10772,10 +10691,9 @@ async def _force_escalate_stuck_hold() -> None:
     if _forced_run_route(kind, _hold_age_now()).action == ROUTE_STAND_DOWN:
         _defer_to_startup_verify(kind, log)
         return
-    # Spec 03 I129: a hold the restart guard owns is never laddered or power cycled. At the bound its full check runs
-    # again (outside the device lock: the check takes it); a pass lifts the hold, a fail pages again, and a chip off
-    # the bus or a stopped heartbeat ends the guard so the next window runs the normal ladder.
-    # Spec 04 I122: an open hardware fault gets no ladder, sweep, power cycle or recheck; the hold stays.
+    # Spec 03 I129: a hold the restart guard owns is never laddered or power cycled; at the bound its full check runs
+    # again (outside the device lock): a pass lifts it, a fail pages, and an off-bus chip or stopped heartbeat ends the
+    # guard, so the next window ladders. Spec 04 I122: an open hardware fault gets no ladder, sweep, cycle; hold stays.
     if await _hardware_fault_blocks(log, context="hold-deadline escalation"):
         return
     if _version_mismatch_blocks(log, context="hold-deadline escalation"):
@@ -10943,7 +10861,7 @@ async def _force_escalate_stuck_hold() -> None:
             _defer_to_startup_verify(kind, log, journaled=True)  # spec 03 I75: the job ended inside the ladder
             return
         stood_down = outcome == OUTCOME_WAITING and galaxy_recovery.tenant_deferred
-        # Spec 03 I134: the mesh is back but its IOMMU modes differ: the check window goes to the repair and its full check.
+        # Spec 03 I134: the mesh is back but its IOMMU modes differ: the check window goes to repair and full check.
         repairing = (
             outcome == OUTCOME_TERMINAL
             and _iommu_modes_unrepaired()
@@ -11115,7 +11033,7 @@ def _hold_bound_ladder_in_last_window(age: float) -> bool:
         return False
     ceiling = _stuck_hold_ceiling_sec()
     lad = _hold_bound_ladder_age
-    # Spec 04 I83: the at-start pass is the first window's ladder; one that owes the 10-min rerun never gets here (_hold_bound_owes_ladder).
+    # Spec 04 I83: the at-start pass is the first window's ladder; one that owes the 10-min rerun never gets here.
     lad = max(lad, ceiling)
     return lad >= max(ceiling, (int(age // ceiling) - 1) * ceiling)
 
@@ -11195,8 +11113,7 @@ def _forced_run_route(kind: Optional[str], age: float, mono: Optional[float] = N
 def _hold_bound_route(kind: Optional[str], age: float) -> ForcedRoute:
     """_forced_run_route past the startup stand-down: from the 10-min bound on, a pending post-ladder
     check or the host rung in place of the ladder (spec 04 I76); below it, the ladder. The bound is the
-    hold's own (_hold_bound_sec), so the host rung an
-    early ladder owes runs no second ladder first."""
+    hold's own (_hold_bound_sec), so the host rung an early ladder owes runs no second ladder first."""
     if PCI_WRITER.latched:
         return ForcedRoute(ROUTE_HOST_RUNG)  # spec 04 I76: no rung can run over a blocked PCI lock
     if age < _hold_bound_sec() and not _fabric_link_short_early(kind):
@@ -11470,7 +11387,6 @@ def _hold_escalated_report() -> bool:
 
 
 def _hold_bound_mark_sec() -> float:
-    """The hold age of the bound's ladder mark: _hold_bound_sec(), the stuck-hold ceiling."""
     return _hold_bound_sec()
 
 
@@ -11705,9 +11621,8 @@ def _host_action_reset_refusal(force: bool) -> Optional[str]:
 
 
 def _on_all_chips_blackout(chips: set, expected: int) -> None:
-    """Spec 04 I121: the sampler confirmed every expected chip off the bus. A broker job still RUNNING gets ended at once
-    and the class C power cycle requested, once per job; nothing on an all-off device can be saved. Detached from the
-    sampler like the forced escalation, since the kill waits up to PRE_RESET_TERM_GRACE_SEC."""
+    """Spec 04 I121: every expected chip is off the bus. A RUNNING job is ended at once and the class C power cycle
+    requested once per job; nothing can be saved. Detached, since the kill waits up to PRE_RESET_TERM_GRACE_SEC."""
     global _class_c_preempt_task
     if expected <= 0 or len(chips) < expected or not _auto_power_cycle_enabled():
         return
@@ -11724,10 +11639,9 @@ def _on_all_chips_blackout(chips: set, expected: int) -> None:
 
 
 async def _class_c_preempt_job(job: "Job", chips: set, expected: int) -> None:
-    """End the running job through the preempt kill (SIGTERM, then SIGKILL PRE_RESET_TERM_GRACE_SEC later) and ask for the
-    class C power cycle with no mesh reset first. Under the device op, so the runner's post-job gate cannot run its
-    mesh reset ahead of the request. The request keeps every guard of the direct cycle; one that holds it leaves the
-    device dirty for the ordinary path, and the hold lifts only on a passing full check (spec 03 I78)."""
+    """End the running job through the preempt kill (SIGTERM, SIGKILL PRE_RESET_TERM_GRACE_SEC later) and ask for the
+    class C power cycle with no mesh reset first, under the device op so the runner's post-job gate cannot reset ahead.
+    A holding guard leaves the device dirty; the hold lifts only on a passing full check (spec 03 I78)."""
 
     def log(msg: str) -> None:
         if logger:
@@ -12079,9 +11993,8 @@ def _bounded_hung_silence(value) -> Optional[int]:
 PREEMPT_POLL_SEC = 1.0
 # The exit code (sysexits.h EX_TEMPFAIL) a preemptable job returns when it hands the device back to a waiting job.
 EX_TEMPFAIL = 75
-# Spec 01 I73: the operator command (root, via `bash`) whose exit 0 says the holder of a running non-yield preemptable
-# job (a serving worker) has no work in flight. Unset, a non-zero exit or a timeout is busy. Its verdict is kept this
-# long, and it runs only while a yield-at-once job is queued behind such a job.
+# Spec 01 I73: the operator command (root, via `bash`) whose exit 0 says a running non-yield holder is idle.
+# Unset, non-zero or timeout is busy. Verdict kept this long, runs only while a yield-at-once job is queued behind it.
 GUEST_IDLE_CMD_ENV = "TTDEV_GUEST_IDLE_CMD"
 GUEST_LAYOUT_REFUSAL = (
     "a yield-at-once job on this box must set TT_METAL_HOME in its env_vars to the tt-metal tree it runs from "
@@ -12174,14 +12087,17 @@ def _waiter_arrivals(now: Optional[float] = None, *, update: bool = True, skip_y
 
 
 def _preempted_exit0_needs_no_check(job: "Job") -> bool:
-    """Spec 01 I20: True for a preempted job whose own exit status is 0, either a self-yield (it
-    ended itself with 0 under contention, never signalled) or a clean end on SIGTERM whose exit
-    witness proved status 0. Such a job gets no post-job check and no reset. Anything else, a
-    missing or unclear witness included, is False and keeps its gate, and so is a device already
-    held or owing a reset for another reason: that hold still lifts only on a passing full check."""
+    """Spec 01 I20: True for a preempted job with exit status 0, either a self-yield (ended itself with 0 under
+    contention, never signalled) or a clean SIGTERM end whose exit witness proved 0. It gets no post-job check or reset.
+    Anything else (missing/unclear witness, or a device already held or owing a reset) is False and keeps its gate."""
     if job.status == JobStatus.COMPLETED:
-        # A job that ended on its own while only a higher-class job waited (I75) may not have yielded: it keeps its check.
-        exit0 = job.preempt_yielded and job.exit_code == 0 and not _class_waiter_queued(job)
+        # A job ended on its own while only a higher-class job waited (I75) may not have yielded: it keeps its check.
+        # A queued job of higher class than ``job`` waits now (I75); a yield-at-once job has no class contention (I73).
+        exit0 = (
+            job.preempt_yielded
+            and job.exit_code == 0
+            and (job.yield_at_once or not any(_job_rank(k) > _job_rank(job.id) for k in _waiter_arrivals(update=False)))
+        )
     elif job.status == JobStatus.PREEMPTED:
         exit0 = job.preempt_clean and job.preempt_exit_status == 0
     else:
@@ -12190,13 +12106,11 @@ def _preempted_exit0_needs_no_check(job: "Job") -> bool:
 
 
 def _guest_idle_ok() -> bool:
-    """True while the operator idle command last said idle, no older than GUEST_IDLE_TTL_SEC (spec 01 I73).
-    A verdict nobody refreshed lapses to busy, so a stale 'idle' never ends a serving worker."""
+    """True while the idle command said idle within GUEST_IDLE_TTL_SEC (spec 01 I73); a stale verdict lapses to busy."""
     return _guest_idle_state["ok"] and time.monotonic() - _guest_idle_state["at"] <= 2 * GUEST_IDLE_TTL_SEC
 
 
 async def _run_guest_idle_cmd(cmd: str) -> bool:
-    """Run the operator idle command: True only for exit 0 inside GUEST_IDLE_CMD_TIMEOUT_SEC."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -12218,9 +12132,8 @@ async def _run_guest_idle_cmd(cmd: str) -> bool:
 
 
 async def _refresh_guest_idle(job: "Job") -> None:
-    """Keep the idle verdict current for running non-yield preemptable ``job``: ask the operator command (at most once
-    per GUEST_IDLE_TTL_SEC) only while a yield-at-once job is queued, and read busy when none is, the command is unset
-    or it fails (spec 01 I73)."""
+    """Keep the idle verdict current for a running non-yield preemptable ``job``: ask the command at most once
+    per GUEST_IDLE_TTL_SEC, only while a yield-at-once waits; otherwise or on failure, read busy (spec 01 I73)."""
     state = _guest_idle_state
     cmd = os.environ.get(GUEST_IDLE_CMD_ENV, "").strip()
     guest_queued = any(j.status == JobStatus.QUEUED and j.yield_at_once for j in jobs.values())
@@ -12234,11 +12147,10 @@ async def _refresh_guest_idle(job: "Job") -> None:
 
 
 def _preempt_waiters(job: "Job", now: Optional[float] = None, past_limit: bool = True) -> dict:
-    """The waiters that make running preemptable ``job`` end, by id with their arrival (time.monotonic). Past its limit:
-    every queued job, an update and a hold bound included. A yield-at-once ``job`` leaves out other yield-at-once jobs
-    (I73). A queued yield-at-once guest counts against any other preemptable job only while the operator idle command
-    says its holder is idle (_guest_idle_ok); it then counts before the limit too. So does a queued job of a higher
-    class than ``job``'s (I75), the only ordinary waiter that does."""
+    """Waiters that make running preemptable ``job`` end, by id with arrival (time.monotonic). Past its limit: every
+    queued job, an update and a hold bound included. A yield-at-once ``job`` ignores other yield-at-once jobs (I73); a
+    guest counts only while its holder is idle (_guest_idle_ok), and then inside the limit too, as does a queued job of
+    a higher class (I75)."""
     now = time.monotonic() if now is None else now
     if job.yield_at_once:
         return _waiter_arrivals(now, skip_yielders=True) if past_limit else {}
@@ -12256,15 +12168,6 @@ def _preempt_waiters(job: "Job", now: Optional[float] = None, past_limit: bool =
 def _preempt_grace_sec(job: "Job") -> int:
     """The grace before the broker signals a preemptable job: a minute, none for a yield-at-once job (I73)."""
     return 0 if job.yield_at_once else PREEMPT_GRACE_SEC
-
-
-def _class_waiter_queued(job: "Job") -> bool:
-    """A queued job of a higher class than ``job`` is waiting now (I75). A yield-at-once job has no class contention:
-    any ordinary waiter ends it (I73)."""
-    if job.yield_at_once:
-        return False
-    rank = _job_rank(job.id)
-    return any(_job_rank(k) > rank for k in _waiter_arrivals(update=False))
 
 
 def _outranked(job: "Job") -> bool:
@@ -12286,9 +12189,8 @@ def _preempt_waited(job: "Job") -> str:
 
 def _preempt_contended(limit_end: float, job: "Job") -> bool:
     """Contention for a job whose limit ends at ``limit_end`` (time.monotonic): past it AND at
-    least one job waiting (for a yield-at-once ``job``, one that does not yield itself), or a queued job
-    of a higher class at any time (I75). Reads only; the
-    grace minute's clock is _preempt_kill_at's."""
+    least one job waiting (for a yield-at-once ``job``, one that does not yield itself), or a queued job of a higher
+    class at any time (I75). Reads only; the grace minute's clock is _preempt_kill_at's."""
     return bool(_preempt_waiters(job, past_limit=time.monotonic() >= limit_end))
 
 
@@ -12311,8 +12213,7 @@ def _preempt_kill_at(
         job.contention_waiters = frozenset()
         return None
     if job.contention_since_monotonic is None or not (job.contention_waiters & waiters.keys()):
-        # A guest counts against a non-yield job only through the idle gate (I73), so its minute starts at the verdict
-        # that let it count, never at its older arrival: the worker always gets the full grace from the first idle read.
+        # A guest counts only via the idle gate (I73): its minute starts at the idle verdict, never at its arrival.
         arrivals = [
             now if getattr(jobs.get(k), "yield_at_once", False) and not job.yield_at_once else v
             for k, v in waiters.items()
@@ -12356,10 +12257,10 @@ def preempt_cause(job: "Job") -> Optional[str]:
 
 
 async def _wait_out_chip_reset(job_id: str, pid: Optional[int], scope: Optional[str], tag: Optional[str]) -> bool:
-    """Spec 01 I76: hold a cut while a chip reset runs in the job's own tree (the broker's view of its processes), for
-    PREEMPT_RESET_WAIT_SEC at most. Returns whether one was still running at the bound, and marks the job
-    (``cut_in_reset``) so it keeps the reset first: a reset cut half-way leaves the mesh to the broker's own reset (about
-    2.5 min). A reset that ends inside the bound leaves the cut to the after-cut check."""
+    """Spec 01 I76: hold a cut while a chip reset runs in the job's own tree (the broker's process view), for at most
+    PREEMPT_RESET_WAIT_SEC. Returns whether one was running at the bound and sets ``cut_in_reset`` so the job keeps
+    reset first (a reset cut half-way needs the broker's own, ~2.5 min); one that ends in time keeps the after-cut check.
+    """
     found = await asyncio.to_thread(chip_resets_in_flight, pid, scope, tag)
     if not found:
         return False
@@ -12399,8 +12300,8 @@ async def _preempt_kill(
     grace_sec: Optional[float] = None,
 ) -> bool:
     """Kill a preempted job's whole process tree once its grace minute is spent: SIGTERM once, to its scope's cgroup
-    when the scope is live, else to its process group (never both), then SIGKILL to both ``grace_sec``
-    (PREEMPT_KILL_GRACE_SEC when None) later at the latest. Bounded, and never cut short by the waiter leaving: the runner awaits it.
+    when the scope is live, else to its process group (never both), then SIGKILL to both at most ``grace_sec``
+    (PREEMPT_KILL_GRACE_SEC when None) later. Bounded, never cut short by a leaving waiter; the runner awaits it.
 
     Spec 03 I69: a job that did not end itself owes the mesh one reset, then the full check, fabric included
     (preempt_forced_job_ids), whoever is still waiting by then. The one exception: ``witness`` is set and the kernel's
@@ -12592,9 +12493,8 @@ async def _await_device_free_for_tenant(job_log_file: Optional[Path]) -> str:
             async with get_device_op_lock():
                 pass
 
-        # Run the admission gate every iteration, including on a device nothing has flagged: a clean device
-        # returns from it immediately (after a stale HEALTHY verdict is re-read, spec 03 I32), costing a
-        # submitter nothing. The gate takes the device lock itself, so it must be called while we hold nothing.
+        # Run the admission gate every iteration, even on unflagged device: a clean device returns immediately (after a
+        # stale HEALTHY verdict is re-read, spec 03 I32). It takes the device lock itself, so call it holding nothing.
         await _ensure_device_clean_for_next_job(job_log_file)
 
         # Not-dirty, not HEALTHY: a held-but-undirty device (eth-frozen, fabric-unverified, a
@@ -13342,17 +13242,15 @@ async def _refuse_job_on_degraded_device(
 
 
 def _fabric_request_busy_reason(job: "Job") -> str:
-    """Why an operator's explicit fabric pass may not run now, or "" when it may. With the automatic pass off by
-    setting (spec 03 I119) the pass runs only on request and only with nothing else queued; the runner has already
-    waited out a running job, a re-adopted scope and a foreign device holder by the time this is asked."""
+    """Why an explicit fabric pass may not run now, or "" when it may: with the automatic pass off by setting
+    (spec 03 I119) it runs only on request with nothing else queued, after busy jobs and holders were waited out."""
     if fabric.auto_enabled() or job.verification != "fabric":
         return ""
     return "other jobs are queued" if get_job_queue().qsize() > 0 else ""
 
 
 async def _refuse_job_fabric_busy(job: "Job", job_log_file: Optional[Path], reason: str) -> None:
-    """Fail an explicit fabric pass at the door while the box is busy and the automatic pass is off by setting
-    (spec 03 I119). Changes nothing else: no hold, no reset, no debt."""
+    """Fail an explicit fabric pass on a busy box when the auto pass is off (spec 03 I119); no hold, reset or debt."""
     health_event("fabric_request_refused", job_id=job.id, owner=job.owner, reason=reason)
     await _refuse_job_on_degraded_device(
         job,
@@ -13834,10 +13732,8 @@ def _is_guest_job(yield_at_once: bool) -> bool:
 
 
 async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) -> tuple[Optional[str], str]:
-    """The go_messages layout class of the tt-metal tree a job runs from (a plain read of its ``dev_msgs.h``, off the
-    event loop; none when unknown) and, when none, why (for the log only). The path is the submitter's, so the read is
-    bounded and refuses anything but a regular file. A scoped job gets only its env_vars, a direct one the broker's
-    too."""
+    """The go_messages layout class of the job's tt-metal tree (bounded read of ``dev_msgs.h`` off the loop, regular
+    files only; none when unknown) and why for the log; a scoped job gets its env_vars, a direct one the broker's."""
     scoped = privsep_prefix_for(peer_uid) is not None
     home = (env_vars or {}).get("TT_METAL_HOME") or (None if scoped else os.environ.get("TT_METAL_HOME"))
     try:
@@ -13849,10 +13745,8 @@ async def _job_core_layout(peer_uid: Optional[int], env_vars: Optional[dict]) ->
 
 
 async def _core_state_job(job: "Job", clean_exit_code: Optional[int] = None) -> eth.CoreStateJob:
-    """What the post-job core read needs of the finished ``job`` (spec 03 I123): the go_messages layout class of the
-    tt-metal tree its processes were seen running from (else the one its environment names), whether it was a guest job on a serving box, and whether it ``failed`` in a clean
-    software exit (``clean_exit_code``). A clean self-yield (HANDED_BACK: the job's own exit 75 under contention, never
-    a stop by the broker) is not a failure here."""
+    """What the post-job core read needs of ``job`` (spec 03 I123): layout class, guest on a serving box, and failed
+    in a clean software exit (``clean_exit_code``); a clean self-yield (HANDED_BACK, exit 75) is not a failure."""
     layout, why = _job_ran_layout.pop(job.id, None), ""
     if layout is None:
         layout, why = await _job_core_layout(job.peer_uid, job.env_vars)
@@ -13866,8 +13760,7 @@ async def _core_state_job(job: "Job", clean_exit_code: Optional[int] = None) -> 
 
 
 def _opened_chip_bdfs(opened: Optional[Iterable[int]]) -> Optional[frozenset]:
-    """The PCI addresses of the chips a finished job held open, or ``None`` when that is not known: the sampler saw
-    none (it recorded nothing, or could not read the driver's holder list) or a chip index has no address."""
+    """PCI addresses of the chips the job held open, or ``None`` when unknown or an index has no address."""
     if not opened:
         return None
     bdfs = chip_pci_bdfs()
@@ -14656,9 +14549,8 @@ async def _terminate_job(job_id: str, pid: Optional[int], grace_sec: float = GRA
 
 
 def _note_cut_sigterm(job_id: str, witness_seen) -> None:
-    """Spec 01 I76: the tree was gone at SIGTERM. A process that died from the SIGTERM itself is the job ending on it;
-    only a death from another signal (a crash, an OOM kill, a SIGKILL of the job's own making) says otherwise. A witness
-    that saw nothing, or none, proves no such death."""
+    """Spec 01 I76: the tree was gone at SIGTERM. Death from SIGTERM itself is the job ending on it; only another
+    signal (crash, OOM kill, the job's own SIGKILL) says otherwise. A witness that saw nothing proves no death."""
     j = jobs.get(job_id)
     if j is None:
         return
@@ -15324,8 +15216,8 @@ async def _settle_verification_job(job: "Job") -> bool:
         # Re-checked after the read: the sampler's dead-chip path is lock-free and a fault can land during the await.
         if not healthy:
             return _not_lifted("the enum+ARC read is not healthy")
-        if _iommu_modes_differ(evidence):
-            return _not_lifted(_iommu_modes_differ(evidence))  # spec 03 I134: the pass was luck
+        if differ := _iommu_modes_differ(evidence):
+            return _not_lifted(differ)  # spec 03 I134: the pass was luck
         # The live probe is read off the loop (03 I87); nothing awaits between the checks below and
         # the lift, so the reset check after it still sees any reset that ran during the read.
         if not await _fabric_hold_only_live(own_op=VERIFICATION_LIFT_OP):
@@ -15542,8 +15434,7 @@ async def _job_runner_loop():
             get_job_queue().task_done()
             continue
 
-        # Spec 03 I119: with the automatic fabric pass off by setting, an explicit fabric pass runs only on an
-        # idle box; a busy one refuses it here and changes nothing.
+        # Spec 03 I119: explicit fabric pass on a busy box (auto pass off) is refused here; changes nothing.
         busy_reason = _fabric_request_busy_reason(job)
         if busy_reason:
             await _refuse_job_fabric_busy(job, job_log_file, busy_reason)
@@ -15647,8 +15538,7 @@ async def _job_runner_loop():
             # Under privsep the job runs as its submitter, else as this broker's own uid.
             privsep_prefix = privsep_prefix_for(job.peer_uid, unit=job_scope_unit(job_id))
             await asyncio.to_thread(prepare_job_exit_file, job_id, job.peer_uid if privsep_prefix else os.geteuid())
-            # Spec 05 I14: a UMD lock file an earlier job (another user, under privsep) created
-            # must not stop this one opening the device. Never fails or holds up the job.
+            # Spec 05 I14: a UMD lock from an earlier job must not stop this one opening the device; never fails.
             try:
                 await asyncio.to_thread(make_umd_locks_world_rw)
             except Exception as e:
@@ -15669,9 +15559,8 @@ async def _job_runner_loop():
             spool = await asyncio.to_thread(open_job_spool, job_id)
             out_target = spool["stdout"] if spool else asyncio.subprocess.PIPE
             err_target = spool["stderr"] if spool else asyncio.subprocess.PIPE
-            # The last step before the process exists. A kill that landed since the job went RUNNING found nothing to
-            # stop and cancelled it (_kill_job): it never starts and never opens the device. Past this lock a kill
-            # finds no pid yet and is refused, not recorded as a kill the job never got (spec 01 I77).
+            # The last step before the process exists: a kill since RUNNING cancelled it (_kill_job), so it never opens
+            # the device; past this lock a kill is refused, not recorded (spec 01 I77).
             async with get_lock():
                 cancelled_before_spawn = job.status == JobStatus.KILLED
                 if not cancelled_before_spawn:
@@ -15685,8 +15574,7 @@ async def _job_runner_loop():
                 raise _CancelledBeforeSpawn()
             # Spec 03 I91: per-chip AER and link counts at job start (read-only sysfs, never a lost chip).
             await _pcie_job_start(job_id)
-            # Write "started" marker to log. Best effort: the log is the broker's record, and a
-            # full log disk must not fail the job before it starts.
+            # Write the "started" marker; best effort, a full log disk must not fail the job before it starts.
             if job_log_file:
                 try:
                     with open(job_log_file, "a") as f:
@@ -15694,8 +15582,7 @@ async def _job_runner_loop():
                 except OSError as e:
                     if logger:
                         logger.warning(f"JOB_RUNNER job_id={job_id} could not write its start marker: {e}")
-            # The tag goes in through the environment, never the command line, which every user can read: only the job
-            # and what it passes the tag to carry it (spec 05 I15). systemd-run --scope hands its environment on.
+            # The tag goes in the environment, never the user-readable command line (spec 05 I15); --scope passes it on.
             job_env = {**os.environ, JOB_TAG_ENV: job_tag}
             try:
                 if privsep_prefix:
@@ -15915,10 +15802,8 @@ async def _job_runner_loop():
                     spared = job.preemptable and not _waiter_arrivals(
                         update=False, skip_yielders=job.yield_at_once or not _guest_idle_ok()
                     )
-                    # Under contention (past its limit with a job waiting, or a higher-class waiter, I75) the
-                    # preemption owns the stop: its grace minute sends no signal and its kill is bounded
-                    # (PREEMPT_GRACE_SEC, then PREEMPT_KILL_GRACE_SEC). A reap here would signal the job inside the
-                    # minute it was promised.
+                    # Under contention (past limit with a job waiting, or a higher-class waiter, I75), preemption owns
+                    # the stop: a reap would signal inside the promised PREEMPT_GRACE_SEC minute; its kill is bounded.
                     preempt_owns_stop = job.preemptable and (
                         preempting or job.preempt_killed_monotonic is not None or _preempt_contended(limit_end, job)
                     )
@@ -16207,8 +16092,7 @@ async def _job_runner_loop():
             if cancelled:
                 pass
             elif cancelled_before_spawn:
-                # Nothing ran and nothing opened the device: no sweep, no clean-gate debt, no post-job check, and
-                # the cooldown clock is not restarted. _kill_job already wrote the footer (spec 01 I77).
+                # Nothing ran or opened the device: no sweep, debt or gate; cooldown kept, footer written (spec 01 I77).
                 _forget_queued_job(job_id)
                 remove_job_spool(job_id)
                 clear_job_exit_file(job_id)
@@ -16446,8 +16330,7 @@ async def _job_runner_loop():
                                 and (job_id in request_killed_job_ids or job_id in preempt_forced_job_ids)
                                 and not init_fault
                             ),
-                            # Spec 01 I76: a cut that took no chip reset mid-way and met no debt before it may take the
-                            # quick after-cut check (the gate decides) where the core-state check runs.
+                            # Spec 01 I76: a cut with no mid-way reset or prior debt may take the quick after-cut check.
                             "cut_quick": (
                                 job.status == JobStatus.PREEMPTED
                                 and job.cut_sigterm
@@ -16456,8 +16339,7 @@ async def _job_runner_loop():
                                 and not prior_debt
                                 and clear_before_end
                             ),
-                            # Spec 01 I76: the device owed a reset or was held before this job's end; the cut's reset
-                            # then runs first, with no full check ahead of it.
+                            # Spec 01 I76: prior debt or hold: the cut's reset runs first, with no full check ahead.
                             "debt_before": prior_debt or not clear_before_end,
                         }
                     )
@@ -17258,8 +17140,7 @@ VALIDATOR_BUILD_REQUEST_TIMEOUT_SEC = 30.0
 # Spec 03 I75: the startup gate task, and when it stopped waiting on re-adopted jobs (monotonic).
 _startup_verify_task: Optional[asyncio.Task] = None
 _startup_verify_ready_at: Optional[float] = None
-# Spec 03 I127: the start-skip decision made at the top of run_startup_tasks (None until then). Only the
-# privsep start has a startup fabric check to skip.
+# Spec 03 I127: the start-skip decision made at the top of run_startup_tasks (None until then).
 _startup_skip_decision: Optional[start_skip.Decision] = None
 _restart_guard: Optional[restart_guard.Guard] = None  # spec 03 I129; None: normal recovery
 _restart_guard_alert_at: Optional[float] = None  # monotonic time of the guard's last page
@@ -17704,9 +17585,8 @@ def _note_orderly_stop(_sig: int = 0) -> None:
 
 
 def _decide_restart_guard() -> restart_guard.Guard:
-    """Spec 03 I129: whether this start follows a device that was healthy or in use, so a failed start check is the
-    new broker's fault and no reset answers it. Decided from the same record as I127, before this start writes a row
-    of its own; any error is doubt, and doubt keeps normal recovery."""
+    """Spec 03 I129: whether this start follows a device that was healthy or in use, so a failed start check is this
+    broker's fault and no reset answers it. Decided from the same I127 record before a new row; any error is doubt."""
     try:
         rec = fsm.record
         boot_id = _boot_btime_id() or ""
@@ -17728,8 +17608,7 @@ def _decide_restart_guard() -> restart_guard.Guard:
 
 
 def _restart_guard_live_fault() -> str:
-    """The cheap reads that open no chip (host PCI, ARC heartbeat): "" while every expected chip is on the bus with
-    its heartbeat advancing, else what failed. Blocking: run in a thread."""
+    """Cheap no-chip reads (PCI, heartbeat): "" if all chips are on the bus and beating, else what failed. Blocking."""
     pci_ok, pci_detail, _ = host_pci_verdict()
     if pci_ok is not True:
         return f"host PCI read not green: {pci_detail}"
@@ -17742,8 +17621,7 @@ def _restart_guard_live_fault() -> str:
 
 
 def _end_restart_guard(why: str, log=None) -> None:
-    """Drop the guard for good (the device is released, or a chip left the bus or a heartbeat stopped): normal
-    recovery is back from this call on. Journals only a guard that had paged."""
+    """Drop the guard (device released, chip off the bus or heartbeat stopped); journals only if it had paged."""
     global _restart_guard, _restart_guard_alert_at, _restart_guard_close_armed
     if _restart_guard is None:
         return
@@ -17758,8 +17636,7 @@ def _end_restart_guard(why: str, log=None) -> None:
 
 async def _restart_guard_blocks(log, *, context: str) -> bool:
     """Spec 03 I129: True while the restart guard holds, so the caller starts no reset, ladder rung, sweep or power
-    cycle. Re-reads the chips on every call: a chip off the bus or a stopped heartbeat ends the guard for good and
-    returns False, which is normal recovery again. Never raises."""
+    cycle. Re-reads chips each call: a chip off the bus or stopped heartbeat ends the guard for good. Never raises."""
     if _restart_guard is None or not _restart_guard.active:
         return False
     try:
@@ -17777,8 +17654,8 @@ def _hardware_fault_path() -> Path:
 
 
 def _hardware_fault_signature_read() -> Optional[str]:
-    """Spec 04 I122: the fault's signature from the cheap reads that open no chip (sysfs listing, heartbeat): its class
-    family and the chips off the bus or not answering. None when no chip count is known. Blocking: run in a thread."""
+    """Spec 04 I122: fault signature from cheap reads (sysfs, heartbeat): class family and the chips off the bus or
+    not answering; None when no chip count is known. Blocking."""
     expected = health_monitor.expected(0) if health_monitor is not None else 0
     if expected <= 0:
         return None
@@ -17852,9 +17729,8 @@ _version_mismatch_logged = ""
 
 
 def _version_mismatch_blocks(log, *, context: str) -> str:
-    """Spec 03 I133: the detail while the chips run mixed firmware bundles (read off the chips, or the last fabric pass
-    stopped on it), so the caller starts no reset, ladder rung, sweep, power cycle or holder scan and keeps the hold;
-    "" otherwise, and "" once a chip is off the bus. Logs once per distinct detail."""
+    """Spec 03 I133: the mixed-firmware detail, so the caller starts no reset, ladder rung, sweep, power cycle or
+    holder scan and keeps the hold; "" otherwise or once a chip is off the bus. Logs once per distinct detail."""
     global _version_mismatch_logged
     why = mixed_fw_bundles()
     if why:
@@ -17876,8 +17752,7 @@ def _version_mismatch_blocks(log, *, context: str) -> str:
 
 
 async def _hold_blocks(log, *, context: str) -> bool:
-    """Every reset-class step's one question: does the restart guard, an open hardware fault or a validator/firmware
-    version mismatch keep it from starting."""
+    """Every reset-class step's one question: does the restart guard, hardware fault or version mismatch block?"""
     return (
         await _restart_guard_blocks(log, context=context)
         or await _hardware_fault_blocks(log, context=context)
@@ -17894,9 +17769,8 @@ def _guard_failed_check(state: HealthState) -> str:
 
 
 def _restart_guard_hold(context: str, check: str, log) -> None:
-    """The guard holds the device instead of a reset: arm the carry-over for a second restart, page high naming the
-    failing check and the build (once per hold window: the 10-min recheck resets the window), and ask the updater to
-    roll the build back when this start followed its restart."""
+    """The guard holds instead of resetting: arm the carry-over for a second restart, page high naming the failing
+    check and build (once per hold window), and ask the updater to roll back if this start followed its restart."""
     global _restart_guard_alert_at, _restart_guard_close_armed
     guard = _restart_guard
     if guard is None:
@@ -17933,19 +17807,15 @@ def _restart_guard_hold(context: str, check: str, log) -> None:
         _request_update_rollback(build, log)
 
 
-async def _restart_guard_holds(log, *, context: str, check: str) -> bool:
+async def _restart_guard_holds(log, *, context: str, check: str) -> None:
     """The gate's holds that never reset (fabric no verdict, a frozen eth core) still answer to the guard: when it is
-    live they page, arm the carry-over and ask for the rollback like the hold that replaces a reset. True when it did.
-    """
-    if not await _restart_guard_blocks(log, context=context):
-        return False
-    _restart_guard_hold(context, check, log)
-    return True
+    live they page, arm the carry-over and ask for the rollback like the hold that replaces a reset."""
+    if await _restart_guard_blocks(log, context=context):
+        _restart_guard_hold(context, check, log)
 
 
 async def _restart_guard_recheck(log) -> None:
-    """Spec 03 I129, the hold-deadline window: the guard holds, so the full check runs again (the same startup check,
-    which pages again if it fails and lifts the hold if it passes) and no ladder or power cycle follows it."""
+    """Spec 03 I129 hold deadline: the guard holds, so the full check reruns and no ladder or power cycle follows."""
     global _restart_guard_alert_at, _startup_skip_decision
     task = _startup_verify_task
     if task is not None and not task.done():
@@ -17978,18 +17848,15 @@ def _request_update_rollback(bad_sha: str, log) -> None:
 
 
 def _decide_startup_skip() -> start_skip.Decision:
-    """Spec 03 I127: whether this start may skip the startup fabric check. Decided from the fsm record the last broker
-    left (healthy, clean) and the journal, before this start writes a row of its own; any error is doubt."""
+    """Spec 03 I127: may this start skip the fabric check? Same fsm record and journal; any error is doubt."""
     start_wall = time.time()
     try:
         rec = fsm.record
         if rec.state is not ServerState.HEALTHY or rec.dirty:
-            # An episode the last broker left open is adopted as it was (boot_merge): a hold the journal may not
-            # show lifts only on a full check.
+            # An episode the last broker left open is adopted as it was (boot_merge): a hold lifts only on a full check.
             return start_skip.Decision(False, f"the last broker left the record at {rec.state.value}, not healthy")
         if (health_dir() / FABRIC_INFLIGHT_FILE).exists():
-            # The last broker was stopped, killed or lost mid fabric check: it did not exit cleanly, and the check
-            # it cut off may have left the mesh anywhere.
+            # The last broker was stopped, killed or lost mid fabric check, which may have left the mesh anywhere.
             return start_skip.Decision(False, "the last broker was cut off mid fabric check")
         present = len(_present_chip_indices())
         return start_skip.decide(
@@ -18011,14 +17878,9 @@ async def _release_startup_on_cheap_reads(decision: start_skip.Decision) -> str:
     chip and run no fabric), then the one verified lift every start goes through, with the last full pass carried for
     it. Returns "" when the device was released, else why it was not (the caller runs the full check)."""
     async with _device_op("startup-skip-check"):
-        pci_ok, pci_detail, _ = await asyncio.to_thread(host_pci_verdict)
-        beats = await asyncio.to_thread(read_heartbeats)
-        expected = health_monitor.expected(len(beats))
-        verdict, detail, _ev = await asyncio.to_thread(heartbeat_verdict, expected)
-    if pci_ok is not True:
-        return f"host PCI read not green: {pci_detail}"
-    if verdict is not Verdict.HEALTHY or len(beats) != expected:
-        return f"heartbeat read not green ({len(beats)} of {expected}): {detail}"
+        why = await asyncio.to_thread(_restart_guard_live_fault)
+    if why:
+        return why
     with FABRIC_DEBT.carried_pass() as only_start:
         if not only_start:
             return f"a reset is owed a fabric pass: {FABRIC_DEBT.owed}"
@@ -18086,8 +17948,7 @@ async def _verify_fabric_on_start() -> None:
         auto_fabric = fabric.auto_enabled()
         if not auto_fabric and logger:
             logger.info(f"STARTUP FABRIC {fabric.AUTO_FABRIC_ENV}=0: the startup check runs without the fabric pass")
-        # Read before the pass: a validator that lands while it runs must still be waited for. With the
-        # automatic pass off by setting there is no pass to wait for (spec 03 I119).
+        # Read before the pass so a validator landing during it is awaited; no auto pass, none to await (spec 03 I119).
         missing = await asyncio.to_thread(fabric.validator_missing) if auto_fabric else None
         if missing and logger:
             logger.warning(
@@ -18173,8 +18034,7 @@ async def run_startup_tasks() -> None:
     global _startup_skip_decision, _restart_guard
     # Spec 03 I127, before this start writes a row of its own: read what the last broker left.
     _startup_skip_decision = await asyncio.to_thread(_decide_startup_skip)
-    # Spec 03 I129, from the same record: a failed start check on a device that was healthy before this start is a
-    # fault of this build, and holds the device instead of resetting it.
+    # Spec 03 I129: a failed start check on a device healthy before this start holds it instead of resetting.
     _restart_guard = await asyncio.to_thread(_decide_restart_guard)
     # The orderly-stop row is spent: a crash of this broker leaves none.
     restart_guard.clear_marker(health_dir() / restart_guard.CLEAN_STOP_FILE)
@@ -18230,8 +18090,7 @@ async def run_startup_tasks() -> None:
         eth_check_disarm_reason = "startup self-test waits for the re-adopted job to end"
     else:
         await _startup_eth_selftest()
-    # Spec 03 I120: the self-test just closed the chips, and the startup gate's snapshot and heartbeat read close them
-    # again: the first fabric pass waits FABRIC_START_SETTLE_SEC after the last of those.
+    # Spec 03 I120: self-test and gate close the chips, so the first fabric pass waits FABRIC_START_SETTLE_SEC.
     DEVICE_CLOSE_CLOCK.note_close()
     DEVICE_CLOSE_CLOCK.arm()
     log_rung_inventory()
@@ -18837,7 +18696,7 @@ def create_mcp_server() -> MCPServer:
             return {"error": f"Permission denied: job belongs to {job.owner}"}
 
         terminate = None  # (job_id, pid) to reap OUTSIDE the lock, or None
-        # A job with no pid yet may already have its scope up: that kill signals the scope, as before (spec 01 I77).
+        # A job with no pid yet may already have its scope up: that kill signals the scope (spec 01 I77).
         scope_live = (
             job.status == JobStatus.RUNNING
             and job.pid is None
@@ -18853,8 +18712,7 @@ def create_mcp_server() -> MCPServer:
                 job.started_at = None
                 job.finished_at = datetime.now().isoformat()
                 action = "cancelled"
-                # A cancelled job will never run: drop its on-disk spec now, or cleanup
-                # evicts it from `jobs` while the spec lingers and a restart re-queues the corpse.
+                # Drop the cancelled job's spec now, or a restart re-queues the corpse after cleanup evicts it.
                 _forget_queued_job(job_id)
                 _update_queue_depth_metric()
             elif (
@@ -18863,8 +18721,7 @@ def create_mcp_server() -> MCPServer:
                 and not scope_live
                 and job_id not in readopted_scopes
             ):
-                # Its spawn is under way and no scope or pid exists, so no signal can be sent. Refused, never recorded
-                # as a kill the job did not get; it then ends by its own exit (spec 01 I77).
+                # Spawn under way, no scope or pid to signal: refused, not recorded; it ends by itself (spec 01 I77).
                 return {"error": KILL_REFUSED_STARTING}
             elif job.status == JobStatus.RUNNING:
                 # A live privsep job and a re-adopted one both run in a systemd scope,
@@ -18906,8 +18763,7 @@ def create_mcp_server() -> MCPServer:
         return {"status": action, "job_id": job_id}
 
     async def _kill_job_of_gone_client(job_id: str, owner: str) -> dict:
-        """Nobody is left to ask again, so a kill refused because the spawn is under way is repeated until the job has a
-        process to signal or has ended (spec 01 I77)."""
+        """No client remains: a kill refused while spawning is retried until the job has a pid or ends (spec 01 I77)."""
         result = await _kill_job(job_id, owner)
         for _ in range(CLIENT_GONE_KILL_TRIES):
             if result.get("error") != KILL_REFUSED_STARTING:
@@ -19024,8 +18880,7 @@ def create_mcp_server() -> MCPServer:
                 logger.warning(f"  -> ERROR: {e}")
             return {"error": str(e)}
 
-        # A guest job whose tt-metal layout the broker cannot read could not be shown clean after it ends (spec 03
-        # I123): refused here, before it touches the device, rather than reset after it.
+        # A guest job with no readable tt-metal layout cannot be shown clean after it ends (spec 03 I123): refused here.
         if _is_guest_job(yield_at_once) and not (await _job_core_layout(current_peer_uid.get(), resolved_env_vars))[0]:
             if logger:
                 logger.warning("  -> GUEST JOB REFUSED: no readable tt-metal tree (TT_METAL_HOME)")

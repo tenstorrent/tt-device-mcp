@@ -457,11 +457,13 @@ async def test_a_failed_job_that_left_a_core_running_resets_once_then_the_full_c
 
 
 @pytest.mark.asyncio
-async def test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check(core_failed):
-    """A read that could not tell is no all-clear after a failed job: the reset, then the full check, never the check
-    alone; the same read after an exit-0 job owes nothing."""
+@pytest.mark.parametrize(
+    "core_job", [eth.CoreStateJob(failed=True), eth.CoreStateJob(guest=True)], ids=["failed-job", "guest-job"]
+)
+async def test_a_failed_job_whose_core_read_is_unknown_resets_once_then_the_full_check(core_failed, core_job):
+    """A read that could not tell is no all-clear after a failed or guest job: the reset, then the full check."""
     core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
-    await _failed_gate(core_job=eth.CoreStateJob(failed=True))
+    await _failed_gate(core_job=core_job)
     assert core_failed["resets"] == [["tt-smi", "-glx_reset"]], "the one present-mesh reset"
     assert core_failed["fabric"] == [1], "the full check ran after the reset, never before it"
     assert core_failed["events"].count("kill_mesh_reset") == 1
@@ -569,14 +571,6 @@ async def test_only_a_handed_back_job_is_a_self_yield_in_the_core_state_job():
     assert core_job.failed is False
     assert not eth.core_owes_reset(_UNKNOWN_CORE, core_job)
     assert eth.core_owes_reset({"state": "hit", "chips": 32, "cores": 1, "not_done": 1, "ms": 1}, core_job)
-
-
-@pytest.mark.asyncio
-async def test_a_failed_guest_job_with_no_known_layout_keeps_the_reset(core_failed):
-    core_failed["core"] = {"state": "unknown", "chips": 32, "cores": 0, "not_done": 0, "ms": 3}
-    await _failed_gate(core_job=eth.CoreStateJob(guest=True))
-    assert core_failed["resets"] == [["tt-smi", "-glx_reset"]] and core_failed["fabric"] == [1]
-    assert srv.fsm.state is ServerState.HEALTHY
 
 
 @pytest.mark.asyncio
