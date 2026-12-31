@@ -185,8 +185,8 @@ bash "$REPO/deploy/apply-host-config.sh" "$REPO"
 # Spec 08 I25: the broker's first start comes only after the pinned fabric validator is built. A
 # broker started without it gets a 77 from its startup fabric pass and holds the device
 # fabric-unverified until the build lands, so a fresh install never comes up verified. On an
-# upgrade the old `current` stays in place until the new build flips it, so only a host with no
-# validator at all waits here. apply-host-config kicked the build with --no-block; this `start`
+# upgrade the old `current` stays in place until the new build flips it, so only a host whose
+# `current` has no open tool waits here. apply-host-config kicked the build with --no-block; this `start`
 # joins that run (or starts one) and returns when it ends. A failed build fails the install, and
 # the broker is not (re)started on a host whose fabric it cannot check.
 validator_built() {

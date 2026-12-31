@@ -118,7 +118,7 @@ job log, so every "installed" claim below is verified, not assumed.
   `current` build of the old pin; until any build lands it reports CANNOT CHECK (exit 77), which is
   no verdict and never a pass, so no hold lifts and no queue opens on a check that skipped fabric
   (spec 03).
-  The one foreground run is a fresh install's, before the broker's first start (I25).
+  The one foreground run is an install on a host whose `current` lacks the open tool (I25).
 - **I15 — The eth-heartbeat probe's exit codes are the contract and a crash cannot forge
   FROZEN.** 0 = every measured core advancing; 3 = FROZEN (deliberate, evidenced — at least one
   up-link core measured); 77 = could not measure (attach failure, no device, any unexpected
@@ -401,8 +401,8 @@ job log, so every "installed" claim below is verified, not assumed.
   `systemctl start tt-device-fabric-validator.service` in the foreground (it joins the run
   apply-host-config kicked with `--no-block`) and only then enables and restarts the broker. A failed
   build, or one that leaves `current` incomplete, exits 1 naming the unit's journal, and the broker
-  is not (re)started. An upgrade keeps the old `current` until the new build flips it, so it never
-  waits here. Reason: a broker started before the validator exists gets a 77 from its startup
+  is not (re)started. An upgrade whose `current` holds that binary does not wait
+  here; one from a build without it does. Reason: a broker started before the validator exists gets a 77 from its startup
   fabric pass and holds the device fabric-unverified, so a fresh install never comes up verified.
 
 - **I26 — The installer never removes the venv a live broker runs from.** `$R/venv` is a relative

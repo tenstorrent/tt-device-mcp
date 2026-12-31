@@ -221,7 +221,7 @@ one line each; behavioral detail lives in the owning spec
 | `TT_DEVICE_MCP_FABRIC_CHECK_CMD` | unset (built-in validator) | Operator override for the fabric traffic check | 03 |
 | `TT_DEVICE_MCP_FABRIC_CHECK_INTERVAL_SEC` | 1200 | Staleness window before the gate re-runs the fabric pass | 03 |
 | `TT_DEVICE_MCP_ETH_HEARTBEAT_CMD` | unset (built-in probe) | Operator override for the passive eth-heartbeat read | 03 |
-| `TT_DEVICE_MCP_EXPECTED_CHIPS` | unset (baseline/hwm-derived); a Galaxy install renders 32 (spec 08 I28) | Authoritative chip count for this host; the fabric open tool judges the host by it (32 when unset; 03 I128) | 03 |
+| `TT_DEVICE_MCP_EXPECTED_CHIPS` | unset (baseline/hwm-derived); a Galaxy install renders 32 (spec 08 I28) | Authoritative chip count for this host; the fabric open tool judges the host by it (unset: 32, but the fabric-check wrapper takes the chips found on a host that is no galaxy; 03 I128) | 03 |
 | `TT_DEVICE_MCP_SYSFS_DIR` | `/sys/class/tenstorrent` | Sysfs class dir (test seam) | 03 |
 | `TT_DEVICE_MCP_PCI_DIR` | `/sys/bus/pci/devices` | PCI devices dir (test seam) | 03 |
 | `TT_DEVICE_MCP_SAMPLE_INTERVAL_SEC` | 10 | Telemetry sampler cadence | 03 |
@@ -327,7 +327,7 @@ Behavior).
 | `TTDEV_FABRIC_BIN` | validator `build/programming_examples/distributed/fabric_open_probe` | Fabric check tool override (src and the wrapper; 03 I128) |
 | `TTDEV_FABRIC_RUNTIME_ROOT` | validator `current/` | `TT_METAL_HOME` for the fabric check (src) |
 | `TTDEV_FABRIC_CACHE` | `/var/cache/tt-device-broker/fabric-tt-metal-cache` | `TT_METAL_CACHE` for the fabric check (src) |
-| `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Fabric-check wrapper output dir (`open.out`, `fabric-fail-<stamp>.log`, `last-run.log`) |
+| `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Fabric-check wrapper output dir (`open.out`, `fabric-fail-<stamp>.log`, `last-run.log`, `chips-found`) |
 | `TTDEV_FABRIC_OPEN_GAP_MS` | 25 (more than 8 chips open), 100 (8 or fewer) | Pinned validator (deploy/fabric-validator-open-stagger.patch, 03 I121): ms between one chip's move to the BUSY power state and the next's when the devices open, with the trays interleaved; 0 keeps the stock loop; a value that is not a whole number up to 60000 is ignored. Read from the broker's environment, which the fabric check inherits |
 | `TTDEV_FABRIC_OPEN_TIMEOUT` | 180 | Fabric-check wrapper: seconds the open may take before the check reports CANNOT CHECK (77) |
 | `TTDEV_FABRIC_POLL_MS` | 100 (at least 20) | Fabric-check wrapper: how often it reads the AER counters while the open runs (03 I118) |

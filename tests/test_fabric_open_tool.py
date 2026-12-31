@@ -81,6 +81,54 @@ def test_the_wrapper_hands_the_hosts_chip_count_to_the_tool_and_passes_an_8_chip
     assert "32 devices" not in r.stderr, "an 8-chip host's pass must not claim a galaxy open"
 
 
+# The tool's own count rule: 32 when none is declared, and a host that shows another number opens nothing.
+_COUNTING_TOOL = """e="${TT_DEVICE_MCP_EXPECTED_CHIPS:-32}"; echo "run expected=$e" >>"$RUNS"
+[ "$e" = "$FOUND" ] && exit 0
+echo "fabric-open: FAILED: expected $e devices, found $FOUND; nothing opened"; exit 2"""
+
+
+def _counting_run(tmp_path, found, dmi="X570", **env):
+    (tmp_path / "dmi").write_text(dmi + "\n")
+    extra = {"FOUND": found, "RUNS": str(tmp_path / "runs"), "TTDEV_DMI_PRODUCT_FILE": str(tmp_path / "dmi"), **env}
+    r, _ = run_wrapper(tmp_path, _COUNTING_TOOL, extra_env=extra)
+    return r, (tmp_path / "runs").read_text().splitlines()
+
+
+@pytest.mark.parametrize("found", ["1", "2", "4", "8"])
+def test_a_card_host_with_no_declared_count_opens_the_chips_it_has(tmp_path, found):
+    r, runs = _counting_run(tmp_path, found)
+    assert r.returncode == 0, r.stderr
+    assert runs == ["run expected=32", f"run expected={found}"]
+    assert f"opening the {found} chip(s) the tool found" in r.stderr
+
+
+@pytest.mark.parametrize(
+    ("found", "env"),
+    [
+        ("24", {"dmi": "Galaxy Blackhole"}),
+        ("24", {"TT_DEVICE_MCP_RESET_MODE": " Galaxy"}),
+        ("3", {"TT_DEVICE_MCP_EXPECTED_CHIPS": "4"}),
+        ("24", {"TT_DEVICE_MCP_EXPECTED_CHIPS": "32"}),
+        ("0", {}),
+    ],
+)
+def test_a_host_whose_count_is_known_is_never_judged_by_the_chips_found(tmp_path, found, env):
+    r, runs = _counting_run(tmp_path, found, **env)
+    assert r.returncode == 1, r.stderr
+    assert len(runs) == 1
+    assert "nothing opened -> UNHEALTHY" in r.stderr
+
+
+def test_a_card_host_that_shows_fewer_chips_than_before_fails(tmp_path):
+    assert _counting_run(tmp_path, "2")[0].returncode == 0
+    r, runs = _counting_run(tmp_path, "1")
+    assert r.returncode == 1, r.stderr
+    assert runs[2:] == ["run expected=32"], "the mesh of the chips left must not be opened"
+    assert "found 1 chip(s); this host has shown 2 before" in r.stderr
+    assert _counting_run(tmp_path, "4")[0].returncode == 0, "more chips than before raises the mark"
+    assert _counting_run(tmp_path, "2")[0].returncode == 1
+
+
 def test_the_wrapper_refuses_an_option(tmp_path):
     r, argv_log = run_wrapper(tmp_path, "exit 0", args=("--stages",))
     assert r.returncode == FABRIC_CHECK_CANNOT_CHECK_RC

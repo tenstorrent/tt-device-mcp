@@ -9,7 +9,8 @@
 # (deploy/fabric-validator-tray-open.patch): ttnn's get_num_devices, set_fabric_config(FABRIC_1D),
 # open_mesh_device(MeshShape(4, 8)) on a 32-chip galaxy (the system mesh on a host that declares another count),
 # synchronize_device, close_mesh_device, set_fabric_config(DISABLED), as the same tt-metal calls. A host that does
-# not show its own chip count (TT_DEVICE_MCP_EXPECTED_CHIPS, 32 when unset) fails without opening anything. The
+# not show its own chip count (TT_DEVICE_MCP_EXPECTED_CHIPS; unset: 32 on a galaxy, else the chips the tool finds)
+# fails without opening anything. The
 # open's own strict link check fails it when a cabled link is down or untrained. There is no traffic round, no per-chip program
 # and no per-tray dispatch, and no option or setting turns one on.
 #
@@ -296,21 +297,43 @@ kill_tree() {
 
 aer_watch_start "$all_bdfs"
 START=$SECONDS
-step "open stage: fabric open started (FABRIC_1D, cap ${OPEN_TMO}s)"
-(
-    exec timeout --foreground --signal=KILL "$OPEN_TMO" ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" >"$RUNLOG" 2>&1
-) &
-pid=$!
-killed=""
-while kill -0 "$pid" 2>/dev/null; do
-    sleep "$POLL"
-    if aer_rise; then kill_tree "$pid"; killed=1; break; fi
-done
-wait "$pid"
-rc=$?
-# one last look: a rise in the final gap, or after the close, is still a rise
-[ -n "$aer_hit" ] || aer_rise
-step "open stage: fabric open ended (exit $rc, $((SECONDS - START)) s)"
+run_open() {
+    step "open stage: fabric open started (FABRIC_1D, cap ${OPEN_TMO}s)"
+    (
+        exec timeout --foreground --signal=KILL "$OPEN_TMO" ${LINEBUF[@]+"${LINEBUF[@]}"} "$BIN" >"$RUNLOG" 2>&1
+    ) &
+    pid=$!
+    killed=""
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$POLL"
+        if aer_rise; then kill_tree "$pid"; killed=1; break; fi
+    done
+    wait "$pid"
+    rc=$?
+    # one last look: a rise in the final gap, or after the close, is still a rise
+    [ -n "$aer_hit" ] || aer_rise
+    step "open stage: fabric open ended (exit $rc, $((SECONDS - START)) s)"
+}
+run_open
+
+# Spec 03 I128: a host of cards has no declared count (spec 08 I28 cannot tell it), and the tool then asks for a
+# galaxy's 32 and opens nothing. Hand it the count it found itself, unless this host has shown more before (an n300
+# that lost its second chip still has its one PCI device). A galaxy never gets this: fewer chips is its fault.
+kind="${TT_DEVICE_MCP_RESET_MODE:-} $(cat "${TTDEV_DMI_PRODUCT_FILE:-/sys/class/dmi/id/product_name}" 2>/dev/null)"
+if [ "$rc" -eq 2 ] && [ -z "$aer_hit" ] && [ -z "${TT_DEVICE_MCP_EXPECTED_CHIPS:-}" ] && [[ "${kind,,}" != *galaxy* ]] &&
+    found="$(sed -n 's/^fabric-open: FAILED: expected 32 devices, found \([1-9][0-9]*\); nothing opened$/\1/p' "$RUNLOG")" &&
+    [ -n "$found" ]; then
+    most="$(cat "$OUT/chips-found" 2>/dev/null)"
+    [[ "$most" =~ ^[0-9]{1,4}$ ]] || most=0
+    if [ "$found" -lt "$most" ]; then
+        log "the tool found $found chip(s); this host has shown $most before ($OUT/chips-found; delete it if chips were taken out)"
+    else
+        [ "$found" -eq "$most" ] || echo "$found" 2>/dev/null >"$OUT/chips-found" || log "cannot record the chip count in $OUT/chips-found"
+        log "no chip count is declared for this host (TT_DEVICE_MCP_EXPECTED_CHIPS) and it is no galaxy: opening the $found chip(s) the tool found"
+        export TT_DEVICE_MCP_EXPECTED_CHIPS="$found"
+        run_open
+    fi
+fi
 
 if [ -n "$aer_hit" ]; then
     save_to_last "$RUNLOG"
