@@ -126,6 +126,8 @@ for p in ${PATCHES[@]+"${PATCHES[@]}"}; do
     log "applied $p"
 done
 
+"$BUILD/install_dependencies.sh"
+
 TOOLCHAIN="$BUILD/${TTDEV_VALIDATOR_TOOLCHAIN:?pin is missing TTDEV_VALIDATOR_TOOLCHAIN}"
 [ -f "$TOOLCHAIN" ] || { log "toolchain '$TOOLCHAIN' not in the checkout"; exit 1; }
 

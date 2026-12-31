@@ -276,7 +276,9 @@ def _validator_bindir(tmp: Path) -> Path:
         'case "$1" in\n'
         '  init) mkdir -p "$d/.git" ;;\n'
         '  checkout) mkdir -p "$d/cmake" "$d/tt_metal/hw"; : >"$d/cmake/tc.cmake";\n'
-        '            printf "set(ARCHS\\n    blackhole\\n)\\n" >"$d/tt_metal/hw/CMakeLists.txt" ;;\n'
+        '            printf "set(ARCHS\\n    blackhole\\n)\\n" >"$d/tt_metal/hw/CMakeLists.txt";\n'
+        '            printf \'#!/bin/sh\\n. "$HOOK"; check_live "install-dependencies $*"\\n\' >"$d/install_dependencies.sh";\n'
+        '            chmod 755 "$d/install_dependencies.sh" ;;\n'
         f'  apply) shift; {shutil.which("git", path=os.defpath)} -C "$d" apply "$@" || exit ;;\n'
         "esac\n"
         'check_live "after git $*"\n',
@@ -356,6 +358,15 @@ def test_validator_fresh_build_publishes_current(tmp_path):
     assert res.returncode == 0, res.stderr
     root = tmp_path / "validator"
     assert os.readlink(root / "current") == str(root / "aaa") and _built(root / "current")
+
+
+def test_validator_build_installs_dependencies_before_configuring(tmp_path):
+    res = _run_validator(tmp_path, "aaa", [])
+    assert res.returncode == 0, res.stderr
+    steps = _log(tmp_path)
+    setup = next(i for i, step in enumerate(steps) if "install-dependencies" in step)
+    configure = next(i for i, step in enumerate(steps) if step.startswith("step cmake -S"))
+    assert setup < configure, "the pinned checkout provisions its dependencies before CMake runs"
 
 
 def test_validator_upgrade_keeps_the_old_pin_live_until_the_flip(tmp_path):
