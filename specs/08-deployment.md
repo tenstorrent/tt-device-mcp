@@ -665,7 +665,7 @@ after a clean OS shutdown, spec 04 I88; also under `/lib/systemd/system-shutdown
 **The validator pin file** (`deploy/fabric-validator.pin`, staged to
 `$TTDEV_ROOT/fabric-validator.pin`): sourced shell defining `TTDEV_VALIDATOR_REPO`, a full
 40-char `TTDEV_VALIDATOR_SHA` (`git fetch --depth 1` cannot resolve an abbreviation),
-`TTDEV_VALIDATOR_TOOLCHAIN`, the patch list (`TTDEV_VALIDATOR_PATCHES`: the open-stagger, tray-open and RT-profiler-terminate patches), and one
+`TTDEV_VALIDATOR_TOOLCHAIN`, the patch list (`TTDEV_VALIDATOR_PATCHES`: the tray-open and RT-profiler-terminate patches), and one
 target/artifact pair — the fabric check's open tool (`fabric_open_probe`, 03 I128). Bumping the SHA and pushing is the whole upgrade interface: hosts rebuild into a
 new prefix on reconcile and flip atomically; a bad pin is a one-line revert.
 

@@ -328,7 +328,6 @@ Behavior).
 | `TTDEV_FABRIC_RUNTIME_ROOT` | validator `current/` | `TT_METAL_HOME` for the fabric check (src) |
 | `TTDEV_FABRIC_CACHE` | `/var/cache/tt-device-broker/fabric-tt-metal-cache` | `TT_METAL_CACHE` for the fabric check (src) |
 | `TTDEV_FABRIC_OUTPUT` | `<cache>/cluster_validation_logs` | Fabric-check wrapper output dir (`open.out`, `fabric-fail-<stamp>.log`, `last-run.log`, `chips-found`) |
-| `TTDEV_FABRIC_OPEN_GAP_MS` | 25 (more than 8 chips open), 100 (8 or fewer) | Pinned validator (deploy/fabric-validator-open-stagger.patch, 03 I121): ms between one chip's move to the BUSY power state and the next's when the devices open, with the trays interleaved; 0 keeps the stock loop; a value that is not a whole number up to 60000 is ignored. Read from the broker's environment, which the fabric check inherits |
 | `TTDEV_FABRIC_OPEN_TIMEOUT` | 180 | Fabric-check wrapper: seconds the open may take before the check reports CANNOT CHECK (77) |
 | `TTDEV_FABRIC_POLL_MS` | 100 (at least 20) | Fabric-check wrapper: how often it reads the AER counters while the open runs (03 I118) |
 | `TTDEV_FABRIC_LAST_RUN_MAX_BYTES` | 4194304 | Fabric-check wrapper: size past which `last-run.log` keeps only the head and tail of the open's output; not a byte count >= 1024 reads as the default |

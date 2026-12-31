@@ -6,7 +6,6 @@ defaults, as the ttnn sequence get_num_devices, set_fabric_config(FABRIC_1D), op
 synchronize_device, close_mesh_device, set_fabric_config(DISABLED). The host's own device count is
 TT_DEVICE_MCP_EXPECTED_CHIPS (unset or not a number: 32); a host that does not show that many devices exits 2
 without opening anything, and a host that expects another count opens the system mesh of that many chips. The default strict reliability mode makes the open fail when a cabled link is down.
-The program sets TTDEV_FABRIC_OPEN_GAP_MS=0 so the open takes the stock clock-up loop.
 
 diff --git a/tt_metal/programming_examples/distributed/5_fabric_open_probe/CMakeLists.txt b/tt_metal/programming_examples/distributed/5_fabric_open_probe/CMakeLists.txt
 new file mode 100644
@@ -41,7 +40,7 @@ new file mode 100644
 index 0000000..90357be
 --- /dev/null
 +++ b/tt_metal/programming_examples/distributed/5_fabric_open_probe/fabric_open_probe.cpp
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,82 @@
 +// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 +//
 +// SPDX-License-Identifier: Apache-2.0
@@ -89,9 +88,6 @@ index 0000000..90357be
 +int main() {
 +    using namespace tt::tt_metal;
 +    using namespace tt::tt_metal::distributed;
-+
-+    // The stock chip clock-up loop, as the plain open uses it (see fabric-validator-open-stagger.patch).
-+    setenv("TTDEV_FABRIC_OPEN_GAP_MS", "0", 1);
 +
 +    const size_t devices = GetNumAvailableDevices();
 +    std::cout << "fabric-open: devices " << devices << std::endl;

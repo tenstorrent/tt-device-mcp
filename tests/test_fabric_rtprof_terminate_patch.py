@@ -15,12 +15,34 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_fabric_open_stagger_patch import _added, _hunks, _pre_image
-
 _DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 _PATCH = _DEPLOY / "fabric-validator-rtprof-terminate.patch"
 _FILE = "tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp"
 _GIT = shutil.which("git", path=os.defpath)
+
+
+def _hunks(text: str) -> list[list[str]]:
+    hunks: list[list[str]] = []
+    for line in text[text.index("--- a/") :].splitlines():
+        if line.startswith("@@"):
+            hunks.append([])
+        elif hunks and line[:1] in (" ", "-", "+"):
+            hunks[-1].append(line)
+    return hunks
+
+
+def _pre_image(text: str) -> str:
+    """A file holding exactly what each hunk needs, at the line numbers its header names."""
+    lines: list[str] = []
+    for header, body in zip(re.findall(r"^@@ -(\d+)", text, re.M), _hunks(text)):
+        start = int(header) - 1
+        lines += ["// filler"] * (start - len(lines))
+        lines += [ln[1:] for ln in body if ln[0] in " -"]
+    return "\n".join(lines + ["// end"]) + "\n"
+
+
+def _added(text: str) -> str:
+    return "\n".join(ln[1:] for h in _hunks(text) for ln in h if ln[0] == "+")
 
 
 def _pin_patches() -> list[str]:
