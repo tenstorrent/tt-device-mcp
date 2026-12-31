@@ -685,6 +685,9 @@ class RecoveryMechanism:
         # Any reset_with_quiesce (the ladder's or a manual one) since the mesh was last released:
         # an off-bus set first seen after it is the reset's doing, never a tray-down onset (04 I19).
         self.reset_since_release = False
+        # Spec 04 I124: chips whose bridge reset ran and failed since the last mesh reset. However they come back
+        # (a bare rescan), the mesh owes one mesh reset before release.
+        self.failed_sbr_chips: set = set()
         # A mesh reset ran to an exit and left the mesh unhealthy since the mesh was last released.
         # With every chip still off the bus after it, a second one is futile (spec 04 I37): the
         # episode goes straight to the power-cycle rung.
@@ -1617,6 +1620,8 @@ class RecoveryMechanism:
                 rc, text = await self.run_scoped(argv, log, owner, stream, **bound)
             if mesh:
                 rc = self._note_bmc_guard_output(argv, owner, rc, text, log)
+            if rc is not None:
+                self.failed_sbr_chips.clear()
             return rc, text
         except asyncio.CancelledError:
             cancelled_mid = True  # abandoned mid-reset; the detached backend keeps cycling the chips

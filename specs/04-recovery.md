@@ -36,7 +36,9 @@ each rung fires only when the gentler one failed or cannot apply.
   `PerTargetRecovery` (`_persistent_recovery`). A cooldown or reset-in-flight flag armed while one
   platform was selected therefore still gates a reset after `select_recovery` resolves to the other.
 - **I3 — The 600 s failed-reset cooldown.** After a reset that ran and failed to revive the mesh,
-  no further reset fires for `RESET_COOLDOWN_SEC` (600 s); the device stays flagged throughout. The
+  no further reset fires for `RESET_COOLDOWN_SEC` (600 s); the device stays flagged throughout. A gate pass that finds
+  a device unhealthy in the cooldown marks it dirty when nothing had (the last reset may have succeeded, and a job run
+  since), so no job starts on it. The
   cooldown is armed only by a real outcome — a non-zero exit, a clean exit whose verify failed, or
   an adopted foreign reset that verified unhealthy — never by a timeout whose scope is still
   cycling (that reset may yet succeed; the next caller adopts it). The cooldown never parks a hold:
@@ -1812,7 +1814,8 @@ each rung fires only when the gentler one failed or cannot apply.
   one full check; if that fails the caller climbs to the power cycle as before (I76: ladder at
   10 min, then power cycle). A bus that is still short, or a probe that cannot read it, fires the next
   rung at once, as before. The probe never lifts a hold by itself. Whole-tray and all-off-bus classes
-  still skip the sweep (I37), and the I65 cooldown is unchanged. Time to recover (TTR):
+  still skip the sweep (I37), and the I65 cooldown is unchanged. A chip whose bridge reset failed and that a
+  rescan brought back gets the mesh reset first, not the check (I124). Time to recover (TTR):
 
   | Case | Before I86 | With I86 |
   |---|---|---|
@@ -2042,7 +2045,8 @@ each rung fires only when the gentler one failed or cannot apply.
   (`gone_chip_bridge_reset_unqueued`), so no later gate pass routes to a no-op bridge rung; a chip still
   gone is re-detected at the next run. Chips the stuck-hold ladder's own bridge rung already reset in
   the same run are not SBR'd a second time. If they bring every chip
-  back, the full check with fabric runs at once and a pass lifts the hold with no mesh reset.
+  back, the full check with fabric runs at once and a pass lifts the hold with no mesh reset (after a failed
+  bridge reset the mesh reset comes first, I124).
   Otherwise the ladder goes on: the mesh reset and the full check with fabric, even when this hold's
   one mesh reset already ran and failed, on these chips or others (`bound_reruns_spent_rung`): the
   bound runs the full ladder, spent rungs included, and is the one exception to I87's one reset per
@@ -3333,6 +3337,18 @@ each rung fires only when the gentler one failed or cannot apply.
   - No rung, power cycle, cooldown or timeout changes. tt-smi's part of a reset that never gets a Blackhole chip back ends in
     about a minute, also with a PCI write of its own blocked, far inside the reset timeout, so tt-smi is never killed in it.
 
+- **I124 — A chip whose bridge reset failed owes the mesh one reset, however it comes back.** A bridge reset that
+  was written and did not bring its chip back records the chip (`failed_sbr_chips`). A later PCI rescan can bring the
+  chip back on the bus, but nothing has reset it, and a passing check does not prove it fit for work. Once every chip is
+  back, the gate, the last-chance sweep (I86) and the bound's ladder (I89) run the mesh reset before the full check with
+  fabric; a gate that finds every chip present and its ARC healthy with the debt open pays it too. When the bridge reset before the host rung
+  (I89) is the one that failed, the mesh reset of I97 runs once more, with the deadline of a repeat (I100). If the owed
+  reset did not end, the climb goes on to the power cycle; a sweep that ran no reset (a tenant, say) holds and tries again. No hold lifts while the debt stands, where the fabric check runs (more than one chip). A later bridge
+  reset that brings the chip back settles its debt, and so does any reset that ran to an exit; a refused reset does
+  not. A chip that is back with only its ARC silent is I94's. A chip that a rescan brings back with no failed bridge reset owes
+  nothing. The guards are those of any mesh reset (tenant, reset scope, cooldown). The debt is in memory: after a
+  broker restart the startup check decides. Time to recover: one mesh reset more (about 1-2 min), only on this path.
+
 ## Interfaces
 
 Class structure: see the diagram in 03-health.md.
@@ -4089,3 +4105,7 @@ sees a silent fabric pass.
 | I123 exit 4 is a failed driver wait; exit 1 with only links down or only an IOMMU type that differs runs the full check, any other non-zero exit does not | `tests/test_mesh_reset_readd.py::test_a_missing_chip_beside_a_failed_post_reset_is_both_cut_and_a_failed_driver_wait`, `tests/test_mesh_reset_readd.py::test_the_pinned_tt_smis_missing_chip_exit_is_a_failed_mesh_reset`, `tests/test_device_safety.py::test_only_a_reset_with_just_links_down_or_an_iommu_type_goes_on_to_the_full_check` |
 | I123 a rescan or IOMMU type change tt-smi left blocked latches PCI-wedged until it ends, and its scope no longer counts as a running reset; one that ends in time latches nothing | `tests/test_reset.py::test_a_pci_write_tt_smi_left_blocked_does_not_defer_the_power_cycle`, `tests/test_reset.py::test_a_late_rescan_of_tt_smi_that_ends_latches_nothing` |
 | I123 `reset_done` names the tt-smi and its tries | `tests/test_mesh_reset_readd.py::test_reset_done_names_the_tt_smi_and_its_tries` |
+| I124 a failed bridge reset owes the reset though a rescan brings the chip back; a healed one or a chip never written owes nothing | `tests/test_failed_sbr_owes_mesh_reset.py::test_a_fired_bridge_reset_that_fails_owes_a_mesh_reset_though_a_rescan_brings_the_chip_back`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_chip_that_never_got_a_bridge_write_and_returns_by_rescan_owes_nothing`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_later_bridge_reset_that_heals_the_chip_removes_its_debt` |
+| I124 the gate, the sweep and the bound run the mesh reset before the full check | `tests/test_failed_sbr_owes_mesh_reset.py::test_the_sweep_runs_the_mesh_reset_before_any_full_check_while_the_debt_is_open`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_gate_runs_the_owed_mesh_reset_before_the_full_check_and_the_release`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_gate_that_finds_the_chips_back_and_healthy_still_runs_the_owed_mesh_reset`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_bound_ladder_runs_the_mesh_reset_before_the_full_check`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_bound_rungs_with_the_debt_open_never_check_ahead_of_the_mesh_reset`, `tests/test_failed_sbr_owes_mesh_reset.py::test_before_the_host_rung_the_owed_mesh_reset_runs_past_the_bound_and_after_an_earlier_one`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_refused_owed_mesh_reset_leaves_the_host_rung_to_the_caller`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_sweep_that_ran_no_reset_holds_with_the_debt_open` |
+| I124 no hold lifts with the debt open; only a reset that ran to an exit clears it | `tests/test_failed_sbr_owes_mesh_reset.py::test_the_hold_does_not_lift_on_a_passing_check_while_the_debt_is_open`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_reset_that_ran_to_an_exit_clears_the_debt_and_a_timed_out_one_keeps_it`, `tests/test_failed_sbr_owes_mesh_reset.py::test_a_refused_reset_keeps_the_debt`, `tests/test_failed_sbr_owes_mesh_reset.py::test_the_forced_escalation_resets_a_healthy_present_mesh_hold_that_owes_one` |
+| I3 an unhealthy device in the cooldown takes no job | `tests/test_failed_sbr_owes_mesh_reset.py::test_an_unhealthy_gate_in_the_cooldown_holds_a_healthy_fsm_and_the_next_job_re_verifies` |

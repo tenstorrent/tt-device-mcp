@@ -864,6 +864,10 @@ class Recovery(ABC):
         # An inapplicable chip is NOT recovered — it stays isolated and forces the not-recovered
         # branch, so an all-gone mesh (every chip no_bridge) can never read as healed and release.
         still_dead = sorted(set(lost) | set(inapplicable) | set(withheld), key=int)
+        # Spec 04 I124: a bridge reset that ran and failed owes a mesh reset, however the chip comes back later.
+        owes = self.mechanism.failed_sbr_chips
+        owes.difference_update(recovered)
+        owes.update((set(still_dead) & self.last_bridge_reset_fired) - set(arc_dead))
         health_event(
             "chip_recovery", recovered=recovered, still_dead=still_dead, inapplicable=sorted(inapplicable, key=int)
         )
@@ -922,12 +926,19 @@ class Recovery(ABC):
                         isolated_chips.discard(idx)
                     still_dead = [i for i in still_dead if i not in back]
                     health_event("chip_recovery_by_rescan", recovered=back, still_dead=still_dead)
-                    log(f"chip(s) {back} came back on a PCI rescan — no reset, no reboot, no power cycle")
+                    log(
+                        f"chip(s) {back} came back on a PCI rescan — "
+                        + (
+                            "their bridge reset failed: the mesh owes one mesh reset before release"
+                            if owes & set(back)
+                            else "no reset, no reboot, no power cycle"
+                        )
+                    )
                     self.deps.write_action_log(
                         "[broker]pci-rescan", f"pci rescan recovered chip(s) {','.join(back)}", 0.0, "completed", 0
                     )
                 if not still_dead:
-                    return not spent & set(map(str, isolated_chips))
+                    return not owes and not spent & set(map(str, isolated_chips))
         if still_dead:
             if inapplicable:
                 log(
@@ -1160,6 +1171,7 @@ class Recovery(ABC):
             # untouched and the next gate fires another back-to-back galaxy reset — the repeat MMIO at
             # a dead endpoint the cooldown exists to prevent.
             self.mechanism.last_reset_monotonic = time.monotonic()
+            self.mechanism.failed_sbr_chips.clear()
             self.monitor.last_fabric_ok = None  # the pre-reset verdict describes a mesh that is gone
             healthy, evidence = await self._verify_device(expected, log, phase="post-reset")
             FABRIC_DEBT.note_evidence(evidence)

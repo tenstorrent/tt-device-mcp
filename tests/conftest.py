@@ -855,6 +855,9 @@ def isolate_device_state(monkeypatch, isolation_tmp_root, device_marked, device_
     monkeypatch.setattr(srv.recovery_mechanism, "verified_present_reset_at", None, raising=False)
     for flag in ("last_reset_driver_wait_failed", "last_reset_tray_repower", "last_reset_rescan_withheld"):
         monkeypatch.setattr(srv.recovery_mechanism, flag, False, raising=False)
+    # Spec 04 I124: a bridge reset that failed in one test must not make the next test's healed SBR
+    # owe a mesh reset.
+    monkeypatch.setattr(srv.recovery_mechanism, "failed_sbr_chips", set(), raising=False)
     # A host reboot/power cycle a test requested (with a stub fire) must not suppress the NEXT
     # test's forced escalation. raising=False so a base tree without the marker still sets up.
     monkeypatch.setattr(srv.recovery_mechanism, "host_action_requested", None, raising=False)

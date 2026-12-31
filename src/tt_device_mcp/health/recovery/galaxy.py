@@ -2238,7 +2238,7 @@ class GalaxyRecovery(Recovery):
         if still_off is None:
             self._below_floor_rungs_key = None  # nothing ran: the next pass tries again
             return OUTCOME_WAITING
-        if still_off:
+        if still_off or self.mechanism.failed_sbr_chips:  # spec 04 I124: the caller fires the owed mesh reset
             return OUTCOME_WAITING
         healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase=gate_phase)
         FABRIC_DEBT.note_evidence(evidence)
@@ -2799,7 +2799,11 @@ class GalaxyRecovery(Recovery):
                     )
                     if swept and bounded and at_bound:
                         bounded_left = True  # the deadline-bounded mesh reset's own full check decides
-                    elif swept and await asyncio.to_thread(self._bus_whole_now, expected, log):
+                    elif (
+                        swept
+                        and not self.mechanism.failed_sbr_chips  # spec 04 I124: back by rescan only
+                        and await asyncio.to_thread(self._bus_whole_now, expected, log)
+                    ):
                         mesh_reset_left = True
                         log(
                             "every expected chip is back on the bus after SBR — the full check runs before the mesh reset"
@@ -2861,6 +2865,8 @@ class GalaxyRecovery(Recovery):
             verified=True, why=f"gate/{gate_phase}: mesh recovered before the host rung ({via})"
         )
         if released is False:
+            if self.mechanism.failed_sbr_chips:  # spec 04 I124: no pass can lift; hold when no reset ran (a tenant)
+                return False if swept else None
             # enum+ARC passed but the resets still owe a passing fabric pass (spec 04 I32): the funnel
             # held the device fabric-unverified. No host rung on a verify that passed; the fabric relift
             # owns the hold, bounded by 03 I40/I48.
@@ -3804,6 +3810,8 @@ class GalaxyRecovery(Recovery):
         )
         if still_off is None or still_off:
             return False
+        if self.mechanism.failed_sbr_chips:  # spec 04 I124: back, but not by the bridge reset: mesh reset first
+            return before_host_rung and bool(await self._whole_mesh_reset_before_host_rung(expected, log, phase, None))
         healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase=phase)
         FABRIC_DEBT.note_evidence(evidence)
         if not healthy:
@@ -3887,6 +3895,7 @@ class GalaxyRecovery(Recovery):
         argv = self.reset_argv(list(range(expected)))
         hold_since = self.deps.device_hold_episode_since() or ""
         age = _hold_age_sec(hold_since)
+        owed = bool(self.mechanism.failed_sbr_chips)  # spec 04 I124: runs like a repeat, once per failed bridge reset
 
         def skip(reason: str) -> Optional[bool]:
             log(f"no mesh reset of the whole mesh before the host rung: {reason}")
@@ -3897,11 +3906,11 @@ class GalaxyRecovery(Recovery):
             return False
         if age is None:
             return skip("no hold clock")
-        if self._whole_mesh_reset_spent == hold_since and not repeat:
+        if self._whole_mesh_reset_spent == hold_since and not (repeat or owed):
             return skip("already ran in this hold")
         deadline = _mesh_reset_before_host_rung_deadline_sec()
         needs = _mesh_reset_before_host_rung_needs_sec()
-        if repeat:
+        if repeat or owed:
             deadline = max(deadline, age + needs)
         if age + needs > deadline:
             return skip(
@@ -3924,7 +3933,7 @@ class GalaxyRecovery(Recovery):
         not_ready = sorted(arc_not_ready_chips(beats or {}), key=int)
         hb = (evidence or {}).get("heartbeat") if isinstance(evidence, Mapping) else None
         hb_failed = isinstance(hb, Mapping) and hb.get("verdict") not in (None, "healthy")
-        if not not_ready and not hb_failed and not repeat:
+        if not (not_ready or hb_failed or repeat or owed):
             return skip("the check did not fail on ARC-not-ready or the heartbeat")
         if await asyncio.to_thread(self.mechanism.scope_active):
             return skip("a reset is cycling in its own scope")
@@ -3938,8 +3947,8 @@ class GalaxyRecovery(Recovery):
             )
         else:
             log(
-                f"every chip is on the bus but {len(not_ready)} read ARC-not-ready — one mesh reset of the "
-                "whole mesh and the full check with fabric run before the host rung"
+                f"every chip is on the bus but {'a bridge reset failed' if owed else f'{len(not_ready)} read ARC-not-ready'} — "
+                "one mesh reset of the whole mesh and the full check with fabric run before the host rung"
             )
         health_event(
             "whole_mesh_reset_before_host_rung",
@@ -3997,6 +4006,8 @@ class GalaxyRecovery(Recovery):
         why = f"gate/{phase}: mesh reset of the whole mesh recovered it before the host rung"
         self.deps.clear_device_reported_fault(why)
         if self.deps.clear_device_dirty(verified=True, why=why) is False:
+            if self.mechanism.failed_sbr_chips:  # spec 04 I124: the owed reset did not run to an exit
+                return False
             log("the mesh passed enum+ARC after the mesh reset, but no fabric pass has passed since — held")
             health_event("host_rung_sweep_unverified", context=phase, via="whole-mesh reset", evidence=evidence)
             return True

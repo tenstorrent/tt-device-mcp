@@ -4600,6 +4600,9 @@ def _hold_lift_unproven() -> str:
         return ""
     if not FABRIC_DEBT.runs_here(health_monitor.expected(len(_present_chip_indices()))):
         return ""
+    if recovery_mechanism is not None and recovery_mechanism.failed_sbr_chips:
+        chips = sorted(recovery_mechanism.failed_sbr_chips, key=int)
+        return f"the bridge reset of chip(s) {chips} failed and no mesh reset has run since (spec 04 I124)"
     return _fresh_full_pass_unproven()
 
 
@@ -8660,6 +8663,16 @@ async def device_health_gate(
             # Spec 03 I134: the check that may spare this reset has no answer yet. The gate holds the device; the re-check
             # repairs the modes and runs the full check, and its failure brings the reset.
             kill_reset_due = False
+        if (
+            recovery_mechanism.failed_sbr_chips
+            and (healthy or _fast_checks_ok(state))
+            and expected > 1
+            and deferral is None
+            and not (cut_passed or core_hit or _dispatch_reset_spent)
+        ):
+            # Spec 04 I124: the chips are back since the last pass, and no mesh reset has run.
+            kill_debt = f"the failed bridge reset of chip(s) {sorted(recovery_mechanism.failed_sbr_chips, key=int)}"
+            kill_reset_due = True
         if core_hit:
             _log(
                 (
@@ -8751,7 +8764,11 @@ async def device_health_gate(
                         else (
                             "a core the job left running owes the mesh one reset"
                             if core_reset
-                            else "a kill mid-run can leave the mesh wedged"
+                            else (
+                                "a rescan alone does not prove the chip fit for work"
+                                if recovery_mechanism.failed_sbr_chips
+                                else "a kill mid-run can leave the mesh wedged"
+                            )
                         )
                     )
                     + " — one reset, then the full check, before release"
@@ -9087,6 +9104,8 @@ async def device_health_gate(
                     _fold_rung_outcome(direct, _log)
                     _note_tenant_gate_verdict(f"device unverified: gate/{phase}: off the bus — power cycle (I37)")
                     return
+                if fsm.state is ServerState.HEALTHY:
+                    _mark_device_dirty(f"gate/{phase}: unhealthy in a reset cooldown", why="probe_unhealthy")
                 since = int(time.monotonic() - recovery_mechanism.last_reset_monotonic)
                 left = RESET_COOLDOWN_SEC - (time.monotonic() - recovery_mechanism.last_reset_monotonic)
                 _log(
@@ -9251,6 +9270,11 @@ async def device_health_gate(
                 last_action_recovered=False,
                 kill_reset_due=False,
             )
+            sbr_failed = sorted(recovery_mechanism.failed_sbr_chips, key=int)
+            if sbr_failed and after.off_bus == 0 and not after.frozen_chips:
+                # Spec 04 I124: back on the bus, but not by the bridge reset: the mesh reset runs now.
+                reasons.append(f"chip(s) {sbr_failed} came back after a failed bridge reset: mesh reset before release")
+                return replace(after, kill_reset_due=True), now_beats
             debt = kill_debt or plain_shortcut
             if (
                 debt
