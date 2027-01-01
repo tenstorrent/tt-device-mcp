@@ -840,7 +840,7 @@ async def test_the_wait_for_a_reset_never_exceeds_sixty_seconds(monkeypatch, cle
     began = clock.now
     assert await srv._wait_out_chip_reset("974", 1234, None, None) is True
     held = clock.now - began
-    assert 60 <= held < 60.6, f"held {held}s"
+    assert 59.999 <= held < 60.6, f"held {held}s"  # float rounding can end it a hair under 60
     assert job.cut_in_reset is True
     assert len(seen) >= 60, "it kept looking until the bound"
 
