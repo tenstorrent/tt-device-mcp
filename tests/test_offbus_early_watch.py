@@ -10,6 +10,7 @@ reset step. Everything here runs on a fake sysfs tree and an injected clock; no 
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -41,6 +42,7 @@ def watch(monkeypatch):
     monkeypatch.setattr(s, "fast_until", 0.0)
     monkeypatch.setattr(s, "_link_prev", None)
     monkeypatch.setattr(s, "bad_since", {})
+    monkeypatch.setattr(s, "reset_excused", False)
     monkeypatch.setattr(s, "_housekeeping_at", 0.0)
     monkeypatch.setattr(s, "_storm_start", None)
     monkeypatch.setattr(s, "_last_signal", None)
@@ -106,7 +108,7 @@ def test_link_signals_reads_uncorrectable_aer_up_the_chip_path(tmp_path):
 
 def test_link_signals_with_no_class_dir_reads_as_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(pci, "SYSFS_CLASS_DIR", tmp_path / "absent")
-    assert pci.link_signals() == {"chips": [], "aer": {}, "aer_kind": {}, "paths": {}}
+    assert pci.link_signals() == {"chips": [], "aer": {}, "aer_kind": {}, "aer_noise": {}, "paths": {}}
 
 
 def test_link_signals_counts_each_aer_class_apart(tmp_path):
@@ -126,6 +128,49 @@ def test_link_signals_counts_each_aer_class_apart(tmp_path):
     assert sig["aer"] == {"0000:02:00.0": 5, "0000:00:01.1": 1}
     assert sig["aer_kind"]["0000:02:00.0"] == {"advisory_nonfatal": 3, "nonfatal": 2, "fatal": 0}
     assert sig["aer_kind"]["0000:00:01.1"] == {"advisory_nonfatal": 0, "nonfatal": 0, "fatal": 1}
+
+
+def test_link_signals_counts_routine_link_noise_apart_from_the_counted_aer(tmp_path):
+    """Spec 03 I118: the routine corrected rows (not NonFatalErr, not the total) are a separate per-function
+    count, never folded into the I92 counted ``aer``; a function with no readable file has none."""
+    root = tmp_path / "pci" / "0000:00:01.1"
+    ep = root / "0000:02:00.0"
+    ep.mkdir(parents=True)
+    (root / "aer_dev_correctable").write_text(
+        "RxErr 1\nBadTLP 2\nBadDLLP 3\nRollover 0\nTimeout 4\nHeaderOF 5\nNonFatalErr 7\nTOTAL_ERR_COR 22\n"
+    )
+    c = pci.SYSFS_CLASS_DIR / "tenstorrent!0"
+    c.mkdir()
+    (c / "device").symlink_to(ep)
+
+    sig = pci.link_signals()
+    assert sig["aer_noise"] == {"0000:00:01.1": 10}, "an unreadable endpoint file has no entry"
+    assert sig["aer"]["0000:00:01.1"] == 7, "the counted signal keeps only the Advisory Non-Fatal row"
+
+
+def test_link_signals_reads_each_correctable_file_once_per_poll(tmp_path, monkeypatch):
+    """The counted AER kinds and the link-noise count come from one read of ``aer_dev_correctable`` per function."""
+    root = tmp_path / "pci" / "0000:00:01.1"
+    ep = root / "0000:02:00.0"
+    ep.mkdir(parents=True)
+    for d in (root, ep):
+        (d / "aer_dev_correctable").write_text("RxErr 1\nNonFatalErr 2\nTOTAL_ERR_COR 3\n")
+    c = pci.SYSFS_CLASS_DIR / "tenstorrent!0"
+    c.mkdir()
+    (c / "device").symlink_to(ep)
+    reads: list = []
+    real = Path.read_text
+
+    def counting(self, *a, **k):
+        if self.name == "aer_dev_correctable":
+            reads.append(self.parent.name)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    sig = pci.link_signals()
+    assert sorted(reads) == ["0000:00:01.1", "0000:02:00.0"], reads
+    assert sig["aer_noise"] == {"0000:00:01.1": 1, "0000:02:00.0": 1}
+    assert sig["aer"] == {"0000:00:01.1": 2, "0000:02:00.0": 2}
 
 
 @pytest.mark.parametrize(
@@ -253,6 +298,47 @@ async def test_an_armed_watch_confirms_a_dead_chip_at_the_second_fast_sample(wat
     await s.check_for_dead_chips(bad)  # t=2: two samples, lasted CONTAIN_CONFIRM_SEC
     assert isolated == ["13"]
     assert telemetry.CONTAIN_CONFIRM_SEC < telemetry.FAST_SAMPLE_SEC, "two reads, never one, FAST_SAMPLE_SEC apart"
+
+
+@pytest.mark.asyncio
+async def test_all_ones_during_a_jobs_own_reset_is_no_strike_until_the_excuse_ends(watch, monkeypatch):
+    """Spec 03 I131: a job's tt-smi reset takes the chips off the bus a few at a time. No strike and no off-bus pick
+    while it runs; one that never ends is excused for RESET_EXCUSE_SEC only."""
+    s, clock, isolated, _ = watch
+    monkeypatch.setattr(telemetry, "_host_resets", lambda: {4242: ["tt-smi", "-glx_reset"]})
+    bad = {"0": LIVE, "13": DEAD, "31": LIVE}
+    monkeypatch.setattr(s, "ring", [{"ts": telemetry.time.time(), "chips": bad}])
+
+    assert s.aer_stop_offbus(["13"]) == ([], []), "the watch thread can read the sample before the sampler judges it"
+    end = clock.t + telemetry.RESET_EXCUSE_SEC
+    while clock.t < end:
+        await s.check_for_dead_chips(bad)
+        assert s.aer_stop_offbus(["13"]) == ([], [])
+        clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    assert isolated == [] and not chip_state.is_fenced("13")
+    await s.check_for_dead_chips(bad)
+    assert s.aer_stop_offbus(["13"]) == (["13"], ["13"])
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert isolated == ["13"]
+
+
+@pytest.mark.asyncio
+async def test_a_chip_the_jobs_reset_left_all_ones_is_picked_and_isolated_after_it(watch, monkeypatch):
+    """Spec 03 I131: once the reset has ended, its excuse covers neither the watch's pick nor the two-sample proof."""
+    s, clock, isolated, _ = watch
+    monkeypatch.setattr(telemetry, "_host_resets", lambda: {4242: ["tt-smi", "-glx_reset"]})
+    bad = {"0": LIVE, "13": DEAD, "31": LIVE}
+    monkeypatch.setattr(s, "ring", [{"ts": telemetry.time.time(), "chips": bad}])
+    await s.check_for_dead_chips(bad)
+    monkeypatch.setattr(telemetry, "_host_resets", dict)
+    assert s.aer_stop_offbus(["13"]) == ([], []), "the latest sample is still the reset's own"
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert s.aer_stop_offbus(["13"]) == (["13"], ["13"]) and isolated == []
+    clock.t += telemetry.SAMPLE_INTERVAL_SEC
+    await s.check_for_dead_chips(bad)
+    assert isolated == ["13"]
 
 
 @pytest.mark.asyncio

@@ -136,11 +136,11 @@ def test_a_rung_that_is_off_is_stated_loudly(monkeypatch):
             said.append(("error", msg))
 
     monkeypatch.setattr(srv, "logger", _Logger())
-    monkeypatch.setenv("TT_DEVICE_MCP_PREJOB_DISPATCH", "0")
+    monkeypatch.setenv("TT_DEVICE_MCP_TENANT_HOLD", "0")
     srv.log_rung_inventory()
     assert any(
         lvl == "info" and "RUNG INVENTORY" in m for lvl, m in said
     ), "every rung's state must be stated, on or off"
     assert any(
-        lvl == "warning" and "RUNG OFF pre-job-dispatch-probe" in m for lvl, m in said
+        lvl == "warning" and "RUNG OFF tenant-hold" in m for lvl, m in said
     ), "a rung that is off must be a WARNING naming it, not a silence"

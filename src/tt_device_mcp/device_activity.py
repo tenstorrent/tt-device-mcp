@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from tt_device_mcp import device_holders, job_reap
+from tt_device_mcp.health.monitors import eth
 
 IDLE_LABEL = "DEVICE IDLE"
 ACTIVE = "active"
@@ -139,6 +141,52 @@ class ActivityTracker:
         return view
 
 
+TT_METAL_LIB = "libtt_metal.so"
+
+
+def _layout_at(root: str, tree: str) -> Optional[str]:
+    """The go_messages layout class of ``tree`` as the process whose root is ``root`` (``/proc/<pid>/root``) names it. A
+    symlink resolves from the broker's own root and mounts, so for a process with others (a container) a path with one in
+    it is refused; so is any path with ``..``, which can leave that root."""
+    if ".." in tree.split("/"):
+        return None
+    own_view = os.path.samestat(os.stat(root), os.stat("/")) and (
+        os.readlink(f"{os.path.dirname(root)}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
+    )
+    if not own_view:
+        at = root
+        for part in os.path.join(tree, eth.DEV_MSGS_HEADER).strip("/").split("/"):
+            at = f"{at}/{part}"
+            if os.path.islink(at):
+                return None
+    return eth.classify_core_state_layout(root + tree)
+
+
+def _process_layout(pid: int) -> tuple[bool, Optional[str]]:
+    """Whether ``pid`` runs tt-metal (it maps ``libtt_metal.so``, or its maps cannot be read), and the go_messages layout
+    class of the tree it runs from: the tree around the mapped library, else the one the process's own environment
+    names, as tt-metal reads it (a build kept outside its tree)."""
+    maps = job_reap._read_leftover(pid, "maps")
+    if not maps:  # an exiting process reads empty: it may have run tt-metal
+        return True, None
+    paths = {parts[5] for parts in (line.split(None, 5) for line in maps.splitlines()) if len(parts) == 6}
+    libs = [p for p in paths if os.path.basename(p).startswith(TT_METAL_LIB)]
+    if not libs:
+        return False, None
+    root = f"{job_reap.LEFTOVER_PROC_DIR}/{pid}/root"
+    try:
+        # <tree>/build*/lib/ or <tree>/build*/tt_metal/ holds the library; no further up, where another tree may be.
+        layouts = {_layout_at(root, os.path.dirname(os.path.dirname(os.path.dirname(p)))) for p in libs}
+        if layouts == {None}:
+            environ = (job_reap._read_leftover(pid, "environ") or "").split("\0")
+            env = dict(e.split("=", 1) for e in environ if "=" in e)
+            home = env.get("TT_METAL_RUNTIME_ROOT") or env.get("TT_METAL_HOME") or ""
+            layouts = {_layout_at(root, home) if home.startswith("/") else None}
+    except OSError:  # the process is gone, or its root may not be read
+        return True, None
+    return True, layouts.pop() if len(layouts) == 1 else None
+
+
 class JobActivitySource:
     """One read per call: is the job rooted at ``pid`` / ``scope`` / ``tag`` driving the device?
 
@@ -153,6 +201,16 @@ class JobActivitySource:
         self.scope = scope
         self.tag = tag
         self._prev_cpu: Optional[dict] = None
+        # The chips the job's processes were seen holding, over every sample so far; the record is only
+        # usable (``opened_chips()``) when every sample that saw a holder could say which chips it held.
+        self._opened: set = set()
+        self._opened_blind = False
+        # Per holder (pid, start time) that runs tt-metal: the layout class of its tree, None while not known.
+        self._layouts: dict = {}
+        self._layout_reads: dict = {}
+        # A sample that could not see every holder: one of them may have run from another tree.
+        self._layout_blind = False
+        self._sampled_at: Optional[float] = None  # when the last sample began
 
     def _is_member(self, p: int) -> bool:
         if p in (os.getpid(), 0, 1):
@@ -173,6 +231,7 @@ class JobActivitySource:
         driver = device_holders._driver_holder_pids()
         if driver is not None:
             pids, complete = driver
+            self._layout_blind |= not complete
             members = sorted(p for p in pids if self._is_member(p))
             if members or complete:
                 return members
@@ -182,14 +241,70 @@ class JobActivitySource:
             holds = job_reap._holds_device(p)
             if holds is None:
                 blind = True
+                info = job_reap._read_stat(p)
+                # One that has exited since the listing is no unseen holder: any job that forks has those.
+                self._layout_blind |= info is not None and info.state != "Z"
             elif holds:
                 held.append(p)
         if held:
             return sorted(held)
         return None if blind else []
 
+    def _note_chips(self, holders: list) -> None:
+        """Fold the chips ``holders`` hold into the job's opened set, from the driver's own per-chip record (a host
+        read, no device access); a record that is missing or incomplete makes the set unknown."""
+        held = device_holders._driver_holder_map()
+        if held is None or not held[1]:
+            self._opened_blind = True
+            return
+        mine = set(holders)
+        self._opened.update(idx for idx, pids in held[0].items() if mine & pids)
+
+    def opened_chips(self) -> Optional[frozenset]:
+        """The kernel chip indices the job was seen holding, or None when that cannot be told: no sample saw a holder,
+        or one saw a holder it could not place on a chip. A job that held a chip for less than one sample interval
+        may be missing from it."""
+        if self._opened_blind or not self._opened:
+            return None
+        return frozenset(self._opened)
+
+    def _note_layouts(self, holders: Iterable[tuple]) -> None:
+        """Read the tt-metal tree of each holder whose layout is not known yet, each on its own daemon thread: a maps read
+        can wait on the process's mm lock and a header on a dead mount, and neither may delay a sample."""
+
+        def read(key: tuple) -> None:
+            runs_tt_metal, layout = _process_layout(key[0])
+            if runs_tt_metal:
+                self._layouts[key] = layout
+            else:
+                self._layouts.pop(key, None)  # it may still load the library: the next sample looks again
+
+        for key in holders:
+            running = self._layout_reads.get(key)
+            if self._layouts.get(key) or (running is not None and running.is_alive()):
+                continue
+            self._layouts[key] = None
+            self._layout_reads[key] = t = threading.Thread(target=read, args=(key,), daemon=True)
+            t.start()
+
+    def _sampling_stalled(self) -> bool:
+        limit = STALE_INTERVALS * INTERVAL_DEFAULT_SEC
+        return self._sampled_at is not None and time.monotonic() - self._sampled_at > limit
+
+    def core_layout(self) -> Optional[str]:
+        """The one go_messages layout class (spec 03 I123) of the trees the job's device-holding processes ran from, or
+        None when none was seen, one could not be told, two differ or the samples stalled."""
+        if self._layout_blind or self._sampling_stalled():
+            return None
+        layouts = set(self._layouts.copy().values())
+        return layouts.pop() if len(layouts) == 1 else None
+
     def __call__(self) -> tuple:
+        self._layout_blind |= self._sampling_stalled()
+        self._sampled_at = time.monotonic()
         holders = self.job_holders()
+        if holders:
+            self._note_chips(holders)
         if holders is None:
             self._prev_cpu = None
             return None, "device holders unreadable"
@@ -202,6 +317,9 @@ class JobActivitySource:
             if read is not None:
                 ticks, start = read
                 cpu[(p, start)] = ticks
+        # A holder gone before its start time was read: known only if an earlier sample saw it.
+        self._layout_blind |= bool(set(holders) - {p for p, _ in (*cpu, *self._layouts.copy())})
+        self._note_layouts(cpu)
         prev, self._prev_cpu = self._prev_cpu, cpu
         if not cpu:
             return None, "device holders exited mid-read"

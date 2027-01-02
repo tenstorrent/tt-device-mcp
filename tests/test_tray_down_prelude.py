@@ -4,8 +4,7 @@
 """The tray-down prelude (spec 04 I19, issue #26).
 
 Four or more chips off ONE physical tray at the first sighting of an episode is a tray that lost
-power. Before the ladder's first rung it gets one PCI rescan and a read-only capture of the
-BMC/PCIe state; then the full reset ladder runs exactly as before, and the power cycle fires
+power. Before the ladder's first rung it gets a read-only capture of the BMC/PCIe state; then the full reset ladder runs exactly as before, and the power cycle fires
 only from the ladder's own host rung, when every reset failed. Anything else keeps the ladder
 with no prelude.
 """
@@ -19,10 +18,8 @@ import pytest
 from tests.conftest import fsm_dirty, patch_health_event, patch_recovery
 from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import HolderScan
-from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import bmc_capture
 from tt_device_mcp.health.monitors import pci
-from tt_device_mcp.health.post_reset import FABRIC_DEBT
 from tt_device_mcp.health.recovery import galaxy
 
 # The kernel's chip index -> PCI address on a Blackhole Galaxy (as tests/test_ubb_tray_map.py).
@@ -32,9 +29,6 @@ BH_CHIP_BUSES = {
     for n, chip in enumerate(range(base, base + 8), start=1)
 }
 REPLAY = pathlib.Path(__file__).parent / "fixtures" / "tray_down_replay.tsv"
-# The real one, taken before the rig fixture stubs it out.
-_REAL_CLEAR_FAULT = srv._clear_device_reported_fault
-_REAL_CLEAR_DIRTY = srv._clear_device_dirty
 
 
 def _off(tray_map, spec: dict) -> set:
@@ -114,7 +108,7 @@ def test_replay_the_prelude_runs_only_on_onsets_that_never_recovered_without_a_p
 
 @pytest.fixture
 def rig(monkeypatch, galaxy_trays):
-    """srv.galaxy_recovery with the rescan, the capture, every ladder primitive and the power cycle recorded in
+    """srv.galaxy_recovery with a rescan, the capture, every ladder primitive and the power cycle recorded in
     ``rig['order']``, and the bus read from ``rig['beats']``."""
     g = srv.galaxy_recovery
     state = {
@@ -136,14 +130,6 @@ def rig(monkeypatch, galaxy_trays):
     monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: True)
     monkeypatch.setattr(g.mechanism, "auto_recovery_allowed", lambda action, tenant_active=False, **k: state["allowed"])
     monkeypatch.setattr(g.mechanism, "_journal_auto_recovery_denied", lambda *a, **k: None)
-    monkeypatch.setattr(galaxy, "TRAY_DOWN_RESCAN_SETTLE_SEC", 0)
-
-    def rescan():
-        order.append("rescan")
-        if "after_rescan" in state:
-            state["beats"] = state.pop("after_rescan")
-
-    monkeypatch.setattr(galaxy, "_pci_rescan", rescan)
 
     def capture(onset, expected):
         order.append("capture")
@@ -203,14 +189,14 @@ async def _run_ladder(g, indices, stages=(galaxy.STAGE_SMI_RESET, galaxy.STAGE_P
         ({3: 8}, ["power_cycle"]),
     ],
 )
-async def test_a_tray_down_onset_rescans_captures_then_runs_its_ladder(rig, spec, ladder):
+async def test_a_tray_down_onset_captures_then_runs_its_ladder_with_no_rescan(rig, spec, ladder):
     off = _off(rig["map"], spec)
     rig["beats"] = _beats_without(off)
     stages = (
         (galaxy.STAGE_SMI_RESET,) if ladder == ["power_cycle"] else (galaxy.STAGE_SMI_RESET, galaxy.STAGE_POWER_CYCLE)
     )
     outs = await _run_ladder(rig["g"], sorted(map(str, off)), stages=stages)
-    assert rig["order"] == ["rescan", "capture", *ladder]
+    assert rig["order"] == ["capture", *ladder]
     assert outs == [galaxy.OUTCOME_WAITING] * len(stages)
     assert (
         "tray_down_latched",
@@ -224,7 +210,7 @@ async def test_a_ladder_that_recovers_the_tray_fires_no_power_cycle(rig):
     rig["beats"] = _beats_without(_off(rig["map"], {2: 6}))
     rig["reset_ok"] = True
     assert (await _run_ladder(rig["g"], [], stages=(galaxy.STAGE_SMI_RESET,))) == [galaxy.OUTCOME_RECOVERED]
-    assert rig["order"] == ["rescan", "capture", "glx_reset"]
+    assert rig["order"] == ["capture", "glx_reset"]
 
 
 @pytest.mark.asyncio
@@ -233,7 +219,7 @@ async def test_the_last_chance_sweep_still_gates_the_power_cycle_of_a_tray_down(
     rig["last_chance_ok"] = True
     outs = await _run_ladder(rig["g"], [])
     assert outs == [galaxy.OUTCOME_WAITING, galaxy.OUTCOME_RECOVERED]
-    assert rig["order"] == ["rescan", "capture", "glx_reset", "last_chance"], "no power cycle"
+    assert rig["order"] == ["capture", "glx_reset", "last_chance"], "no power cycle"
 
 
 @pytest.mark.asyncio
@@ -259,8 +245,8 @@ async def test_the_prelude_changes_no_ladder_input(rig, monkeypatch, stage, rung
     beats = _beats_without(_off(rig["map"], {4: 6}))
     rig["beats"] = dict(beats)
     await g.escalate("gate/post-job", ["24"], 32, lambda m: None, stage=stage, ev=None, beats=dict(beats))
-    with_prelude = [r for r in rig["order"] if r not in ("rescan", "capture")]
-    assert rig["order"][:2] == ["rescan", "capture"]
+    with_prelude = [r for r in rig["order"] if r != "capture"]
+    assert rig["order"][:1] == ["capture"]
     g.tray_down_episode_end()
     rig["order"].clear()
 
@@ -276,120 +262,22 @@ async def test_the_prelude_changes_no_ladder_input(rig, monkeypatch, stage, rung
 @pytest.mark.asyncio
 async def test_the_prelude_runs_once_per_episode_from_any_caller(rig):
     """The gate, the idle relift and the hold-deadline watchdog all pass through escalate(): the
-    rescan and the capture happen once, at the first, and each caller then runs its own ladder."""
+    capture happens once, at the first, and each caller then runs its own ladder."""
     g = rig["g"]
     rig["beats"] = _beats_without(_off(rig["map"], {2: 5}))
     await g.escalate("gate/post-job", [], 32, lambda m: None, stage=galaxy.STAGE_SMI_RESET)
     await g.escalate("offbus", [], 32, lambda m: None)
     await g.escalate("offbus-forced", [], 32, lambda m: None)
-    assert rig["order"] == ["rescan", "capture", "glx_reset", "offbus_ladder", "offbus_ladder"]
+    assert rig["order"] == ["capture", "glx_reset", "offbus_ladder", "offbus_ladder"]
     assert _kinds(rig).count("tray_down_prelude") == 1
 
 
 @pytest.mark.asyncio
-async def test_every_chip_back_after_the_rescan_runs_the_full_verify_and_stops(rig, monkeypatch):
-    off = _off(rig["map"], {1: 8})
-    rig["beats"] = _beats_without(off)
-    rig["after_rescan"] = _beats_without(set())
-    verified = {"n": 0}
-
-    async def verify(expected, log, run_fabric=True, **k):
-        verified["n"] += 1
-        assert run_fabric, "the full verify, fabric included"
-        return True, {}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    out = await rig["g"].escalate("gate/post-job", [], 32, lambda m: None, stage=galaxy.STAGE_SMI_RESET)
-    assert out == galaxy.OUTCOME_RECOVERED and verified["n"] == 1
-    assert rig["order"] == ["rescan", "capture"], "no rung, no power cycle"
-    assert rig["g"]._td is None, "a recovered episode closes the latch"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "fabric, released",
-    [({"ok": None, "detail": "could not run (77)"}, False), (None, False), ({"ok": True}, True)],
-    ids=["fabric-77", "no-fabric-verdict", "fabric-ok"],
-)
-async def test_a_rescan_recovery_releases_only_on_a_passing_fabric_pass(rig, monkeypatch, tmp_path, fabric, released):
-    """A PCI rescan is a reset (spec 04 I32): chips back on the bus release only once a fabric pass
-    has passed, else the device is held fabric-unverified for the bounded relift."""
-    for i in range(32):
-        (tmp_path / str(i)).write_text("")
-    monkeypatch.setattr(srv, "TT_DEV_DIR", str(tmp_path))
-    monkeypatch.setattr(srv.health_monitor, "expected", lambda present: 32)
-    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "true")
-    monkeypatch.setattr(srv, "_clear_device_dirty", _REAL_CLEAR_DIRTY)
-
-    def rescan():  # the prelude itself records the rescan as a reset
-        rig["beats"] = _beats_without(set())
-
-    monkeypatch.setattr(galaxy, "_pci_rescan", rescan)
-    fsm_dirty(srv, "gate/post-job: tray 1 off the bus", why="job_killed")
-    rig["beats"] = _beats_without(_off(rig["map"], {1: 8}))
-
-    async def verify(expected, log, run_fabric=True, **k):
-        return True, {"snapshot": {"ok": True}, **({"fabric": fabric} if fabric else {})}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    out = await rig["g"].escalate("gate/post-job", [], 32, lambda m: None, stage=galaxy.STAGE_SMI_RESET)
-    assert out == galaxy.OUTCOME_RECOVERED
-    if released:
-        assert srv.fsm.state is ServerState.HEALTHY and FABRIC_DEBT.owed == ""
-    else:
-        assert srv.fsm.record.why == srv.FABRIC_RELIFT_WHY and FABRIC_DEBT.owed == "PCI rescan"
-
-
-@pytest.mark.asyncio
-async def test_a_rescan_recovery_keeps_the_runtime_fault_and_un_isolates_the_chips(rig, monkeypatch):
-    """As for the bridge rung: a rescan re-inits no eth core and the verify cannot see a stuck one, so a
-    runtime-reported fault stays set for the next gate's galaxy reset."""
-    off = _off(rig["map"], {1: 8})
-    rig["beats"] = _beats_without(off)
-    rig["after_rescan"] = _beats_without(set())
-    monkeypatch.setattr(srv, "_clear_device_reported_fault", _REAL_CLEAR_FAULT)
-    monkeypatch.setattr(srv, "device_fault_reported", "job 7 fabric timeout")
-    monkeypatch.setattr(srv, "isolated_chips", {str(c) for c in off})
-
-    async def verify(expected, log, run_fabric=True, **k):
-        return True, {}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    out = await rig["g"].escalate("gate/post-job", [], 32, lambda m: None, stage=galaxy.STAGE_SMI_RESET)
-    assert out == galaxy.OUTCOME_RECOVERED
-    assert srv.device_fault_reported == "job 7 fabric timeout", "the runtime fault is kept"
-    assert "device_fault_cleared" not in _kinds(rig)
-    assert srv.isolated_chips == set(), "the recovered chips are no longer isolated"
-
-
-@pytest.mark.asyncio
-async def test_chips_back_on_a_mesh_that_fails_verify_still_get_the_full_ladder(rig, monkeypatch):
-    rig["beats"] = _beats_without(_off(rig["map"], {1: 8}))
-    rig["after_rescan"] = _beats_without(set())
-
-    async def verify(expected, log, run_fabric=True, **k):
-        return False, {}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    await _run_ladder(rig["g"], [])
-    assert rig["order"] == ["rescan", "capture", "glx_reset", "last_chance", "power_cycle"]
-
-
-@pytest.mark.asyncio
-async def test_a_tenant_defers_the_rescan_but_not_the_capture(rig, monkeypatch):
-    """The capture only reads, so it runs at once; the rescan writes to the PCI subsystem and waits
-    for a pass with no tenant, still before that pass's first rung."""
-    g = rig["g"]
-    scans = [HolderScan(holders=[], complete=False), HolderScan(holders=[], complete=True)]
-    monkeypatch.setattr(srv, "enumerate_device_holders", lambda: scans.pop(0) if scans else scans_done)
-    scans_done = HolderScan(holders=[], complete=True)
+async def test_a_tenant_does_not_defer_the_capture(rig, monkeypatch):
+    monkeypatch.setattr(srv, "enumerate_device_holders", lambda: HolderScan(holders=[], complete=False))
     rig["beats"] = _beats_without(_off(rig["map"], {3: 6}))
-    await g.escalate("offbus", [], 32, lambda m: None)
+    await rig["g"].escalate("offbus", [], 32, lambda m: None)
     assert rig["order"] == ["capture", "offbus_ladder"]
-    await g.escalate("offbus", [], 32, lambda m: None)
-    assert rig["order"] == ["capture", "offbus_ladder", "rescan", "offbus_ladder"]
-    await g.escalate("offbus", [], 32, lambda m: None)
-    assert rig["order"].count("rescan") == 1 and rig["order"].count("capture") == 1
 
 
 @pytest.mark.asyncio
@@ -417,7 +305,7 @@ async def test_the_latch_does_not_change_after_a_reset_and_is_fresh_after_the_ep
     assert rig["order"] == ["offbus_ladder", "offbus_ladder"] and g._td["path"] == "PARTIAL"
     g.tray_down_episode_end()
     await g.escalate("offbus", [], 32, lambda m: None)
-    assert g._td["path"] == "TRAY_DOWN" and rig["order"][2:] == ["rescan", "capture", "offbus_ladder"]
+    assert g._td["path"] == "TRAY_DOWN" and rig["order"][2:] == ["capture", "offbus_ladder"]
 
 
 @pytest.mark.asyncio
@@ -436,7 +324,7 @@ async def test_a_manual_reset_before_the_first_sighting_is_not_an_onset(rig, mon
     assert mech.reset_since_release
     rig["beats"] = _beats_without(_off(rig["map"], {3: 6}))
     await _run_ladder(g, [])
-    assert rig["order"] == ["glx_reset", "last_chance", "power_cycle"], "no rescan, no capture"
+    assert rig["order"] == ["glx_reset", "last_chance", "power_cycle"], "no capture"
     assert g._td["path"] == "PARTIAL"
     assert (
         "tray_down_latched",
@@ -456,13 +344,13 @@ async def test_a_reset_in_flight_or_a_live_scope_is_not_an_onset(rig, monkeypatc
     rig["beats"] = _beats_without(_off(rig["map"], {3: 8}))
     monkeypatch.setattr(g.mechanism, "scope_active", lambda: "ttdev-reset-1.scope")
     await g.escalate("offbus", [], 32, lambda m: None)
-    assert g._td["path"] == "PARTIAL" and "rescan" not in rig["order"]
+    assert g._td["path"] == "PARTIAL" and "capture" not in rig["order"]
 
 
 @pytest.mark.asyncio
 async def test_a_restarted_broker_latches_a_tray_still_missing_afresh(rig):
     """The latch is not persisted: a restarted broker (a new GalaxyRecovery) has none, takes it again
-    at its first sighting and rescans and captures again; the ladder and the power-cycle guard are
+    at its first sighting and captures again; the ladder and the power-cycle guard are
     the same, so a restart buys no extra power cycle."""
     g = rig["g"]
     rig["beats"] = _beats_without(_off(rig["map"], {3: 6}))
@@ -475,7 +363,7 @@ async def test_a_restarted_broker_latches_a_tray_still_missing_afresh(rig):
     restarted._escalate_offbus_stuck_hold = g._escalate_offbus_stuck_hold
     await restarted.escalate("offbus", [], 32, lambda m: None)
     assert restarted._td["path"] == "TRAY_DOWN"
-    assert rig["order"] == ["rescan", "capture", "offbus_ladder", "rescan", "capture", "offbus_ladder"]
+    assert rig["order"] == ["capture", "offbus_ladder", "capture", "offbus_ladder"]
     assert "power_cycle" not in rig["order"]
 
 
@@ -512,7 +400,7 @@ async def test_the_gate_runs_the_prelude_then_its_ladder_end_to_end(rig, monkeyp
 
     await srv._device_health_gate(None, phase="post-job", run_fabric=False)
 
-    assert rig["order"][:3] == ["rescan", "capture", f"rung:{rungs[0]}"]
+    assert rig["order"][:2] == ["capture", f"rung:{rungs[0]}"]
     assert "power_cycle" not in rig["order"]
     assert rig["g"]._td["path"] == "TRAY_DOWN"
 
@@ -653,24 +541,3 @@ def test_the_capture_reads_the_bridge_of_every_off_chip(galaxy_trays, monkeypatc
     buses = srv.health_monitor._chip_buses
     assert seen["addrs"] == [buses[c] for c in off]
     assert seen["pci_targets"] == ["b"] and seen["trays"] == [3] and seen["all_trays"] == [1, 2, 3, 4]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("removed", [True, False])
-async def test_the_prelude_rescan_never_re_enumerates_a_removed_un_reset_chip(rig, removed):
-    """Spec 04 I69: the prelude resets nothing, so with a chip the broker removed (still hung) its rescan is withheld
-    and journaled, and the ladder follows at once with no added wait."""
-    off = _off(rig["map"], {3: 5})
-    rig["beats"] = _beats_without(off)
-    if removed:
-        chip = str(min(off))
-        pci.REMOVED_CHIPS[chip] = {"bdf": "0000:46:00.0", "bridge": "0000:40:01.1"}
-    await _run_ladder(rig["g"], sorted(map(str, off)))
-    ladder = ["glx_reset", "last_chance", "power_cycle"]
-    if removed:
-        assert rig["order"] == ["capture", *ladder]
-        withheld = [k for kind, k in rig["events"] if kind == "pci_rescan_withheld"]
-        assert withheld == [{"chips": [chip], "unreset": [chip], "reason": "removed_chip_not_reset"}]
-    else:
-        assert rig["order"] == ["rescan", "capture", *ladder]
-        assert "pci_rescan_withheld" not in _kinds(rig)

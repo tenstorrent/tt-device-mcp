@@ -38,6 +38,19 @@ def _tool_payload(result):
 STOP_DEADLINE_SEC = 10.0
 
 
+async def _start_unix_socket_server(app, socket_path):
+    """Serve `app` on `socket_path`; return the uvicorn server once its startup has finished."""
+    uv_server = await serve_unix_socket(app, socket_path)
+    serve_task = uv_server._tt_serve_task
+    # No deadline: the server is up when uvicorn says so, or it failed when its task ended.
+    while not uv_server.started:
+        if serve_task.done():
+            serve_task.result()
+            pytest.fail("the unix-socket server exited before it started")
+        await asyncio.sleep(0.01)
+    return uv_server
+
+
 async def _stop_server_and_runner(uv_server):
     """Stop the unix-socket server, then the job runner a submit started on this loop."""
     task = getattr(uv_server, "_tt_serve_task", None)
@@ -132,14 +145,7 @@ async def test_socket_jsonrpc_round_trip(tmp_path):
     app = server.build_asgi_app(mcp)
 
     socket_path = str(tmp_path / "broker.sock")
-    uv_server = await serve_unix_socket(app, socket_path)
-
-    # Wait for the listener to come up.
-    for _ in range(50):
-        if uv_server.started:
-            break
-        await asyncio.sleep(0.05)
-    assert uv_server.started, "unix-socket server did not start"
+    uv_server = await _start_unix_socket_server(app, socket_path)
 
     uds_client = httpx2.AsyncClient(
         transport=httpx2.AsyncHTTPTransport(uds=socket_path),
@@ -186,6 +192,45 @@ async def test_socket_jsonrpc_round_trip(tmp_path):
         await _stop_server_and_runner(uv_server)
 
 
+@pytest.fixture(scope="module")
+def exit_flag_left_by_an_earlier_test():
+    """Set before any function fixture runs, as a stop signal handled by an earlier test in the worker leaves it."""
+    from sse_starlette.sse import AppStatus
+
+    AppStatus.should_exit = True
+    yield
+    AppStatus.should_exit = False
+
+
+@pytest.mark.asyncio
+async def test_an_exit_flag_left_by_an_earlier_test_does_not_cut_the_initialize_stream(
+    exit_flag_left_by_an_earlier_test, tmp_path
+):
+    """A server's handle_exit in one test (the stop-signal test does it) sets sse-starlette's process-wide exit flag;
+    before each test started clear, every later stream in that worker failed "SSE stream ended without a response"."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    app = server.build_asgi_app(server.create_mcp_server())
+    socket_path = str(tmp_path / "broker.sock")
+    uv_server = await _start_unix_socket_server(app, socket_path)
+    uds_client = httpx2.AsyncClient(
+        transport=httpx2.AsyncHTTPTransport(uds=socket_path),
+        base_url="http://localhost",
+        timeout=httpx2.Timeout(30.0),
+    )
+    try:
+        async with (
+            uds_client,
+            streamable_http_client("http://localhost/mcp", http_client=uds_client) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            assert "tt_device_queue_status" in {t.name for t in (await session.list_tools()).tools}
+    finally:
+        await _stop_server_and_runner(uv_server)
+
+
 @pytest.mark.asyncio
 async def test_the_surface_that_carried_the_submit_is_what_tags_the_owner(tmp_path, monkeypatch, clear_job_state):
     """End-to-end over the socket: one uid, two surfaces, two owner strings (spec 05 I6).
@@ -212,12 +257,7 @@ async def test_the_surface_that_carried_the_submit_is_what_tags_the_owner(tmp_pa
     app = server.build_asgi_app(mcp)
 
     socket_path = str(tmp_path / "broker.sock")
-    uv_server = await serve_unix_socket(app, socket_path)
-    for _ in range(50):
-        if uv_server.started:
-            break
-        await asyncio.sleep(0.05)
-    assert uv_server.started, "unix-socket server did not start"
+    uv_server = await _start_unix_socket_server(app, socket_path)
 
     submit = {"workspace": str(tmp_path), "command": "echo hi"}
     uds_client = httpx2.AsyncClient(

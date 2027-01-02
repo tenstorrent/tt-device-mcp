@@ -23,7 +23,7 @@ from tests.test_classac_power_cycle_direct import rig  # noqa: F401 - the fixtur
 from tests.test_device_safety import _ledger_dir
 from tests.test_hold_bound import (
     BOUND,
-    MISMATCH,
+    FABRIC_FAIL_OUTPUT,
     _bound_hold_with_a_failing_full_check,
     _drain,
     _since,
@@ -43,7 +43,7 @@ from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerFsm, ServerState
 
 STARTUP = "device unverified: gate/startup: awaiting the startup check"
-_SHORT = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": MISMATCH}})
+_SHORT = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": FABRIC_FAIL_OUTPUT}})
 # Escalation and page events no hold over a healthy re-adopted job may raise.
 _FALSE_ALARMS = ("device_held", "hold_stuck_past_deadline", "hold_bound_tenant_blocked", "hold_bound_carried")
 

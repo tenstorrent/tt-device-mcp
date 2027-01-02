@@ -55,18 +55,7 @@ async def test_a_blocked_bridge_reset_stops_the_pass_after_one_call(monkeypatch)
         kernel_lock.wait(30)
         return None
 
-    class NoPath:
-        def __init__(self, p):
-            self.p = str(p)
-
-        def write_text(self, v):
-            calls.append("rescan")
-
-        def exists(self):
-            return False
-
     monkeypatch.setattr(recovery_pkg, "reset_chip_via_bridge", bridge)
-    monkeypatch.setattr(recovery_pkg, "Path", NoPath)
     t0 = time.monotonic()
     try:
         ok = await asyncio.wait_for(srv.galaxy_recovery._recover_isolated_chips(lambda *a, **k: None), 10)

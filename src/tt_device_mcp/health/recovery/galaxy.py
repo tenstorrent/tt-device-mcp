@@ -27,6 +27,7 @@ from tt_device_mcp.device_holders import discount_broker_internal, holder_comm, 
 from tt_device_mcp.health import pcie_quiet
 from tt_device_mcp.health.evidence import health_event
 from tt_device_mcp.health.monitor import _UNIDENTIFIED_BOARDS, _normalized_board
+from tt_device_mcp.health.monitors import fabric
 from tt_device_mcp.health.monitors.heartbeat import (
     ALL_ONES,
     arc_not_ready_chips,
@@ -69,9 +70,7 @@ from tt_device_mcp.health.recovery import (
 from tt_device_mcp.health.recovery.base import (
     CYCLE_LAUNCH_REPAGE_SEC,
     HOLD_ESCALATION_REARM_SEC,
-    PCI_SYSFS_WRITE_TIMEOUT_SEC,
     drop_returned_isolated,
-    pci_rescan,
     reenumerate_withheld,
 )
 from tt_device_mcp.health.recovery.power_cycle_reason import PowerCycleReason, build_chips
@@ -111,9 +110,9 @@ def _is_galaxy(board_types: Optional[list], glx_board_types: tuple) -> Optional[
 def _reboot_min_dead_chips(expected: int) -> int:
     """Fewest dead chips that justifies the destructive power-cycle rung (the only host rung).
 
-    Below this the wedge is a single/few-chip active-eth-core freeze that clears itself while the holder-kill covers the dead-BAR-read MCE path — so a power cycle there kills
-    every in-flight tenant/agent for a fault that heals on its own. At or above it the mesh is
-    mostly gone, which self-heal does not recover. Floored at 2 so one dead chip never power-cycles the host;
+    Below this the galaxy reset cures the fault (a frozen eth core is one) and the holder-kill covers the dead-BAR-read
+    MCE path — a power cycle kills every tenant/agent for a fault a reset heals. At or above it the mesh is mostly gone,
+    which a reset alone does not recover. Floored at 2 so one dead chip never power-cycles the host;
     the fraction is per-host tunable and a malformed value falls back rather than crashing start."""
     try:
         frac = float(os.environ.get("TT_DEVICE_MCP_REBOOT_MIN_DEAD_FRAC", "0.5"))
@@ -130,10 +129,9 @@ def _galaxy_reset_min_dead_chips(expected: int) -> Optional[int]:
     reset-any-unhealthy behavior.
 
     The galaxy reset is the measured all-chip drop: run against a single/few-chip off-bus wedge it takes the mesh with
-    it — one chip off the bus, one -glx_reset, and the other 31 go to 0xFFFFFFFF until a power cycle. That wedge is an
-    active-eth-core freeze that self-heals on its own; only a mass drop, which self-heal does not clear, is worth the
-    reset. So a below-floor drop HOLDS (self-heal works, no tenant runs on the held mesh) and only a mass drop resets.
-    This floor gates the reset itself.
+    it — one chip off the bus, one -glx_reset, and the other 31 go to 0xFFFFFFFF until a power cycle. Only a mass drop
+    is worth the reset: a below-floor off-bus drop HOLDS (no tenant runs on the held mesh). A PRESENT chip with a
+    frozen eth core instead takes the idle relift's present-mesh reset (spec 03 I56). This floor gates the reset itself.
 
     Default-safe: unset -> the mass-drop floor (frac 0.5), because a single galaxy reset on a single-chip wedge is the
     measured way the whole mesh is lost, and the idle relift now lifts a below-floor hold on its own so holding costs no
@@ -171,8 +169,8 @@ def _galaxy_reset_min_dead_chips(expected: int) -> Optional[int]:
 def _eth_freeze_holds() -> bool:
     """Whether a frozen active-eth-core heartbeat routes the gate to HOLD rather than a reset.
     ON by default: enum + ARC + snapshot have all passed by the time a frozen verdict exists, so
-    it is a single-chip eth-firmware freeze that self-heals, and the galaxy reset the
-    unhealthy path would run instead is the measured drop that takes all 32 chips to 0xFFFFFFFF. The
+    it is a single-chip eth-firmware freeze; the galaxy reset the unhealthy path would run instead is the measured drop
+    that takes all 32 chips to 0xFFFFFFFF; the idle relift resets a confirmed freeze later (03 I56). The
     kill switch (TT_DEVICE_MCP_ETH_FREEZE_HOLD=0) restores that reset for an operator who needs it."""
     return os.environ.get("TT_DEVICE_MCP_ETH_FREEZE_HOLD", "1").strip() != "0"
 
@@ -381,16 +379,15 @@ def _stuck_hold_reset_due(
     recoverably. This is NOT the gate's default for this class: the gate HOLDS a present-mesh eth/fault hold (it is
     below the reset floor) rather than reset it, because a galaxy reset on a present-but-eth-unverifiable mesh can
     itself drop every chip off the bus. The escalation accepts that bounded risk as the cure for an otherwise-unbounded
-    idle strand — at the grace, not the hard ceiling, because an eth wedge does not self-heal by waiting longer. One
+    idle strand — at the grace, not the hard ceiling, because an eth wedge does not self-heal by waiting longer (a
+    frozen eth core CONFIRMED by the relift's own read skips the grace too, ``measured_fault``). One
     reset per hold: a failed one climbs to the power cycle (spec 04 I87). An off-bus drop (``off_bus > 0``) is EXCLUDED:
     it self-heals and a galaxy reset there is the measured all-chip drop that inverts the mesh (1 off-bus -> 31), so it
     keeps holding to the ceiling. Age is read off the idle-latched episode clock; a missing or unparseable stamp fails
     closed (not due). The caller applies the arm switch, retry-spacing, no-tenant and reset-scope guards on top.
 
-    ``measured_fault`` (spec 03 I56): the hold's last fabric pass MEASURED a failure on this present mesh (not a 77
-    skip), so the fault is already proven and the grace has nothing left to wait out — the reset is due at once. A
-    post-job hold on a measured fabric FAIL is exactly the class the galaxy reset cures, and waiting the grace first
-    only stretches its time-to-recover."""
+    ``measured_fault`` (spec 03 I56): the fault is already proven on this present mesh — a MEASURED fabric failure (not
+    a 77 skip) or a frozen eth core confirmed by the relift's read — so the reset is due at once, with no grace."""
     if off_bus != 0:
         return False
     if not hold_since:
@@ -478,9 +475,9 @@ def _route(
     host_escalation: Optional[str],
     reboot_blocked: bool,
     holding_fabric_unverified: bool = False,
-    dispatch_reset_due: bool = False,
     kill_reset_due: bool = False,
     arc_not_ready: int = 0,
+    fabric_auto: bool = True,
 ) -> str:
     """The single gentlest-first recovery rung justified by the current degradation — THE escalation
     policy, reached through :class:`GalaxyRecovery`'s ``next_stage``, which folds the host-rung
@@ -537,11 +534,8 @@ def _route(
     * ``sbr_candidates > 0`` (and a bridge reset did not JUST fail) -> ``STAGE_BRIDGE_RESET``: chips
       eligible for a per-chip bridge reset (all-ones-isolated, or a below-floor gone chip when
       opted in) get that surgical rung first.
-    * ``dispatch_reset_due`` with every chip present and none frozen -> ``STAGE_SMI_RESET``: the
-      fabric passed traffic but mesh dispatch failed, which no self-heal clears; the caller grants
-      this once per hold episode, and the full check, fabric included, decides the release
-      (spec 03 I55). ``kill_reset_due`` takes the same rung: a job the broker stopped mid-run, by
-      its timeout or a requested kill (spec 03 I69).
+    * ``kill_reset_due`` with every chip present and none frozen -> ``STAGE_SMI_RESET``: a job the broker stopped
+      mid-run, by its timeout or a requested kill (spec 03 I69); granted once per episode; the fabric check decides.
     * ``arc_not_ready > 0`` with nothing off the bus -> ``STAGE_SMI_RESET`` (spec 04 I105): every
       chip is on the bus and at least one reads ENODATA on a bound, link-up endpoint (I24), so the
       driver is waiting for the post-reset init only the mesh reset (POST_RESET, board re-init)
@@ -581,7 +575,12 @@ def _route(
             return _HOST_ESCALATION_STAGE.get(host_escalation, host_escalation)
         return WAIT
     if healthy and not fault_reported:
-        if fabric_ok is None and (dirty or holding_fabric_unverified or (fabric_forced and expected > 1)):
+        # Spec 03 I119: auto pass off: a missing verdict is no 77 and holds nothing; a recorded one still holds (I134).
+        if (
+            (fabric_auto or fabric_ran)
+            and fabric_ok is None
+            and (dirty or holding_fabric_unverified or (fabric_forced and expected > 1))
+        ):
             return HOLD_FABRIC_UNVERIFIED
         return RELEASE
     if eth_frozen:
@@ -592,7 +591,7 @@ def _route(
         return DEFER
     if sbr_candidates > 0 and last_action != STAGE_BRIDGE_RESET:
         return STAGE_BRIDGE_RESET
-    if (dispatch_reset_due or kill_reset_due) and off_bus == 0 and frozen_chips == 0:
+    if kill_reset_due and off_bus == 0 and frozen_chips == 0:
         return STAGE_SMI_RESET
     if arc_not_ready > 0 and off_bus == 0:
         return STAGE_SMI_RESET
@@ -780,10 +779,8 @@ def _placement_text(placement: list) -> str:
 
 
 # Issue #26 (spec 04 I19): a tray with this many chips off the bus at the FIRST sighting is a tray that has lost power,
-# not a chip that dropped. Such an onset gets one PCI rescan and a read-only capture of the BMC/PCIe state in front of
-# the ladder; the ladder itself, and the power cycle only when the ladder fails, are unchanged.
+# not a chip that dropped. Such an onset gets a read-only BMC/PCIe capture before the unchanged ladder.
 TRAY_DOWN_MIN_CHIPS = 4
-TRAY_DOWN_RESCAN_SETTLE_SEC = 3
 
 # Spec 04 I97: the budget for one Galaxy mesh reset of a whole mesh (about 35 s seen) and the settle
 # after it. Every chip is already on the bus and tt-smi re-inits the boards itself, so the settle is
@@ -798,18 +795,13 @@ MESH_RESET_BEFORE_HOST_RUNG_CHECK_SEC = 180
 # At the deadline the check's readers get SIGTERM, SIGKILL this much later, then the reap.
 MESH_RESET_BEFORE_HOST_RUNG_TERM_GRACE_SEC = 10
 MESH_RESET_BEFORE_HOST_RUNG_REAP_SEC = 5
-# Spec 04 I102: the one rescan for chips a mesh reset's re-power brought back after tt-smi's driver wait
-# gave up. It is one write through the PCI writer, so its bound is the writer's (30 s; well under a
-# second on a Galaxy). No settle follows it: a chip that is not back by then costs no wait.
-LATE_CHIP_RESCAN_SEC = PCI_SYSFS_WRITE_TIMEOUT_SEC
-# Its one more mesh reset gets the time a reset that gives up at its driver wait takes (about 263 s seen;
-# one in budget ends with rc 0 in 32-35 s). The whole step, from its start until the wait for that
-# reset ends: the rescan, the readers' stop grace, the BMC preflight, the wait for a dying holder, then
-# the reset. The wait for the reset ends there, though the reset itself is never killed (I4).
+# Spec 04 I102: the late-chip step's one more mesh reset gets the time a reset that gives up at its driver wait takes
+# (about 263 s seen; one in budget ends with rc 0 in 32-35 s). The whole step: the readers' stop grace, the BMC
+# preflight, the wait for a dying holder, then the reset. The wait for the reset ends there, though the reset itself
+# is never killed (I4).
 LATE_CHIP_RESET_SEC = MESH_RESET_BEFORE_HOST_RUNG_GAVE_UP_SEC
 LATE_CHIP_STEP_SEC = (
-    LATE_CHIP_RESCAN_SEC
-    + MESH_RESET_BEFORE_HOST_RUNG_TERM_GRACE_SEC
+    MESH_RESET_BEFORE_HOST_RUNG_TERM_GRACE_SEC
     + ipmi_guard.BMC_PREFLIGHT_TIMEOUT_SEC
     + PRE_RESET_ZOMBIE_WAIT_SEC
     + LATE_CHIP_RESET_SEC
@@ -844,11 +836,10 @@ def _mesh_reset_before_host_rung_deadline_sec() -> float:
 
 
 # Spec 04 I106: what a mesh reset that gave up at its driver wait still runs before the power cycle: the
-# I102 late-chip rescan, the I104 re-init of the chips present with its tail, the settle and the full
+# I104 re-init of the chips present with its tail, the settle and the full
 # check's allowance. The sweep's repeated mesh reset adds it to its deadline when its reset gave up.
 GAVE_UP_TAIL_SEC = (
-    LATE_CHIP_RESCAN_SEC
-    + PRESENT_REINIT_SEC
+    PRESENT_REINIT_SEC
     + PRESENT_REINIT_TAIL_SEC
     + MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC
     + MESH_RESET_BEFORE_HOST_RUNG_CHECK_SEC
@@ -867,12 +858,6 @@ def _mesh_reset_before_host_rung_needs_sec() -> float:
 
 
 TRAY_DOWN_ONSET = "TRAY_DOWN"
-
-
-def _pci_rescan() -> None:
-    """One bare PCI rescan of the Tenstorrent root ports — the same write the bridge rung's rescan
-    makes. Its own function so the suite replaces it (conftest) and no test writes to the host's sysfs."""
-    pcie_guard.rescan_tt_root_ports()
 
 
 def _off_per_tray(off_ids, tray_map: Optional[dict]) -> Optional[dict]:
@@ -970,12 +955,12 @@ class GalaxyRecovery(Recovery):
     # One page per hold episode, then at most one every CYCLE_LAUNCH_REPAGE_SEC while it keeps failing.
     _cycle_launch_paged: Optional[tuple[str, float]] = None
     # Spec 04 I89: whether the escalate() now running is the I76 10-min bound's ladder, and the
-    # (episode, off-bus set) whose below-floor gate hold already ran its rescan and SBR.
+    # (episode, off-bus set) whose below-floor gate hold already ran its SBR.
     _bound: bool = False
     _below_floor_rungs_key: Optional[tuple] = None
     # Spec 04 I98: the (episode, chips, wall time) of this hold's bridge resets: every chip a bridge write reached this
     # hold that is still off the bus, whichever path fired it (the gate, the off-bus escalation, the bound's rungs, the
-    # last-chance sweep, the driver-wait SBR). No later path gives those chips another SBR round in the hold (spec 04
+    # last-chance sweep). No later path gives those chips another SBR round in the hold (spec 04
     # I87's owed SBR reads it too). Its fifth field keeps apart the spent chips no bridge write reached (no_bridge):
     # never reset, so for I69 a removed one still withholds the rescan.
     _sbr_hold: Optional[tuple] = None
@@ -983,11 +968,6 @@ class GalaxyRecovery(Recovery):
     # back on the bus with a dead ARC (I94), and the chips the last SBR left so.
     _arc_dead_hold: Optional[tuple] = None
     last_bridge_reset_arc_dead: set = set()
-
-    def __init__(self, monitor, mechanism, deps) -> None:
-        super().__init__(monitor, mechanism, deps)
-        mechanism.sbr_fired_hook = lambda chips: self._note_sbr_fired(chips)
-        mechanism.chip_pci_map = lambda: self.deps.device_pci_map()
 
     def tenant_holds(self) -> bool:
         """The forced ladders' own tenant check, alone: a running broker job or a readable tenant fd
@@ -1091,9 +1071,9 @@ class GalaxyRecovery(Recovery):
             host_escalation=host_escalation,
             reboot_blocked=reboot_blocked,
             holding_fabric_unverified=ev.holding_fabric_unverified,
-            dispatch_reset_due=ev.dispatch_reset_due,
             kill_reset_due=ev.kill_reset_due,
             arc_not_ready=ev.arc_not_ready,
+            fabric_auto=fabric.auto_enabled(),
         )
 
     def _hold_after_cycle_launch_failure(self, log, cause: str) -> None:
@@ -1178,9 +1158,7 @@ class GalaxyRecovery(Recovery):
         verdict instead and never TERMINAL — see :meth:`_fire_gate_rung`.
 
         Every caller passes here first, so this is where a tray-down onset (spec 04 I19) is latched and, before its
-        first rung, given one PCI rescan and the read-only capture. Then the ladder runs exactly as it would have, with
-        the caller's own evidence and stage: the prelude never picks a rung, skips one or fires a power cycle. Only a
-        rescan that brought every chip back onto a mesh that passes the full verify ends the episode before the ladder.
+        first rung, given the read-only capture; the ladder then runs unchanged with the caller's evidence and stage.
 
         ``measured_fault`` reaches the present ladder only: the hold stands on a MEASURED fabric failure, so its reset
         is due without the grace (spec 03 I56; see ``_stuck_hold_reset_due``).
@@ -1195,8 +1173,8 @@ class GalaxyRecovery(Recovery):
         ``bound`` (spec 04 I89) marks the I76 10-min bound's own ladder: a below-floor off-bus hold then runs its full
         kept ladder even when an earlier forced run already failed its mesh reset on the same chips. A whole tray whose
         power cycle the cooldown refuses gets its full ladder only in this run, once per cycle or boot (I73). In that
-        run a holder outside every broker job or exec scope never defers a rung: its pre-reset scan clears it like a
-        reader (spec 04 I103)."""
+        run a holder outside every broker job or exec scope is never signalled: its pre-reset scan names it as foreign
+        and the reset refuses (spec 04 I103, 05 I15)."""
         self._stand_down = stand_down
         self._bound = bound
         self.startup_verify_deferred = False
@@ -1208,6 +1186,12 @@ class GalaxyRecovery(Recovery):
         finally:
             self._stand_down = None
             self._bound = False
+
+    async def _restart_guard_holds(self, log, context: str) -> bool:
+        """Spec 03 I129: True while the broker's restart guard holds the device (no reset, rung, sweep or power cycle).
+        The guard re-reads the chips on each call and drops itself when one is off the bus or a heartbeat stopped."""
+        fn = self.deps.restart_guard_blocks
+        return bool(fn is not None and await fn(log, context=context))
 
     async def _escalate_phase(
         self,
@@ -1224,10 +1208,11 @@ class GalaxyRecovery(Recovery):
         # escalate's body: it runs only with escalate's stand_down in place.
         if self.mechanism.host_action_blocks_reset(log, context=f"escalate({phase})"):
             return OUTCOME_WAITING
+        if await self._restart_guard_holds(log, f"escalate({phase})"):
+            return OUTCOME_WAITING  # spec 03 I129: no rung, sweep or power cycle; the hold stays
         rung, _, gate_phase = phase.partition("/")
-        if await self._tray_down_latch(expected, beats) == TRAY_DOWN_ONSET and not self._td["prelude_done"]:
-            if await self._tray_down_prelude(expected, log, phase=gate_phase or rung):
-                return OUTCOME_RECOVERED
+        if await self._tray_down_latch(expected, beats) == TRAY_DOWN_ONSET and not self._td["captured"]:
+            await self._tray_down_prelude(expected)
         direct = await self._power_cycle_direct_from_escalate(rung, gate_phase, stage, expected, beats, log)
         if direct is not None:
             return direct
@@ -1383,6 +1368,8 @@ class GalaxyRecovery(Recovery):
         fabric included, before anything is released."""
         if self.mechanism.host_action_blocks_reset(log, context=f"gate/{gate_phase} cooldown"):
             return None
+        if await self._restart_guard_holds(log, f"gate/{gate_phase} cooldown"):
+            return None  # spec 03 I129: no power cycle either; the gate holds
         return await self._power_cycle_direct_from_escalate("gate", gate_phase, WAIT, expected, beats, log)
 
     async def _power_cycle_direct(
@@ -1609,8 +1596,7 @@ class GalaxyRecovery(Recovery):
                 # runs no reset and holds the device; the post-boot startup gate re-proves the mesh.
                 await self._offbus_gated_power_cycle(len(offbus_set), expected, hold_since, log)
             elif offbus_set and (ev is None or ev.last_action != STAGE_BRIDGE_RESET):
-                # Spec 04 I89: a generic below-floor drop gets its kept rungs now (PCI rescan, then SBR
-                # of the chips the defaults allow), not at the 10-min bound. A broker restart empties
+                # Spec 04 I89: a below-floor drop gets kept rungs now, not at the 10-min bound. A broker restart empties
                 # isolated_chips, so without this a chip off the bus at startup waited for the bound.
                 return await self._below_floor_gate_rungs(offbus_set, expected, log, gate_phase, hold_since)
             return OUTCOME_WAITING
@@ -1655,7 +1641,12 @@ class GalaxyRecovery(Recovery):
                     self.mechanism.mark_mesh_reset_failed()
                     metrics.stage_fired("smi_reset", "blocked")
                     return OUTCOME_WAITING
-            recovered = await self._reset_and_verify_device(indices, log)
+            # Spec 04 I32: a job boundary's reset fires inside the gate, so its verify settles from the reset's end.
+            self.settle_next_verify = gate_phase in ("post-job", "post-step")
+            try:
+                recovered = await self._reset_and_verify_device(indices, log)
+            finally:
+                self.settle_next_verify = False
             await self._note_mesh_reset_failed(recovered, hold_since, ids_before, expected)
             if not recovered:
                 return OUTCOME_WAITING
@@ -1706,8 +1697,7 @@ class GalaxyRecovery(Recovery):
     _td_reset_seen: bool = False
 
     def tray_down_episode_end(self) -> None:
-        """The episode closed (the gate released the mesh, or the prelude's rescan recovered it): the
-        next off-bus sighting is a fresh onset, and a reset before this point no longer counts."""
+        """The episode closed (the gate released the mesh): a reset before this point no longer counts."""
         self._td = None
         self._td_reset_seen = False
         self.mechanism.reset_since_release = False
@@ -1743,9 +1733,7 @@ class GalaxyRecovery(Recovery):
             "onset": counts or _off_per_tray(off, self._tray_map_now()) or {"count": len(off)},
             "off": sorted(int(c) for c in off),
             "epoch": time.time(),
-            "rescanned": False,
             "captured": False,
-            "prelude_done": path != TRAY_DOWN_ONSET,
         }
         health_event(
             "tray_down_latched", path=path, off_per_tray=self._td["onset"], expected=expected, after_reset=after_reset
@@ -1779,82 +1767,21 @@ class GalaxyRecovery(Recovery):
             bundle, onset, trays=trays, all_trays=sorted(tray_map), pci_targets=targets
         )
 
-    async def _tray_down_prelude(self, expected: int, log, *, phase: str) -> bool:
-        """A tray-down onset, before the ladder's first rung: one PCI rescan, then the read-only capture, then a re-read
-        of the bus. True only when every chip came back and the full verify (fabric included) passed — the ladder is not
-        needed; a runtime-reported fault is kept, as by the bridge rung. Otherwise False and the caller runs the ladder
-        exactly as it would have; this never resets and never power-cycles.
-
-        The rescan writes to the PCI subsystem, so it waits while a tenant holds the device (or the holder scan is
-        unreadable); the capture is read-only and never waits. A rescan that waited runs at the first later ladder entry
-        with no tenant, still before any rung."""
+    async def _tray_down_prelude(self, expected: int) -> None:
+        """A tray-down onset, before the ladder's first rung: the read-only capture, once per episode."""
         td = self._td
-        scan = await asyncio.to_thread(self.deps.enumerate_device_holders)
-        tenant_active = self._tenant_active(scan)
-        rescan = "not run"
-        t0 = time.monotonic()
-        # Spec 04 I69: this rescan resets nothing, so it must not re-enumerate a chip the broker removed
-        # while hung. Withheld once for the episode, with no wait: the ladder's resets follow at once.
-        removed = removed_chip_ids()
-        if not td["rescanned"]:
-            if tenant_active:
-                rescan = "waiting (a tenant holds the device)"
-            elif reenumerate_withheld(self.mechanism, "tray-down PCI rescan", log):
-                rescan = "withheld (a killed holder is stuck on a removed chip)"
-            elif removed:
-                td["rescanned"] = True
-                rescan = "withheld (removed chip not reset)"
-                health_event("pci_rescan_withheld", chips=removed, unreset=removed, reason="removed_chip_not_reset")
-                log(f"tray-down: PCI rescan withheld, chip(s) {removed} were removed and not reset — to the ladder")
-            else:
-                td["rescanned"] = True
-                try:
-                    FABRIC_DEBT.note_reset("PCI rescan")
-                    await pci_rescan("tray-down rescan", lambda: _pci_rescan())
-                    rescan = "ran"
-                except (OSError, asyncio.TimeoutError) as e:
-                    rescan = f"failed ({e})"
-        capture: dict = {}
-        if not td["captured"]:
-            td["captured"] = True
-            onset = {"off_per_tray": td["onset"], "off": td["off"], "expected": expected, "epoch": td["epoch"]}
-            capture = await asyncio.to_thread(self._tray_down_capture, onset, expected)
-        td["prelude_done"] = td["rescanned"] and td["captured"]
+        td["captured"] = True
+        onset = {"off_per_tray": td["onset"], "off": td["off"], "expected": expected, "epoch": td["epoch"]}
+        capture = await asyncio.to_thread(self._tray_down_capture, onset, expected)
         trays = sorted(k for k in td["onset"] if isinstance(k, int))
-        if rescan != "ran":
-            off = td["off"]
-        else:
-            # The capture usually outlasts the settle; wait only for what is left of it.
-            await asyncio.sleep(max(0.0, TRAY_DOWN_RESCAN_SETTLE_SEC - (time.monotonic() - t0)))
-            beats = await asyncio.to_thread(self.deps.read_heartbeats)
-            off = sorted(int(c) for c in _offbus_chip_ids(beats or {}, expected))
-            await asyncio.to_thread(drop_returned_isolated, self.deps.isolated_chips(), "tray-down PCI rescan", log)
-            if not off:
-                healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase=phase)
-                FABRIC_DEBT.note_evidence(evidence)
-                health_event("tray_down_prelude", rescan=rescan, off=0, healthy=healthy, capture=capture)
-                if healthy:
-                    log("tray-down: every chip came back on the PCI rescan and the mesh verified — no reset needed")
-                    # Back on the bus, so no longer isolated: the next gate must not bridge-reset them.
-                    isolated = self.deps.isolated_chips()
-                    for c in td["off"]:
-                        isolated.discard(str(c))
-                    # Keep a runtime-reported fault, as the bridge rung does: a rescan re-inits no eth
-                    # core and the verify cannot see a stuck one, so only a galaxy reset earns the retire.
-                    self.deps.clear_device_dirty(verified=True, why=f"{phase}: tray-down chips back after a PCI rescan")
-                    self.tray_down_episode_end()
-                    return True
         _logger.error(
-            "TRAY-DOWN: trays %s, chips off %s (%d/%d), rescan %s, capture %s — the full reset ladder follows",
+            "TRAY-DOWN: trays %s, chips off %s (%d/%d), capture done — the full reset ladder follows",
             trays,
-            off,
-            len(off),
+            td["off"],
+            len(td["off"]),
             expected,
-            rescan,
-            "done" if capture else ("done earlier" if td["captured"] else "not run"),
         )
-        health_event("tray_down_prelude", rescan=rescan, off=len(off), trays=trays, capture=capture)
-        return False
+        health_event("tray_down_prelude", off=len(td["off"]), trays=trays, capture=capture)
 
     async def _sbr(self, log, *, sweep: bool = False) -> bool:
         """The SBR rung (:meth:`_recover_isolated_chips`), recording in this hold's record the chips a bridge write
@@ -1922,8 +1849,7 @@ class GalaxyRecovery(Recovery):
                 return frozenset()
             if rec[2] >= start - SBR_RECORD_ADOPT_SEC:
                 chips = rec[1]
-        # A chip seen back on the bus since its round (the rung, a rescan, the mesh reset, the driver
-        # wait's rescans) is out of the record: a later drop is a new one and gets its own round.
+        # A chip back on the bus since its round is out of the record: a later drop gets its own round.
         seqs = rec[3] if len(rec) > 3 else {}
         return frozenset(c for c in chips if seqs.get(c, chip_back_seq(c)) == chip_back_seq(c))
 
@@ -2084,8 +2010,8 @@ class GalaxyRecovery(Recovery):
         at_bound: bool = False,
         sbr_tried: frozenset = frozenset(),
     ) -> Optional[set]:
-        """The kept rungs below the galaxy floor (spec 04 I89): one PCI rescan, then an SBR of the bridged off-bus chips
-        through their parent bridges (:meth:`_recover_isolated_chips`). Never a mesh reset, and never a release: the
+        """The kept rungs below the galaxy floor (spec 04 I89): an SBR of the bridged off-bus chips through their parent
+        bridges (:meth:`_recover_isolated_chips`). Never a mesh reset, and never a release: the
         caller runs the full check, fabric included.
 
         SBR targets are the chips with a bridge the rung can write to: the chips already isolated (reading all-ones),
@@ -2100,29 +2026,14 @@ class GalaxyRecovery(Recovery):
         reset this pass; with no other target, no second SBR runs.
 
         Returns the chips still off after the rungs, or None when nothing ran (a reset is cycling in its own scope, or a
-        tenant holds the device). A chip the broker removed withholds the bare rescan (I69); the SBR resets it first and
-        rescans itself."""
+        tenant holds the device)."""
         if await asyncio.to_thread(self.mechanism.scope_active):
             return None
         scan = await asyncio.to_thread(self.deps.enumerate_device_holders)
         if self._tenant_active(scan):
-            log(f"below-floor rungs ({context}): a tenant holds the device — not rescanning or resetting")
+            log(f"below-floor rungs ({context}): a tenant holds the device — not resetting")
             return None
-        rescan = "withheld (removed chip not reset)" if removed_chip_ids() else "ran"
-        if rescan == "ran":
-            try:
-                FABRIC_DEBT.note_reset("PCI rescan")
-                # Bounded: a PCI remove blocked in the kernel holds the rescan lock, and an unbounded
-                # rescan here would keep the I76 bound from ever reaching the power-cycle request.
-                await pci_rescan(f"{context} rescan", lambda: _pci_rescan())
-            except (OSError, asyncio.TimeoutError) as e:
-                rescan = f"failed ({e})"
-        if rescan == "ran":
-            await asyncio.sleep(TRAY_DOWN_RESCAN_SETTLE_SEC)
         isolated = self.deps.isolated_chips()
-        if rescan == "ran":
-            await asyncio.to_thread(drop_returned_isolated, isolated, f"{context} PCI rescan", log)
-
         last_beats: dict = {}
 
         async def _still_off() -> set:
@@ -2146,6 +2057,7 @@ class GalaxyRecovery(Recovery):
                     gone.append(c)
                 elif last_beats.get(c) == ALL_ONES or await asyncio.to_thread(link_down, bdf):
                     dead_link[c] = bdf
+        self.mechanism.reset_owed_chips.update(gone)  # spec 04 I124: unless the SBR below brings it back
         linkdown_removed = await self._isolate_dead_link_chips(dead_link, log, context) if dead_link else []
         queued = gone if gone_chip_bridge_reset_enabled() else []
         if gone and not queued:
@@ -2174,14 +2086,13 @@ class GalaxyRecovery(Recovery):
                 health_event("gone_chip_bridge_reset_unqueued", chips=unqueued, reason="sbr_not_fired")
             still_off = await _still_off()
         log(
-            f"below-floor rungs ({context}): PCI rescan {rescan}; chip(s) {sorted(offbus_chips, key=int)} were off, "
+            f"below-floor rungs ({context}): chip(s) {sorted(offbus_chips, key=int)} were off, "
             f"{sorted(still_off, key=int) or 'none'} still off" + (f"; SBR tried on {fired}" if fired else "")
         )
         health_event(
             "below_floor_kept_rungs",
             context=context,
             at_bound=at_bound,
-            rescan=rescan,
             off_before=sorted(offbus_chips, key=int),
             queued=queued,
             linkdown_isolated=linkdown_removed,
@@ -2199,8 +2110,8 @@ class GalaxyRecovery(Recovery):
         """The gate's below-floor kept rungs (spec 04 I89), once per hold episode and off-bus set, then
         the full check with fabric. RECOVERED only on that check's pass; otherwise the hold stands and
         the I76 bound runs the full ladder at 10 min. Like the bridge rung, a runtime-reported fault is
-        kept: a rescan and an SBR re-init no eth core on the other chips. An enumerated chip in
-        ``offbus_set`` (its heartbeat unreadable) is only rescanned, never SBR'd; the gate arms the
+        kept: an SBR re-inits no eth core on the other chips. An enumerated chip in
+        ``offbus_set`` (its heartbeat unreadable) is never SBR'd; the gate arms the
         off-bus one-shot for it all the same (spec 04 I96), so its hold does not wait for the bound."""
         key = (hold_since, frozenset(offbus_set))
         prev = self._below_floor_rungs_key
@@ -2211,17 +2122,17 @@ class GalaxyRecovery(Recovery):
         if still_off is None:
             self._below_floor_rungs_key = None  # nothing ran: the next pass tries again
             return OUTCOME_WAITING
-        if still_off:
+        if still_off or self.mechanism.reset_owed_chips:  # spec 04 I124: the caller fires the owed mesh reset
             return OUTCOME_WAITING
         healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase=gate_phase)
         FABRIC_DEBT.note_evidence(evidence)
         if not healthy:
-            log("every chip is back after the below-floor rescan/SBR but the full check failed — held")
+            log("every chip is back after the below-floor SBR but the full check failed — held")
             health_event("below_floor_kept_rungs_unverified", phase=gate_phase, evidence=evidence)
             return OUTCOME_WAITING
-        log("every chip is back after the below-floor rescan/SBR and the full check passed — no mesh reset needed")
-        health_event("gate", phase=gate_phase, healthy=True, recovered_via="below-floor-rescan-sbr", evidence=evidence)
-        self.deps.clear_device_dirty(verified=True, why=f"gate/{gate_phase}: below-floor rescan/SBR recovered the mesh")
+        log("every chip is back after the below-floor SBR and the full check passed — no mesh reset needed")
+        health_event("gate", phase=gate_phase, healthy=True, recovered_via="below-floor-sbr", evidence=evidence)
+        self.deps.clear_device_dirty(verified=True, why=f"gate/{gate_phase}: below-floor SBR recovered the mesh")
         return OUTCOME_RECOVERED
 
     def _tenant_active(
@@ -2324,7 +2235,7 @@ class GalaxyRecovery(Recovery):
         one chip; the hold clock known; this hold phase's sweep not spent; not a fabric link-short hold
         (I79/I83: those go to the power cycle at once); every expected chip on the bus, none isolated or
         removed (classes A, B and C keep their own paths); no BMC guard finding (I91); and the first
-        mesh reset ran in this episode. The wait holds the device (the hold stands, no job runs); the
+        mesh reset ran in this episode with no AER-killed check that lost no chip (I119). The wait holds the device; the
         sweep's own guards (tenant, a reset cycling in its scope, the I87 phase) are read after it."""
         argv = self.reset_argv(list(range(expected)))
         if expected <= 1 or "-glx_reset" not in argv or not ipmi_guard.is_mesh_reset(argv):
@@ -2342,6 +2253,9 @@ class GalaxyRecovery(Recovery):
         now = time.monotonic()
         # The first reset belongs to this episode: launched under its stamp, or ended inside it.
         if run["episode"] != hold_since and run["ended"] < now - age:
+            return False
+        if run.get("aer_killed"):
+            # Spec 04 I119: an AER-killed check with no chip lost measured no settling mesh, so the sweep runs now.
             return False
         wait = mesh_repeat.gap_wait(
             since_first_end_sec=now - run["ended"], hold_age_sec=age, bound_sec=_stuck_hold_ceiling_sec()
@@ -2440,6 +2354,7 @@ class GalaxyRecovery(Recovery):
             finally:
                 if aer_mask is not None:
                     await asyncio.to_thread(aer_mask.restore)
+            self.mechanism.last_reset_rc = result[0] if isinstance(result, tuple) else None  # None: it did not run
             out = result[1] if isinstance(result, tuple) and result[0] is None else ""
             if str(out).startswith("reset refused:"):
                 # Spec 04 I92: no reset ran. The caller's verify still decides, and a failed one climbs
@@ -2459,18 +2374,15 @@ class GalaxyRecovery(Recovery):
 
     async def _late_chips_mesh_reset(self, argv: list, expected: int, log, deadline: Optional[float]) -> None:
         """Spec 04 I102: the mesh reset's tray re-power ran, but tt-smi gave up at its driver wait, so no POST_RESET and
-        no board re-init ran. A chip whose link trained after those 100 s is back on the bus by now, or after one more
-        rescan. One rescan of the Tenstorrent root ports (the saved topology's bridges, bounded by LATE_CHIP_RESCAN_SEC,
-        no settle after it); when every expected chip is then enumerated and none is isolated or removed, the broker's
-        readers are stopped and one more mesh reset runs, whose POST_RESET and re-init the chips missed. Once per hold
-        episode. Lifts nothing: the caller's full check with fabric decides, and its failure leads to the power cycle. A
-        chip still missing ends the step at once. Never raises.
+        no board re-init ran. A chip whose link trained late is back on the bus after the rescan that reset just ended
+        with. When every expected chip is then enumerated and none is isolated or removed, the broker's readers are
+        stopped and one more mesh reset runs, whose POST_RESET and re-init the chips missed. Once per hold episode.
+        Lifts nothing: the caller's full check with fabric decides, and its failure leads to the power cycle. A chip
+        still missing ends the step at once. Never raises.
 
-        Bounded from its own start: the wait for the second reset ends LATE_CHIP_STEP_SEC after it (the reset is not
-        killed). ``deadline``: the I97 deadline, a hold age. The rescan is not taken when it, the re-init of the chips
-        present and the full check (``GAVE_UP_TAIL_SEC``) would not end by it; the second reset is not taken when it,
-        the settle and the full check (:func:`_late_chips_needs_sec` less the rescan) would not (spec 04 I106). A step
-        not taken adds no time."""
+        The wait for the second reset ends LATE_CHIP_STEP_SEC after the step's start (the reset is not killed).
+        ``deadline``: the I97 deadline, a hold age. The reset is not taken when it, the settle and the full check
+        (:func:`_late_chips_needs_sec`) would not end by it (spec 04 I106). A step not taken adds no time."""
         mech = self.mechanism
         if not (mech.last_reset_driver_wait_failed and mech.last_reset_tray_repower):
             return
@@ -2482,27 +2394,16 @@ class GalaxyRecovery(Recovery):
 
         if self._late_chips_reset_spent == hold_since:
             return skip("already ran in this hold")
+        if mech.last_reset_repeated:
+            return skip("tt-smi already reset more than once by itself; the re-init of the chips present runs instead")
         if mech.last_reset_rescan_withheld:
             return skip("the rescan after the reset was withheld (I69)")
-        if deadline is not None:
-            # I106: the rescan runs whenever it, the re-init of the chips present and the full check fit;
-            # the second reset only when it and the check do (below).
-            age = _hold_age_sec(hold_since)
-            if age is None or age + GAVE_UP_TAIL_SEC > deadline:
-                return skip(
-                    f"it and the full check after it could not end by the {deadline:.0f}s deadline",
-                    deadline_sec=round(deadline, 1),
-                )
         started = time.monotonic()
-        try:  # the caller holds reset_in_flight, so the sampler defers through the rescan and the reset
-            await pci_rescan("late chips after the driver wait", lambda: _pci_rescan())
-            isolated = self.deps.isolated_chips()
-            if isolated:
-                await asyncio.to_thread(drop_returned_isolated, isolated, "late chips after the driver wait", log)
+        try:
             eps = await asyncio.to_thread(pcie_guard.tt_endpoints)
             isolated, removed = self.deps.isolated_chips(), removed_chip_ids()
-        except (OSError, asyncio.TimeoutError) as exc:
-            return skip(f"the rescan did not complete ({type(exc).__name__}: {exc})")
+        except OSError as exc:
+            return skip(f"the bus could not be read ({exc})")
         on_bus = len(eps) if eps is not None else 0
         if eps is None or on_bus < expected or isolated or removed:
             return skip(
@@ -2514,7 +2415,7 @@ class GalaxyRecovery(Recovery):
             )
         if deadline is not None:
             age = _hold_age_sec(hold_since)
-            if age is None or age + _late_chips_needs_sec() - LATE_CHIP_RESCAN_SEC > deadline:
+            if age is None or age + _late_chips_needs_sec() > deadline:
                 return skip(
                     f"every chip is back, but a second mesh reset and the full check after it could not end "
                     f"by the {deadline:.0f}s deadline; the re-init of the chips present runs instead",
@@ -2727,7 +2628,8 @@ class GalaxyRecovery(Recovery):
         # changed since the failed reset, never gets a check bounded only by its probes' timeouts (I65). The sweep the
         # bound's own ladder climbs to at the 10-min mark is that sweep too.
         at_bound = at_bound or (self._bound and sweep_phase is not None and sweep_phase[1])
-        bounded = (repeat_failed or at_bound) and self._repeat_runs_under_deadline(expected)
+        laps_spent = self.mechanism.tt_smi_laps_spent(self.deps.device_hold_episode_since() or "", offbus_chips)
+        bounded = (repeat_failed or at_bound or laps_spent) and self._repeat_runs_under_deadline(expected)
         trays = _affected_trays(offbus_chips, expected, tray_map) or []
         placement = _offbus_placement(offbus_chips, self._chip_buses_now(), tray_map)
         swept = False
@@ -2767,7 +2669,11 @@ class GalaxyRecovery(Recovery):
                     )
                     if swept and bounded and at_bound:
                         bounded_left = True  # the deadline-bounded mesh reset's own full check decides
-                    elif swept and await asyncio.to_thread(self._bus_whole_now, expected, log):
+                    elif (
+                        swept
+                        and not self.mechanism.reset_owed_chips  # spec 04 I124: back without a reset
+                        and await asyncio.to_thread(self._bus_whole_now, expected, log)
+                    ):
                         mesh_reset_left = True
                         log(
                             "every expected chip is back on the bus after SBR — the full check runs before the mesh reset"
@@ -2829,6 +2735,8 @@ class GalaxyRecovery(Recovery):
             verified=True, why=f"gate/{gate_phase}: mesh recovered before the host rung ({via})"
         )
         if released is False:
+            if self.mechanism.reset_owed_chips:  # spec 04 I124: no pass can lift; hold when no reset ran (a tenant)
+                return False if swept else None
             # enum+ARC passed but the resets still owe a passing fabric pass (spec 04 I32): the funnel
             # held the device fabric-unverified. No host rung on a verify that passed; the fabric relift
             # owns the hold, bounded by 03 I40/I48.
@@ -2924,7 +2832,7 @@ class GalaxyRecovery(Recovery):
         """Spec 04 I89: the last step before the host rung once the sweep has run or been skipped. Below the galaxy
         floor and for neither class A nor C, an off-bus chip the SBR rung could reset that this hold has not SBR'd (one
         the dead-chip valve isolated during the sweep's settle, or one a skipped sweep never reached) gets the kept
-        rungs (PCI rescan, its remove when its node is still present, SBR), then the full check with fabric. True only
+        rungs (its remove when its node is still present, SBR), then the full check with fabric. True only
         when that check passed and the hold lifted; otherwise False, and the caller goes on to the power cycle."""
         floor = _galaxy_reset_min_dead_chips(expected)
         if floor is None:
@@ -3057,7 +2965,10 @@ class GalaxyRecovery(Recovery):
         )
         health_event("class_a_cooldown_ladder", off_bus=sorted(offbus, key=int), expected=expected, trays=trays)
         self._td_reset_seen = True  # an onset first sighted after a reset is not an onset (I19)
-        complete = await self._issue_all_resets_back_to_back(trays, expected, log, late_chips=False)
+        mesh_reset = not await self._tt_smi_laps_spent(expected, log)
+        complete = await self._issue_all_resets_back_to_back(
+            trays, expected, log, late_chips=False, mesh_reset=mesh_reset
+        )
         if not complete:
             log("class A 10-min sweep refused (reset gate) — holding; the cycle follows at the cooldown's end")
             return OUTCOME_WAITING
@@ -3146,8 +3057,8 @@ class GalaxyRecovery(Recovery):
             return False
         if measured_fault and not force:
             log(
-                "present-mesh hold stands on a measured fabric failure with no tenant — escalating "
-                "to the galaxy reset the next gate would run, no grace"
+                "present-mesh hold stands on a measured fault (fabric failure or frozen eth core) "
+                "with no tenant — escalating to the galaxy reset the next gate would run, no grace"
             )
         else:
             log(
@@ -3526,7 +3437,7 @@ class GalaxyRecovery(Recovery):
         spent = self.mechanism.mesh_reset_spent(hold_since, ids_now)
         failed_unchanged = self.mechanism.rung_failed_unchanged(hold_since, "mesh_reset", ids_now)
         if self._bound and (spent or failed_unchanged):
-            # Spec 04 I89: the 10-min bound runs the full ladder (SBR, rescan, mesh reset) even when this hold already
+            # Spec 04 I89: the 10-min bound runs the full ladder (SBR, mesh reset) even when this hold already
             # spent its rungs; a whole-tray or all-off drop still goes straight to the power cycle below.
             log(
                 f"{off_bus}/{expected} off-bus and this hold's mesh reset already failed — the 10-min bound runs the full ladder again"
@@ -3611,7 +3522,7 @@ class GalaxyRecovery(Recovery):
             if unqueued:
                 health_event("gone_chip_bridge_reset_unqueued", chips=unqueued, reason="sbr_not_fired")
         if sbr_healed:
-            healthy, evidence = await self._verify_device(expected, log, run_fabric=True)
+            healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase="idle-recheck")
             FABRIC_DEBT.note_evidence(evidence)
             if healthy:
                 self.deps.clear_device_reported_fault("idle off-bus escalation: bridge reset recovered the mesh")
@@ -3670,7 +3581,7 @@ class GalaxyRecovery(Recovery):
                     f"{off_bus_pre} of {expected} chip(s) off the bus — below the galaxy-reset floor "
                     f"({reset_floor}) and the per-chip rung could not recover it; trying the "
                     f"mesh-wide reset before any host rung"
-                    + (" (I76 bound: PCI rescan and SBR of the bridged chips first)" if self._bound else "")
+                    + (" (I76 bound: SBR of the bridged chips first)" if self._bound else "")
                 )
                 health_event(
                     "stuck_hold_galaxy_reset_below_floor_attempt",
@@ -3759,7 +3670,7 @@ class GalaxyRecovery(Recovery):
         *,
         before_host_rung: bool = False,
     ) -> bool:
-        """The I76 bound's kept rungs ahead of its one mesh reset (spec 04 I89): PCI rescan, then SBR of the bridged
+        """The I76 bound's kept rungs ahead of its one mesh reset (spec 04 I89): SBR of the bridged
         off-bus chips (a gone chip only with the opt-in: see _below_floor_kept_rungs). True only when every chip is back
         and the full check with fabric passed: the caller then skips the mesh reset. Otherwise the ladder goes on: the
         mesh reset when this hold has not spent it, else the climb's last-chance sweep (I87), then the host rung.
@@ -3772,15 +3683,18 @@ class GalaxyRecovery(Recovery):
         )
         if still_off is None or still_off:
             return False
+        if self.mechanism.reset_owed_chips:  # spec 04 I124: back, but not by the bridge reset: mesh reset first
+            await asyncio.to_thread(drop_returned_isolated, self.deps.isolated_chips(), "bridge reset", log)
+            return before_host_rung and bool(await self._whole_mesh_reset_before_host_rung(expected, log, phase, None))
         healthy, evidence = await self._verify_device(expected, log, run_fabric=True, phase=phase)
         FABRIC_DEBT.note_evidence(evidence)
         if not healthy:
-            log("every chip is back after the bound's rescan/SBR but the full check failed — the ladder goes on")
+            log("every chip is back after the bound's SBR but the full check failed — the ladder goes on")
             health_event("below_floor_kept_rungs_unverified", phase=phase, evidence=evidence)
             if before_host_rung:
                 return await self._whole_mesh_reset_before_host_rung(expected, log, phase, evidence)
             return False
-        why = "I76 bound: below-floor rescan/SBR recovered the mesh"
+        why = "I76 bound: below-floor SBR recovered the mesh"
         self.deps.clear_device_reported_fault(why)
         self.deps.clear_device_dirty(verified=True, why=why)
         return True
@@ -3843,18 +3757,18 @@ class GalaxyRecovery(Recovery):
         reset, repeating one that failed on these chips (spec 04 I38, I100). It runs whatever the bus reads and whether
         or not this episode's I97 reset ran (the sweep's own record spends it, I87). Its deadline is the I97 one or,
         when that is too close, the hold's age at its start plus the reset's and check's allowance: it never waits for
-        the 10-min bound. When its reset gives up at the driver wait, the late-chip rescan, the re-init of the chips
+        the 10-min bound. When its reset gives up at the driver wait, the re-init of the chips
         present and the full check get ``GAVE_UP_TAIL_SEC`` more (I106), so none is cut for time. A tenant, a reset
         cycling in its scope or a refused reset returns None (it did not run).
 
         After the reset, the full check runs only when the check's allowance is still left before the deadline;
-        otherwise the caller power-cycles at once. The I102 late-chip step after a reset that gave up at its driver wait
-        rescans when the re-init and the check end by the deadline (I106). A check still running at the deadline is
+        otherwise the caller power-cycles at once. A check still running at the deadline is
         failed: its readers are stopped, the hold stays and the caller power-cycles; a result it gives after that is
         ignored."""
         argv = self.reset_argv(list(range(expected)))
         hold_since = self.deps.device_hold_episode_since() or ""
         age = _hold_age_sec(hold_since)
+        owed = bool(self.mechanism.reset_owed_chips)  # spec 04 I124: runs like a repeat
 
         def skip(reason: str) -> Optional[bool]:
             log(f"no mesh reset of the whole mesh before the host rung: {reason}")
@@ -3865,11 +3779,11 @@ class GalaxyRecovery(Recovery):
             return False
         if age is None:
             return skip("no hold clock")
-        if self._whole_mesh_reset_spent == hold_since and not repeat:
+        if self._whole_mesh_reset_spent == hold_since and not (repeat or owed):
             return skip("already ran in this hold")
         deadline = _mesh_reset_before_host_rung_deadline_sec()
         needs = _mesh_reset_before_host_rung_needs_sec()
-        if repeat:
+        if repeat or owed:
             deadline = max(deadline, age + needs)
         if age + needs > deadline:
             return skip(
@@ -3892,12 +3806,14 @@ class GalaxyRecovery(Recovery):
         not_ready = sorted(arc_not_ready_chips(beats or {}), key=int)
         hb = (evidence or {}).get("heartbeat") if isinstance(evidence, Mapping) else None
         hb_failed = isinstance(hb, Mapping) and hb.get("verdict") not in (None, "healthy")
-        if not not_ready and not hb_failed and not repeat:
+        if not (not_ready or hb_failed or repeat or owed):
             return skip("the check did not fail on ARC-not-ready or the heartbeat")
         if await asyncio.to_thread(self.mechanism.scope_active):
             return skip("a reset is cycling in its own scope")
         if self._tenant_active(await asyncio.to_thread(self.deps.enumerate_device_holders), foreign_yields=True):
             return skip("a broker job holds the device")
+        if repeat and await self._tt_smi_laps_spent(expected, log):
+            return False
         self._whole_mesh_reset_spent = hold_since
         if repeat:
             log(
@@ -3906,8 +3822,8 @@ class GalaxyRecovery(Recovery):
             )
         else:
             log(
-                f"every chip is on the bus but {len(not_ready)} read ARC-not-ready — one mesh reset of the "
-                "whole mesh and the full check with fabric run before the host rung"
+                f"every chip is on the bus but {'some came back without a reset' if owed else f'{len(not_ready)} read ARC-not-ready'} — "
+                "one mesh reset of the whole mesh and the full check with fabric run before the host rung"
             )
         health_event(
             "whole_mesh_reset_before_host_rung",
@@ -3918,7 +3834,7 @@ class GalaxyRecovery(Recovery):
             deadline_sec=round(deadline, 1),
             repeat=repeat,
         )
-        # I106: on the repeat, a reset that gives up at its driver wait gets the late-chip rescan, the
+        # I106: on the repeat, a reset that gives up at its driver wait gets the
         # re-init of the chips present and the full check on top of its own deadline.
         tail_deadline = deadline + GAVE_UP_TAIL_SEC if repeat else deadline
         self._mesh_reset_gave_up = False
@@ -3932,9 +3848,15 @@ class GalaxyRecovery(Recovery):
             return False
         if self._mesh_reset_gave_up:
             deadline = tail_deadline
-        left = deadline - (_hold_age_sec(hold_since) or age)
+        now = _hold_age_sec(hold_since) or age
+        left = deadline - now
+        check_needs = MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC + MESH_RESET_BEFORE_HOST_RUNG_CHECK_SEC
+        if self.mechanism.last_reset_repeated and not self.mechanism.last_reset_driver_wait_failed:
+            # I123: tt-smi's own repeats took the check's time, and the last one has every chip back
+            left = max(left, check_needs)
+            deadline = now + left
         no_check = ""
-        if left < MESH_RESET_BEFORE_HOST_RUNG_SETTLE_SEC + MESH_RESET_BEFORE_HOST_RUNG_CHECK_SEC:
+        if left < check_needs:
             no_check = f"the full check could not end by the {deadline:.0f}s deadline"
             if self.mechanism.last_reset_driver_wait_failed:
                 no_check = f"tt-smi gave up at its driver wait again and {no_check}"
@@ -3965,11 +3887,27 @@ class GalaxyRecovery(Recovery):
         why = f"gate/{phase}: mesh reset of the whole mesh recovered it before the host rung"
         self.deps.clear_device_reported_fault(why)
         if self.deps.clear_device_dirty(verified=True, why=why) is False:
+            if self.mechanism.reset_owed_chips:  # spec 04 I124: the owed reset did not run to an exit
+                return False
             log("the mesh passed enum+ARC after the mesh reset, but no fabric pass has passed since — held")
             health_event("host_rung_sweep_unverified", context=phase, via="whole-mesh reset", evidence=evidence)
             return True
         log("the mesh verified after the mesh reset of the whole mesh — no power cycle needed")
         health_event("gate", phase=phase, healthy=True, recovered_via="whole-mesh reset", evidence=evidence)
+        return True
+
+    async def _tt_smi_laps_spent(self, expected: int, log) -> bool:
+        """Spec 04 I123: only chips that tt-smi's own repeated resets in this hold did not bring back are off the bus.
+        Another mesh reset is not run for them; the power cycle is next."""
+        off = await self._offbus_ids_now(expected)
+        hold_since = self.deps.device_hold_episode_since() or ""
+        if not self.mechanism.tt_smi_laps_spent(hold_since, off):
+            return False
+        log(
+            f"chip(s) {sorted(off, key=int)} did not come back in tt-smi's own repeated resets — no further mesh reset, "
+            "the power cycle is next"
+        )
+        health_event("reset_rung_skipped_tt_smi_laps", rung="mesh_reset", held_since=hold_since, off_bus=len(off))
         return True
 
     async def _cut_check_at_deadline(self, check: asyncio.Future, deadline: float, log, phase: str) -> None:
@@ -3999,10 +3937,14 @@ class GalaxyRecovery(Recovery):
     ) -> bool:
         """Spec 04 I89, I100: the 10-min bound's rerun of this hold's spent mesh reset, with its settle and its full
         check with fabric, runs as the I100 repeat, under the I97 deadline or one from its own start (at most 315 s,
-        570 s after a give-up), whatever the off-bus set. A check still running at that deadline is cut and failed. True
+        540 s after a give-up or several laps of tt-smi, I123), whatever the off-bus set, but not for chips that
+        tt-smi's own laps did not bring back (I123). A check still running at that deadline is cut and failed. True
         when the hold is handled (the check passed); False sends the caller on to the bound's sweep and power cycle. A
         rerun that did not run (refused, a reset cycling in its scope, a tenant) goes on the same way: the sweep checks
         for a tenant itself."""
+        if await self._tt_smi_laps_spent(expected, log):
+            return False
+        self.mechanism.last_reset_rc = None  # a rerun that does not run is not recorded with the last reset's outcome
         rerun = await self._whole_mesh_reset_before_host_rung(expected, log, "idle-escalation", None, repeat=True)
         if rerun:
             return True
@@ -4078,7 +4020,7 @@ class GalaxyRecovery(Recovery):
         The sweep runs here, not behind the host-rung permission: the climb asks the host-action ledger first, and on
         one Galaxy host its boot-loop guard kept the sweep waiting an hour. A sweep whose verify is still a 77 is not a
         recovery (the fallback that refused it measured more than a 77 can). With a known no-reset cause (a cable fault,
-        a topology mismatch, hugepages not yet allocated, the validator missing) it holds and pages once; the idle
+        hugepages not yet allocated, the validator missing) it holds and pages once; the idle
         relift keeps re-running the fabric pass on its backoff (spec 03 I48). Otherwise the one rung left that rebuilds
         what a 77 lacks is the host rung (a power cycle refills the 1G hugepages, reloads the driver and retrains every
         link): it climbs there once per episode, through every guard of the climb. A 77 that rung did not end is handed
@@ -4270,7 +4212,7 @@ class GalaxyRecovery(Recovery):
 
     def _hold_77_without_host_rung(self, hold_since: str, expected: int, log) -> None:
         """Every lower rung ran on a 77-only episode (one reset, the sweep) and the fabric pass still could not run for
-        a cause no reboot fixes (a cable fault, a topology mismatch, hugepages not yet allocated, the validator
+        a cause no reboot fixes (a cable fault, hugepages not yet allocated, the validator
         missing): hold without a reboot or power cycle and page once per episode (spec 04 I29)."""
         if self._host_rung_77_paged_since == hold_since:
             log("fabric still unverified (77) after the reset and the sweep, for a known no-reset cause — holding")

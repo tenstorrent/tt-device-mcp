@@ -15,6 +15,7 @@ to record what ran.
 """
 
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.deploy_helpers import LAP_STAND_INS, _clock
+from tests.deploy_helpers import LAP_STAND_INS, _clock, _own_window
 
 # Fork-heavy deploy-script laps: one xdist worker runs them all (conftest: --dist loadgroup).
 pytestmark = pytest.mark.xdist_group("forks")
@@ -123,13 +124,13 @@ def _lap(box, sha, *, now=10_000, health=_HEALTHY, job_polls=0, stand_ins=""):
     body = text[text.index("# Read as $(cat) would") :]
     for old, new in (
         ("INHIBIT=/run/tt-device-broker/device-op.lock\n", f"INHIBIT={tmp / 'device-op.lock'}\n"),
-        ("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={tmp / 'run' / 'dispatch-hold'}\n"),
         ("for p in /proc/[0-9]*; do", f"for p in {tmp}/proc/[0-9]*; do"),
     ):
         assert body.count(old) == 1, old
         body = body.replace(old, new)
     prelude = f"""set -u
-ROOT={root}; CLONE={root}/src; clone={root}/src; STATE={root}/installed.sha; VENV={tmp}/venv
+HOLD={tmp / 'run' / 'dispatch-hold'}; IDLE_CMD=""; idle_verdict=""
+ROOT={root}; CLONE={root}/src; clone={root}/src; STATE={root}/installed.sha; READY={root}/update-ready; VENV={tmp}/venv
 BR=main; src_desc=test; TT_DEVICE_MCP_HEALTH_DIR={root}
 remote_sha={sha}
 log() {{  # "$* $(cat "$STATE")", read without a fork
@@ -166,6 +167,7 @@ systemctl() {{
     esac
 }}
 curl() {{ printf '%s' '{health}'; }}
+WINDOW_ONLY=0; outside_window() {{ false; }}
 {LAP_STAND_INS}{stand_ins}
 """
     run_env = {
@@ -543,3 +545,59 @@ def test_a_no_restart_apply_clears_the_recovery_deferral_clock(box):
     assert _restarts(lines) == [] and _installed(box) == docs, (done.stderr, lines)
     assert "decision=deferred" in log.read_text().splitlines()[-1], log.read_text()
     assert marker.read_text().split() == [code, "200000"]
+
+
+def _window_only(tmp, *, window, idle_cmd=""):
+    """The script's window block as stand-ins, with the setting on and the window file present or not."""
+    text = _SCRIPT.read_text()
+    block = _own_window(text[text.index("# The serving owner's window") : text.index("# The clock: whole seconds")])
+    block = block.replace("HOLD=/run/tt-device-broker/dispatch-hold\n", f"HOLD={tmp / 'run' / 'dispatch-hold'}\n")
+    (tmp / "run").mkdir(exist_ok=True)
+    win = tmp / "update-window"
+    if window:
+        win.write_text("")
+    return block + f"WINDOW_FILE={win}; WINDOW_ONLY=1; IDLE_CMD={shlex.quote(idle_cmd)}\n"
+
+
+def test_window_only_a_no_restart_apply_waits_for_the_window(box):
+    """Spec 08 I24: moving the tree and installed.sha is an install, so with the window-only setting a
+    closed window defers it, and an open one applies it as before."""
+    new = _push(box, {"docs/guide.md": "g\n"})
+    done, lines, events = _lap(box, new, stand_ins=_window_only(box["tmp"], window=False))
+    assert done.returncode == 0, done.stderr
+    assert _installed(box) == box["installed"] == _head(box) and events == [] and lines == []
+    log = (box["tmp"] / "logs" / "autoupdate.log").read_text()
+    assert "deferred" in log and "outside the owner's update window" in log, log
+    assert not (box["tmp"] / "root" / "update-ready").exists()
+    done, lines, events = _lap(box, new, stand_ins=_window_only(box["tmp"], window=True))
+    assert done.returncode == 0, done.stderr
+    assert _installed(box) == new == _head(box) and _restarts(lines) == []
+    assert [e["kind"] for e in events] == ["autoupdate_applied_no_restart"]
+
+
+def test_window_only_a_broken_broker_still_waits_for_the_window(box):
+    """A broker that holds the device skips the rate limit (I21), never the owner's window; the retry inside it applies."""
+    new = _push(box, {"src/tt_device_mcp/server.py": "x = 2\n"})
+    (box["tmp"] / "root" / "last-apply").write_text("9990\n")
+    done, lines, events = _lap(box, new, health=_HELD, stand_ins=_window_only(box["tmp"], window=False))
+    assert done.returncode == 0 and "rate limit skipped" in done.stderr, done.stderr
+    assert lines == [] and events == [] and _installed(box) == box["installed"] == _head(box), lines
+    assert "outside the owner's update window" in (box["tmp"] / "logs" / "autoupdate.log").read_text()
+    done, lines, _ = _lap(box, new, health=_HELD, stand_ins=_window_only(box["tmp"], window=True))
+    assert len(_restarts(lines)) == 1 and _installed(box) == new, (done.stderr, lines)
+
+
+@pytest.mark.parametrize("idle_exit, applies", [(1, False), (0, True)], ids=["worker back", "worker idle"])
+def test_window_only_a_no_restart_apply_also_asks_the_idle_command(box, idle_exit, applies):
+    """Spec 08 I24: with the window file present the no-restart apply still waits for the idle command, so a
+    returned worker (idle command failing) sees no tree move and no installed.sha change."""
+    new = _push(box, {"docs/guide.md": "g\n"})
+    stand_ins = _window_only(box["tmp"], window=True, idle_cmd=f"exit {idle_exit}")
+    done, lines, events = _lap(box, new, stand_ins=stand_ins)
+    assert done.returncode == 0, done.stderr
+    if applies:
+        assert _installed(box) == new == _head(box) and _restarts(lines) == []
+        return
+    assert _installed(box) == box["installed"] == _head(box) and events == [] and lines == []
+    log = (box["tmp"] / "logs" / "autoupdate.log").read_text()
+    assert "deferred" in log and "the idle command exited 1" in log, log

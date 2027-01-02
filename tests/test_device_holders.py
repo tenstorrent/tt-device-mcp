@@ -9,6 +9,12 @@ import pytest
 
 import tt_device_mcp.device_holders as dh
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """These tests cover how the broker signals its own holders (spec 05 I15 keeps it off any other)."""
+
+
 # Stubbed scans use small made-up pids. The reclaim's self-exclusion reads the real process group of each pid, so in a
 # pid namespace (a sandboxed run) a made-up pid can be a real process in this test's own group and be dropped as "self".
 # Calls that do not test the self-exclusion get an identity no stubbed pid can match.
@@ -492,6 +498,20 @@ class TestDriverHolderRecord:
         assert scan.holders == []
         assert scan.complete is True
         assert dh.evaluate_reset_gate(os.getuid(), scan).allowed is True
+
+    def test_the_record_names_the_chips_each_pid_holds(self, tmp_path, monkeypatch):
+        self._driver_dir(tmp_path, monkeypatch, {0: "11\n12\n", 1: "", 3: "12\njunk\n"})
+        assert dh._driver_holder_map() == ({0: {11, 12}, 1: set(), 3: {12}}, True)
+        assert dh._driver_holder_pids() == ({11, 12}, True), "the pid view is the union over the chips"
+
+    def test_a_chip_whose_record_cannot_be_read_makes_the_map_incomplete(self, tmp_path, monkeypatch):
+        root = self._driver_dir(tmp_path, monkeypatch, {0: "11\n"})
+        (root / "1").mkdir()  # a device directory with no pids file
+        assert dh._driver_holder_map() == ({0: {11}}, False)
+
+    def test_no_driver_record_is_no_map(self, tmp_path, monkeypatch):
+        self._driver_dir(tmp_path, monkeypatch, {})
+        assert dh._driver_holder_map() is None
 
     def test_a_driver_named_holder_is_attributed_to_its_uid(self, tmp_path, monkeypatch):
         self._driver_dir(tmp_path, monkeypatch, {0: f"{os.getpid()}\n"})

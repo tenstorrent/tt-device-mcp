@@ -36,7 +36,7 @@ async def test_one_chip_stays_out_the_rest_are_reinited_the_check_fails_and_the_
     check with fabric fails, nothing lifts and the power cycle follows in the same pass."""
     order, events, counters = _late(monkeypatch, tmp_path, back=1)
     assert await _bound_ladder() == OUTCOME_TERMINAL
-    tail = ["mesh reset", "rescan", "readers stopped", "present reinit", "full check", "power cycle"]
+    tail = ["mesh reset", "readers stopped", "present reinit", "full check", "power cycle"]
     assert _after_sweep_mesh(order) == tail
     step = _reinit(events)
     assert len(step) == 1 and step[0]["fired"] is True and (step[0]["present"], step[0]["expected"]) == (31, 32)
@@ -52,7 +52,7 @@ async def test_the_chip_back_after_the_reinit_passes_the_check_and_no_power_cycl
     lifts the hold once. No power cycle."""
     order, events, counters = _late(monkeypatch, tmp_path, back=1, reinit_back=True, verdicts=[False, True])
     await _bound_ladder()
-    assert _after_sweep_mesh(order) == ["mesh reset", "rescan", "readers stopped", "present reinit", "full check"]
+    assert _after_sweep_mesh(order) == ["mesh reset", "readers stopped", "present reinit", "full check"]
     assert "power cycle" not in order
     assert _done(events) == [{"rc": 0, "on_bus": 32, "expected": 32}]
     assert counters["dirty_cleared"] == 1, "lifted once, on the just-passed full check with fabric"

@@ -51,7 +51,10 @@ TT_SMI_FALLBACK_TEXT = "falling back to legacy retimer reset"
 # tt-smi prints its 30 s settle count, then its wait for every chip, only once the BMC tray reset
 # returned without raising (tt_smi/reset.py: run_galaxy_ipmi_reset, timed_wait(30),
 # run_ubb_wait_for_driver_load). Any of them is the output's proof that the re-power went out.
-TT_SMI_REPOWERED = re.compile(r"Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up")
+# The pinned tt-smi (spec 04 I123) prints a recount of the chips there instead.
+TT_SMI_REPOWERED = re.compile(
+    r"Waiting for \d+ seconds: \d+|Waiting for all \d+ chips to show up|Recount after reset: \d+/\d+ chips present"
+)
 # Ubuntu's default sudo secure_path, in its order, then the broker's own PATH: every directory a
 # `sudo ipmitool` or a bare `ipmitool` from tt-smi can resolve.
 SECURE_PATH_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin")
@@ -104,6 +107,26 @@ def _ipmi_byte(token: str) -> Optional[int]:
     return None
 
 
+def _ubb_resets(low: list[str]):
+    """The words after each ``raw`` in ``low`` (lower-case ipmitool arguments) that sends the UBB reset (OEM netfn 0x30,
+    UBB reset cmd 0x8B), whatever its op_mode."""
+    for i, tok in enumerate(low):
+        rest = low[i + 1 :]
+        if (
+            tok == "raw"
+            and len(rest) >= 2
+            and _ipmi_byte(rest[0]) == _NETFN_OEM
+            and _ipmi_byte(rest[1]) == _CMD_UBB_RESET
+        ):
+            yield rest
+
+
+def is_ubb_reset(argv: list[str]) -> bool:
+    """Whether ``argv`` runs ipmitool (any word of it) with a BMC UBB reset, any op_mode: it drops every link behind it."""
+    low = [str(a).strip().lower() for a in argv]
+    return any(os.path.basename(a) == "ipmitool" for a in low) and next(_ubb_resets(low), None) is not None
+
+
 def refusal(args: list[str]) -> Optional[str]:
     """Why the guard refuses ``ipmitool <args>``, or None when the real binary may run it.
 
@@ -113,12 +136,7 @@ def refusal(args: list[str]) -> Optional[str]:
     for verb in ("exec", "shell"):
         if verb in low:
             return f"ipmitool {verb} could carry a BMC legacy retimer reset the guard cannot see"
-    for i, tok in enumerate(low):
-        if tok != "raw":
-            continue
-        rest = low[i + 1 :]
-        if len(rest) < 2 or _ipmi_byte(rest[0]) != _NETFN_OEM or _ipmi_byte(rest[1]) != _CMD_UBB_RESET:
-            continue
+    for rest in _ubb_resets(low):
         op = _ipmi_byte(rest[4]) if len(rest) > 4 else None
         if op is None:
             return (

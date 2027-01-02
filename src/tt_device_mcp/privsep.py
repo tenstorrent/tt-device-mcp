@@ -22,9 +22,15 @@ import logging
 import os
 import pwd
 import shutil
+import stat
+import subprocess
 from typing import List, Optional, Sequence
 
 logger = logging.getLogger("tt-device-mcp")
+
+# Bounds on reading a submitter's env file as the submitter (spec 05 I16).
+ENV_FILE_MAX_BYTES = 1024 * 1024
+ENV_FILE_READ_SEC = 5
 
 # Unix group that owns /dev/tenstorrent (0660 root:<group>) after the udev rule.
 # In lockdown mode an admitted job runs with this as its primary gid so DAC lets
@@ -33,6 +39,12 @@ logger = logging.getLogger("tt-device-mcp")
 DEFAULT_DEVICE_GROUP = "ttdev"
 
 _TRUE = {"1", "true", "yes", "on"}
+
+# UMD's cross-process lock files. The first job to open the device creates them with its own
+# umask, so under privsep the next job, run as another user, cannot open them (spec 05 I14).
+UMD_LOCK_DIR = "/dev/shm"
+UMD_LOCK_PREFIX = "TT_UMD_LOCK."
+_UMD_LOCK_NAMES_LOGGED = 5
 
 
 def privsep_enabled(env=None) -> bool:
@@ -68,6 +80,31 @@ def _passwd(uid: int) -> Optional[pwd.struct_passwd]:
 def _groups_for(pw: pwd.struct_passwd) -> List[int]:
     """The submitter's group ids: its primary gid plus every supplementary group."""
     return sorted(set(os.getgrouplist(pw.pw_name, pw.pw_gid)))
+
+
+def read_file_as(uid: int, path: str) -> str:
+    """The text of ``path``, read by a child running as ``uid`` so the kernel applies that user's permissions, not
+    root's (spec 05 I16). At most ``ENV_FILE_MAX_BYTES`` in ``ENV_FILE_READ_SEC``. Raises ValueError when refused."""
+    pw = pwd.getpwuid(uid)
+    try:
+        done = subprocess.run(
+            ["/usr/bin/head", "-c", str(ENV_FILE_MAX_BYTES + 1), "--", path],
+            user=uid,
+            group=pw.pw_gid,
+            extra_groups=_groups_for(pw),
+            env={},  # the user can read their own process's environment: the broker's must not be in it
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=ENV_FILE_READ_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"env file {path} could not be read as {pw.pw_name} within {ENV_FILE_READ_SEC}s") from None
+    if done.returncode:
+        raise ValueError(f"env file {path} is missing or not readable by {pw.pw_name}")
+    if len(done.stdout) > ENV_FILE_MAX_BYTES:
+        raise ValueError(f"env file {path} is larger than {ENV_FILE_MAX_BYTES} bytes")
+    return done.stdout.decode()
 
 
 def systemd_run_prefix(
@@ -181,3 +218,49 @@ def privsep_refusal(peer_uid: Optional[int], *, env=None) -> Optional[str]:
             f"refusing rather than running it as the broker (root)"
         )
     return None
+
+
+def make_umd_locks_world_rw(lock_dir: Optional[str] = None) -> List[str]:
+    """Make every UMD lock file in ``lock_dir`` (default ``UMD_LOCK_DIR``) mode 0666 before a job
+    starts (spec 05 I14).
+
+    Only regular files are touched: a symlink, a directory or a fifo is skipped, and the file is
+    opened with O_NOFOLLOW and changed through its descriptor, so a link swapped in after the
+    lstat is never followed. A file that vanishes is skipped. A file the broker may not change
+    logs one warning. Never raises: the job starts whatever happens here. Returns the names it
+    changed.
+    """
+    lock_dir = UMD_LOCK_DIR if lock_dir is None else lock_dir
+    try:
+        names = sorted(n for n in os.listdir(lock_dir) if n.startswith(UMD_LOCK_PREFIX))
+    except OSError as e:
+        logger.warning(f"UMD locks: could not list {lock_dir}: {e}")
+        return []
+    changed: List[str] = []
+    for name in names:
+        path = os.path.join(lock_dir, name)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) == 0o666:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) == 0o666:
+                    continue
+                os.fchmod(fd, 0o666)
+            finally:
+                os.close(fd)
+            changed.append(name)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            # ELOOP is a symlink swapped in after the lstat; anything else (EPERM, EACCES) is a
+            # file the broker may not change. Either way the job goes on.
+            logger.warning(f"UMD locks: could not make {path} mode 0666: {e}")
+    if changed:
+        shown = ", ".join(changed[:_UMD_LOCK_NAMES_LOGGED])
+        extra = len(changed) - _UMD_LOCK_NAMES_LOGGED
+        more = f" and {extra} more" if extra > 0 else ""
+        logger.info(f"UMD locks: made {len(changed)} lock file(s) in {lock_dir} mode 0666: {shown}{more}")
+    return changed

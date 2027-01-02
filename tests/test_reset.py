@@ -1048,6 +1048,59 @@ async def test_a_reset_without_systemd_runs_detached_and_returns_its_output(monk
     assert mechanism.scope_active() is None
 
 
+def _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed):
+    """A mechanism whose one reset prints tt-smi's failed-write warning and exits 1; ``listed`` is what systemd lists."""
+    mechanism = _local_reset_mechanism(tmp_path, monkeypatch)
+    monkeypatch.setitem(privileges._LATCHED, "systemd", True)
+    monkeypatch.setattr(mechanism, "_scoped_reset_backend", lambda: True)
+    monkeypatch.setattr(mechanism, "_reset_scope_argv", lambda argv: ("ttdev-reset-7-1", argv))
+    monkeypatch.setattr(mechanism, "_listed_reset_scopes", lambda: list(listed))
+    said = " Warning: could not write /sys/bus/pci/drivers/tenstorrent/unbind (is sudo tee allowed?)"
+    return mechanism, [sys.executable, "-c", f"print({said!r}); raise SystemExit(1)"]
+
+
+@pytest.mark.asyncio
+async def test_a_pci_write_tt_smi_left_blocked_does_not_defer_the_power_cycle(monkeypatch, tmp_path):
+    """Spec 04 I123: tt-smi ended, its PCI write did not. The scope is no running reset any more, PCI-wedged is latched, and
+    the latch cannot clear while the write is there. Any other reset scope still counts."""
+    listed = ["ttdev-reset-7-1.scope"]
+    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, listed)
+    monkeypatch.setattr(recovery_base, "PCI_SYSFS_WRITE_TIMEOUT_SEC", 0.1)
+    writer = recovery_base.PCI_WRITER
+    try:
+        assert mechanism.scope_active() == "ttdev-reset-7-1.scope", "while tt-smi runs it is a reset"
+        rc, _ = await mechanism.run_scoped(argv, lambda _m: None)
+        assert rc == 1
+        assert mechanism.scope_active() is None
+        assert writer.latched and writer.clear("full check passed") is False
+        listed.append("ttdev-reset-7-2.scope")
+        assert mechanism.scope_active() == "ttdev-reset-7-2.scope"
+    finally:
+        listed.clear()  # the rescan ends, and with it the waiting thread
+    await asyncio.wait({writer._task}, timeout=10)
+    assert writer.clear("full check passed") is True
+
+
+@pytest.mark.asyncio
+async def test_a_reset_ends_with_its_process_not_with_the_output_a_blocked_write_keeps_open(monkeypatch, tmp_path):
+    """Spec 04 I123: the write tt-smi left behind has tt-smi's stderr, so the broker's pipe never ends."""
+    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(recovery_base, "RESET_OUTPUT_DRAIN_SEC", 0.3)
+    left = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); "
+    seen, started = [], time.monotonic()
+    rc, out = await mechanism.run_scoped([*argv[:2], left + argv[2]], lambda _m: None, on_output=seen.append)
+    assert rc == 1 and "could not write /sys/bus/pci/" in out and "".join(seen).strip() == out
+    assert time.monotonic() - started < 15
+
+
+@pytest.mark.asyncio
+async def test_a_late_rescan_of_tt_smi_that_ends_latches_nothing(monkeypatch, tmp_path):
+    """tt-smi prints the same line for a write that was refused: no process is left then either."""
+    mechanism, argv = _scoped_reset_that_left_its_rescan(tmp_path, monkeypatch, [])
+    rc, _ = await mechanism.run_scoped(argv, lambda _m: None)
+    assert rc == 1 and not recovery_base.PCI_WRITER.latched
+
+
 @pytest.mark.asyncio
 async def test_a_restarted_daemon_adopts_the_local_reset_lock(monkeypatch, tmp_path):
     """A second daemon must see the kernel-owned lock from the first daemon's child, or its startup

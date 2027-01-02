@@ -390,19 +390,6 @@ async def test_a_refused_release_is_not_reported_as_a_lift(monkeypatch, broker_r
 
 
 @pytest.mark.asyncio
-async def test_a_pass_on_the_discovered_links_lifts_nothing(broker_root, fabric_hold, enum_arc, events, debt_owed):
-    """A pass that only ran on the discovered links (a topology marker) proves no full mesh: it
-    settles no debt and lifts nothing; the monitor's own pass handles the mismatch (03 I45)."""
-    job = _finished(_job("509", f"{broker_root}/fabric-check.sh", peer_uid=0))
-    job.output = "TOPOLOGY MISMATCH vs galaxy.yaml: 2 missing, 0 extra port connections\nPASSED\n"
-    assert not await srv._settle_verification_job(job)
-    assert srv.fsm.state is ServerState.RECOVERING
-    assert debt_owed.owed == "broker start"
-    assert srv.health_monitor.last_fabric_ok is None
-    assert [k for k, _ in events if k.startswith("verification_")] == ["verification_not_lifted"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case", ["unhealthy", "reset_during_check", "reset_during_read", "fault_during_read", "never_started"]
 )

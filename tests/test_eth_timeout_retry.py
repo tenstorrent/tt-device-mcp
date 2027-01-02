@@ -84,7 +84,7 @@ def mesh(monkeypatch, tmp_path, clear_job_state, galaxy_trays):
     async def snapshot(expected):
         return st["snapshot"]
 
-    async def eth_read(timeout_sec=None):
+    async def eth_read(timeout_sec=None, *, core_job=None):
         st["eth_reads"] += 1
         st["pollers"].append("read")
         if st["eth_raises"]:
@@ -280,3 +280,40 @@ async def test_a_dirty_exit_still_runs_the_fabric_pass(mesh):
     fsm_dirty(srv, "job failed: Timed out while waiting for active ethernet core 27-25")
     await _gate()
     assert mesh["fabric"] and mesh["fabric"][0] == 0, "the dirty exit's fabric pass ran first"
+
+
+def _relift_hold(mesh, monkeypatch):
+    """A fabric-unverified hold on an idle, present mesh whose eth read times out: the idle relift's fabric
+    pass is the only thing that can lift it."""
+    srv._hold_device_fabric_unverified("job 9: fabric check could not run")
+    monkeypatch.setattr(srv, "_hugepages_shortfall", lambda: None)
+    monkeypatch.setattr(srv, "_fabric_relift_enabled", lambda: True)
+    monkeypatch.setattr(srv, "_fabric_77_recheck_due", lambda: True)  # I48: the backoff is not under test
+    monkeypatch.setattr(srv, "last_relift_monotonic", 0.0)
+    mesh["eth"] = TIMED_OUT
+    return srv.fsm.state, srv.fsm.record.why, srv.fsm.record.since, srv.device_hold_episode_since
+
+
+@pytest.mark.asyncio
+async def test_an_idle_relift_with_a_timed_out_eth_read_lifts_on_a_passing_fabric_pass(mesh, monkeypatch):
+    """Spec 03 I28/I78: the timed-out read is no verdict either way; the fabric pass that follows decides the lift."""
+    _relift_hold(mesh, monkeypatch)
+    await srv._attempt_idle_relift()
+    assert mesh["eth_reads"] == 1 and "timed out" in mesh["log"].text().lower()
+    assert mesh["fabric"] == [0], "the fabric pass ran"
+    assert mesh["resets"] == []
+    assert srv.fsm.state is ServerState.HEALTHY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pass_result", ["failed", "exit-77"])
+async def test_an_idle_relift_with_a_timed_out_eth_read_keeps_the_hold_without_a_passing_fabric_pass(
+    mesh, monkeypatch, pass_result
+):
+    marks = _relift_hold(mesh, monkeypatch)
+    mesh["fabric_bad"] = pass_result == "failed"
+    mesh["fabric_77"] = pass_result == "exit-77"
+    await srv._attempt_idle_relift()
+    assert mesh["fabric"], "the fabric pass ran"
+    assert (srv.fsm.state, srv.fsm.record.why, srv.fsm.record.since, srv.device_hold_episode_since) == marks
+    assert srv._device_unavailable_for_tenant()

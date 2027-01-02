@@ -34,6 +34,11 @@ from tt_device_mcp.health.recovery import OUTCOME_TERMINAL
 from tt_device_mcp.telemetry import CheckAerWatch
 
 
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """The holders here stand for the broker's own job processes; spec 05 I15 keeps every signal off any other."""
+
+
 @pytest.fixture
 def watch(valve, monkeypatch):  # noqa: F811
     """A watch on a fake clock over the real server deps and the valve's stubs; ``burst()`` drives

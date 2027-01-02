@@ -25,7 +25,7 @@ from tests.test_device_safety import (
     _quiet_post_job_gate,
     _run_one,
 )
-from tests.test_hold_bound import _REAL_HOST_RUNG, BOUND, MISMATCH, _drain, _watchdog
+from tests.test_hold_bound import _REAL_HOST_RUNG, BOUND, FABRIC_FAIL_OUTPUT, _drain, _watchdog
 from tt_device_mcp import server as srv
 from tt_device_mcp.fsm import ServerState
 from tt_device_mcp.health import evidence as health
@@ -34,13 +34,7 @@ from tt_device_mcp.health.recovery import OUTCOME_RECOVERED
 # Hold classes whose bound ladder can end in a release on a device that still has the fault:
 # (fsm why, hold detail, fabric output, known-fault latch).
 _CLASSES = {
-    "missing port (topology mismatch)": (srv.FABRIC_RELIFT_WHY, "post-job: fabric unverified", MISMATCH, ""),
-    "latched I42 topology hardware fault": (
-        srv.FABRIC_RELIFT_WHY,
-        "job 7: fabric topology hardware fault after a topology-mismatch lift",
-        MISMATCH,
-        "",
-    ),
+    "unverified fabric": (srv.FABRIC_RELIFT_WHY, "post-job: fabric unverified", FABRIC_FAIL_OUTPUT, ""),
     "missing cable (known fabric fault)": (
         srv.FABRIC_RELIFT_WHY,
         "fabric HARDWARE FAULT: a cable is missing",
@@ -126,7 +120,7 @@ async def test_a_class_change_on_the_rehold_keeps_the_clock(monkeypatch, tmp_pat
     """The episode is the device's, not the cause's: a re-hold naming another cause continues it."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    _esc, _events, _detail = _open_hold(monkeypatch, "missing port (topology mismatch)", 200)
+    _esc, _events, _detail = _open_hold(monkeypatch, "unverified fabric", 200)
     since = srv.device_hold_episode_since
     srv._note_tenant_gate_verdict("")
     srv._note_tenant_gate_verdict("gate/post-job: eth/fabric fault on a present mesh")
@@ -139,7 +133,7 @@ async def test_a_class_change_on_the_rehold_keeps_the_clock(monkeypatch, tmp_pat
 async def test_a_rehold_after_the_carry_window_with_no_job_is_a_new_episode(monkeypatch, tmp_path, clear_job_state):
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     await _bound_ladder_releases(monkeypatch, escalations, events)
     srv._hold_carry["released"] = time.time() - srv._HOLD_CARRY_SEC - 1
     srv._note_tenant_gate_verdict(f"job 8: {detail}")
@@ -153,7 +147,7 @@ async def test_a_failed_first_job_keeps_the_carry_however_long_it_ran(monkeypatc
     the episode, so a device that keeps failing can never loop below the bound."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     since = srv.device_hold_episode_since
     await _bound_ladder_releases(monkeypatch, escalations, events)
     srv._note_hold_carry_job("start")
@@ -198,7 +192,7 @@ async def test_a_passing_full_check_with_no_hold_open_drops_the_carry(monkeypatc
     _isolate(monkeypatch, tmp_path)
     _ledger_dir(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     await _bound_ladder_releases(monkeypatch, escalations, events)
     assert (tmp_path / srv.HOLD_CARRY_FILE).exists()
     srv._note_hold_carry_job("start")
@@ -220,7 +214,7 @@ async def test_a_pass_whose_release_is_refused_keeps_the_carry(monkeypatch, tmp_
     nothing since the release: the carry stays for the hold that follows."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, _detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, _detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     await _bound_ladder_releases(monkeypatch, escalations, events)
     _gate_passes(monkeypatch, tmp_path)
     monkeypatch.setattr(srv, "_post_reset_debt", lambda: "a reset")
@@ -245,7 +239,7 @@ async def test_a_passing_full_check_that_releases_a_hold_keeps_the_new_carry(mon
     and a failed first job continues the episode."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    _escalations, _events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", 200)
+    _escalations, _events, detail = _open_hold(monkeypatch, "unverified fabric", 200)
     since = srv.device_hold_episode_since
     _gate_passes(monkeypatch, tmp_path)
     await srv._device_health_gate(None, phase="post-job", run_fabric=True, force_fabric=True)
@@ -415,7 +409,7 @@ async def test_the_carried_host_rung_waits_out_the_cooldown_and_asks_once(monkey
 async def test_a_job_started_after_the_window_does_not_extend_it(monkeypatch, tmp_path, clear_job_state):
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     await _bound_ladder_releases(monkeypatch, escalations, events)
     srv._hold_carry["released"] = time.time() - srv._HOLD_CARRY_SEC - 1
     srv._note_hold_carry_job("start")
@@ -425,11 +419,10 @@ async def test_a_job_started_after_the_window_does_not_extend_it(monkeypatch, tm
 
 
 # A release's fabric verdict (spec 03 I78): a fresh pass on the full cabling verifies it.
-_PASS = {"result": "pass", "missing_vs_cabling": 0, "extra_vs_cabling": 0, "links_short": False, "age_s": 3.0}
+_PASS = {"result": "pass", "age_s": 3.0}
 _UNVERIFIED = {
     "no verdict": {"result": "none"},
-    "failed": {**_PASS, "result": "fail", "missing_vs_cabling": 2, "links_short": True},
-    "short pass": {**_PASS, "missing_vs_cabling": 2, "links_short": True},
+    "failed": {**_PASS, "result": "fail"},
     "stale pass": {**_PASS, "age_s": 400.0},
 }
 
@@ -520,7 +513,7 @@ async def test_a_verified_release_by_the_bound_ladder_then_a_long_failed_first_j
     that carry, so the re-hold after a long failed first job still asks for the host rung at once."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     srv._note_hold_bound_ladder(_age(), OUTCOME_RECOVERED)
     _release_on(monkeypatch, _PASS)
     assert srv._hold_carry["verified"] is True
@@ -572,7 +565,7 @@ async def test_the_carry_does_not_cross_a_reboot(monkeypatch, tmp_path, clear_jo
     """A reboot or power cycle is the biggest reset there is: the next hold is a new episode."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     await _bound_ladder_releases(monkeypatch, escalations, events)
     monkeypatch.setattr(srv, "_current_boot_id", lambda: "boot-b")
     monkeypatch.setattr(srv, "_hold_carry", None)
@@ -608,7 +601,7 @@ async def test_replay_a_restart_whose_startup_check_releases_then_a_failed_first
     the discovered links and the first job re-held it with a new clock."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     since = srv.device_hold_episode_since
     srv._note_hold_bound_ladder(BOUND + 5, OUTCOME_RECOVERED)  # the bound ladder ran before the restart
     _restart_broker(monkeypatch)
@@ -631,7 +624,7 @@ async def test_replay_a_restart_whose_real_startup_gate_releases_keeps_the_carry
     saves the carry; the same pass must not end it."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    _escalations, _events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    _escalations, _events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     since = srv.device_hold_episode_since
     srv._note_hold_bound_ladder(BOUND + 5, OUTCOME_RECOVERED)  # the bound ladder ran before the restart
     _restart_broker(monkeypatch)
@@ -655,7 +648,7 @@ async def test_a_hold_open_across_a_restart_escalates_at_once_when_past_the_boun
     """A hold that began before the restart escalates no later than 10 min after it began: here at once."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 120)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 120)
     since = srv.device_hold_episode_since
     _restart_broker(monkeypatch)
 
@@ -673,7 +666,7 @@ async def test_a_hold_open_across_a_restart_after_its_bound_ladder_goes_to_the_h
     """A restart after the bound's ladder ran keeps that ladder: the host rung follows, not a new ladder."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 120)
+    escalations, events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 120)
     since = srv.device_hold_episode_since
     srv._note_hold_bound_ladder(BOUND + 5, OUTCOME_RECOVERED)
     _restart_broker(monkeypatch)
@@ -716,7 +709,7 @@ async def test_the_first_jobs_end_closes_the_carry_window_even_when_a_job_end_ch
     def boom(*a, **k):
         raise RuntimeError("job-end check failed")
 
-    monkeypatch.setattr(srv.health_monitor, "note_job_after_topology_lift", boom)
+    monkeypatch.setattr(srv.health_monitor, "note_job_fabric_route_fault", boom)
     _carry_before_a_job(tmp_path)
     await _run_one(_job(tmp_path, "951", "true"), limit_sec=3, until=lambda: (srv._hold_carry or {}).get("job_ended"))
     rec = json.loads((tmp_path / srv.HOLD_CARRY_FILE).read_text())
@@ -800,7 +793,7 @@ async def test_a_hold_open_across_a_restart_keeps_its_clock_even_under_a_startup
     resets a real hold's clock, so the bound ladder still runs at the episode's 10-min mark (here at once)."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, _events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 120)
+    escalations, _events, detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 120)
     since = srv.device_hold_episode_since
     _restart_broker(monkeypatch)
     _startup_hold_after_restart(monkeypatch)
@@ -824,7 +817,7 @@ async def test_a_startup_hold_below_its_own_bound_runs_the_ladder_at_its_own_10_
     10-min mark gets the bound's full ladder there (spec 04 I76)."""
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, _events, detail = _open_hold(monkeypatch, "missing port (topology mismatch)", 130)
+    escalations, _events, detail = _open_hold(monkeypatch, "unverified fabric", 130)
     srv._note_tenant_gate_verdict("")  # released: carry saved
     _restart_broker(monkeypatch)
     _startup_hold_after_restart(monkeypatch)
@@ -856,7 +849,7 @@ async def test_a_startup_hold_that_deferred_a_carry_lifts_only_on_a_full_check_p
     srv._note_hold_carry_job("start")
     _restart_broker(monkeypatch)
     _ledger_dir(monkeypatch, tmp_path)
-    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {MISMATCH}"}})
+    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {FABRIC_FAIL_OUTPUT}"}})
     fresh = ServerFsm(tmp_path / "fsmdir" / "fsm.json", current_boot_id="boot-a")
     fresh.boot_merge(None)
     _broker(monkeypatch, tmp_path, fresh, short)
@@ -913,13 +906,13 @@ async def test_a_startup_hold_whose_real_startup_check_fails_takes_the_carry(mon
 
     _isolate(monkeypatch, tmp_path)
     _watchdog(monkeypatch)
-    escalations, events, _detail = _open_hold(monkeypatch, "missing port (topology mismatch)", BOUND + 5)
+    escalations, events, _detail = _open_hold(monkeypatch, "unverified fabric", BOUND + 5)
     since = srv.device_hold_episode_since
     await _bound_ladder_releases(monkeypatch, escalations, events)
     srv._note_hold_carry_job("start")
     _restart_broker(monkeypatch)
     _ledger_dir(monkeypatch, tmp_path)
-    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {MISMATCH}"}})
+    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {FABRIC_FAIL_OUTPUT}"}})
     fresh = ServerFsm(tmp_path / "fsmdir" / "fsm.json", current_boot_id="boot-a")
     fresh.boot_merge(None)
     _broker(monkeypatch, tmp_path, fresh, short)
@@ -1092,11 +1085,11 @@ async def test_a_slow_real_startup_gate_after_a_failed_readopted_job_goes_to_the
     from tt_device_mcp.fsm import ServerFsm
 
     escalations, events, since, mark = await _readopted_first_job_ends(
-        monkeypatch, tmp_path, "missing port (topology mismatch)", "fault named"
+        monkeypatch, tmp_path, "unverified fabric", "fault named"
     )
     _gate_ran_for(srv._HOLD_CARRY_SEC + 10)
     _ledger_dir(monkeypatch, tmp_path)
-    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {MISMATCH}"}})
+    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {FABRIC_FAIL_OUTPUT}"}})
     fresh = ServerFsm(tmp_path / "fsmdir" / "fsm.json", current_boot_id="boot-a")
     fresh.boot_merge(None)
     _broker(monkeypatch, tmp_path, fresh, short)
@@ -1245,7 +1238,7 @@ async def test_a_kill_reset_hold_that_turns_into_a_device_fault_takes_the_carry_
     old = await _neutral_kill_hold(monkeypatch, tmp_path)
     own = srv.device_hold_episode_since
     escalations, _alerts, events = _arm_fabric_only_deadline_hold(
-        monkeypatch, why=srv.FABRIC_RELIFT_WHY, detail="post-job: fabric unverified", fabric_output=MISMATCH
+        monkeypatch, why=srv.FABRIC_RELIFT_WHY, detail="post-job: fabric unverified", fabric_output=FABRIC_FAIL_OUTPUT
     )
     srv.device_hold_episode_since = own
 
@@ -1293,7 +1286,7 @@ async def test_a_kill_reset_hold_lifts_only_on_a_full_check_pass_and_starts_the_
     own = srv.device_hold_episode_since
     _ledger_dir(monkeypatch, tmp_path)
     monkeypatch.setenv("TT_DEVICE_MCP_HEALTH_CHECK", "1")  # the runner's harness turned the gate off
-    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {MISMATCH}"}})
+    short = (False, {"snapshot": {"ok": True}, "fabric": {"ok": False, "detail": f"what(): {FABRIC_FAIL_OUTPUT}"}})
     for verdict, held in ((short, True), (_FABRIC_OK, False)):
         _events, seen = _broker(monkeypatch, tmp_path, srv.fsm, verdict)
 

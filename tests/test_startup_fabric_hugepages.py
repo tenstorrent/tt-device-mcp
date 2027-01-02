@@ -19,7 +19,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from tests.conftest import fsm_dirty, patch_health_event, patch_recovery
-from tests.test_fabric_topology_mismatch import _LOST, _LOST_PORT, topo  # noqa: F401 (fixture)
 from tt_device_mcp import server as srv
 from tt_device_mcp.constants import FABRIC_CHECK_CANNOT_CHECK_RC
 from tt_device_mcp.fsm import ServerState
@@ -472,7 +471,6 @@ async def test_a_startup_hugepages_hold_with_links_measured_down_stays_77_only(m
     monkeypatch.setattr(srv, "STARTUP_HUGEPAGES_WAIT_SEC", 0.05)
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "228 of 256 eth link(s) up")
     monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
     monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
 
     await srv._verify_fabric_on_start()
@@ -825,7 +823,6 @@ def _hold_77_eth(monkeypatch, tmp_path, *, drop=_DROP, due=True):
     _hold_77(monkeypatch, tmp_path, due=due)
     monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", drop)
     monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
     monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
     monkeypatch.delenv("TT_DEVICE_MCP_FABRIC_RELIFT", raising=False)
 
@@ -1087,47 +1084,6 @@ async def test_the_crash_reset_runs_the_full_check_and_releases_only_on_a_pass(
 
 
 @pytest.mark.asyncio
-async def test_the_crash_reset_keeps_the_hold_on_a_pass_with_links_missing(
-    monkeypatch,
-    tmp_path,
-    clear_job_state,
-    topo,  # noqa: F811
-):
-    """Lift only on a fresh pass (I62 with I71 and I78): after the crash's present-mesh reset, the full check's traffic
-    passes on every discovered link while a port connection of the cabling is missing."""
-    m, state = topo
-    state["first"] = _LOST  # the descriptor run: one QSFP-DD connection gone
-    state["rerun"] = (0, "all links ok\n")  # the traffic-only rerun on the links that are left
-    since = (datetime.now() - timedelta(seconds=galaxy_mod._present_mesh_reset_grace_sec() + 5)).isoformat()
-    _hold_77_crash(monkeypatch, tmp_path, since=since)
-    resets, _ = _present_rung_chain(monkeypatch, {"ok": None})
-    verdicts = []
-
-    async def verify(expected, log, run_fabric=True, **_):
-        ok, detail = await m._verify_fabric_health_body(60)  # the real verdict on that output
-        verdicts.append((run_fabric, ok, detail))
-        return ok is not False, {"snapshot": {"ok": True}, "fabric": {"ok": ok, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-
-    await srv._attempt_idle_relift()
-
-    assert len(resets) == 1, "the crash's one present-mesh reset ran"
-    assert [v[:2] for v in verdicts] == [(True, False)], "its full check ran the fabric pass, and FAILED"
-    assert verdicts[0][2].startswith("fabric check FAILED") and _LOST_PORT in verdicts[0][2]
-    assert srv.fsm.state is not ServerState.HEALTHY and srv._recovery_degraded()
-    assert srv.device_hold_episode_since == since, "the hold's episode and clock are kept"
-    assert srv._hold_lift_unproven(), "no passing fabric pass on the full cabling"
-    assert srv._clear_device_dirty(verified=True, why="test lift") is False, "the lift funnel refuses"
-    assert srv.fsm.state is not ServerState.HEALTHY
-
-    monkeypatch.setattr(srv, "last_relift_monotonic", 0.0)
-    await srv._attempt_idle_relift()
-    assert all(ok is False for _, ok, _ in verdicts), "every later check finds the link still missing"
-    assert srv.fsm.state is not ServerState.HEALTHY, "a later tick never lifts on the short-link pass"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("drop", ["", _DROP], ids=["crash", "eth_drop"])
 async def test_a_tick_before_the_grace_does_not_push_the_reset_past_it(monkeypatch, tmp_path, clear_job_state, drop):
     """A relift tick that comes while the hold is younger than the grace gets not-due from the rung."""
@@ -1190,7 +1146,7 @@ async def test_a_validator_crash_77_gets_no_second_reset_after_an_unverified_one
 
 @pytest.mark.parametrize(
     "exclusion",
-    ["cable", "topology_mismatch", "hugepages", "validator_missing", "no_episode", "not_skipped"],
+    ["cable", "hugepages", "validator_missing", "no_episode", "not_skipped"],
 )
 def test_a_validator_crash_77_keeps_its_no_reset_exclusions(monkeypatch, tmp_path, clear_job_state, exclusion):
     _hold_77_crash(monkeypatch, tmp_path)
@@ -1199,8 +1155,6 @@ def test_a_validator_crash_77_keeps_its_no_reset_exclusions(monkeypatch, tmp_pat
         monkeypatch.setattr(
             srv.health_monitor, "known_fabric_fault", lambda: "fabric cable fault (fabric check exit 78)"
         )
-    elif exclusion == "topology_mismatch":
-        monkeypatch.setattr(srv.health_monitor, "last_fabric_output", _CRASH + "\n" + srv._TOPOLOGY_VALIDATOR_LINE)
     elif exclusion == "hugepages":
         monkeypatch.setattr(srv.health_monitor, "last_fabric_output", _CRASH + "\nhugepage pool not ready")
     elif exclusion == "validator_missing":
@@ -1221,11 +1175,11 @@ def test_a_validator_crash_77_keeps_its_no_reset_exclusions(monkeypatch, tmp_pat
 # until someone restarted the broker.
 
 
-def _validator(tmp_path, monkeypatch, *, binary=True, descriptor=None):
+def _validator(tmp_path, monkeypatch, *, binary=True):
     root = tmp_path / "validator"
     current = root / "current"
     if binary:
-        b = current / "build" / "tools" / "scaleout" / "run_cluster_validation"
+        b = current / "build" / "programming_examples" / "distributed" / "fabric_open_probe"
         b.parent.mkdir(parents=True)
         b.write_text("#!/bin/sh\n")
         b.chmod(0o755)
@@ -1233,10 +1187,6 @@ def _validator(tmp_path, monkeypatch, *, binary=True, descriptor=None):
     monkeypatch.setenv("TTDEV_FABRIC_CACHE", str(tmp_path / "cache"))
     for k in ("TTDEV_FABRIC_BIN", "TTDEV_FABRIC_RUNTIME_ROOT", "TT_DEVICE_MCP_FABRIC_CHECK_CMD"):
         monkeypatch.delenv(k, raising=False)
-    if descriptor is None:
-        monkeypatch.delenv("TTDEV_FABRIC_DESCRIPTOR", raising=False)
-    else:
-        monkeypatch.setenv("TTDEV_FABRIC_DESCRIPTOR", str(current / descriptor))
     return current
 
 
@@ -1250,20 +1200,8 @@ def test_validator_missing_is_none_once_the_install_lands(tmp_path, monkeypatch)
     current = _validator(tmp_path, monkeypatch)
     assert srv.fabric.validator_missing() is None
     argv, env = srv.fabric.build_command()
-    assert argv[0] == str(current / "build/tools/scaleout/run_cluster_validation")
-    assert "--cabling-descriptor-path" not in argv
+    assert argv == [str(current / "build/programming_examples/distributed/fabric_open_probe")], "no arguments"
     assert env["TT_METAL_RUNTIME_ROOT"] == str(current)
-
-
-def test_validator_missing_waits_for_a_configured_descriptor(tmp_path, monkeypatch):
-    """The descriptor can live under the same `current` link, so it lands with it."""
-    current = _validator(tmp_path, monkeypatch, descriptor="galaxy.textproto")
-    assert "cabling descriptor" in srv.fabric.validator_missing()
-    assert srv.fabric.build_command() is None
-    (current / "galaxy.textproto").write_text("")
-    assert srv.fabric.validator_missing() is None
-    argv, _ = srv.fabric.build_command()
-    assert argv[1:3] == ["--cabling-descriptor-path", str(current / "galaxy.textproto")]
 
 
 def _startup_77_gate(monkeypatch, gate_calls):
@@ -1513,78 +1451,6 @@ async def test_a_77_only_hold_with_a_link_drop_climbs_the_ladder_not_released(mo
 
 
 @pytest.mark.asyncio
-async def test_the_first_job_hardware_fault_takes_the_ladder_without_the_grace(monkeypatch, tmp_path, clear_job_state):
-    """I42: the first job after a topology lift measured the fabric bad. That hold is no 77-only or no-reset hold: the
-    idle relift runs the present-mesh rung now (measured, no grace, I56) and its full post-reset check decides."""
-    _bound(monkeypatch, tmp_path, (True, "all active-eth cores advancing"))
-    fault = "hardware fault: the first job after a topology-mismatch lift failed on the fabric (x)"
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", fault)
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_ok", False)
-    fsm_dirty(srv, f"job 7: {fault}", why="fabric_unverified")
-    calls = []
-
-    async def escalate(rung, *a, measured_fault=False, **k):
-        calls.append((rung, measured_fault))
-        return srv.OUTCOME_WAITING
-
-    monkeypatch.setattr(srv.galaxy_recovery, "escalate", escalate)
-    assert srv._fabric_no_reset_hold() == "" and not srv._fabric_77_only_hold()
-    await srv._attempt_idle_relift()
-    assert calls == [("present", True)]
-
-
-def test_the_first_job_hardware_fault_is_no_77_no_reset_cause(monkeypatch, tmp_path, clear_job_state):
-    """I42 with spec 04 I29: the latch is a measured fault, so a 77 after its reset still climbs to the host rung once
-    (every hold ends in the power-cycle rung)."""
-    _hold_77(monkeypatch, tmp_path, last_fabric_ok=False)
-    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: False)
-    monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "eth links 60 < 64")
-    fault = "hardware fault: the first job after a topology-mismatch lift failed on the fabric (x)"
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", fault)
-    fsm_dirty(srv, f"job 7: {fault}", why="fabric_unverified")
-    assert not srv._fabric_77_no_reset_cause()
-    assert srv._fabric_77_eth_drop() == "eth links 60 < 64"
-
-
-# The latched hold's post-reset 77: the descriptor run's mismatch line, the marker, then the
-# traffic-only rerun that could not measure.
-_LATCHED_77_OUTPUT = (
-    "  what():  Connection mismatch detected. Check console output for details.\n"
-    "fabric-check: topology mismatch (descriptor 4x8, found 4x8 with 2 ports moved)\n"
-    "traffic-only rerun: exit 77, no link tested\n"
-)
-
-
-@pytest.mark.parametrize("named_in", ["output", "detail", "episode_reason"])
-@pytest.mark.parametrize("latched", [True, False])
-def test_a_latched_hold_whose_77_names_the_mismatch_is_no_77_no_reset_cause(
-    monkeypatch, tmp_path, clear_job_state, named_in, latched
-):
-    """I42 with spec 04 I29: the latch is read before the mismatch checks."""
-    _hold_77(monkeypatch, tmp_path, last_fabric_ok=False)
-    monkeypatch.setattr(srv.fabric, "validator_missing", lambda: None)
-    monkeypatch.setattr(srv, "_last_77_was_hugepages", lambda: False)
-    monkeypatch.setattr(srv.health_monitor, "known_fabric_fault", lambda: "")
-    monkeypatch.setattr(srv.health_monitor, "last_eth_link_drop", "eth links 60 < 64")
-    fault = "hardware fault: the first job after a topology-mismatch lift failed on the fabric (x)"
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", fault if latched else "")
-    output, detail, reason = "no link tested (77)", "gate/relift: fabric unverified (could not run)", ""
-    if named_in == "output":
-        output = _LATCHED_77_OUTPUT
-    elif named_in == "detail":
-        detail = "topology mismatch: descriptor 4x8, 2 ports moved"
-    else:
-        reason = "topology mismatch: descriptor 4x8, 2 ports moved"
-    monkeypatch.setattr(srv.health_monitor, "last_fabric_output", output)
-    monkeypatch.setattr(srv, "device_hold_episode_reason", reason)
-    fsm_dirty(srv, detail, why="fabric_unverified")
-    assert srv._fabric_77_no_reset_cause() is not latched
-    assert srv._fabric_77_eth_drop() == ("eth links 60 < 64" if latched else "")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("reset_passes, bounded", [(2, True), (0, False)])
 async def test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound(
     monkeypatch, tmp_path, clear_job_state, reset_passes, bounded
@@ -1601,32 +1467,6 @@ async def test_after_an_unknown_reset_the_next_relift_77_reaches_the_bound(
     await srv._attempt_idle_relift()
     assert rungs == (["present"] if bounded else [])
     assert srv.fsm.state is ServerState.RECOVERING
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "eth",
-    [(True, "all active-eth cores advancing"), (None, "252 of 256 eth link(s) up")],
-)
-async def test_a_topology_mismatch_whose_rerun_77s_takes_the_bounded_fallback(
-    monkeypatch, tmp_path, clear_job_state, eth
-):
-    """I45: a topology-mismatch 77 is no longer an open-ended hold. Past the bound it climbs the
-    ladder whatever the eth read says: a mismatch is never released on the startup checks (03 I78)."""
-    rungs = _bound(monkeypatch, tmp_path, eth)
-    monkeypatch.setattr(srv.health_monitor, "topology_hw_fault", "")
-    monkeypatch.setattr(srv.health_monitor, "topology_lift_pending", False)
-    fsm_dirty(srv, "gate/startup: fabric unverified (could not run)", why="fabric_unverified")
-
-    async def verify(expected, log, run_fabric=True, **_):
-        detail = "fabric check COULD NOT RUN (19s): topology mismatch; traffic-only rerun: hugepages"
-        return True, {"snapshot": {"ok": True}, "fabric": {"ok": None, "detail": detail}}
-
-    patch_recovery(monkeypatch, "_verify_device", verify)
-    await srv._attempt_idle_relift()
-    assert rungs == ["present"]
-    assert srv.fsm.state is ServerState.RECOVERING
-    assert srv.health_monitor.topology_lift_pending is False, "nothing was lifted"
 
 
 @pytest.mark.asyncio

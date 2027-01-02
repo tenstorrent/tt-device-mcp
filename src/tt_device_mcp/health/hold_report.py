@@ -23,7 +23,16 @@ CLASS_TRAY_PARTIAL = "B2"  # 4 or more chips off the bus, not whole trays
 CLASS_ALL_OFF = "C"  # every expected chip off the bus (sysfs blackout)
 CLASS_PRESENT_MESH = "D"  # every expected chip on the bus: fabric/eth/ARC/dirty-job hold
 CLASS_AC_NEEDED = "AC-needed"  # in-band power cycles did not heal it; AC power must be removed
-HOLD_CLASSES = (CLASS_WHOLE_TRAY, CLASS_PARTIAL, CLASS_TRAY_PARTIAL, CLASS_ALL_OFF, CLASS_PRESENT_MESH, CLASS_AC_NEEDED)
+CLASS_HARDWARE_FAULT = "hardware_fault"  # three broker power cycles did not heal it; no further cycle or ladder (I122)
+HOLD_CLASSES = (
+    CLASS_WHOLE_TRAY,
+    CLASS_PARTIAL,
+    CLASS_TRAY_PARTIAL,
+    CLASS_ALL_OFF,
+    CLASS_PRESENT_MESH,
+    CLASS_AC_NEEDED,
+    CLASS_HARDWARE_FAULT,
+)
 PARTIAL_MAX_OFF = 3
 
 NOT_VERIFIED = "not verified: sysfs presence and ARC heartbeat only; no health check has passed"

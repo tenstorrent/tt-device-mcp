@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from tt_device_mcp.health import iommu_mode
 from tt_device_mcp.health.evidence import health_dir, health_event
 from tt_device_mcp.health.monitors.heartbeat import dead_chips, read_heartbeats
 from tt_device_mcp.health.monitors.hostpci import link_down
@@ -265,6 +266,24 @@ def _non_tt_function_below(port: str) -> Optional[str]:
     return None
 
 
+def _rescan_below(port: str) -> bool:
+    """Write ``1`` to every ``<port>/pci_bus/<bus>/rescan``; True when at least one write went through. A port or bus that
+    cannot be written is journaled (``pci_rescan_port_skipped``) and skipped."""
+    try:
+        buses = sorted((_pci_dir() / port / "pci_bus").iterdir())
+    except OSError as exc:
+        health_event("pci_rescan_port_skipped", port=port, reason=str(exc))
+        return False
+    ok = False
+    for bus in buses:
+        try:
+            (bus / "rescan").write_text("1")
+            ok = True
+        except OSError as exc:
+            health_event("pci_rescan_port_skipped", port=port, bus=bus.name, reason=str(exc))
+    return ok
+
+
 def rescan_tt_root_ports() -> list:
     """The PCI rescan every tt-device-mcp path makes: only the bus below each Tenstorrent root port
     (:func:`tt_root_ports`), through the kernel's ``<port>/pci_bus/<bus>/rescan``, never the global
@@ -274,6 +293,7 @@ def rescan_tt_root_ports() -> list:
     step) when no port is known or none could be rescanned; there is no global fallback. A port that is only remembered
     (no Tenstorrent function below it now) is trusted only while no other device sits below it: its slot may since hold
     another card, whose bus a rescan would resize, so it is skipped."""
+    iommu_mode.odd_chips()  # remembers the chips' IOMMU mode before one is added back (spec 03 I134)
     eps = tt_endpoints()
     present = {e.root_port for e in (eps or {}).values() if e.root_port}
     ports = tt_root_ports(eps)
@@ -284,19 +304,8 @@ def rescan_tt_root_ports() -> list:
             if other:
                 health_event("pci_rescan_port_skipped", port=port, function=other, reason="non_tt_function_below")
                 continue
-        try:
-            buses = sorted((_pci_dir() / port / "pci_bus").iterdir())
-        except OSError as exc:
-            health_event("pci_rescan_port_skipped", port=port, reason=str(exc))
-            continue
-        for bus in buses:
-            try:
-                (bus / "rescan").write_text("1")
-            except OSError as exc:
-                health_event("pci_rescan_port_skipped", port=port, bus=bus.name, reason=str(exc))
-                continue
-            if port not in done:
-                done.append(port)
+        if _rescan_below(port):
+            done.append(port)
     if not done:
         health_event("pci_rescan_no_tt_root_port", ports=ports)
         raise NoTtRootPort(f"no Tenstorrent root port to rescan (known: {ports or 'none'})")

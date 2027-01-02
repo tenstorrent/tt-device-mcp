@@ -498,6 +498,52 @@ def test_pre_step_reports_ok_on_a_healthy_free_device(monkeypatch, clear_job_sta
         current_peer_uid.reset(tok)
 
 
+def test_a_pre_step_ends_the_fabric_checks_excuse_so_a_later_read_counts_every_chip(
+    monkeypatch, clear_job_state, tmp_path
+):
+    """A fabric pass passes, then a scheduler's pre-step hands the device to a job the broker never samples.
+    A later read that finds cores left on a chip the next job did not open counts them: that step may have opened it."""
+    from tt_device_mcp.health import monitor as monitor_mod
+    from tt_device_mcp.health.monitors import eth
+
+    _present_chips(monkeypatch, tmp_path)
+    _no_holders(monkeypatch)
+    _quiet_gate(monkeypatch)
+    fsm_healthy(srv)
+    monkeypatch.setattr(srv, "_device_liveness_reason", lambda: "")
+    mon = srv.health_monitor
+    monkeypatch.setattr(mon, "_opened_since_fabric", set())  # a healthy fabric pass just ran
+    monkeypatch.setattr(mon, "last_core_state", None)
+
+    async def healthy(expected, log, run_fabric=True, **_):
+        return True, {"snapshot": {"ok": True}}
+
+    patch_recovery(monkeypatch, "_verify_device", healthy)
+    tok = current_peer_uid.set(0)
+    try:
+        with _client() as c:
+            assert c.post("/api/tt_device_pre_step", json={}).json()["status"] == "ok"
+    finally:
+        current_peer_uid.reset(tok)
+    assert mon._opened_since_fabric is None, "the step's job opens chips no sampler of ours sees"
+
+    left, opened = "0000:01:00.0", "0000:02:00.0"
+
+    async def check(argv, env, **_kw):
+        line = f"core_state chips=32 cores=4480 not_done=7 ms=900 verdict=hit chips_not_done={left}=7"
+        return 0, line + "\nall 8 advancing"
+
+    monkeypatch.setattr(mon, "_eth_heartbeat_cmd", lambda: "")
+    monkeypatch.setattr(monitor_mod.chip_state, "unreadable_lost", lambda: [])
+    monkeypatch.setattr(monitor_mod.eth, "build", lambda: (["probe"], {"BASE": "1"}))
+    monkeypatch.setattr(monitor_mod.eth, "check", check)
+    asyncio.run(
+        mon.verify_eth_heartbeat(timeout_sec=10.0, core_job=eth.CoreStateJob(layout="ring", opened=frozenset({opened})))
+    )
+    assert mon.last_core_state["state"] == "hit" and "excused_chips" not in mon.last_core_state
+    assert eth.core_owes_reset(mon.last_core_state, eth.CoreStateJob(layout="ring")), "the release owes the reset"
+
+
 def test_pre_step_never_recovers(monkeypatch, clear_job_state, tmp_path):
     """The route's whole contract. Asserted here as well as at the gate so a future refactor of
     the handler cannot quietly pass with_recover=True."""
@@ -530,6 +576,7 @@ def test_post_step_reclaims_then_runs_the_gate(monkeypatch, clear_job_state, tmp
     fsm_healthy(srv)
     monkeypatch.setattr(srv, "_device_liveness_reason", lambda: "")
     order = []
+    monkeypatch.setattr(srv.health_monitor, "_opened_since_fabric", set())
 
     def fake_reclaim(**_):
         order.append("reclaim")
@@ -550,6 +597,7 @@ def test_post_step_reclaims_then_runs_the_gate(monkeypatch, clear_job_state, tmp
             body = c.post("/api/tt_device_post_step", json={}).json()
         assert order[:2] == ["reclaim", "gate"], f"wrong order: {order}"
         assert body["status"] == "ok", body
+        assert srv.health_monitor._opened_since_fabric is None, "a step opened chips no sampler saw: nothing excused"
     finally:
         current_peer_uid.reset(tok)
 
@@ -680,7 +728,7 @@ def test_post_step_audits_a_reclaim_with_mixed_outcomes(monkeypatch, clear_job_s
         HolderScan(holders=[newcomer], complete=True),  # final rescan
     ]
 
-    def fake_reclaim(**_):
+    def fake_reclaim(**kw):
         # A fixed identity for every pid: without this, an unpatched read_starttime falls
         # through to the real /proc/<pid>/stat, and whether 100/200 exist as real processes on
         # the host running the suite (they do, as kernel threads, on a developer box; they do
@@ -695,6 +743,7 @@ def test_post_step_audits_a_reclaim_with_mixed_outcomes(monkeypatch, clear_job_s
             getpid=lambda: 1,
             getpgid=lambda pid: pid,
             read_starttime=lambda pid: "fixed",
+            owned=kw.get("owned"),
         )
 
     monkeypatch.setattr(srv, "reclaim_foreign_holders", fake_reclaim)

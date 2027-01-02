@@ -205,14 +205,12 @@ def test_an_unprivileged_daemon_still_sees_a_root_started_reset_scope(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_without_setpci_the_rescan_still_runs_and_no_chip_is_called_no_bridge(monkeypatch, clear_job_state):
-    """The SBR needs root and setpci; the bare PCI rescan below it needs neither of those from
-    this rung's point of view, and is the cheapest recovery there is. Gating the whole function
-    would lose it. And a chip nobody wrote to must NOT be recorded `no_bridge` — that reason means
+async def test_without_setpci_no_rescan_runs_and_no_chip_is_called_no_bridge(monkeypatch, clear_job_state):
+    """The SBR needs root and setpci, and a rescan is only ever part of a reset (spec 04 I124): without them the rung
+    touches nothing. A chip nobody wrote to must NOT be recorded `no_bridge` — that reason means
     the endpoint left the bus, which `_classify_hold` escalates straight to a power cycle."""
     _latch(monkeypatch, root=True, systemd=True, ipmitool=True, ipmi_node=True)  # no setpci
     rescanned = []
-    # The bare rescan writes only the Tenstorrent root ports' buses (spec 04 I95).
     monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", lambda: rescanned.append("tt root ports") or ["p"])
     mech = srv.galaxy_recovery
     monkeypatch.setattr(mech.deps, "isolated_chips", lambda: {"0", "1"})
@@ -227,7 +225,7 @@ async def test_without_setpci_the_rescan_still_runs_and_no_chip_is_called_no_bri
     assert set(reasons) == {"0", "1"}, "every target needs a recorded window"
     assert all(r["reason"] == "no_privilege" for r in reasons.values()), reasons
     assert ("bridge_reset", "blocked") in fired, "operator-fixable, so not not_applicable"
-    assert rescanned, "the cheap rung was skipped"
+    assert rescanned == []
 
 
 def test_the_force_escalate_kill_switch_warns_that_the_hold_bound_ignores_it(monkeypatch, said):

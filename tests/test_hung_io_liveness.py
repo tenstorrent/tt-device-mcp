@@ -46,6 +46,17 @@ def fast(monkeypatch, runner_env):  # noqa: F811
     monkeypatch.setattr(srv, "HUNG_POLL_SEC", 0.05)
     monkeypatch.setattr(srv, "HUNG_NOTICE_SEC", 0)
     monkeypatch.setattr(srv, "HUNG_IO_CAP_SEC", 600)
+    real_to_thread = srv.asyncio.to_thread
+
+    # The reaper waits HUNG_POLL_SEC (50 ms here) for each sample's thread; a loaded host that starts the thread
+    # later makes the sample "unreadable" and changes the reap reason. A _Io sample is pure arithmetic, so it runs
+    # on the loop and always returns inside the wait; every other callable keeps its thread.
+    async def to_thread(fn, *a, **k):
+        if isinstance(fn, _Io):
+            return fn(*a, **k)
+        return await real_to_thread(fn, *a, **k)
+
+    monkeypatch.setattr(srv.asyncio, "to_thread", to_thread)
     return runner_env
 
 

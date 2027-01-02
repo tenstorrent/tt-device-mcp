@@ -29,7 +29,7 @@ from typing import Optional
 
 from tt_device_mcp.health import chip_state, pcie_quiet
 from tt_device_mcp.health.monitors import pci
-from tt_device_mcp.health.monitors.hostpci import LINK_DOWN_WIDTH
+from tt_device_mcp.health.monitors.hostpci import LINK_DOWN_WIDTH, _read
 from tt_device_mcp.health.recovery import pcie_guard
 
 AER_CLASSES = (("aer_dev_correctable", "cor"), ("aer_dev_nonfatal", "nonfatal"), ("aer_dev_fatal", "fatal"))
@@ -38,13 +38,6 @@ AER_CLASSES = (("aer_dev_correctable", "cor"), ("aer_dev_nonfatal", "nonfatal"),
 # start clears the set. Keyed by BDF.
 _dead_links: set = set()
 _lock = threading.Lock()
-
-
-def _read(path: Path) -> Optional[str]:
-    try:
-        return path.read_text().strip()
-    except OSError:
-        return None
 
 
 def _aer(dev: Path) -> dict:
@@ -196,6 +189,17 @@ def delta(before: dict, after: dict) -> list:
         if len(row) > 4:
             rows.append(row)
     return rows
+
+
+def correctable_only(rows: Optional[list]) -> bool:
+    """True when ``rows`` (from ``delta``) hold nothing but correctable AER counts on chips that still read present: no
+    nonfatal or fatal count, no link or bus change. An empty or missing list qualifies."""
+    for r in rows or ():
+        if set(r) - {"chip", "bdf", "root_port", "tray", "aer", "rp_aer"}:
+            return False
+        if any(set(r.get(side) or {}) - {"cor"} for side in ("aer", "rp_aer")):
+            return False
+    return True
 
 
 def totals(rows: list) -> dict:

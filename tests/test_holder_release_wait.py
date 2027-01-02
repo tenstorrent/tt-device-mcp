@@ -23,6 +23,12 @@ from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import DeviceHolder, HolderScan
 from tt_device_mcp.fsm import ServerState
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """The holders here stand for the broker's own job processes; spec 05 I15 keeps every signal off any other."""
+
+
 # --- spec 01 I67: the sweep waits for a SIGKILLed holder to release -----------------------------
 
 

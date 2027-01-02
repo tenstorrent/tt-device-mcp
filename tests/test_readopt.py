@@ -220,6 +220,9 @@ def test_readopted_deadline_counts_time_already_served(monkeypatch):
     job.timeout_sec = 300
     remaining = srv._readopted_deadline(job) - srv.time.monotonic()
     assert 190 < remaining < 210, f"expected ~200s left of a 300s limit, got {remaining:.0f}s"
+    job.timeout_sec, job.yield_at_once = 14400, True
+    remaining = srv._readopted_deadline(job) - srv.time.monotonic()
+    assert 14290 < remaining < 14310, f"a yield-at-once job keeps its own ceiling (spec 01 I2), got {remaining:.0f}s"
 
 
 @pytest.mark.asyncio
@@ -638,7 +641,7 @@ async def test_a_failed_per_user_start_reopens_once_the_device_reads_healthy(mon
 
     passes = _probe(monkeypatch, healthy=True)
 
-    async def eth_unconfigured(timeout_sec=60.0):
+    async def eth_unconfigured(timeout_sec=60.0, *, core_job=None):
         return None, "skipped (no eth reader)"
 
     monkeypatch.setattr(srv.health_monitor, "verify_eth_heartbeat", eth_unconfigured)

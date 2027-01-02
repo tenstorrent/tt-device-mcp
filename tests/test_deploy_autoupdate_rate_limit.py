@@ -64,7 +64,7 @@ def _lap(
     (tmp_path / "logs").mkdir(exist_ok=True)  # made here, not by a mkdir fork in each test's first lap
     stub = "" if now is None else f'date() {{ echo {now}; }}\nau_now() {{ printf -v "$1" %s {now}; }}\n'
     prelude = f"""set -u
-ROOT={root}; STATE={root}/installed.sha; VENV={tmp_path}/venv; BR=main; src_desc=test
+ROOT={root}; STATE={root}/installed.sha; READY={root}/update-ready; VENV={tmp_path}/venv; BR=main; src_desc=test
 TT_DEVICE_MCP_HEALTH_DIR={root}; RECOVERY_PENDING={root}/recovery.defer
 remote_sha={sha}
 {_clock(text)}{stub}chmod() {{ :; }}
@@ -187,7 +187,7 @@ def test_a_rate_limited_lap_holds_nothing_and_skips_no_check():
     # Before the device-op bar and the dispatch hold: a lap that will not apply takes no hold.
     text = _SCRIPT.read_text()
     limit = text.index("# Apply rate limit (spec 08 I21)")
-    assert limit < text.index("INHIBIT=/run/") < text.index("HOLD=/run/")
+    assert limit < text.index("INHIBIT=/run/") < text.index("\nhold_write\n")
     # The apply is still a full broker restart, so the startup check (fabric pass included) runs.
     assert "systemctl restart tt-device-broker" in text[limit:]
 

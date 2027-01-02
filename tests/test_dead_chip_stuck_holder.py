@@ -26,6 +26,12 @@ from tt_device_mcp import server as srv
 from tt_device_mcp.device_holders import HolderScan
 from tt_device_mcp.health.recovery import galaxy, offbus_power_cycle
 
+
+@pytest.fixture(autouse=True)
+def _owned(broker_owned_holders):
+    """The holders here stand for the broker's own job processes; spec 05 I15 keeps every signal off any other."""
+
+
 PID = 6300
 CHIP = "3"
 BDF = "0000:46:00.0"
@@ -253,25 +259,6 @@ async def test_the_bridge_rung_is_withheld(stuck, monkeypatch):
     assert g.last_bridge_reset_reasons == {CHIP: {"reason": "stuck_holder"}}
     withheld = _events(stuck, "reenumerate_withheld")
     assert len(withheld) == 1 and withheld[0]["host_at_risk"] is True, "journaled once per reason"
-
-
-async def test_the_tray_down_rescan_is_withheld(stuck, monkeypatch):
-    _note(stuck)
-    g = srv.galaxy_recovery
-    monkeypatch.setattr(galaxy, "_pci_rescan", lambda: pytest.fail("PCI rescan under a stuck holder"))
-    monkeypatch.setattr(g, "_tray_down_capture", lambda onset, expected: {})
-    g._td = {
-        "path": "TRAY_DOWN",
-        "onset": {4: 8},
-        "off": list(range(24, 32)),
-        "epoch": time.time(),
-        "rescanned": False,
-        "captured": False,
-        "prelude_done": False,
-    }
-
-    assert await g._tray_down_prelude(EXPECTED, lambda m: None, phase="gate") is False
-    assert g._td["rescanned"] is False and g._td["prelude_done"] is False, "the rescan runs once the holder is gone"
 
 
 async def test_the_back_to_back_sweep_is_withheld_and_reports_incomplete(stuck, monkeypatch):

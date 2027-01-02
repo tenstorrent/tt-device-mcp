@@ -59,15 +59,20 @@ def signals(monkeypatch):
 
 @pytest.fixture
 def started():
-    """The pids this test started; each is killed by pid at the end (a stopped one included)."""
+    """The pids this test started; each still alive is killed by pid at the end (a stopped one included).
+
+    One SIGKILL, which ends a stopped process too: a second signal sent after it can land once the event loop's
+    child watcher has reaped the pid, which the kill guard reads as a signal to a stranger.
+    """
     pids = []
     yield pids
     for pid in pids:
-        for sig in (signal.SIGKILL, signal.SIGCONT):
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+        if _proc_state(pid) in ("", "Z"):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 @pytest.fixture
@@ -80,7 +85,7 @@ def check(monkeypatch, health_deps, started):
     monkeypatch.setattr(m, "_write_action_log", lambda *a, **k: rows.append(a))
     monkeypatch.setattr(subproc, "ABORT_POLL_SEC", 0.05)
     argv = {"argv": ["sleep", "60"]}
-    monkeypatch.setattr(fabric, "build_command", lambda descriptor=True: (list(argv["argv"]), dict(os.environ)))
+    monkeypatch.setattr(fabric, "build_command", lambda: (list(argv["argv"]), dict(os.environ)))
     calls = []
 
     async def plain_terminate(pid, *a, **k):

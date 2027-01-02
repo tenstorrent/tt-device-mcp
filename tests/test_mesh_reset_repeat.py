@@ -40,6 +40,13 @@ def _arm_power_cycle(monkeypatch):
     return fired
 
 
+def _owe_reset(mesh):  # noqa: F811 - the imported fixture, used as a plain helper argument
+    """A job the broker stopped owes the mesh one reset (spec 03 I69): the gate finds the mesh healthy, resets it, and the
+    reset leaves the fabric open failing, as ``mesh["reset_heals"]`` says."""
+    mesh["bad"] = False
+    srv._owe_kill_reset("job 7 timeout")
+
+
 def _hold_age():
     return galaxy._hold_age_sec(srv.device_hold_episode_since)
 
@@ -121,6 +128,7 @@ async def test_a_failed_first_reset_spaces_the_sweeps_mesh_reset_then_asks_for_t
     mesh["reset_heals"] = False
     srv.recovery_mechanism.last_reset_failed = True  # a prior cycle failed: the gate climbs this pass
     fired = _arm_power_cycle(monkeypatch)
+    _owe_reset(mesh)
     await _gate()
     assert mesh["resets"] == [["tt-smi", "-glx_reset"]] * 2, "the gate's reset, then the sweep's"
     first, second = clock["runs"]
@@ -147,6 +155,7 @@ async def test_a_spaced_sweep_whose_full_check_passes_lifts_the_hold(mesh, clock
             mesh["reset_heals"] = True
 
     clock["before_reset"] = second_heals
+    _owe_reset(mesh)
     await _gate()
     first, second = clock["runs"]
     assert second["start"] - first["end"] >= GAP - 1 and second["age"] < BOUND
@@ -168,6 +177,7 @@ async def test_a_first_reset_ending_late_waits_only_to_the_bound(mesh, clock, mo
             clock["off"] += BOUND - 20 - CHECK_SEC - RESET_SEC - clock["runs"][0]["age"]
 
     clock["before_reset"] = first_runs_late
+    _owe_reset(mesh)
     await _gate()
     assert clock["waits"] == [pytest.approx(20, abs=1)]
     assert clock["runs"][1]["age"] == pytest.approx(BOUND, abs=1), "the second reset runs at the bound"
@@ -182,6 +192,7 @@ async def test_the_sweep_waits_only_on_a_present_mesh_after_this_episodes_reset(
     """A link-short hold (I79/I83: the power cycle at once), a chip off the bus, a BMC guard finding (I91), a first
     reset from another episode or a spent sweep: no wait, the sweep runs (or skips) at once, as before."""
     mesh["reset_heals"] = False
+    _owe_reset(mesh)
     await _gate()  # the first reset fails; no prior failure, so the gate holds without climbing
     assert len(clock["runs"]) == 1 and srv.fsm.state is ServerState.RECOVERING
     g = srv.galaxy_recovery
@@ -209,6 +220,7 @@ async def test_the_bound_runs_the_ladder_and_asks_for_the_power_cycle_at_600s(
     """At the 10-min mark the forced ladder runs at once, never waiting for the gap, whatever happened
     below the bound; a failing full check asks for the power cycle (I76)."""
     mesh["reset_heals"] = False
+    _owe_reset(mesh)
     await _gate()  # the first reset fails and the hold stands: nothing climbed below the bound
     resets = len(mesh["resets"])
     assert resets == 1 and srv.fsm.state is ServerState.RECOVERING
@@ -246,6 +258,7 @@ async def test_the_bounds_rerun_of_a_spent_reset_on_a_present_mesh_is_cut_at_its
     repeat. A full check after it that never ends is cut at the rerun's deadline and counts as failed: the sweep and
     the power cycle follow within the stated bound, and nothing lifts the hold."""
     mesh["reset_heals"] = False
+    _owe_reset(mesh)
     await _gate()
     resets = len(mesh["resets"])
     assert resets == 1

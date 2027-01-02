@@ -12,6 +12,7 @@
 #   sudo ./install.sh          # shared host: system broker
 #        ./install.sh          # per-user daemon
 #   --broker / --user          # force one explicitly
+#   sudo ./install.sh --link-guard  # only the link guard, on a host whose device the broker must not own
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -22,13 +23,16 @@ MODE=""
 case "${1:-}" in
     --broker)      MODE=broker ;;
     --user)        MODE=user ;;
+    --link-guard)  MODE=link-guard ;;
     # The broker install needs root AND systemd (its unit, its privsep scopes); root in a container
     # has neither, so uid alone is not the question.
     "")       { [ "$(id -u)" = 0 ] && [ -d "$SYSTEMD_DIR" ]; } && MODE=broker || MODE=user ;;
-    *) echo "usage: [sudo] install.sh [--broker|--user]" >&2; exit 2 ;;
+    *) echo "usage: [sudo] install.sh [--broker|--user|--link-guard]" >&2; exit 2 ;;
 esac
 
-if [ "$MODE" = broker ]; then
+if [ "$MODE" = link-guard ]; then
+    exec "$HERE/deploy/install-link-guard.sh"
+elif [ "$MODE" = broker ]; then
     [ "$(id -u)" = 0 ] || { echo "broker install needs root — re-run with sudo" >&2; exit 1; }
     [ -d "$SYSTEMD_DIR" ] || { echo "broker install needs systemd; use --user here" >&2; exit 1; }
     exec "$HERE/deploy/install-tt-device-broker.sh"

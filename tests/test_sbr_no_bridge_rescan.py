@@ -56,8 +56,6 @@ async def test_a_no_bridge_spent_chip_withholds_the_rescan_and_gets_no_second_ro
     assert ("rescan",) not in bus.trace, bus.trace
     assert ("sbr", "0000:40:01.2") not in bus.trace, "14 has no bridge and is spent"
     assert srv.galaxy_recovery.last_bridge_reset_reasons.get("14") == {"reason": "sbr_spent_this_hold"}
-    withheld = _kinds(rung, "pci_rescan_withheld")
-    assert withheld and "14" in withheld[0]["unreset"], rung
     assert srv.isolated_chips == {"13", "14"}
     assert pci.removed_chip("14") is not None
 

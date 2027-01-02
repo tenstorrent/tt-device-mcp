@@ -822,7 +822,6 @@ async def test_a_whole_tray_the_gate_sends_to_the_cycle_is_marked_and_journaled_
     """A whole tray (0-7) off on the hold's first below-floor gate pass, with only the I27 command set: the whole-tray
     note sends it to the cycle before the gate fills the hold's off-bus set, and no chip is isolated."""
     _below_floor_episode(monkeypatch, tmp_path, cmd=" ".join(CYCLE))
-    monkeypatch.setattr(galaxy, "_pci_rescan", lambda: None)  # the tray-down prelude's rescan
     monkeypatch.setattr(opc, "fire_command", _real_fire_command)
     monkeypatch.setattr(srv, "_auto_power_cycle_enabled", lambda: False)
     written = _broker_context(escalation, monkeypatch)
@@ -1571,6 +1570,14 @@ def _request(argv, age=0):
 
 
 def test_hook_fires_the_requested_cycle_after_flushing_on_reboot(hook):
+    # The hook starts sync in the background and never waits for it, so the sync stub's line could land
+    # anywhere in the trace. The two stubs meet at a FIFO instead: mdadm records only once sync has.
+    fifo = hook["trace"].parent / "synced"
+    os.mkfifo(fifo)
+    (hook["stubs"] / "sync").write_text(
+        f'#!/bin/sh\necho "sync $*" >> "{hook["trace"]}"\nexec timeout 10 sh -c \': > "$0"\' "{fifo}"\n'
+    )
+    (hook["stubs"] / "mdadm").write_text(f'#!/bin/sh\n: < "{fifo}"\necho "mdadm $*" >> "{hook["trace"]}"\n')
     rc, trace = hook["run"]("reboot", _request([hook["cycle"], "chassis power", "cycle"]))
     assert rc == 0
     assert "sync" in trace and any(t.startswith("mdadm --wait-clean") for t in trace)

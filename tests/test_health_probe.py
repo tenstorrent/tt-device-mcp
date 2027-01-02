@@ -47,8 +47,6 @@ class FakeProbe(hp.Probe):
         self.op_after_start = None  # ...once a poller start has run
         self.tenants = None  # tenant holders outside the job table
         self.main_pid = "0"
-        self.rescans = 0
-        self.after_rescan = None
         self.slept: list[float] = []
         self.sleep = self.slept.append
         self.clock = 10_000.0
@@ -82,11 +80,6 @@ class FakeProbe(hp.Probe):
 
     def tenant_holders(self):
         return self.tenants
-
-    def rescan(self):
-        self.rescans += 1
-        if self.after_rescan is not None:
-            self.set_chips(self.after_rescan)
 
     def mutations(self):
         return [c for c in self.calls if c[0] in ("start", "reset-failed", "restart", "stop")]
@@ -144,16 +137,16 @@ def test_a_busy_broker_is_left_alone(tmp_path, hdir, sent, busy):
     p = FakeProbe(tmp_path, chips=4, health=[busy])
     p.units["tt-telemetry.service"] = "failed"
     assert p.run() == 0
-    assert p.rescans == 0 and p.mutations() == [] and sent == []
+    assert p.mutations() == [] and sent == []
     assert not (hdir / hp.STATE_FILE).exists()  # it did not even open its state
 
 
-def test_a_broker_turning_busy_stops_the_rescan(tmp_path, hdir, sent):
+def test_a_broker_turning_busy_stops_the_lap(tmp_path, hdir, sent):
     _baseline(hdir, 8)
-    p = FakeProbe(tmp_path, chips=4, health=[IDLE, {**IDLE, "running": 1}])
+    p = FakeProbe(tmp_path, chips=8, health=[IDLE, {**IDLE, "running": 1}])
     p.units["tt-telemetry.service"] = "failed"
     p.run()
-    assert p.rescans == 0 and p.mutations() == [] and sent == []
+    assert p.mutations() == [] and sent == []
 
 
 def test_a_broker_turning_busy_stops_the_telemetry_restart(tmp_path, hdir, sent):
@@ -193,43 +186,24 @@ def test_present_counts_numeric_device_nodes_only(tmp_path):
     assert p.present() == 3
 
 
-# --- PCI rescan -------------------------------------------------------------------------------
+# --- missing chips ----------------------------------------------------------------------------
 
 
-def test_rescan_recovers_without_alert(tmp_path, hdir, sent):
-    _baseline(hdir, 8)
-    p = FakeProbe(tmp_path, chips=6)
-    p.after_rescan = 8
-    p.run()
-    assert p.rescans == 1 and hp.RESCAN_SETTLE_SEC in p.slept
-    assert sent == []
-    state = json.loads((hdir / hp.STATE_FILE).read_text())
-    assert state["open"] == [] and "last_rescan" not in state
-
-
-def test_missing_chips_rescan_then_alert_once(tmp_path, hdir, sent):
+def test_missing_chips_alert_once_and_are_left_to_the_broker(tmp_path, hdir, sent):
     _baseline(hdir, 8)
     p = FakeProbe(tmp_path, chips=6)
     p.run()
-    assert p.rescans == 1
-    assert sent == ["rescan left 6/8 chips: a link is down, needs a reset"]
+    assert p.mutations() == []
+    assert sent == ["6/8 chips present; left to the broker's recovery"]
 
-    # Next laps inside the gap: no rescan, no second page.
-    p.clock += 120
     p.run()
-    assert p.rescans == 1 and len(sent) == 1
-    # Past the gap: one more rescan, still the same episode, still no second page.
-    p.clock += hp.RESCAN_MIN_GAP_SEC
-    p.run()
-    assert p.rescans == 2 and len(sent) == 1
-    # The chips come back: the episode closes, and a new drop pages again.
+    assert len(sent) == 1
     p.set_chips(8)
     p.run()
     assert json.loads((hdir / hp.STATE_FILE).read_text())["open"] == []
     p.set_chips(7)
-    p.clock += 10
     p.run()
-    assert p.rescans == 3 and len(sent) == 2
+    assert len(sent) == 2
 
 
 # --- telemetry --------------------------------------------------------------------------------
@@ -387,7 +361,7 @@ def test_a_device_op_in_flight_stops_the_lap(tmp_path, hdir, sent):
     p.units["tt-telemetry.service"] = "failed"
     p.op = "galaxy_reset"
     p.run()
-    assert p.rescans == 0 and p.mutations() == [] and sent == []
+    assert p.mutations() == [] and sent == []
 
 
 def test_a_tenant_holding_the_device_outside_the_job_table_stops_the_lap(tmp_path, hdir, sent):
@@ -396,7 +370,7 @@ def test_a_tenant_holding_the_device_outside_the_job_table_stops_the_lap(tmp_pat
     p.units["tt-telemetry.service"] = "failed"
     p.tenants = "pid 4321 uid 1001"  # a Slurm step, or a hung job's leftovers
     p.run()
-    assert p.rescans == 0 and p.mutations() == [] and sent == []
+    assert p.mutations() == [] and sent == []
 
 
 @pytest.mark.parametrize(
@@ -441,37 +415,21 @@ def test_device_op_lock_reads_the_broker_inhibit_file(tmp_path, monkeypatch):
     assert p.device_op_lock() is None  # a killed broker's leftover
 
 
-def test_the_broker_device_op_flock_is_tested_and_the_rescan_written_under_it(tmp_path, monkeypatch):
+def test_the_broker_device_op_flock_is_tested_without_keeping_it(tmp_path, monkeypatch):
     import fcntl
 
-    from tt_device_mcp.health.recovery import pcie_guard
-
-    rescans: list = []
-    monkeypatch.setattr(pcie_guard, "rescan_tt_root_ports", lambda: rescans.append(1) or ["0000:00:01.0"])
     p = hp.Probe(tmp_path)
     monkeypatch.setenv("TT_DEVICE_MCP_DEVICE_OP_LOCK", str(tmp_path / "device-op.lock"))
     monkeypatch.delenv("TT_DEVICE_MCP_DEVICE_OP_FLOCK", raising=False)
-    flock = tmp_path / "device-op.flock"  # the broker's default: a sibling of the inhibit file
-    assert p.device_op_lock() is None and p.rescan() is True  # no lock on offer (older broker)
-    assert rescans == [1]
+    flock = tmp_path / "device-op.flock"
+    assert p.device_op_lock() is None
     flock.touch()
     held = os.open(flock, os.O_RDONLY)
-    fcntl.flock(held, fcntl.LOCK_EX)  # a broker device op in flight
+    fcntl.flock(held, fcntl.LOCK_EX)
     assert p.device_op_lock() == "unnamed (device-op flock held)"
-    assert p.rescan() is False and rescans == [1]
-    (tmp_path / "device-op.lock").write_text("999999 galaxy_reset\n")  # a killed broker's file
-    assert p.device_op_lock() == "unnamed (device-op flock held)"  # the flock still counts
     os.close(held)
-    assert p.device_op_lock() is None and p.rescan() is True
-    assert not hp.Probe(tmp_path).device_op_lock()  # testing it never keeps it
-
-
-def test_a_rescan_the_flock_refused_is_retried_next_lap(tmp_path, hdir, sent):
-    _baseline(hdir, 8)
-    p = FakeProbe(tmp_path, chips=4)
-    p.rescan = lambda: False
-    p.run()
-    assert "last_rescan" not in json.loads((hdir / hp.STATE_FILE).read_text()) and sent == []
+    assert p.device_op_lock() is None
+    assert not hp.Probe(tmp_path).device_op_lock()
 
 
 def test_tenant_holders_fail_closed(monkeypatch):
@@ -553,7 +511,7 @@ def test_the_chip_count_comes_from_the_broker_env(tmp_path, hdir, sent):
     (p.proc_dir / "4242").mkdir()
     (p.proc_dir / "4242" / "environ").write_bytes(b"PATH=/usr/bin\0TT_DEVICE_MCP_EXPECTED_CHIPS=8\0")
     p.run()
-    assert sent == ["rescan left 6/8 chips: a link is down, needs a reset"]
+    assert sent == ["6/8 chips present; left to the broker's recovery"]
 
 
 def test_broker_env_keeps_only_the_inherited_keys(tmp_path, hdir):
@@ -574,7 +532,7 @@ def test_the_unit_setting_beats_the_broker_env(tmp_path, hdir, sent, monkeypatch
     (p.proc_dir / "7").mkdir()
     (p.proc_dir / "7" / "environ").write_bytes(b"TT_DEVICE_MCP_EXPECTED_CHIPS=8\0")
     p.run()
-    assert p.rescans == 0 and sent == []
+    assert sent == []
 
 
 # --- deploy -----------------------------------------------------------------------------------

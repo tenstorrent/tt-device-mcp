@@ -29,10 +29,11 @@ start` is the only supported way to bring one up.
   (`python -m tt_device_mcp.server --socket <sock> --no-http --log-dir <state>`) and environment
   and spawns it detached; `daemon start-fg` imports `server.main` and runs it in-process with the
   same argv and environment (`per_user_daemon_env` is the single source for both, so they cannot
-  diverge). `smi`, `timezone`, `lock`/`unlock`, and `refresh-banner` are local-only and contact no
+  diverge). `smi`, `timezone`, `lock`/`unlock`, `refresh-banner`, `link-guard` and `clear-fault` are local-only and contact no
   server at all.
 - **I2 — Reachability before action.** Every server-touching command probes `GET /health` first
-  (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between) and refuses with guidance
+  (`is_daemon_running`: 3 attempts, 10 s timeout each, 0.5 s between; the first waits up to 60 s
+  for a missing socket or a refused connect, a broker restart, the daemon commands 5 s) and refuses with guidance
   when no server answers. `status: "degraded"` counts as reachable — a held device leaves the
   broker up and serving. The refusal distinguishes a wedged server (its socket exists: retry /
   ask an admin to restart) from an absent one (start the broker, or `daemon start` on a reserved
@@ -84,7 +85,7 @@ start` is the only supported way to bring one up.
   site's own hook cannot hit the same trap. Anything unparseable becomes 1 here — a step whose
   outcome cannot be read is not evidence the device is clean — while the server's own
   `_parse_post_step_exit_code` deliberately falls to 0, since there the input is a request body
-  and forcing on garbage would let any caller buy itself a ~45s traffic pass.
+  and forcing on garbage would let any caller buy itself a fabric open.
   The deadline that produces a "deadline overrun" bounds only the CLI's own reply, not the
   broker's device work: server-side, `post-step`'s deadline is one absolute budget for the WHOLE
   route — the straggler reclaim and the gate together, not the gate alone, since a two-round
@@ -126,8 +127,8 @@ isolation knob).
 | `daemon stop` | — | none (pid file + signals) | `Stopped` / `Not running` | always 0 |
 | `daemon status` | — | `GET /health` | `Running (socket ...)` / `Not running` | 0 running; 1 not |
 | `daemon start-fg` | — | none (in-process `server.main`) | server's own output | server's |
-| `run` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention] [-o N]` | `/api/tt_device_job_run_bg`, then poll `/api/tt_device_job_status` | queue banner, streamed log, finish summary (+ last N lines with `-o`) | 0 iff `completed` (I4); 1 otherwise / server down / submit refused |
-| `run-bg` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention]` | `/api/tt_device_job_run_bg` | job id, queue position, log path | 0 queued; 1 refused / server down |
+| `run` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention] [--yield-at-once] [--class serving\|high\|normal\|low] [-o N]` | `/api/tt_device_job_run_bg`, then poll `/api/tt_device_job_status` | queue banner, streamed log, finish summary (+ last N lines with `-o`) | 0 iff `completed` (I4); 1 otherwise / server down / submit refused |
+| `run-bg` | `<cmd> [-w dir] [-e file] [-t sec] [--no-timeout-except-on-contention] [--yield-at-once] [--class serving\|high\|normal\|low]` | `/api/tt_device_job_run_bg` | job id, queue position, log path | 0 queued; 1 refused / server down |
 | `status` | `[N] [-j ID]` | `/api/tt_device_queue_status` + `/api/tt_device_recent_jobs`; with `-j`: `/api/tt_device_job_status` | overview (RUNNING/QUEUED/RECENT, default 15 recent) or one job's detail | 0; 1 on error / server down |
 | `logs` | `[job_id] [-f] [-n N]` | `/api/tt_device_job_status` (+ queue lookup for default job); plain: `/api/tt_device_job_logs` | log tail (default 100 lines) or a local `tail -f` | 0; 1 no job found / error |
 | `kill` | `[job_id]` | `/api/tt_device_job_status`, `/api/tt_device_queue_status`, `/api/tt_device_job_kill` | confirmation / interactive picker / result | 0 killed, nothing to kill, or user aborted; 1 refused / invalid choice |
@@ -141,6 +142,8 @@ isolation knob).
 | `timezone` | `[City \| ±N \| pacific] [--list [TEXT]]` | none — local file | current zone + source, listing, or the new label | 0; 1 unknown/ambiguous zone, bad offset |
 | `lock` / `unlock` | — (sudo) | none — udev rule, unit edit, self-checks (mechanics: spec 05) | LOCKED/UNLOCKED or self-check verdict | 0 verified; 1 not root / no broker unit / self-check failed or inconclusive |
 | `refresh-banner` | — (sudo, hidden) | none | — | 0; 1 not root |
+| `clear-fault` | — (root) | none — removes the hardware-fault record in the health dir and writes the clear time (spec 04 I122); never lifts the hold | one line: the signature cleared, or that none is open | 0 cleared or none open; 1 not root / state dir unwritable |
+| `link-guard` | — (root, its unit) | none — the link guard alone (spec 03 I132) | one line per start, stand-down and resume; removals to its log | 0 stopped; 2 the broker is active |
 | `help` / bare tty | — | none | argparse help | 1 |
 
 Submissions send no owner: the broker derives it (spec 05 I6). `get_owner()` = `$USER` is used
@@ -150,7 +153,8 @@ peercred identity overrides it anyway.
 ## Behavior
 
 **Reachability probe.** `is_daemon_running` retries `/health` with a generous timeout because a
-busy broker can take seconds to answer while a genuinely absent one fails fast; only `ok` and
+busy broker can take seconds to answer, and its first try waits out a restart's missing socket
+(60 s; 5 s for the standalone daemon's own commands), the later tries not again; only `ok` and
 `degraded` count. On failure, `_server_down_message` checks whether the resolved socket path
 exists on disk to pick the wedged-vs-absent wording (I2).
 
@@ -161,7 +165,8 @@ exists from queue time, spec 01 I3 — the CLI reads the file, not a log route).
 status: print status, exit code, runtime, the timeout hint when status is `timeout`, the last `-o
 N` lines if asked, and exit per I4. `wait` is the same loop attached to an existing job; a job
 already finished prints its status and exits 0/1 by the same rule. The CLI does not clamp `-t`;
-the server's `MAX_TIMEOUT_SEC` clamp (spec 01 I2) is the ceiling. The CLI accepts an
+the server's `MAX_TIMEOUT_SEC` clamp (spec 01 I2; `YIELD_MAX_TIMEOUT_SEC` with `--yield-at-once`) is the
+ceiling. The CLI accepts an
 over-ceiling `-t` without comment, so the job header — not the flag you passed — is what says
 what deadline the run actually got.
 
@@ -315,6 +320,7 @@ non-zero keeps that bit honest; `exec` propagates the real exit code because a d
 | `reset` hides keepalives and still reads the status | `tests/test_cli.py::test_reset_stream_hides_keepalives_and_still_reads_the_status` |
 | `watch` redraws every 1 s; `status` shows DEVICE IDLE (03 I54) | `tests/test_device_activity.py::test_watch_redraws_every_second`, `tests/test_device_activity.py::test_the_cli_overview_marks_only_an_idle_job`, `tests/test_device_activity.py::test_cli_status_of_one_job_prints_its_device_line` |
 | step verbs exist under the names a site scripts | `tests/test_cli.py::test_cli_step_commands_exist` |
+| `clear-fault` (root, local: removes the record, writes the clear time, never lifts the hold; names a failed write) | `tests/test_hardware_fault.py::test_the_operator_clear_re_arms_recovery_and_never_lifts_the_hold`, `tests/test_hardware_fault.py::test_the_clear_command_fails_where_the_record_cannot_be_written` |
 
 Unanchored (verified against `cli.py` directly, no test exercises them): I4's exit-code mapping
 (`_wait_and_stream` returns 0 iff `completed`), I6's allowlist capture and `-e` mutual exclusion,

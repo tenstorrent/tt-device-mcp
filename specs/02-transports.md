@@ -152,15 +152,23 @@ socket server's serve task.
   once it holds the device, spec 04 I13) still returns its result. A stream cut for another reason (a broker restart) is
   retried like a failed connect, which re-sends the call.
 - **Reconnect**: the stdio session (the client's view) lives for the whole session; each
-  `tools/list` / `tools/call` opens a fresh upstream session, retrying up to 12 times at 1 s
-  backoff — sized to cover a systemd restart — so a broker bounce blips one call's connect, never
-  the client's session. After the budget: a raised error on that call, session intact. A
+  `tools/list` / `tools/call` opens a fresh upstream session, retrying at 1 s backoff for up to
+  60 s — sized to cover an install's restart, which leaves the socket gone up to about 20 s — so a
+  broker bounce blips one call's connect, never the client's session. After the budget: a raised
+  error on that call, session intact. A
   `tools/call` is retried only while it provably never reached a tool: the connect and `initialize`,
   a refused connect, or a restarted broker's 404 for the old session id (`Session not found`). Past
   that the broker may already be running it (a job submit, a reset), so a stream cut (a broker
   restart) comes back as an `is_error` result saying the call was not re-sent, never as a second
   send. Any other JSON-RPC error on a `tools/call`, including one the SDK makes from an HTTP error
   status, is passed on unretried. `tools/list` is read-only and is retried whole on any failure.
+- **REST client connect**: a CLI or job-wrapper call over the broker socket (`utils.api_call`, the
+  reset stream) retries a refused connect or a missing socket file for up to 60 s, sleeping 0.5 s
+  doubling to 5 s, and prints one line naming the wait. Nothing was sent, so a retried submit cannot
+  run twice. A broker answer (any HTTP status) and any other error are never retried. After the
+  budget the call fails with the error it fails with today. The root health probe (no wait) and the
+  standalone daemon's own start/status probes (5 s) keep short waits; a probe's later tries do not
+  wait again.
 - **Transparency**: upstream results are returned unaltered (preserving `is_error`, structured
   content, pagination cursors); `_meta` is forwarded on calls so progress tokens reach the broker.
 
@@ -267,6 +275,8 @@ CONTRIBUTING's workflow) — spec diff first, then the removal, in its own PR.
 | I3 (identity is authoritative vs self-report — spec 05 owns mechanics) | `tests/test_authz.py::TestAuthzOwner::test_socket_overrides_reported_owner`, `tests/test_authz.py::TestAuthzOwner::test_http_uses_reported_owner`, `tests/test_authz.py::TestAuthzOwner::test_http_unknown_when_no_owner` |
 | I4 (resolution order, lazy daemon, no TCP) | `tests/test_stdio_shim.py::test_resolve_prefers_explicit_socket`, `tests/test_stdio_shim.py::test_resolve_auto_discovers_broker_socket`, `tests/test_stdio_shim.py::test_resolve_lazy_starts_user_daemon_when_none`, `tests/test_stdio_shim.py::test_system_broker_installed_never_starts_or_uses_a_user_daemon` |
 | Shim retries the connect, never a sent `tools/call` | `tests/test_stdio_shim.py::test_a_broker_restart_mid_call_does_not_re_send_the_call`, `tests/test_stdio_shim.py::test_a_call_made_while_the_broker_is_down_is_sent_once_it_is_back`, `tests/test_stdio_shim.py::test_an_error_reply_from_the_broker_is_passed_on_not_retried`, `tests/test_stdio_shim.py::test_a_call_that_never_reached_a_tool_is_retried`, `tests/test_stdio_shim.py::test_a_wrapped_failure_is_retried_only_if_every_part_says_never_delivered` |
+| REST client rides out a broker restart's socket gap (60 s), never retries an answer | `tests/test_client_connect_retry.py::test_socket_missing_for_20_s_then_appears_the_call_succeeds`, `tests/test_client_connect_retry.py::test_socket_missing_for_over_60_s_fails_with_the_connection_error`, `tests/test_client_connect_retry.py::test_an_http_error_answer_is_not_retried`, `tests/test_cli.py::test_is_daemon_running_spends_the_connect_wait_once` |
+| Shim connect retry stops at its 60 s budget | `tests/test_stdio_shim.py::test_a_broker_gone_for_the_whole_budget_raises_on_that_call_only` |
 | Shim read timeout is a gap budget, not a call cap | `tests/test_stdio_shim.py::test_a_tool_call_longer_than_the_read_timeout_completes_on_keepalives` |
 | I5 | `tests/test_cli.py::test_main_bare_piped_stdin_runs_stdio_adapter`, `tests/test_cli.py::test_main_bare_tty_shows_help_not_adapter` |
 | I6 (tool names present over the wire) | `tests/test_socket_transport.py::test_socket_jsonrpc_round_trip` |

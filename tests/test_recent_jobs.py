@@ -10,6 +10,7 @@ import pytest
 import tt_device_mcp.health.evidence as health
 import tt_device_mcp.server as srv
 from tests.conftest import fsm_dirty
+from tt_device_mcp.health.monitors import fabric
 
 
 def _job_log(p, jid, owner, cmd, runtime):
@@ -238,24 +239,29 @@ async def test_a_running_fabric_check_shows_the_id_it_finishes_under(monkeypatch
     monkeypatch.setattr(srv, "job_log_dir", tmp_path)
     monkeypatch.setattr(srv, "jobs", {})
     monkeypatch.setattr(srv, "_action_row", None, raising=False)
-    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "echo probing; sleep 0.6")
+    monkeypatch.setenv("TT_DEVICE_MCP_FABRIC_CHECK_CMD", "fabric-check-test")
+    started = asyncio.Event()
+    release = asyncio.Event()
 
+    async def check(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return 0, "probing"
+
+    monkeypatch.setattr(fabric, "check", check)
     task = asyncio.create_task(srv.health_monitor.verify_fabric_health(timeout_sec=10))
-    live = None
-    for _ in range(200):  # poll until the check is mid-flight
-        await asyncio.sleep(0.02)
-        running = [r for r in srv._recent_jobs(20) if r["status"] == "running"]
-        if running:
-            live = running[0]
-            break
+    await started.wait()
+    running = [r for r in srv._recent_jobs(20) if r["status"] == "running"]
+    live = running[0] if running else None
+    release.set()
+    ok, _ = await task
     assert live is not None, "the running fabric check never appeared in the ledger"
     assert live["job_id"].isdigit(), "the in-flight fabric row must carry a real id, not '--'"
-    live_id = live["job_id"]
-
-    ok, _ = await task
     assert ok is True
     done = [r for r in srv._recent_jobs(20) if r["status"] != "running"]
-    assert any(r["job_id"] == live_id for r in done), "the finished fabric row must keep the id it showed while running"
+    assert any(
+        r["job_id"] == live["job_id"] for r in done
+    ), "the finished fabric row must keep the id it showed while running"
 
 
 @pytest.mark.asyncio
