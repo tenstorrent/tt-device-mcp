@@ -296,6 +296,18 @@ def test_the_lap_child_is_counted_without_a_live_mark(tmp_path):
         assert "children=1" in done.stderr, (mark, done.stderr)
 
 
+def test_the_lap_the_broker_starts_for_a_rollback_is_no_running_job(tmp_path):
+    """Spec 08 I34: that lap has no job-end mark, and it installs at once; any other child still defers it."""
+    alone, beside = tmp_path / "alone", tmp_path / "beside"
+    alone.mkdir()
+    beside.mkdir()
+    done, _, _ = _gate(alone, lap=True, stand_ins="rollback=1\n")
+    assert done.returncode == 0 and "applying" in done.stdout, (done.stdout, done.stderr)
+    done, trace, hold = _gate(beside, lap=True, kid=True, stand_ins="rollback=1\n")
+    _deferred(beside, done, trace, hold)
+    assert "children=1" in done.stderr, done.stderr
+
+
 def test_the_mark_is_read_again_under_the_lap_s_own_hold(tmp_path):
     """The broker drops its mark and dispatches a queued job between the first count and the recount: the recount
     sees a queued spec with no live mark, and the lap defers instead of restarting over it."""
@@ -444,6 +456,15 @@ def test_window_only_the_idle_command_is_asked_on_an_idle_box_before_the_hold_an
     done, trace, hold, runs = _only(tmp_path, idle_cmd="true")
     assert done.returncode == 0 and "applying" in done.stdout + done.stderr, done.stderr
     assert runs == 2, "the idle command runs before the hold and once more under it"
+
+
+def test_window_only_the_idle_command_runs_with_the_broker_s_run_directory_gone(tmp_path):
+    """systemd removes the directory with a stopped broker: the command's answer must still count, or the update that
+    would bring the broker back is deferred at every lap."""
+    gone = f"rm -rf {tmp_path / 'run'}\n"
+    done, _, _, runs = _only(tmp_path, idle_cmd="true", stand_ins=gone, main_pid=0, broker_state="inactive")
+    assert done.returncode == 0 and "applying" in done.stdout, (done.stdout, done.stderr)
+    assert runs == 2
 
 
 def test_window_only_an_idle_command_that_says_busy_defers_an_idle_box_but_keeps_the_marker(tmp_path):

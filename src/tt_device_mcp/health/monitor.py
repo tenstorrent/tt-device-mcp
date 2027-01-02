@@ -1489,7 +1489,7 @@ class HealthMonitor:
                 if quiet >= RAMP_QUIET_SEC:
                     _signal_group(signal.SIGCONT)
                     ramp["paused"] = False
-                    health_event("fabric_ramp_resumed", paused_for=round(quiet, 1))
+                    health_event("fabric_ramp_resumed", paused_for=round(now - ramp["paused_at"], 1))
             return wedged["why"]
 
         override = self._fabric_check_cmd()

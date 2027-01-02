@@ -108,7 +108,7 @@ window_open() {
 outside_window() { [ "$WINDOW_ONLY" = "1" ] && ! window_open; }
 # Outside a window-only window nothing is ready, so drop any READY marker an earlier lap left (spec 08 I33).
 if outside_window && [ -e "$READY" ]; then rm -f "$READY" 2>/dev/null || true; fi
-# The dispatch hold's path, set here because the idle command's scratch file sits beside it.
+# The dispatch hold's path. Its directory is the broker's and goes away when the broker stops.
 HOLD=/run/tt-device-broker/dispatch-hold
 # TTDEV_UPDATE_IDLE_CMD (spec 08 I24): run as root through bash with a 15 s limit, once a preemptable job
 # runs (with window-only also on an idle box and before the restart). Exit 0 = idle, anything else = busy.
@@ -117,9 +117,10 @@ IDLE_CMD_TIMEOUT=15
 # The first line of its stdout (printable, max 200 chars) is kept in $idle_verdict and logged with the decision.
 idle_verdict=""
 idle_cmd_says_idle() {  # sets $idle_why when it does not, and $idle_verdict from its output
-    local rc=0 out="${HOLD}.idle.$$"
+    local rc=0 out
     idle_verdict=""
     [ -n "$IDLE_CMD" ] || { idle_why="no idle command is set"; return 1; }
+    out="$(mktemp)" || { idle_why="no scratch file for the idle command"; return 1; }
     timeout -k 2 "$IDLE_CMD_TIMEOUT" bash -c "$IDLE_CMD" >"$out" 2>/dev/null </dev/null || rc=$?
     { IFS= read -r idle_verdict || :; } 2>/dev/null < "$out"
     rm -f "$out" 2>/dev/null || true
@@ -843,7 +844,7 @@ hold_write() {
     local t; au_now t
     { echo "$$ $t" > "$HOLD.$$" && mv -f "$HOLD.$$" "$HOLD"; } 2>/dev/null || true
 }
-[ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" "$HOLD.idle.$$" 2>/dev/null || true' EXIT
+[ ! -d "${HOLD%/*}" ] || trap 'rm -f "$HOLD" "$HOLD.$$" 2>/dev/null || true' EXIT
 
 # The broker's job-end mark (spec 01 I74, 08 I33): "<broker pid> <epoch>", live while the pid is alive and
 # the mark is at most 900 s old (the broker's dispatch-hold bound). Read-only here; the broker writes it.
@@ -876,12 +877,12 @@ count_busy() {
     # A stopped broker reads MainPID 0, and `pgrep -P 0` lists init and kthreadd: count no kids.
     kids=0
     if [ "${mp:-0}" -gt 0 ] 2>/dev/null; then
-        # One "<pid> <command line>" a line. Under a live job-end mark the broker's own update lap (spec 01 I74)
-        # is this very lap, not a running job; matched whole, and any other child counts.
+        # One "<pid> <command line>" a line. Under a live job-end mark (spec 01 I74) or in a rollback lap (spec 08
+        # I34) the broker's own update lap is this very lap, not a running job; matched whole, and any other child counts.
         au_cap out pgrep -P "$mp" -a 2>/dev/null
         while IFS= read -r l; do
             [ -n "$l" ] || continue
-            [ "$marklive" = 1 ] && [[ $l =~ ^[0-9]+\ systemctl\ start\ tt-device-reconcile\.service$ ]] && continue
+            [[ $marklive = 1 || ${rollback:-0} = 1 ]] && [[ $l =~ ^[0-9]+\ systemctl\ start\ tt-device-reconcile\.service$ ]] && continue
             kids=$((kids+1))
         done <<< "$out"
     fi

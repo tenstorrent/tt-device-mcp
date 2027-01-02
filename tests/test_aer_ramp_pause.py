@@ -399,7 +399,10 @@ async def test_quiet_is_timed_from_the_last_rise_not_the_pause_start(check_env, 
     check = build(abort_calls, [("hit", 3.0), ("quiet", quiet_sec)])
     _wire(monkeypatch, m, check, ramp_events)
     await m.verify_fabric_health(60)
-    assert ("fabric_ramp_resumed" in [k for k, _ in ramp_events]) is resumes, ramp_events
+    resumed = [f for k, f in ramp_events if k == "fabric_ramp_resumed"]
+    assert bool(resumed) is resumes, ramp_events
+    if resumes:
+        assert resumed[0]["paused_for"] > quiet_sec + 1, "the whole pause is logged, not only the quiet span"
 
 
 @pytest.mark.asyncio
